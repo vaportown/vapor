@@ -12,6 +12,9 @@ pub mod mission_receipts;
 pub mod import;
 pub mod interrupted;
 pub mod mission_routing;
+pub mod managed_codex;
+pub mod native_codex_display;
+pub mod onboarding;
 pub mod stage;
 pub mod trail;
 
