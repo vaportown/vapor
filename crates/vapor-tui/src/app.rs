@@ -24,6 +24,16 @@ pub enum TuiAction {
     /// Request an immediate quota probe across the pool.
     ProbeNow,
     LoadForum,
+    LoadMissions,
+    NextMissions,
+    PreviousMissions,
+    SetupMission,
+    MissionControl {
+        id: String,
+        host: String,
+        revision: u64,
+        action: vapor_proto::missions::MissionAction,
+    },
     LoadIcons(Vec<String>),
     LoadVisuals(Vec<String>),
     LoadPlugins,
@@ -49,6 +59,12 @@ pub struct TuiState {
     pub forum: Option<ViewNode>,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
+    pub missions: Vec<vapor_proto::missions::Mission>,
+    pub mission_selection: usize,
+    pub mission_detail: bool,
+    pub mission_notice: Option<String>,
+    pub mission_cursors: Vec<String>,
+    pub mission_has_next: bool,
     pub plugins: Vec<PluginInfo>,
     pub workspace_pages: Vec<vapor_proto::WorkspacePage>,
     pub workspace_page: Option<(vapor_proto::WorkspacePage, ViewNode)>,
@@ -94,6 +110,12 @@ impl TuiState {
             forum: None,
             forum_thread: None,
             forum_selection: 0,
+            missions: Vec::new(),
+            mission_selection: 0,
+            mission_detail: false,
+            mission_notice: Some("Loading Missions…".into()),
+            mission_cursors: Vec::new(),
+            mission_has_next: false,
             plugins: Vec::new(),
             workspace_pages: Vec::new(),
             workspace_page: None,
@@ -310,6 +332,38 @@ impl TuiState {
             }
             return None;
         }
+        if self.workspace == WorkspaceTab::Missions
+            && self.editor == InputMode::Normal
+            && modifiers.is_empty()
+        {
+            use vapor_proto::missions::{MissionAction, MissionStatus};
+            match key {
+                KeyCode::Char('n') => return Some(TuiAction::SetupMission),
+                KeyCode::Char(']') if !self.mission_detail && self.mission_has_next => {
+                    return Some(TuiAction::NextMissions);
+                }
+                KeyCode::Char('[') if !self.mission_detail && !self.mission_cursors.is_empty() => {
+                    return Some(TuiAction::PreviousMissions);
+                }
+                KeyCode::Char('r') => return Some(TuiAction::LoadMissions),
+                KeyCode::Char('p' | 'w') => {
+                    let mission = self.missions.get(self.mission_selection)?;
+                    let action = match (key, mission.status) {
+                        (KeyCode::Char('p'), MissionStatus::Active) => MissionAction::Pause,
+                        (KeyCode::Char('p'), MissionStatus::Paused) => MissionAction::Resume,
+                        (KeyCode::Char('w'), MissionStatus::Active) => MissionAction::Wake,
+                        _ => return None,
+                    };
+                    return Some(TuiAction::MissionControl {
+                        id: mission.id.clone(),
+                        host: mission.host.clone(),
+                        revision: mission.revision,
+                        action,
+                    });
+                }
+                _ => {}
+            }
+        }
         let name = match key {
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Backspace => "Backspace".into(),
@@ -414,6 +468,7 @@ impl TuiState {
                 self.page_scroll.set(0);
                 return match tab {
                     WorkspaceTab::Forum => Some(TuiAction::LoadForum),
+                    WorkspaceTab::Missions => Some(TuiAction::LoadMissions),
                     WorkspaceTab::Plugins => Some(TuiAction::LoadPlugins),
                     _ => None,
                 };
@@ -445,6 +500,16 @@ impl TuiState {
                     if self.workspace == WorkspaceTab::Sessions {
                         self.browser.move_selection(&self.tasks, delta);
                         self.present();
+                    } else if self.workspace == WorkspaceTab::Missions {
+                        if self.mission_detail {
+                            self.page_scroll
+                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                        } else {
+                            self.mission_selection = self
+                                .mission_selection
+                                .saturating_add_signed(delta)
+                                .min(self.missions.len().saturating_sub(1));
+                        }
                     } else if self.workspace == WorkspaceTab::Plugins {
                         if self.workspace_page.is_some() {
                             self.page_scroll
@@ -461,6 +526,15 @@ impl TuiState {
                             .saturating_add_signed(delta)
                             .min(self.forum_threads().len().saturating_sub(1));
                     }
+                }
+                KeyIntent::Confirm if self.workspace == WorkspaceTab::Missions => {
+                    self.mission_detail = self.missions.get(self.mission_selection).is_some();
+                    self.page_scroll.set(0);
+                    return None;
+                }
+                KeyIntent::Dismiss if self.workspace == WorkspaceTab::Missions => {
+                    self.mission_detail = false;
+                    return None;
                 }
                 KeyIntent::Confirm
                     if self.workspace == WorkspaceTab::Plugins && self.workspace_page.is_none() =>

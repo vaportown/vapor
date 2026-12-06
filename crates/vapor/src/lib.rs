@@ -7,6 +7,8 @@ pub mod daemon;
 pub mod doctor;
 pub mod host_tty;
 mod media;
+pub mod mission_checkpoint;
+pub mod mission;
 pub mod plugin_scaffold;
 pub mod rex;
 pub mod surface_session;

@@ -1,0 +1,76 @@
+//! Local operations for the wrapper assigned to a Mission pass.
+use crate::{VaporClient, client::http_request_async_with_auth};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Duration;
+use vapor_proto::missions::{Mission, MissionCheckpoint, WorkClass};
+use vapor_providers::mission_receipts;
+
+fn home() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing HOME".into())
+}
+
+async fn private_post<T: DeserializeOwned>(
+    client: &VaporClient,
+    run: &str,
+    resource: &str,
+    mut body: Value,
+) -> Result<T, String> {
+    if !client.allows_standalone_view() || std::env::var("VAPOR_TASK_ID").as_deref() != Ok(run) {
+        return Err("this command requires the local Mission pass wrapper".into());
+    }
+    let endpoint = client.endpoint().ok_or("Mission pass requires vapord")?;
+    let token = mission_receipts::capability(&home()?, run)
+        .map_err(|_| "missing Mission pass capability")?;
+    body["capability"] = json!(token);
+    let response = http_request_async_with_auth(
+        endpoint,
+        "POST",
+        &format!("/v1/missions/runs/{run}/{resource}"),
+        Some(&serde_json::to_vec(&body).map_err(|e| e.to_string())?),
+        client.bearer_token(),
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "vapord returned HTTP {} for this Mission pass",
+            response.status
+        ));
+    }
+    serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+}
+
+pub async fn checkpoint(client: &VaporClient, input: MissionCheckpoint) -> Result<Mission, String> {
+    private_post(
+        client,
+        &input.run_id,
+        "checkpoint",
+        json!({"checkpoint":input}),
+    )
+    .await
+}
+
+pub async fn launch_context(
+    client: &VaporClient,
+    run: &str,
+) -> Result<(String, WorkClass, PathBuf, bool), String> {
+    private_post(client, run, "context", json!({"pid":std::process::id()})).await
+}
+
+pub fn wrapper_finished(run: &str, success: bool) -> Result<(), String> {
+    mission_receipts::finish_wrapper(&home()?, run, std::process::id(), success)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn ask(
+    client: &VaporClient,
+    question: &str,
+) -> Result<vapor_proto::ForumQuestion, String> {
+    let run = std::env::var("VAPOR_TASK_ID").map_err(|_| "this command requires a Mission pass")?;
+    private_post(client, &run, "question", json!({"question":question})).await
+}

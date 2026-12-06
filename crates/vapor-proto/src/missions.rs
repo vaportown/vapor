@@ -1,0 +1,165 @@
+//! Host-owned Mission records shared by the daemon and workspace clients.
+//! Fuel amounts use integer microfuel. Time fields use Unix seconds.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkClass {
+    Taste,
+    Complex,
+    Routine,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionStatus {
+    Active,
+    Paused,
+    Ended,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MissionWake {
+    Manual,
+    Event { key: String },
+    At { at_secs: u64 },
+    Question { question_id: String },
+    Interval { every_secs: u64, next_at_secs: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionBrief {
+    pub title: String,
+    pub project: String,
+    pub cwd: String,
+    pub instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spare_capacity: Option<SpareCapacity>,
+    pub work_class: WorkClass,
+    pub daily_microfuel: i64,
+    pub capacity_microfuel: i64,
+    pub estimate_microfuel: i64,
+    pub wake: MissionWake,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MissionGoal {
+    pub title: String,
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_class: Option<WorkClass>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Mission {
+    pub id: String,
+    pub host: String,
+    pub revision: u64,
+    pub status: MissionStatus,
+    pub brief: MissionBrief,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_pool: Option<String>,
+    pub balance_microfuel: i64,
+    pub goals: Vec<MissionGoal>,
+    pub last_result: Option<String>,
+    pub active_run_id: Option<String>,
+    pub pending_wake: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_work_class: Option<WorkClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_event: Option<MissionEvent>,
+}
+
+impl Mission {
+    pub fn pass_work_class(&self) -> WorkClass {
+        self.next_work_class.unwrap_or(self.brief.work_class)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MissionEvent {
+    pub key: String,
+    pub event_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MissionAction {
+    Create { brief: MissionBrief },
+    Edit { brief: MissionBrief },
+    Pause,
+    Resume,
+    End,
+    Wake,
+    Signal { key: String, event_id: String },
+    Grant { microfuel: i64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionCommand {
+    pub request_id: String,
+    pub mission_id: String,
+    pub host: String,
+    pub expected_revision: u64,
+    pub action: MissionAction,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionCheckpoint {
+    pub run_id: String,
+    pub result: String,
+    pub goals: Vec<MissionGoal>,
+    pub next_wake: MissionWake,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_work_class: Option<WorkClass>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MissionRun {
+    pub id: String,
+    pub mission_id: String,
+    pub reserved_microfuel: i64,
+    pub started_at_secs: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MissionList {
+    pub host: String,
+    pub missions: Vec<Mission>,
+}
+
+/// Whole-day fuel divided among this host's Missions using integer weights.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MissionFuelPool {
+    pub id: String,
+    pub host: String,
+    pub revision: u64,
+    pub daily_microfuel: i64,
+    pub weights: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionPoolCommand {
+    pub request_id: String,
+    pub host: String,
+    pub pool_id: String,
+    pub expected_revision: u64,
+    pub daily_microfuel: i64,
+    pub weights: std::collections::BTreeMap<String, u32>,
+}
+
+/// Before each background launch, retain the owner's interactive fuel reserve
+/// and require a fresh account forecast with an approaching reset.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpareCapacity {
+    pub interactive_reserve_microfuel: i64,
+    pub within_secs: u64,
+}

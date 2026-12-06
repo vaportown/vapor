@@ -149,6 +149,7 @@ pub struct ResolvedDispatch {
     pub plan: RoutePlan,
     pub intent: RouteIntent,
     pub provider: ProviderKind,
+    pub provider_pinned: bool,
     pub max_panes_per_window: usize,
 }
 
@@ -203,7 +204,7 @@ pub fn route_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> RoutePlan {
-    let (intent, _, cap) = resolve_route_intent(
+    let (intent, _, cap, _) = resolve_route_intent(
         prompt,
         explicit_project,
         explicit_cwd,
@@ -231,7 +232,7 @@ pub fn resolve_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> ResolvedDispatch {
-    let (intent, provider, cap) = resolve_route_intent(
+    let (intent, provider, cap, provider_pinned) = resolve_route_intent(
         prompt,
         explicit_project,
         explicit_cwd,
@@ -246,6 +247,7 @@ pub fn resolve_dispatch_with_config(
         plan: intent.clone().into_plan(rex_sessions, cap),
         intent,
         provider,
+        provider_pinned,
         max_panes_per_window: cap,
     }
 }
@@ -261,7 +263,7 @@ fn resolve_route_intent(
     default_cwd: &str,
     max_panes_per_window: usize,
     config: &RoutingConfig,
-) -> (RouteIntent, ProviderKind, usize) {
+) -> (RouteIntent, ProviderKind, usize, bool) {
     let mut cap = config
         .max_panes_per_window
         .unwrap_or(max_panes_per_window)
@@ -289,16 +291,18 @@ fn resolve_route_intent(
         window_label: base_window,
         pane_label,
     };
+    let mut provider_pinned = provider.is_some() || config.default_provider.is_some();
     let mut provider = provider
         .or(config.default_provider)
         .unwrap_or(ProviderKind::Claude);
     if let Some(rule) = config.matching_rule(&intent.project, &intent.cwd, prompt, Some(provider)) {
         let overrides = rule.to_route_override();
+        provider_pinned |= overrides.provider.is_some();
         provider = overrides.provider.unwrap_or(provider);
         cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);
         intent = override_route_intent(intent, &overrides);
     }
-    (intent, provider, cap)
+    (intent, provider, cap, provider_pinned)
 }
 
 /// Applies sanitized [`RouteOverride`] fields on top of `base` and recalculates

@@ -7,6 +7,7 @@ fn normal_key(key: &str) -> KeyIntent {
         "2" => KeyIntent::SwitchTab(WorkspaceTab::Pool),
         "3" => KeyIntent::SwitchTab(WorkspaceTab::Forum),
         "4" => KeyIntent::SwitchTab(WorkspaceTab::Plugins),
+        "5" => KeyIntent::SwitchTab(WorkspaceTab::Missions),
         "Tab" => KeyIntent::CyclePane,
         "/" => KeyIntent::OpenSearch,
         "n" => KeyIntent::OpenComposer,
@@ -30,6 +31,7 @@ fn meta_key(key: &str) -> KeyIntent {
         "2" => KeyIntent::SwitchTab(WorkspaceTab::Pool),
         "3" => KeyIntent::SwitchTab(WorkspaceTab::Forum),
         "4" => KeyIntent::SwitchTab(WorkspaceTab::Plugins),
+        "5" => KeyIntent::SwitchTab(WorkspaceTab::Missions),
         _ => KeyIntent::Noop,
     }
 }

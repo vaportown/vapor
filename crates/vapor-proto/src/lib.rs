@@ -1,6 +1,8 @@
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 
+pub mod missions;
+
 pub mod surface;
 
 use serde::{Deserialize, Serialize};

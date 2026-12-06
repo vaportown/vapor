@@ -231,34 +231,7 @@ fn default_home_dir() -> PathBuf {
 
 /// Resolves the local machine hostname for multi-host identification.
 pub fn local_hostname() -> String {
-    static HOST_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HOST_NAME.get_or_init(resolve_local_hostname).clone()
-}
-
-fn resolve_local_hostname() -> String {
-    for key in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(output) = std::process::Command::new("hostname").arg("-s").output()
-        && output.status.success()
-    {
-        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !trimmed.is_empty() {
-            return trimmed;
-        }
-    }
-    "local".to_string()
+    vapor_providers::host_identity::local_hostname()
 }
 
 /// In-memory test/embedded fallback. The executable overrides this with its
@@ -378,6 +351,7 @@ struct RuntimeNotes {
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
+    mission_wake: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
     naming: StdMutex<HashMap<String, NamingNote>>,
     seen: StdMutex<HashMap<String, SeenTask>>,
@@ -394,6 +368,7 @@ impl Default for RuntimeNotes {
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             sync_wake: tokio::sync::Notify::new(),
+            mission_wake: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
@@ -510,6 +485,35 @@ impl DaemonState {
                 probe_lock: Arc::new(Mutex::new(())),
             }),
         }
+    }
+
+    pub(crate) async fn mission_process_exited(&self, id: &str) -> bool {
+        let Some((session, block)) =
+            vapor_providers::mission_receipts::rex_identity(&self.effective_home_dir(), id)
+        else {
+            return false;
+        };
+        let rex = self.inner.rex_client.clone();
+        crate::blocking::run(move || {
+            matches!(
+                rex.block_process(&session, &block),
+                Ok(Some(BlockProcess::Exited))
+            )
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn mission_accounts_changed(&self) {
+        if let Ok(db) = self.vapor_store()
+            && db.mission_retry_launches(&self.host_id().0).is_ok()
+        {
+            self.mission_wake().notify_one();
+        }
+    }
+
+    pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {
+        &self.inner.runtime.mission_wake
     }
 
     pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
@@ -727,7 +731,7 @@ impl DaemonState {
         &self.inner.host_id
     }
 
-    fn effective_home_dir(&self) -> PathBuf {
+    pub(crate) fn effective_home_dir(&self) -> PathBuf {
         self.inner.home_dir.clone().unwrap_or_else(default_home_dir)
     }
 
@@ -791,6 +795,13 @@ impl DaemonState {
             // A session someone started in their own terminal leaves no history: once it
             // ends its row is gone, instead of piling up under "Done".
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
+            if ended
+                && task.id.starts_with("mission-")
+                && let Ok(db) = self.vapor_store()
+                && db.mission_retry_run(&self.host_id().0, &task.id).is_ok()
+            {
+                self.mission_wake().notify_one();
+            }
             let task_event = if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
@@ -1458,6 +1469,17 @@ impl DaemonState {
         &self,
         req: DispatchRequest,
     ) -> Result<DispatchResponse, DispatchError> {
+        self.dispatch_with_run(req, None).await
+    }
+
+    pub(crate) async fn dispatch_with_run(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+        )>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -1507,7 +1529,11 @@ impl DaemonState {
                 .unwrap_or_default();
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
-        let (_, mut routing_config) = load_routing_config(&home);
+        let mut routing_config = if mission.is_some() {
+            RoutingConfig::default()
+        } else {
+            load_routing_config(&home).1
+        };
         for rule in &mut routing_config.rules {
             if rule
                 .set_cwd
@@ -1557,12 +1583,14 @@ impl DaemonState {
 
         let mut plan = resolved.plan;
         let mut provider = resolved.provider;
+        let mut provider_pinned = resolved.provider_pinned;
 
-        if self
-            .inner
-            .plugins
-            .active_capability_plugin("route_dispatch")
-            .is_some()
+        if mission.is_none()
+            && self
+                .inner
+                .plugins
+                .active_capability_plugin("route_dispatch")
+                .is_some()
         {
             let accounts = self.snapshot().await.accounts;
             let plugin_req = RouteDispatchPluginRequest {
@@ -1622,6 +1650,7 @@ impl DaemonState {
                     }
                     if let Some(override_provider) = resp.provider {
                         provider = override_provider;
+                        provider_pinned = true;
                     }
                 }
                 Some(Err(err)) => {
@@ -1633,8 +1662,27 @@ impl DaemonState {
             }
         }
         let now = Self::now_secs();
-        let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let task_id = format!("task-{now}-{seq}");
+        let task_id = mission.map(|(run, _)| run.id.clone()).unwrap_or_else(|| {
+            let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!("task-{now}-{seq}")
+        });
+        let mut facets = BTreeMap::new();
+        if let Some((run, work_class)) = mission {
+            facets.insert(
+                "vapor.mission".into(),
+                serde_json::json!({
+                    "mission_id": run.mission_id, "run_id": run.id, "work_class": work_class
+                }),
+            );
+        }
+
+        if mission.is_none() && !provider_pinned {
+            let work_class = vapor_core::mission_routing::classify(&prompt);
+            facets.insert(
+                "vapor.routing".into(),
+                serde_json::json!({"work_class":work_class}),
+            );
+        }
 
         let initial_record = TaskRecord {
             id: task_id.clone(),
@@ -1659,18 +1707,35 @@ impl DaemonState {
             attention: None,
             origin: TaskOrigin::Dispatch,
             title_pinned: false,
-            facets: BTreeMap::new(),
+            facets,
         };
 
-        {
-            let mut store = self
-                .inner
+        if let Some((run, _)) = mission {
+            let claimed = self
+                .vapor_store()
+                .map_err(|e| DispatchError::Failed(e.to_string()))?
+                .mission_claim_launch_with_task(&self.host_id().0, &run.id, &initial_record)
+                .map_err(DispatchError::Failed)?;
+            if !claimed {
+                return Err(DispatchError::Failed(
+                    "Mission pass already has a launch claim".into(),
+                ));
+            }
+            self.inner
                 .tasks
                 .write()
-                .map_err(|_| DispatchError::Failed("task store lock poisoned".to_string()))?;
-            store.upsert(initial_record.clone());
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+                .refresh_synced(&task_id, Some(initial_record.clone()));
+        } else {
+            self.inner
+                .tasks
+                .write()
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+                .upsert(initial_record.clone());
+            self.persist_tasks().await.map_err(|error| {
+                DispatchError::Failed(format!("cannot save task before Rex launch: {error}"))
+            })?;
         }
-
         let rex_for_spawn = Arc::clone(&self.inner.rex_client);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
@@ -1721,6 +1786,17 @@ impl DaemonState {
 
         match spawn_result {
             Ok(spawned) => {
+                if let Some((run, _)) = mission
+                    && let Some(block) = &spawned.block_id
+                {
+                    vapor_providers::mission_receipts::record_rex(
+                        &self.effective_home_dir(),
+                        &run.id,
+                        &spawned.session_id,
+                        block,
+                    )
+                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
+                }
                 let updated = {
                     let mut store = self.inner.tasks.write().map_err(|_| {
                         DispatchError::Failed("task store lock poisoned".to_string())
@@ -1743,6 +1819,9 @@ impl DaemonState {
                 self.emit_event(PoolEvent::TaskUpdated(updated.clone()));
                 Ok(DispatchResponse { task: updated })
             }
+            Err(err) if mission.is_some() => Err(DispatchError::Failed(format!(
+                "Rex launch acknowledgement unavailable: {err}"
+            ))),
             Err(err) => {
                 let failed = {
                     let mut store = self.inner.tasks.write().map_err(|_| {
@@ -2067,6 +2146,7 @@ impl DaemonState {
         self.persist().await?;
         self.populate_account_facets(&mut stored).await;
         self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        self.mission_accounts_changed();
 
         if stored
             .usage
@@ -2107,6 +2187,7 @@ impl DaemonState {
 
         if !imported.is_empty() {
             self.persist().await?;
+            self.mission_accounts_changed();
             for acc in &imported {
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
@@ -2156,6 +2237,7 @@ impl DaemonState {
 
         if let Some(ref stored) = updated {
             self.persist().await?;
+            self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
         }
 
@@ -2332,6 +2414,20 @@ impl DaemonState {
             });
         }
         Ok(self.snapshot().await)
+    }
+
+    /// A fresh provider-confirmed subscription identity and a quiet lease pool for that seat.
+    pub(crate) async fn mission_capacity_binding(&self, id:&AccountId, own:Option<LeaseToken>) -> Option<(String,u64)> {
+        let now=Self::now_secs();
+        let snap=self.snapshot().await;
+        let account=snap.accounts.iter().find(|a| &a.id==id)?;
+        let bindings=self.inner.runtime.trail_bindings.read().await;
+        let bound=bindings.get(id)?.current(account,now)?;
+        for lease in snap.leases.iter().filter(|lease|lease.expires_at_secs>now && Some(lease.token)!=own && lease.provider==account.provider) {
+            let other=snap.accounts.iter().find(|a|a.id==lease.account_id)?;
+            if lease.account_id==*id || bindings.get(&lease.account_id)?.current(other,now)?.key==bound.key {return None;}
+        }
+        Some((bound.key.clone(),bound.at))
     }
 
     pub(crate) async fn trail_lease_binding(

@@ -116,6 +116,8 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
         .route("/v1/plugins/{name}/test", post(test_plugin))
         .route("/v1/routing", get(routing_status))
         .route("/v1/dispatch", post(dispatch_task))
+        .merge(crate::routing_preview::routes())
+        .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
@@ -186,7 +188,7 @@ async fn require_bearer_auth(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

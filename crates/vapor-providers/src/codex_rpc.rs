@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -278,6 +278,51 @@ pub fn probe_codex_usage_sync(
         observed_at_secs,
         deadline,
     )
+}
+
+/// Lists the models offered to this signed-in Codex profile. Both identity reads
+/// share the handshake and deadline with every page of the model list.
+pub(crate) fn mission_models(
+    bin: &str,
+    dir: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<Vec<Value>, String> {
+    let mut client = AppServerClient::spawn(bin, Some(dir), deadline, Some(cwd))?;
+    let identity = |client: &mut AppServerClient| {
+        let reply = client.call("account/read", json!({"refreshToken":false}), deadline)?;
+        let account = parse_account_identity(&reply);
+        if account.account_type.as_deref() != Some("chatgpt")
+            || (account.account_id.is_none() && account.email.is_none())
+        {
+            return Err("Sign in to the enrolled Codex subscription profile".to_string());
+        }
+        Ok::<_, String>(account)
+    };
+    let before = identity(&mut client)?;
+    let mut models = Vec::new();
+    let mut cursor = None::<String>;
+    for _ in 0..8 {
+        let page = client.call(
+            "model/list",
+            json!({"cursor":cursor,"limit":100,"includeHidden":false}),
+            deadline,
+        )?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| rows.len() <= 100)
+            .ok_or("Invalid Codex model page")?;
+        models.extend(rows.iter().filter(|row| row["hidden"] != true).cloned());
+        match &page["nextCursor"] {
+            Value::Null => {
+                verify_account_stable(&before, &identity(&mut client)?)?;
+                return Ok(models);
+            }
+            Value::String(s) if !s.is_empty() && s.len() <= 256 => cursor = Some(s.clone()),
+            _ => return Err("Invalid Codex model cursor".into()),
+        }
+    }
+    Err("Codex model catalog exceeded eight pages".into())
 }
 
 /// Qualifies a wrapped child's actual native configuration, including project-local options.
@@ -592,12 +637,19 @@ impl AppServerClient {
             .take()
             .ok_or_else(|| "failed to open codex app-server stdout".to_string())?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(4);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
-                match reader.read_line(&mut line) {
+                match std::io::Read::by_ref(&mut reader)
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_line(&mut line)
+                {
+                    Ok(n) if n > 4 * 1024 * 1024 => {
+                        let _ = tx.send(Err(io::Error::other("Codex response exceeds 4 MiB")));
+                        break;
+                    }
                     Ok(0) => {
                         let _ = tx.send(Ok(None));
                         break;

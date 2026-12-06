@@ -7,7 +7,7 @@ use std::{
 };
 use vapor_proto::ProviderKind;
 
-pub const ARCHIVE: &str = "vapor-trail-0.1.1.pyz";
+pub const ARCHIVE: &str = "vapor-trail-0.1.2.pyz";
 
 pub fn archive_path() -> io::Result<PathBuf> {
     let path = std::env::current_exe()?.with_file_name(ARCHIVE);
@@ -51,7 +51,13 @@ pub fn uuid(text: &str) -> bool {
 /// Supply a native session identifier for a new interactive Claude child. Custom
 /// argument modes may replace or resume the session; leave those invocations alone.
 pub fn new_claude_id(args: &[String]) -> Option<String> {
-    if !(args.is_empty() || (args.len() == 2 && args[0] == "--model")) {
+    if !(args.is_empty()
+        || (args.len() == 2 && args[0] == "--model")
+        || crate::mission_routing::metered_options(
+            ProviderKind::Claude,
+            args.iter().map(String::as_str),
+        ))
+    {
         return None;
     }
     let value = (rand::random::<u128>() & !(0xf000_u128 << 64 | 0xc000_u128 << 48))

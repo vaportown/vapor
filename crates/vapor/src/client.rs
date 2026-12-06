@@ -1443,6 +1443,103 @@ impl VaporClient {
         serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
     }
 
+    pub async fn mission_list(
+        &self,
+        host: Option<&str>,
+    ) -> Result<vapor_proto::missions::MissionList, String> {
+        self.mission_page(host, None, 64).await
+    }
+
+    pub async fn mission_page(
+        &self, host: Option<&str>, after: Option<&str>, limit: usize,
+    ) -> Result<vapor_proto::missions::MissionList, String> {
+        let mut path = format!("/v1/missions?limit={limit}");
+        if let Some(after) = after { path.push_str("&after="); path.push_str(&encode_path_segment(after)); }
+        let page: vapor_proto::missions::MissionList = self.mission_request("GET", &path, host, None).await?;
+        if page.host.is_empty() || host.is_some_and(|h| h != page.host)
+            || page.missions.len() > limit
+            || page.missions.iter().any(|m| m.host != page.host || after.is_some_and(|cursor| m.id.as_str() <= cursor))
+            || page.missions.windows(2).any(|pair| pair[0].id >= pair[1].id) {
+            return Err("The host returned an inconsistent Mission page.".into());
+        }
+        Ok(page)
+    }
+
+    pub async fn mission_passes(&self, host: &str, id: &str, after: Option<&str>) -> Result<serde_json::Value,String> {
+        let mut path = format!("/v1/missions/{}/passes?limit=32", encode_path_segment(id));
+        if let Some(after) = after { path.push_str("&after="); path.push_str(&encode_path_segment(after)); }
+        let result: serde_json::Value = self.mission_request("GET",&path,Some(host),None).await?;
+        if result["host"].as_str() != Some(host) || !result["passes"].as_array().is_some_and(|rows|
+            rows.len() <= 32 && rows.iter().all(|row| row["mission_id"].as_str() == Some(id))) {
+            return Err("The host returned a different Mission history.".into());
+        }
+        Ok(result)
+    }
+
+    pub async fn mission_get(
+        &self,
+        host: Option<&str>,
+        id: &str,
+    ) -> Result<vapor_proto::missions::Mission, String> {
+        self.mission_request(
+            "GET",
+            &format!("/v1/missions/{}", encode_path_segment(id)),
+            host,
+            None,
+        )
+        .await
+    }
+
+    pub async fn mission_command(
+        &self,
+        cmd: &vapor_proto::missions::MissionCommand,
+    ) -> Result<vapor_proto::missions::Mission, String> {
+        let body = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
+        self.mission_request(
+            "POST",
+            "/v1/missions/commands",
+            Some(&cmd.host),
+            Some(&body),
+        )
+        .await
+    }
+
+    pub(crate) async fn mission_request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        resource: &str,
+        host: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<T, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("Connect to vapord to open Missions.")?;
+        let relay =
+            matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay");
+        if relay && host.is_none() {
+            return Err("Set VAPOR_HOST_ID to the Mac that owns this Mission.".into());
+        }
+        let mut path = resource.to_owned();
+        if let Some(host) = host {
+            path.push_str(if path.contains('?') { "&host_id=" } else { "?host_id=" });
+            path.push_str(&encode_path_segment(host));
+        }
+        let response = self.req_async(ep, method, &path, body).await?;
+        if !(200..300).contains(&response.status) {
+            let message = match response.status {
+                404 => "The Mission or endpoint is unavailable on this host.",
+                409 => {
+                    "The Mission changed or the request conflicts with a previous command. Read its current state."
+                }
+                403 | 401 => "Check the selected host and its authorization.",
+                _ => "The host could not complete the Mission request.",
+            };
+            return Err(format!("{message} (HTTP {})", response.status));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| format!("Invalid Mission response: {e}"))
+    }
+
     pub async fn forum_page(
         &self,
         project: &str,
@@ -1555,7 +1652,7 @@ impl VaporClient {
             if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
                 return Err("Invalid host ID".into());
             }
-            path.push_str("?host_id=");
+            path.push_str(if path.contains('?') { "&host_id=" } else { "?host_id=" });
             path.push_str(&encode_path_segment(host));
         }
         let body = serde_json::to_vec(&vapor_proto::RenameTaskRequest {
@@ -1797,6 +1894,17 @@ impl PoolTransport for VaporClient {
         }
         let proof: vapor_proto::TrailLeaseBinding = serde_json::from_slice(&res.body).ok()?;
         (proof.daemon_host == local_id).then_some(proof)
+    }
+
+    fn permits_spare_capacity(&self, run:&str, lease:LeaseToken, model:&str) -> Result<bool,String> {
+        if !self.allows_standalone_view() || !crate::mission::is_run_id(run) {return Ok(false);}
+        let ep=self.endpoint.as_ref().ok_or("Spare capacity requires the owning daemon")?;
+        let home=std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("Missing Mission home")?;
+        let token=vapor_providers::mission_receipts::capability(&home,run).map_err(|e|e.to_string())?;
+        let body=serde_json::to_vec(&serde_json::json!({"capability":token,"lease":lease,"model":model})).map_err(|e|e.to_string())?;
+        let resp=self.req_sync(ep,"POST",&format!("/v1/missions/runs/{run}/capacity"),Some(&body))?;
+        if resp.status!=200 {return Ok(false);}
+        serde_json::from_slice(&resp.body).map_err(|e|e.to_string())
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {

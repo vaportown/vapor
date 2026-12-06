@@ -302,6 +302,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
     match state.workspace {
         WorkspaceTab::Sessions => sessions(frame, area, state),
         WorkspaceTab::Forum => forum(frame, area, state),
+        WorkspaceTab::Missions => missions(frame, area, state),
         WorkspaceTab::Plugins => plugins(frame, area, state),
         WorkspaceTab::Pool => {}
     }
@@ -640,6 +641,92 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     if list_area.is_none() {
         back_title(frame, state, detail_area, "Session detail", "‹ Sessions");
     }
+}
+
+fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
+    use vapor_proto::missions::{MissionStatus, MissionWake};
+    if state.mission_detail
+        && let Some(m) = state.missions.get(state.mission_selection)
+    {
+        let next = match &m.brief.wake {
+            MissionWake::Manual => "On request".to_owned(),
+            MissionWake::Event {key} => format!("Event {key}"),
+            MissionWake::At { at_secs } => format!("At {at_secs} (Unix seconds)"),
+            MissionWake::Interval {
+                every_secs,
+                next_at_secs,
+            } => format!("Every {every_secs}s, next at {next_at_secs}"),
+            MissionWake::Question { question_id } => format!("Forum question {question_id}"),
+        };
+        let mut lines = vec![
+            Line::styled(&m.brief.title, Style::default().fg(ACCENT)),
+            Line::from(m.brief.instructions.as_str()),
+            Line::from(""),
+            Line::from(format!("Project   {}  ·  {}", m.brief.project, m.host)),
+            Line::from(format!(
+                "Fuel      {:.2} available, {:.2} per day",
+                m.balance_microfuel as f64 / 1e6,
+                m.brief.daily_microfuel as f64 / 1e6
+            )),
+            Line::from(format!("Return    {next}")),
+        ];
+        for goal in &m.goals {
+            lines.push(Line::from(format!(
+                "[{}] {}",
+                if goal.done { "x" } else { " " },
+                goal.title
+            )));
+        }
+        if let Some(result) = &m.last_result {
+            lines.push(Line::from(""));
+            lines.push(Line::from(result.as_str()));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block("Mission"))
+                .wrap(Wrap { trim: false })
+                .scroll((state.page_scroll.get(), 0)),
+            area,
+        );
+        return;
+    }
+    if state.missions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                state
+                    .mission_notice
+                    .as_deref()
+                    .unwrap_or("No Missions on this host. Press n to create one."),
+            )
+            .wrap(Wrap { trim: true })
+            .block(block("Missions")),
+            area,
+        );
+        return;
+    }
+    let rows = state.missions.iter().map(|m| {
+        let label = match m.status {
+            MissionStatus::Ended => "ended",
+            MissionStatus::Paused => "paused",
+            MissionStatus::Active if m.active_run_id.is_some() => "working",
+            MissionStatus::Active
+                if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
+            {
+                "waiting for fuel"
+            }
+            MissionStatus::Active if m.pending_wake => "wake pending",
+            MissionStatus::Active => "waiting",
+        };
+        ListItem::new(format!("{}   {label}", m.brief.title))
+    });
+    let mut selection = ListState::default().with_selected(Some(state.mission_selection));
+    frame.render_stateful_widget(
+        List::new(rows)
+            .block(block("Missions"))
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+        area,
+        &mut selection,
+    );
 }
 
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {

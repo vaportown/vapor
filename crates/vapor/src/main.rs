@@ -23,9 +23,13 @@ use vapor_tui::{TuiAction, TuiConfig, run_tui_with_updates};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+mod mission_panel;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    Mission(Vec<String>),
+    Routing(Vec<String>),
     Search {
         query: String,
         project: Option<String>,
@@ -135,6 +139,8 @@ where
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
         "trail" => Ok(Command::Trail(iter.collect())),
+        "routing" => Ok(Command::Routing(iter.collect())),
+        "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "claude" => Ok(Command::RunProvider {
             provider: ProviderKind::Claude,
             extra_args: iter.collect(),
@@ -859,6 +865,8 @@ USAGE:
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor routing --help                    Choose models for your work
+  vapor mission --help                    Create and steer a project Mission
   vapor trail [ARGS...]                    Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor tasks
@@ -927,6 +935,8 @@ async fn main() -> ExitCode {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::Trail(args) => vapor::trail::run(args).await,
+        Command::Routing(args) => vapor::mission::routing(&args).await,
+        Command::Mission(args) => vapor::mission::run(&args).await,
         Command::Help => {
             print_help();
             Ok(0)
@@ -975,10 +985,15 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     FeedStatus::Unavailable
                 });
                 let feed = std::cell::RefCell::new(feed.take());
+                let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let result = run_tui_with_updates(
                     config,
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
+                        Some(action @ (TuiAction::LoadMissions | TuiAction::NextMissions | TuiAction::PreviousMissions
+                            | TuiAction::SetupMission | TuiAction::MissionControl { .. })) => {
+                            mission_panel.borrow_mut().start(action, state, &client, &handle);
+                        }
                         Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
                             Ok(snap) => {
                                 state.update_snapshot(snap);
@@ -1125,6 +1140,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                     },
                     |state| {
+                        if status.get() != FeedStatus::Denied { mission_panel.borrow_mut().collect(state); }
                         if status.get() == FeedStatus::Active
                             && let Some(session) = &mut *feed.borrow_mut()
                         {
@@ -1562,19 +1578,32 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let task_id = extract_task_flag(&mut extra_args)?;
             let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok());
 
-            let mut initial_prompt: Option<String> = None;
-            if let Some(ref tid) = task_id {
-                let task = client.get_task(tid).await?;
-                initial_prompt = Some(task.prompt);
-            }
-
-            let cwd = env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".to_string());
+            let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
             let rex_env = RexEnv::detect();
-            let mut config = RunnerConfig::new(provider, cwd.clone());
+            let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
+            let mission_run = task_id.as_ref().filter(|id| vapor::mission::is_run_id(id));
+            if let Some(run) = mission_run {
+                let (prompt, class, path, spare) =
+                    vapor::mission_checkpoint::launch_context(&client, run).await?;
+                if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
+                    vapor::mission_checkpoint::wrapper_finished(run, false)?;
+                    return Err("The launch directory or provider arguments differ from the admitted Mission pass.".into());
+                }
+                config.mission_class = Some(class);
+                config.spare_capacity = spare;
+                config.session_id = vapor_proto::SessionId(run.clone());
+                config.mission_run_id = Some(run.clone());
+                config.initial_prompt = Some(prompt);
+            } else if let Some(tid) = &task_id {
+                let task = client.get_task(tid).await?;
+                if let Some(class) = task.facets.get("vapor.routing").and_then(|v| v.get("work_class")) {
+                    config.mission_class = Some(serde_json::from_value(class.clone()).map_err(|_| "Unknown work class in dispatched task")?);
+                }
+                config.initial_prompt = Some(task.prompt);
+            }
+            let mission_run = mission_run.cloned();
+            let cwd = cwd.to_string_lossy().into_owned();
             config.extra_args = extra_args;
-            config.initial_prompt = initial_prompt;
             // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
             // so the provider still reports working / blocked / idle.
             config.answer_status_query = !rex_env.is_inside_rex();
@@ -1658,7 +1687,15 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 runner.run_interactive()
             })
             .await
-            .map_err(|e| format!("session runner task panicked: {e}"))??;
+            .map_err(|e| format!("session runner task panicked: {e}"))
+            .and_then(|result| result);
+            if let Some(run) = mission_run {
+                vapor::mission_checkpoint::wrapper_finished(
+                    &run,
+                    outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
+                )?;
+            }
+            let outcome = outcome?;
 
             // The runner is gone, so the channel is closed: let the last events (the
             // session's end among them) reach the daemon before exiting.

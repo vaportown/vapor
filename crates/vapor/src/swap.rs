@@ -2,7 +2,7 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
 use vapor_core::rotation::InPlaceRotation;
+use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AttentionKind, ClaimResetResponse,
     ClaimResetStatus, HandoffReceipt, HostId, LeaseToken, ModelTier, PoolEvent, ProviderKind,
@@ -24,6 +25,7 @@ use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, TurnFailure, claude_turn_failure, codex_turn_failure,
     read_tail,
 };
+use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
     AntigravityState, CAPABILITY_REPLY, ClaudeCodeState, CodexState, FolderQuestion, ProgramStatus,
@@ -187,6 +189,9 @@ pub struct RunnerConfig {
     pub host_id: HostId,
     pub cwd: String,
     pub model: Option<String>,
+    pub mission_class: Option<WorkClass>,
+    pub mission_run_id: Option<String>,
+    pub spare_capacity: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
     pub handoff_dir: PathBuf,
@@ -229,6 +234,9 @@ impl RunnerConfig {
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
+            mission_class: None,
+            mission_run_id: None,
+            spare_capacity: false,
             extra_args: Vec::new(),
             initial_prompt: None,
             handoff_dir,
@@ -290,6 +298,7 @@ impl LivePty {
         rows: u16,
         cols: u16,
         session_id: &SessionId,
+        mission_run_id: Option<&str>,
     ) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -302,8 +311,9 @@ impl LivePty {
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
         let mut cmd = CommandBuilder::new(&spec.program);
-        let collect = vapor_providers::trail::archive_path().is_ok()
-            && crate::trail::local_subscription(spec, provider);
+        let collect = (vapor_providers::trail::archive_path().is_ok() || mission_run_id.is_some())
+            && (crate::trail::local_subscription(spec, provider)
+                || (mission_run_id.is_some() && provider == ProviderKind::Antigravity));
         let explicit_id = if collect && provider == ProviderKind::Claude {
             let options: Vec<_> = spec
                 .argv
@@ -371,6 +381,7 @@ impl LivePty {
                 .zip(account.config_dir.as_ref())
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
+                        mission_run_id: mission_run_id.map(str::to_owned),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -469,6 +480,7 @@ impl LivePty {
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
     config: RunnerConfig,
+    mission_route: RefCell<Option<ModelRoute>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -488,6 +500,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         Self {
             config,
+            mission_route: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -628,24 +641,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
-        let initial_lease = self.transport.acquire_lease(initial_req)?.ok_or_else(|| {
+        let initial_lease = self.acquire(initial_req)?.ok_or_else(|| {
             format!(
                 "no eligible account available in pool for provider `{}`",
                 self.config.provider.as_str()
             )
         })?;
 
-        let initial_account = self.find_account(&initial_lease.account_id)?;
-        let initial_spec = self.build_spawn_spec(&initial_account, true)?;
-
-        let mut active = LivePty::spawn(
-            &initial_spec,
-            initial_account,
-            initial_lease.provider,
-            self.size.get().rows,
-            self.size.get().cols,
-            &self.config.session_id,
-        )?;
+        let mut active = match self.spawn_for_lease(&initial_lease, true) {
+            Ok(pty) => pty,
+            Err(e) => {
+                let _ = self.transport.release_lease(initial_lease.token);
+                return Err(e);
+            }
+        };
 
         // Keystrokes go straight from the host to the active child on their own thread.
         let router = InputRouter::new(Arc::clone(&active.writer));
@@ -732,6 +741,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &mut last_osc_status,
         )?;
 
+        let mut checkpoint_check = Instant::now();
+        let mut exit_requested = false;
         let exit_code = loop {
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
@@ -999,7 +1010,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
             };
-            match continuation.tick(seen, &active.modes, &mut || failures.read()) {
+            if !exit_requested
+                && at_empty_prompt
+                && tracker.hold_kind().is_none()
+                && checkpoint_check.elapsed() >= Duration::from_millis(400)
+                && let Some(run) = self.config.mission_run_id.as_deref()
+            {
+                checkpoint_check = Instant::now();
+                if crate::trail::mission_checkpointed(run) && active.write_bytes(b"\x04").is_ok() {
+                    exit_requested = true;
+                }
+            }
+            let next_action = if exit_requested {
+                ContinueAction::Nothing
+            } else {
+                continuation.tick(seen, &active.modes, &mut || failures.read())
+            };
+            match next_action {
                 ContinueAction::Type(bytes) => {
                     let _ = active.write_bytes(&bytes);
                 }
@@ -1115,7 +1142,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         ttl_secs: self.config.lease_ttl_secs,
                     };
 
-                    match self.transport.acquire_lease(req) {
+                    match self.acquire(req) {
                         Ok(Some(new_lease)) => {
                             let target_account = match self.find_account(&new_lease.account_id) {
                                 Ok(acc) => acc,
@@ -1179,16 +1206,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::StageAndSpawnReplacement { lease, .. } => {
-                    let target_account = self.find_account(&lease.account_id)?;
-                    let spec = self.build_spawn_spec(&target_account, false)?;
-                    let mut rep = LivePty::spawn(
-                        &spec,
-                        target_account,
-                        lease.provider,
-                        self.size.get().rows,
-                        self.size.get().cols,
-                        &self.config.session_id,
-                    )?;
+                    let mut rep = match self.spawn_for_lease(&lease, false) {
+                        Ok(pty) => pty,
+                        Err(reason) => {
+                            let (next, _) = rotation.step(RotationInput::ReplacementLimited {
+                                now_secs: now_secs(),
+                                reason,
+                            });
+                            queue.extend(next);
+                            continue;
+                        }
+                    };
 
                     let replacement_folders = allowed_folders(rep.provider, &self.config.cwd);
                     let admission = wait_for_replacement_admission(
@@ -1330,6 +1358,123 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Ok(swapped)
     }
 
+    fn acquire(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
+        let Some(class) = self.config.mission_class else {
+            return self.transport.acquire_lease(req);
+        };
+        if !self.config.extra_args.is_empty() {
+            return Err(
+                "Routed launches take provider options from the routing preferences".into(),
+            );
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("Cannot locate Mission routing preferences")?;
+        let accounts = self.transport.list_accounts()?;
+        let install = vapor_providers::host_identity::load_host_id(&home);
+        let hostname = vapor_providers::host_identity::local_hostname();
+        let eligible = accounts
+            .iter()
+            .filter(|a| {
+                vapor_providers::host_identity::local_enrollment(a, install.as_ref(), &hostname)
+                    && vapor_core::ranking::is_account_eligible(
+                        a,
+                        a.pinned_host.as_ref().unwrap_or(&req.host_id),
+                        &req.exclude_accounts,
+                        req.has_queued_images,
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let routes = mission_routing::resolve_for_launch(
+            &home,
+            Path::new(&self.config.cwd),
+            class,
+            &eligible,
+        )?;
+        let former = self.mission_route.replace(None);
+        for route in routes {
+            if let Some(former) = &former
+                && ((!req.allow_cross_provider && route.provider != former.provider)
+                    || (!req.allow_model_fallback && route.family != former.family))
+            {
+                continue;
+            }
+            let mut target = req.clone();
+            let Some(candidate) = eligible.iter().find(|a| a.id == route.account_id) else {
+                continue;
+            };
+            target.host_id = candidate
+                .pinned_host
+                .as_ref()
+                .or(install.as_ref())
+                .cloned()
+                .unwrap_or_else(|| req.host_id.clone());
+            target.provider = route.provider;
+            target.tier = route.family.tier();
+            target.allow_cross_provider = false;
+            target.allow_model_fallback = false;
+            target.exclude_accounts = accounts
+                .iter()
+                .filter(|a| a.id != route.account_id)
+                .map(|a| a.id.clone())
+                .collect();
+            let placement = target.host_id.clone();
+            if let Some(lease) = self.transport.acquire_lease(target)? {
+                // An account added between the snapshot and the lease can also have qualified.
+                if lease.host_id == placement
+                    && lease.session_id == req.session_id
+                    && lease.account_id == route.account_id
+                    && lease.provider == route.provider
+                    && lease.tier == route.family.tier()
+                {
+                    if self.config.spare_capacity {
+                        let permitted = self.config.mission_run_id.as_deref().ok_or("Missing Mission pass")
+                            .map_err(str::to_owned)
+                            .and_then(|run|self.transport.permits_spare_capacity(run,lease.token,&route.model));
+                        if !matches!(permitted, Ok(true)) {
+                            self.transport.release_lease(lease.token)?;
+                            permitted?;
+                            continue;
+                        }
+                    }
+                    self.mission_route.replace(Some(route));
+                    return Ok(Some(lease));
+                }
+                self.transport.release_lease(lease.token)?;
+            }
+        }
+        Ok(None)
+    }
+
+    fn spawn_for_lease(
+        &self,
+        lease: &vapor_proto::Lease,
+        initial: bool,
+    ) -> Result<LivePty, String> {
+        let account = self.find_account(&lease.account_id)?;
+        let spec = self.build_spawn_spec(&account, initial)?;
+        if let Some(run) = self.config.mission_run_id.as_deref() {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("Missing Mission home directory")?;
+            let route = self.mission_route.borrow();
+            let route = route.as_ref().ok_or("Missing Mission launch route")?;
+            mission_routing::record_route(&home, run, lease.token, route)
+                .map_err(|e| e.to_string())?;
+            crate::trail::mission_segment_started(run, lease.token).map_err(|e| e.to_string())?;
+        }
+        LivePty::spawn(
+            &spec,
+            account,
+            lease.provider,
+            self.size.get().rows,
+            self.size.get().cols,
+            &self.config.session_id,
+            self.config.mission_run_id.as_deref(),
+        )
+    }
+
     fn find_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
         let accounts = self.transport.list_accounts()?;
         accounts
@@ -1344,7 +1489,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         include_initial_prompt: bool,
     ) -> Result<SpawnSpec, String> {
         let adapter = adapter_for(account.provider);
-        let mut extra = self.config.extra_args.clone();
+        let route = self.mission_route.borrow();
+        if self.config.mission_class.is_some()
+            && !route.as_ref().is_some_and(|r| r.matches_account(account))
+        {
+            return Err("Cannot confirm the Mission route for the leased account".into());
+        }
+        let mut extra = route
+            .as_ref()
+            .map_or_else(|| self.config.extra_args.clone(), ModelRoute::extra_args);
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -1355,12 +1508,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.push("--".to_string());
             extra.push(prompt.to_string());
         }
-        let spec = adapter.build_spawn_spec(
+        let mut spec = adapter.build_spawn_spec(
             account,
             &self.config.cwd,
-            self.config.model.as_deref(),
+            route
+                .as_ref()
+                .map(|r| r.model.as_str())
+                .or(self.config.model.as_deref()),
             &extra,
         )?;
+        if let Some(r) = route.as_ref() {
+            spec.program = r.program.to_string_lossy().into_owned();
+        }
         Ok(match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
@@ -1967,6 +2126,109 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    /// Isolate process-wide provider search paths while exercising the production lease,
+    /// discovery, PTY, and cross-provider handoff without contacting a subscription.
+    #[test]
+    fn routed_pty_preserves_the_work_class_across_provider_limits() {
+        const TEST: &str =
+            "swap::tests::routed_pty_preserves_the_work_class_across_provider_limits";
+        if std::env::var_os("VAPOR_TEST_MISSION_ROUTE_CHILD").is_none() {
+            let home = unique_temp_dir("routed-pty");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VAPOR_TEST_MISSION_ROUTE_CHILD", "1")
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env_remove("VAPOR_AGY_BIN")
+                .env_remove("OH_AGY_BIN")
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let claude = home.join("claude-profile");
+        let agy = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&agy).unwrap();
+        frame_file(&home, "limit", vapor_vt::samples::CLAUDE_LIMIT_MENU);
+        frame_file(&home, "ready", vapor_vt::samples::ANTIGRAVITY_IDLE);
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+    echo '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","orgId":"test","accountId":"fixture"}'
+elif [ ! -t 0 ]; then
+    read -r request
+    echo '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"fable","resolvedModel":"claude-fable-20-1","supportedEffortLevels":["high","max"]}]}}}'
+else
+    printf '%s\n' "$@" > "$HOME/actual-claude"
+    cat "$HOME/limit.frame"
+    exec sleep 4
+fi
+"#,
+        );
+        write_script(
+            &home.join("agy"),
+            r#"#!/usr/bin/env python3
+import os, signal, sys
+if sys.argv[1] == "models":
+    print("gemini-22-neon-xhigh\tNeon\ngemini-22-carbon-high\tCarbon")
+else:
+    signal.alarm(4)
+    with open(os.path.join(os.environ["HOME"],"actual-agy"),"w") as f:
+        f.write("\n".join(sys.argv[1:]))
+    sys.stdout.buffer.write(open(os.path.join(os.environ["HOME"],"ready.frame"),"rb").read())
+    sys.stdout.flush()
+    sys.exit(0 if "json" in sys.stdin.readline() else 1)
+"#,
+        );
+        let store = LocalPoolStore::in_memory();
+        let installation = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+        let mut first = codex_account("claude:fixture", "Fixture", &claude, false);
+        first.provider = ProviderKind::Claude;
+        first.host_id = Some(installation);
+        first.pinned_host = Some(HostId("local".into()));
+        store.upsert_account(first).unwrap();
+        let mut second = codex_account("agy:fixture", "Fixture", &agy, false);
+        second.provider = ProviderKind::Antigravity;
+        store.upsert_account(second).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
+        config.mission_class = Some(WorkClass::Taste);
+        let run = "mission-1234567890abcdef1234567890abcdef";
+        vapor_providers::mission_receipts::prepare(&home, run).unwrap();
+        config.mission_run_id = Some(run.into());
+        config.handoff_dir = home.join("handoffs");
+        config.admission_timeout = Duration::from_secs(3);
+        let outcome = PtySessionRunner::new(config, store)
+            .run_with_writer(BufWriter::default(), None)
+            .unwrap();
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.active_provider, ProviderKind::Antigravity);
+        let first = fs::read_to_string(home.join("actual-claude")).unwrap();
+        assert!(first.contains("--model\nclaude-fable-20-1\n--effort\nmax"));
+        assert!(first.contains(r#"{"skipWorkflowUsageWarning":true}"#));
+        let second = fs::read_to_string(home.join("actual-agy")).unwrap();
+        assert!(second.contains("--model\ngemini-22-carbon-high"));
+        assert!(second.contains("--effort\nhigh"));
+        let history = mission_routing::run_routes(&home, run).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|r| r.requested_model.as_str())
+                .collect::<Vec<_>>(),
+            ["claude-fable-20-1", "gemini-22-carbon-high"]
+        );
+        assert!(history.iter().all(|r| r.observed_model.is_none()));
     }
 
     #[test]

@@ -13,13 +13,13 @@
   },
   "normal_keys": {
     "SelectNext": ["j", "Down"], "SelectPrev": ["k", "Up"],
-    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"],
+    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"], "SwitchTab.Missions": ["5"],
     "CyclePane": ["Tab"], "OpenSearch": ["/"], "OpenComposer": ["n"], "RenameSelected": ["r"],
     "OpenContextMenu": ["."], "ProbePool": ["p"], "ToggleGraphics": ["g"],
     "Confirm": ["Enter", "Return"], "Dismiss": ["Esc", "Escape"], "Quit": ["q"]
   },
   "meta_keys": {
     "OpenSearch": ["k"], "OpenComposer": ["n"], "RenameSelected": ["r"],
-    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"]
+    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"], "SwitchTab.Missions": ["5"]
   }
 }

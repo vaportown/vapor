@@ -369,6 +369,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     if let Err(err) = state.reap_reused_pids().await {
         eprintln!("vapord: failed to settle tasks left over from before a restart: {err}");
     }
+    let mission_supervisor = state.spawn_mission_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let probe_interval_secs = cfg
         .probe_interval_secs
@@ -450,6 +451,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]
     embedding_index.abort();
+    mission_supervisor.abort();
     reaper.abort();
     if let Some(prober) = prober {
         prober.abort();

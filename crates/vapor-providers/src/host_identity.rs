@@ -103,6 +103,49 @@ pub fn load_or_create_host_id(home: &Path) -> std::io::Result<HostId> {
     }
 }
 
+/// Legacy local enrollments sometimes store a hostname or the literal local pin.
+pub fn local_enrollment(
+    account: &vapor_proto::AccountRecord,
+    installation: Option<&HostId>,
+    hostname: &str,
+) -> bool {
+    let local = |id: &HostId| Some(id) == installation || id.0 == hostname;
+    account.host_id.as_ref().is_none_or(local)
+        && account
+            .pinned_host
+            .as_ref()
+            .is_none_or(|id| local(id) || id.0 == "local")
+}
+
+pub fn local_hostname() -> String {
+    static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            for key in ["HOSTNAME", "COMPUTERNAME"] {
+                if let Ok(v) = std::env::var(key)
+                    && !v.trim().is_empty()
+                {
+                    return v.trim().into();
+                }
+            }
+            if let Ok(v) = std::fs::read_to_string("/etc/hostname")
+                && !v.trim().is_empty()
+            {
+                return v.trim().into();
+            }
+            for program in ["/bin/hostname", "/usr/bin/hostname"] {
+                if let Ok(out) = std::process::Command::new(program).arg("-s").output()
+                    && out.status.success()
+                    && !out.stdout.trim_ascii().is_empty()
+                {
+                    return String::from_utf8_lossy(out.stdout.trim_ascii()).into_owned();
+                }
+            }
+            "local".into()
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -158,6 +158,82 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
+/// Set the workflow notice for supervised launches while honoring an owner's
+/// settings file or inline override. All other tool decisions stay with Claude.
+fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &str) {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let options = &argv[..end];
+    let settings = options
+        .iter()
+        .rposition(|a| a == "--settings" || a.starts_with("--settings="));
+    let profile = account
+        .config_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+    let mut sources = Vec::new();
+    if let Some(dir) = profile {
+        sources.push(dir.join("settings.json"));
+    }
+    for dir in Path::new(cwd).ancestors() {
+        sources.push(dir.join(".claude/settings.json"));
+        sources.push(dir.join(".claude/settings.local.json"));
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    if sources.into_iter().any(owns_workflow_setting) {
+        return;
+    }
+    if let Some(index) = settings {
+        let (value, prefix) = if options[index] == "--settings" {
+            (index + 1, "")
+        } else {
+            (index, "--settings=")
+        };
+        let Some(raw) = options.get(value).and_then(|s| s.strip_prefix(prefix)) else {
+            return;
+        };
+        let Ok(mut config) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        else {
+            return;
+        };
+        if config.contains_key("skipWorkflowUsageWarning") {
+            return;
+        }
+        config.insert("skipWorkflowUsageWarning".into(), true.into());
+        argv[value] = format!("{prefix}{}", serde_json::Value::Object(config));
+    } else {
+        argv.splice(
+            end..end,
+            [
+                "--settings".into(),
+                crate::mission_routing::WORKFLOW_CONSENT.into(),
+            ],
+        );
+    }
+}
+
+fn owns_workflow_setting(path: PathBuf) -> bool {
+    use serde::Deserialize;
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Consent {
+        #[serde(rename = "skipWorkflowUsageWarning")]
+        decision: Option<bool>,
+    }
+    match fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Ok(m) if m.is_file() && m.len() <= 256 * 1024 => {}
+        _ => return true,
+    }
+    fs::File::open(path)
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Consent>(file.take(256 * 1024 + 1)).ok())
+        .is_none_or(|value| value.decision.is_some())
+}
 impl ProviderAdapter for ClaudeAdapter {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Claude
@@ -188,6 +264,7 @@ impl ProviderAdapter for ClaudeAdapter {
             argv.push(model_id.to_string());
         }
         argv.extend(extra_args.iter().cloned());
+        add_workflow_setting(&mut argv, account, cwd);
 
         let mut env = Vec::new();
         if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
@@ -340,7 +417,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(spec.program, "claude");
-        assert_eq!(spec.argv, vec!["--model", "claude-opus-4-6", "--verbose"]);
+        assert_eq!(
+            spec.argv,
+            vec![
+                "--model",
+                "claude-opus-4-6",
+                "--verbose",
+                "--settings",
+                crate::mission_routing::WORKFLOW_CONSENT
+            ]
+        );
         assert_eq!(
             spec.env,
             vec![(
@@ -352,6 +438,58 @@ mod tests {
         assert!(spec.initial_prompt_via_queue);
     }
 
+    #[test]
+    fn workflow_approval_honors_explicit_settings_and_the_prompt_separator() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-claude-workflow-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        let account = AccountRecord {
+            facets: Default::default(),
+            id: vapor_proto::AccountId("claude:test".into()),
+            label: "test".into(),
+            provider: ProviderKind::Claude,
+            config_dir: Some(dir.to_string_lossy().into_owned()),
+            host_id: None,
+            pinned_host: None,
+            readiness: vapor_proto::AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let args = |opts: &[&str]| {
+            let mut values = opts.iter().map(|s| s.to_string()).collect();
+            add_workflow_setting(&mut values, &account, dir.to_str().unwrap());
+            values
+        };
+        assert_eq!(
+            args(&["--", "--settings"]),
+            [
+                "--settings",
+                crate::mission_routing::WORKFLOW_CONSENT,
+                "--",
+                "--settings"
+            ]
+        );
+        for val in ["config.json", r#"{"skipWorkflowUsageWarning":false}"#] {
+            assert_eq!(args(&["--settings", val]), ["--settings", val]);
+        }
+        let original = ["--settings", r#"{"disableAllHooks":true}"#];
+        let out = args(&original);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out[1]).unwrap(),
+            serde_json::json!({"skipWorkflowUsageWarning":true,"disableAllHooks":true})
+        );
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            r#"{"skipWorkflowUsageWarning":false}"#,
+        )
+        .unwrap();
+        assert!(args(&[]).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
     #[test]
     fn build_spawn_spec_rejects_wrong_provider() {
         let adapter = ClaudeAdapter::new();

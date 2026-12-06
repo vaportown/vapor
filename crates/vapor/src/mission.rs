@@ -1,0 +1,601 @@
+//! Mission controls for people and scripts. The selected host owns each write.
+use crate::VaporClient;
+use serde::de::DeserializeOwned;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use vapor_proto::missions::{
+    Mission, MissionAction, MissionBrief, MissionCommand, MissionStatus, MissionWake, WorkClass,
+};
+
+const UNIT: i64 = 1_000_000;
+const HELP: &str = "Give a project continuing attention.
+
+  vapor mission setup
+  vapor mission create <id> <brief> [--daily-fuel N] [--capacity N] [--estimate N]
+                       [--class taste|complex|routine] [--cwd PATH] [--project NAME]
+                       [--title TITLE] [--every SECONDS | --at UNIX_SECONDS | --question ID | --event KEY]
+                       [--from-session ID] [--spare-reserve FUEL --within-reset SECONDS]
+  vapor mission list [--after ID] [--json]
+  vapor mission show <id> [--json]
+  vapor mission passes <id> [--after RUN_ID]
+  vapor mission ask-question --text QUESTION
+  vapor mission edit <id> --brief-stdin
+  vapor mission wake|pause|resume|end <id>
+  vapor mission signal <id> <event-key> <event-id>
+  vapor mission grant <id> <fuel>
+  vapor mission pool <pool-id>
+  vapor mission share <pool-id> <daily-fuel> <revision> [mission-id=weight ...]
+  vapor mission checkpoint --json-stdin
+  vapor mission command --json-stdin
+
+Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
+MissionCommand with a request ID and expected revision for repeatable writes.";
+
+fn read_json<T: DeserializeOwned>() -> Result<T, String> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Read JSON input: {e}"))?;
+    if bytes.len() > 65536 {
+        return Err("Mission input exceeds 64 KiB.".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Mission input: {e}"))
+}
+
+fn amount(s: &str) -> Result<i64, String> {
+    let (int, fraction) = s.split_once('.').unwrap_or((s, ""));
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 6
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Use a positive fuel amount with up to six decimal places.".into());
+    }
+    let minor = format!("{fraction:0<6}")
+        .parse::<i64>()
+        .map_err(|e| e.to_string())?;
+    int.parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(UNIT))
+        .and_then(|n| n.checked_add(minor))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "Fuel amount is outside the supported range.".into())
+}
+
+fn fuel(amount: i64) -> String {
+    let n = amount.unsigned_abs();
+    let unit = UNIT as u64;
+    let value = format!(
+        "{}{}.{:06}",
+        if amount < 0 { "-" } else { "" },
+        n / unit,
+        n % unit
+    );
+    value.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+pub fn request_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|e| format!("Create Mission request ID: {e}"))?;
+    Ok(u128::from_be_bytes(bytes).to_string())
+}
+
+fn parse_brief(
+    instructions: &str,
+    args: &[String],
+    cwd: PathBuf,
+    now: u64,
+) -> Result<MissionBrief, String> {
+    let mut brief = MissionBrief {
+        title: instructions.chars().take(72).collect(),
+        instructions: instructions.to_owned(),
+        source_task_id: None,
+        spare_capacity: None,
+        project: String::new(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        work_class: WorkClass::Complex,
+        daily_microfuel: 120 * UNIT,
+        capacity_microfuel: 120 * UNIT,
+        estimate_microfuel: 25 * UNIT,
+        wake: MissionWake::Manual,
+    };
+    let mut reserve = None;
+    let mut window = None;
+    let mut supplied = std::collections::BTreeSet::new();
+    let mut options = args.chunks_exact(2);
+    for pair in &mut options {
+        let (key, value) = (pair[0].as_str(), &pair[1]);
+        if !supplied.insert(key) {
+            return Err(format!("Repeated Mission option {key}"));
+        }
+        match key {
+            "--daily-fuel" => brief.daily_microfuel = if value == "0" { 0 } else { amount(value)? },
+            "--capacity" => brief.capacity_microfuel = amount(value)?,
+            "--estimate" => brief.estimate_microfuel = amount(value)?,
+            "--from-session" => brief.source_task_id = Some(value.clone()),
+            "--spare-reserve" => reserve = Some(if value == "0" {0} else {amount(value)?}),
+            "--within-reset" => window = Some(value.parse::<u64>().map_err(|_| "Use seconds for the reset window.")?),
+            "--title" => brief.title = value.clone(),
+            "--project" => brief.project = value.clone(),
+            "--cwd" => brief.cwd = value.clone(),
+            "--class" => {
+                brief.work_class = match value.as_str() {
+                    "taste" => WorkClass::Taste,
+                    "complex" => WorkClass::Complex,
+                    "routine" => WorkClass::Routine,
+                    _ => return Err("Choose taste, complex, or routine.".into()),
+                }
+            }
+            "--at" | "--every" | "--question" | "--event" => {
+                if brief.wake != MissionWake::Manual {
+                    return Err("Choose one condition for the next wake.".into());
+                }
+                brief.wake = match key {
+                    "--event" => MissionWake::Event {key:value.clone()},
+                    "--question" => MissionWake::Question {
+                        question_id: value.clone(),
+                    },
+                    "--at" => MissionWake::At {
+                        at_secs: value.parse().map_err(|_| "Use Unix seconds for --at.")?,
+                    },
+                    _ => {
+                        let every_secs = value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or("Use a positive interval in seconds.")?;
+                        MissionWake::Interval {
+                            every_secs,
+                            next_at_secs: now
+                                .checked_add(every_secs)
+                                .ok_or("Interval is too long.")?,
+                        }
+                    }
+                };
+            }
+            _ => return Err(format!("Unknown Mission option {key}")),
+        }
+    }
+    if let Some(flag) = options.remainder().first() {
+        return Err(format!("Missing value for {flag}"));
+    }
+    match (reserve,window) {
+        (Some(interactive_reserve_microfuel), Some(within_secs)) if (1..=7*86400).contains(&within_secs) =>
+            brief.spare_capacity = Some(vapor_proto::missions::SpareCapacity{ interactive_reserve_microfuel,within_secs }),
+        (None,None) => {},
+        _ => return Err("Specify both --spare-reserve and --within-reset (1 to 604800 seconds).".into())
+    }
+    if !supplied.contains("--capacity") {
+        brief.capacity_microfuel = brief.daily_microfuel.max(brief.estimate_microfuel);
+    }
+    if !supplied.contains("--project") {
+        brief.project = std::path::Path::new(&brief.cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Give this Mission a project with --project.")?
+            .to_owned();
+    }
+    Ok(brief)
+}
+
+fn summary(mission: &Mission) -> String {
+    let status = match mission.status {
+        MissionStatus::Paused => "paused".to_owned(),
+        MissionStatus::Ended => "ended".to_owned(),
+        _ if mission.active_run_id.is_some() => "working".into(),
+        _ if mission.pending_wake
+            && mission.balance_microfuel < mission.brief.estimate_microfuel =>
+        {
+            "waiting for fuel".into()
+        }
+        _ if mission.pending_wake => "wake pending".into(),
+        _ => match &mission.brief.wake {
+            MissionWake::Manual => "waiting".into(),
+            MissionWake::Event {key} => format!("waiting for event {key}"),
+            MissionWake::Question { question_id } => {
+                format!("waiting for Forum question {question_id}")
+            }
+            MissionWake::At { at_secs } => format!("scheduled for {at_secs}"),
+            MissionWake::Interval { next_at_secs, .. } => format!("scheduled for {next_at_secs}"),
+        },
+    };
+    format!(
+        "{}  {}  {}  {} fuel",
+        mission.id,
+        mission.brief.title,
+        status,
+        fuel(mission.balance_microfuel)
+    )
+}
+
+pub fn is_run_id(id: &str) -> bool {
+    id.strip_prefix("mission-").is_some_and(|v| {
+        v.len() == 32
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    let cmd = args.first().map(String::as_str).unwrap_or("list");
+    if matches!(cmd, "--help" | "-h" | "help") {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    let client = VaporClient::from_env()?;
+    let host = std::env::var("VAPOR_HOST_ID").ok();
+    let tail = args.get(1..).unwrap_or_default();
+    if matches!(cmd, "pool" | "share") {
+        use vapor_proto::missions::{MissionFuelPool, MissionPoolCommand};
+        let (id, options) = tail.split_first().ok_or(HELP)?;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(
+                "Use a fuel pool ID containing letters, digits, hyphens, or underscores.".into(),
+            );
+        }
+        let owner = client.mission_page(host.as_deref(), None, 1).await?.host;
+        let pool: MissionFuelPool = if cmd == "pool" && options.is_empty() {
+            client
+                .mission_request("GET", &format!("/v1/fuel-pools/{id}"), Some(&owner), None)
+                .await?
+        } else if let ("share", [daily, rev, members @ ..]) = (cmd, options) {
+            let mut weights = std::collections::BTreeMap::new();
+            for member in members {
+                let (name, weight) = member
+                    .split_once('=')
+                    .ok_or("Use mission-id=weight for each share.")?;
+                if weights
+                    .insert(
+                        name.to_owned(),
+                        weight
+                            .parse()
+                            .map_err(|_| "Use a positive integer weight.")?,
+                    )
+                    .is_some()
+                {
+                    return Err("Use each Mission once.".into());
+                }
+            }
+            let cmd = MissionPoolCommand {
+                request_id: request_id()?,
+                host: owner.clone(),
+                pool_id: id.to_owned(),
+                expected_revision: rev
+                    .parse()
+                    .map_err(|_| "Use the pool revision or 0 for a new pool.")?,
+                daily_microfuel: if daily == "0" { 0 } else { amount(daily)? },
+                weights,
+            };
+            let body = serde_json::to_vec(&cmd).map_err(|e| e.to_string())?;
+            client
+                .mission_request("POST", "/v1/fuel-pools/commands", Some(&owner), Some(&body))
+                .await?
+        } else {
+            return Err(HELP.into());
+        };
+        if pool.id != *id || pool.host != owner {
+            return Err("The host returned a different fuel pool.".into());
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pool).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    if cmd == "checkpoint" && tail == ["--json-stdin"] {
+        let checked = crate::mission_checkpoint::checkpoint(&client, read_json()?).await?;
+        println!("{}", summary(&checked));
+        return Ok(0);
+    }
+    if let ("ask-question", [flag, question]) = (cmd, tail)
+        && flag == "--text"
+    {
+        let question = crate::mission_checkpoint::ask(&client, question).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&question).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    if cmd == "setup" && tail.is_empty() {
+        return interview(&client, MISSION_INTERVIEW).await;
+    }
+    if cmd == "list" {
+        let mut after = None;
+        let mut json = false;
+        let mut options = tail.iter();
+        while let Some(flag) = options.next() {
+            match flag.as_str() {
+                "--json" if !json => json = true,
+                "--after" if after.is_none() => after = Some(options.next().ok_or(HELP)?.as_str()),
+                _ => return Err(HELP.into()),
+            }
+        }
+        let result = client.mission_page(host.as_deref(), after, 64).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+        } else if result.missions.is_empty() {
+            println!(
+                "No Missions on {}. Run vapor mission create to add one.",
+                result.host
+            );
+        } else {
+            for mission in &result.missions {
+                println!("{}", summary(mission));
+            }
+            if result.missions.len() == 64 {
+                println!(
+                    "Continue with vapor mission list --after {}",
+                    result.missions[63].id
+                );
+            }
+        }
+        return Ok(0);
+    }
+    if cmd == "command" && tail == ["--json-stdin"] {
+        let command: MissionCommand = read_json()?;
+        if host.as_ref().is_some_and(|id| id != &command.host) {
+            return Err("Command host differs from VAPOR_HOST_ID.".into());
+        }
+        let result = client.mission_command(&command).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    let (id, options) = tail.split_first().ok_or(HELP)?;
+    let (home, expected_revision, action) = if cmd == "create" {
+        let (instructions, flags) = options.split_first().ok_or(HELP)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "System time precedes the Unix epoch.")?
+            .as_secs();
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let mut brief = parse_brief(instructions, flags, cwd, now)?;
+        if let Some(source) = &brief.source_task_id {
+            let task = client.get_task(source).await?;
+            if task.id != *source || host.as_ref().zip(task.host_id.as_ref()).is_some_and(|(h,t)| h != &t.0) {
+                return Err("The source session is on a different host.".into());
+            }
+            if !flags.chunks_exact(2).any(|p| p[0]=="--cwd") {brief.cwd = task.cwd;}
+            if !flags.chunks_exact(2).any(|p| p[0]=="--project") {brief.project = task.project;}
+        }
+        let listing = client.mission_list(host.as_deref()).await?;
+        if host
+            .as_ref()
+            .is_some_and(|selected| selected != &listing.host)
+        {
+            return Err("The responding host differs from VAPOR_HOST_ID.".into());
+        }
+        (listing.host, 0, MissionAction::Create { brief })
+    } else {
+        let mission = client.mission_get(host.as_deref(), id).await?;
+        if mission.id != *id || host.as_ref().is_some_and(|h| h != &mission.host) {
+            return Err("The host returned a different Mission.".into());
+        }
+        if cmd == "passes" {
+            let after = match options {
+                [] => None,
+                [flag, id] if flag == "--after" => Some(id.as_str()),
+                _ => return Err(HELP.into()),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &client.mission_passes(&mission.host, id, after).await?
+                )
+                .map_err(|e| e.to_string())?
+            );
+            return Ok(0);
+        }
+        let action = match (cmd, options) {
+            ("show", []) => {
+                println!("{}\n{}", summary(&mission), mission.brief.instructions);
+                for goal in mission.goals {
+                    println!("[{}] {}", if goal.done { "x" } else { " " }, goal.title);
+                }
+                if let Some(outcome) = mission.last_result {
+                    println!("{outcome}");
+                }
+                return Ok(0);
+            }
+            ("show", [flag]) if flag == "--json" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&mission).map_err(|e| e.to_string())?
+                );
+                return Ok(0);
+            }
+            ("signal", [key,event_id]) => MissionAction::Signal {key:key.clone(),event_id:event_id.clone()},
+            ("wake", []) => MissionAction::Wake,
+            ("pause", []) => MissionAction::Pause,
+            ("resume", []) => MissionAction::Resume,
+            ("end", []) => MissionAction::End,
+            ("grant", [n]) => MissionAction::Grant {
+                microfuel: amount(n)?,
+            },
+            ("edit", [flag]) if flag == "--brief-stdin" => MissionAction::Edit {
+                brief: read_json()?,
+            },
+            _ => return Err(HELP.into()),
+        };
+        (mission.host, mission.revision, action)
+    };
+    let command = MissionCommand {
+        request_id: request_id()?,
+        mission_id: id.clone(),
+        host: home,
+        expected_revision,
+        action,
+    };
+    let updated = client.mission_command(&command).await?;
+    println!("{}", summary(&updated));
+    Ok(0)
+}
+
+const ROUTING_HELP: &str = "Choose model families and preview their order.
+
+  vapor routing show
+  vapor routing preview taste|complex|routine
+  vapor routing setup
+  vapor routing set --json-stdin
+
+Settings apply on this host. Preview checks the models offered by its accounts.";
+
+const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed ordered model families and the highest supported effort. Use vapor routing preview for examples. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
+
+const MISSION_INTERVIEW: &str = "Help me create a Vapor Mission for this project. Ask only what you need to understand its standing responsibility, what you may do without asking, and its fuel allowance. Suggest when to return. Show me the brief, project, daily fuel, savings cap, estimated fuel per pass, and first wake. Once I accept, use vapor mission create to save it on this host. Use vapor mission --help for current flags.";
+
+pub async fn setup_session(client: &VaporClient, routing: bool) -> Result<String, String> {
+    dispatch_interview(
+        client,
+        if routing {
+            ROUTING_INTERVIEW
+        } else {
+            MISSION_INTERVIEW
+        },
+    )
+    .await
+}
+
+async fn interview(client: &VaporClient, prompt: &str) -> Result<i32, String> {
+    println!("{}", dispatch_interview(client, prompt).await?);
+    Ok(0)
+}
+
+async fn dispatch_interview(client: &VaporClient, prompt: &str) -> Result<String, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let response = client
+        .dispatch_task(&vapor_proto::DispatchRequest {
+            prompt: prompt.to_owned(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            project: None,
+            provider: None,
+            host_id: std::env::var("VAPOR_HOST_ID").ok().map(vapor_proto::HostId),
+        })
+        .await?;
+    Ok(format!(
+        "Opened setup session {} in {}.",
+        response.task.id, response.task.rex_session
+    ))
+}
+
+pub async fn routing(args: &[String]) -> Result<i32, String> {
+    use vapor_core::mission_routing::MissionRoutingPreferences;
+    use vapor_providers::mission_routing::{load_preferences, preference_path, save_preferences};
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "-h" | "--help" | "help"))
+    {
+        println!("{ROUTING_HELP}");
+        return Ok(0);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("Missing home directory.")?;
+    let client = VaporClient::from_env()?;
+    match args {
+        [] => println!(
+            "{}",
+            serde_json::to_string_pretty(&load_preferences(&home)?).map_err(|e| e.to_string())?
+        ),
+        [action] if action == "show" => println!(
+            "{}",
+            serde_json::to_string_pretty(&load_preferences(&home)?).map_err(|e| e.to_string())?
+        ),
+        [action] if action == "setup" => return interview(&client, ROUTING_INTERVIEW).await,
+        [action, flag] if action == "set" && flag == "--json-stdin" => {
+            let preferences: MissionRoutingPreferences = read_json()?;
+            save_preferences(&home, &preferences)?;
+            println!(
+                "Saved routing preferences to {}.",
+                preference_path(&home).display()
+            );
+        }
+        [action, name] if action == "preview" => {
+            let class = match name.as_str() {
+                "taste" => WorkClass::Taste,
+                "complex" => WorkClass::Complex,
+                "routine" => WorkClass::Routine,
+                _ => return Err(ROUTING_HELP.into()),
+            };
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let project = cwd
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("Open a project directory.")?;
+            let body = serde_json::to_vec(
+                &serde_json::json!({"cwd":cwd, "project":project, "work_class":class}),
+            )
+            .map_err(|e| e.to_string())?;
+            let host = std::env::var("VAPOR_HOST_ID").ok();
+            let preview: serde_json::Value = client
+                .mission_request("POST", "/v1/routing/preview", host.as_deref(), Some(&body))
+                .await?;
+            if host
+                .as_ref()
+                .is_some_and(|h| preview["host"].as_str() != Some(h))
+            {
+                return Err("The preview came from a different host.".into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?
+            );
+        }
+        _ => return Err(ROUTING_HELP.into()),
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_amounts_and_debt() {
+        for (s, v) in [("1", UNIT), ("1.000001", UNIT + 1), ("0.0105", 10500)] {
+            assert_eq!(amount(s), Ok(v));
+            assert_eq!(fuel(-v), format!("-{s}"));
+        }
+        for s in ["0", "-1", "NaN", "1e9", "0.0000001", "99999999999999999"] {
+            assert!(amount(s).is_err());
+        }
+    }
+
+    #[test]
+    fn one_absolute_or_recurring_wake() {
+        let parse = |args: &[&str]| {
+            parse_brief(
+                "Maintain onboarding",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "/work/app".into(),
+                600,
+            )
+        };
+        let brief = parse(&["--every", "60", "--daily-fuel", "45.5"]).unwrap();
+        assert_eq!(
+            brief.wake,
+            MissionWake::Interval {
+                every_secs: 60,
+                next_at_secs: 660
+            }
+        );
+        assert_eq!(brief.capacity_microfuel, 45_500_000);
+        assert_eq!(brief.project, "app");
+        assert!(parse(&["--at", "660", "--question", "q1"]).is_err());
+        assert!(parse(&["--every", "0"]).is_err());
+        assert!(parse(&["--title"]).is_err());
+    }
+}

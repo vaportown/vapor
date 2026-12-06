@@ -8,8 +8,10 @@ pub mod codex;
 pub mod codex_rpc;
 pub mod conversation;
 pub mod host_identity;
+pub mod mission_receipts;
 pub mod import;
 pub mod interrupted;
+pub mod mission_routing;
 pub mod stage;
 pub mod trail;
 

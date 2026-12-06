@@ -137,6 +137,8 @@ pub trait PoolTransport: Send + Sync {
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String>;
     fn release_lease(&self, token: LeaseToken) -> Result<(), String>;
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String>;
+    /// A spare-capacity pass requires an exact live lease and fresh host forecast.
+    fn permits_spare_capacity(&self, _run:&str, _token: LeaseToken, _model:&str) -> Result<bool,String> { Ok(false) }
     fn trail_binding(&self, _token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
         None
     }
@@ -210,3 +212,10 @@ pub enum LimitDecision {
         reason: String,
     },
 }
+
+/// The store grants one durable reservation before the home daemon launches a pass.
+/// Clients submit commands to that host and observe its records.
+pub use vapor_proto::missions::{
+    Mission, MissionAction, MissionBrief, MissionCheckpoint, MissionCommand, MissionGoal,
+    MissionRun, MissionStatus, MissionWake, WorkClass,
+};

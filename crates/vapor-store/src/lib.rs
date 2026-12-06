@@ -9,7 +9,9 @@
 
 pub mod facets;
 mod forum_merge;
+mod forum_prime;
 pub mod hlc;
+pub mod missions;
 mod offers;
 mod registry_store;
 pub mod replication;
@@ -512,6 +514,25 @@ fn now_ms_system() -> u64 {
         .as_millis() as u64
 }
 
+fn forum_question_from_row(r: sqlite_ffi::SqlRow) -> ForumQuestion {
+    ForumQuestion {
+        id: r.get_string(0),
+        project: r.get_string(1),
+        audience: if r.get_string(2) == "owner" {
+            ForumQuestionAudience::Owner
+        } else {
+            ForumQuestionAudience::Agent
+        },
+        author: r.get_string(3),
+        question: r.get_string(4),
+        answer: r.get_opt_string(5),
+        answered_by: r.get_opt_string(6),
+        promoted_decision_id: r.get_opt_string(7),
+        created_at_secs: r.get_u64(8),
+        updated_at_secs: r.get_u64(9),
+    }
+}
+
 impl VaporStore {
     /// Opens an in-memory WAL-compatible SQLite store (`:memory:`).
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
@@ -538,6 +559,7 @@ impl VaporStore {
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
         conn.exec_batch(SCHEMA_SQL)?;
         conn.exec_batch(include_str!("forum_clocks.sql"))?;
+        conn.exec_batch(include_str!("missions.sql"))?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {
@@ -1463,20 +1485,7 @@ impl VaporStore {
             ],
         )?;
 
-        conn.execute(
-            "DELETE FROM plugin_forum__task_deps WHERE task_id = ?1",
-            &[SqlVal::from(task.id.as_str())],
-        )?;
-        for dep in depends_on {
-            conn.execute(
-                "INSERT OR IGNORE INTO plugin_forum__task_deps (task_id, depends_on_id, hlc) VALUES (?1, ?2, ?3)",
-                &[
-                    SqlVal::from(task.id.as_str()),
-                    SqlVal::from(dep.as_str()),
-                    SqlVal::from(hlc.as_str()),
-                ],
-            )?;
-        }
+        project_dependencies(conn, &task, &hlc)?;
 
         Ok(ForumClaimOutcome {
             task,
@@ -1498,52 +1507,22 @@ impl VaporStore {
         let hlc = guard.stamp(now_secs.saturating_mul(1000).max(now_ms_system()))?;
         let fts5_enabled = guard.fts5_enabled;
         guard.conn.with_tx(|conn| {
-        let qid = format!("q-{}", hlc.as_str());
-        let (clean_q, _) = scrub_text_secrets(question);
-        let rec = ForumQuestion {
-            id: qid,
-            project: project.to_string(),
-            audience,
-            author: author.to_string(),
-            question: clean_q,
-            answer: None,
-            answered_by: None,
-            promoted_decision_id: None,
-            created_at_secs: now_secs,
-            updated_at_secs: now_secs,
-        };
-        let aud_str = match audience {
-            ForumQuestionAudience::Agent => "agent",
-            ForumQuestionAudience::Owner => "owner",
-        };
-        let mut env = serde_json::to_value(&rec).unwrap_or_default();
-        scrub_secrets(&mut env);
-        conn.execute(
-            "INSERT INTO plugin_forum__questions
-             (id, project, audience, author, question, answer, answered_by, promoted_decision_id, hlc, envelope_json, created_at_secs, updated_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6, ?7, ?8, ?8)",
-            &[
-                SqlVal::from(rec.id.as_str()),
-                SqlVal::from(rec.project.as_str()),
-                SqlVal::from(aud_str),
-                SqlVal::from(rec.author.as_str()),
-                SqlVal::from(rec.question.as_str()),
-                SqlVal::from(hlc.as_str()),
-                SqlVal::from(env.to_string()),
-                SqlVal::from(now_secs),
-            ],
-        )?;
-        index_doc_locked(
-            conn,
-            fts5_enabled,
-            &format!("forum_question:{}", rec.id),
-            "forum_question",
-            &rec.project,
-            &rec.question,
-            &rec.question,
-            false,
-        )?;
-        Ok(rec)
+            let qid = format!("q-{}", hlc.as_str());
+            let (clean_q, _) = scrub_text_secrets(question);
+            let rec = ForumQuestion {
+                id: qid,
+                project: project.to_string(),
+                audience,
+                author: author.to_string(),
+                question: clean_q,
+                answer: None,
+                answered_by: None,
+                promoted_decision_id: None,
+                created_at_secs: now_secs,
+                updated_at_secs: now_secs,
+            };
+            insert_forum_question_locked(conn, fts5_enabled, &hlc, &rec)?;
+            Ok(rec)
         })
     }
 
@@ -1557,12 +1536,31 @@ impl VaporStore {
         promote_to_kept_decision: bool,
         now_secs: u64,
     ) -> Result<(ForumQuestion, Option<ForumDecision>), String> {
+        self.forum_answer_question_in_project(
+            None,
+            question_id,
+            answered_by,
+            answer,
+            promote_to_kept_decision,
+            now_secs,
+        )
+    }
+
+    pub fn forum_answer_question_in_project(
+        &self,
+        project: Option<&str>,
+        question_id: &str,
+        answered_by: &str,
+        answer: &str,
+        promote_to_kept_decision: bool,
+        now_secs: u64,
+    ) -> Result<(ForumQuestion, Option<ForumDecision>), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         forum_mutation(&mut guard, |guard| {
             let rows = guard.conn.query(
-            "SELECT project, audience, author, question, created_at_secs, answer FROM plugin_forum__questions WHERE id = ?1",
-            &[SqlVal::from(question_id)],
-        )?;
+                "SELECT project, audience, author, question, created_at_secs, answer FROM plugin_forum__questions WHERE id=?1 AND (?2 IS NULL OR project=?2)",
+                &[question_id.into(), project.map_or(SqlVal::Null,Into::into)],
+            )?;
             let Some(row) = rows.first() else {
                 return Err("question not found".to_string());
             };
@@ -1658,6 +1656,14 @@ impl VaporStore {
             &mut guard, project, title, summary, status, author, now_secs, now_ms,
         )
     }
+    /// Lookup by identity also finds questions older than the snapshot window.
+    pub fn forum_question(&self, project: &str, id: &str) -> Result<Option<ForumQuestion>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.conn.query(
+            "SELECT id, project, audience, author, question, answer, answered_by, promoted_decision_id, created_at_secs, updated_at_secs
+             FROM plugin_forum__questions WHERE id=?1 AND project=?2", &[id.into(), project.into()]
+        )?.pop().map(forum_question_from_row))
+    }
 
     /// Loads the complete [`ForumSnapshot`] for `project` (or all projects when `project` is empty).
     pub fn forum_snapshot(&self, project: &str) -> Result<ForumSnapshot, String> {
@@ -1723,13 +1729,13 @@ impl VaporStore {
 
         let task_rows = if filter_all {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
                  FROM plugin_forum__tasks ORDER BY updated_at_secs DESC LIMIT 100",
                 &[],
             )?
         } else {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
                  FROM plugin_forum__tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
                 &[SqlVal::from(project)],
             )?
@@ -1737,15 +1743,18 @@ impl VaporStore {
         let mut tasks = Vec::with_capacity(task_rows.len());
         for r in task_rows {
             let tid = r.get_string(0);
-            let deps = guard
-                .conn
-                .query(
-                    "SELECT depends_on_id FROM plugin_forum__task_deps WHERE task_id = ?1 ORDER BY depends_on_id ASC",
-                    &[SqlVal::from(tid.as_str())],
-                )?
-                .into_iter()
-                .map(|d| d.get_string(0))
-                .collect();
+            // Older replicas received the dependency array in the task envelope
+            // before they learned to rebuild the auxiliary dependency table.
+            let mut deps: Vec<String> = if let Some(raw) = r.get_opt_string(8) {
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?
+            } else {
+                guard.conn.query(
+                    "SELECT depends_on_id FROM plugin_forum__task_deps WHERE task_id=?1 ORDER BY depends_on_id",
+                    &[tid.as_str().into()],
+                )?.into_iter().map(|row| row.get_string(0)).collect()
+            };
+            deps.sort_unstable();
+            deps.dedup();
             let advisory_paths: Vec<String> =
                 serde_json::from_str(&r.get_string(6)).unwrap_or_default();
             tasks.push(ForumTask {
@@ -1774,25 +1783,8 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
-        let questions: Vec<ForumQuestion> = q_rows
-            .into_iter()
-            .map(|r| ForumQuestion {
-                id: r.get_string(0),
-                project: r.get_string(1),
-                audience: if r.get_string(2) == "owner" {
-                    ForumQuestionAudience::Owner
-                } else {
-                    ForumQuestionAudience::Agent
-                },
-                author: r.get_string(3),
-                question: r.get_string(4),
-                answer: r.get_opt_string(5),
-                answered_by: r.get_opt_string(6),
-                promoted_decision_id: r.get_opt_string(7),
-                created_at_secs: r.get_u64(8),
-                updated_at_secs: r.get_u64(9),
-            })
-            .collect();
+        let questions: Vec<ForumQuestion> =
+            q_rows.into_iter().map(forum_question_from_row).collect();
 
         let unanswered_owner_questions = questions
             .iter()
@@ -1848,102 +1840,8 @@ impl VaporStore {
         project: &str,
         max_tokens: usize,
     ) -> Result<ForumPrimeContext, String> {
-        let snap = self.forum_snapshot(project)?;
-        let budget_tokens = max_tokens.max(32);
-        let char_budget = budget_tokens.saturating_mul(4);
-
-        let mut sections: Vec<String> = Vec::new();
-        sections.push(format!("# Vapor Forum Prime — `{}`", snap.project));
-
-        let kept: Vec<&ForumDecision> = snap
-            .decisions
-            .iter()
-            .filter(|d| d.status == ForumDecisionStatus::Kept)
-            .collect();
-        if !kept.is_empty() {
-            let mut block = String::from("## Kept Decisions\n");
-            for d in &kept {
-                block.push_str(&format!("- **{}**: {}\n", d.title, d.summary));
-            }
-            sections.push(block);
-        }
-
-        let open_qs: Vec<&ForumQuestion> = snap
-            .questions
-            .iter()
-            .filter(|q| q.answer.is_none())
-            .collect();
-        if !open_qs.is_empty() {
-            let mut block = String::from("## Open Questions\n");
-            for q in &open_qs {
-                let tag = match q.audience {
-                    ForumQuestionAudience::Owner => "owner",
-                    ForumQuestionAudience::Agent => "peer",
-                };
-                block.push_str(&format!("- [{}] ({}) {}\n", tag, q.author, q.question));
-            }
-            sections.push(block);
-        }
-
-        let active_tasks: Vec<&ForumTask> = snap
-            .tasks
-            .iter()
-            .filter(|t| t.status == "claimed" || t.status == "in_progress")
-            .collect();
-        if !active_tasks.is_empty() {
-            let mut block = String::from("## Active Fenced Claims\n");
-            for t in &active_tasks {
-                let who = t.assignee.as_deref().unwrap_or("unassigned");
-                let paths = if t.advisory_paths.is_empty() {
-                    String::new()
-                } else {
-                    format!(" paths=[{}]", t.advisory_paths.join(", "))
-                };
-                block.push_str(&format!(
-                    "- `{}` ({}, fence={}): {}{}\n",
-                    t.id, who, t.fence, t.title, paths
-                ));
-            }
-            sections.push(block);
-        }
-
-        if !snap.threads.is_empty() {
-            let mut block = String::from("## Recent Threads\n");
-            for thr in snap.threads.iter().take(5) {
-                block.push_str(&format!("- `{}` [{}]: {}\n", thr.id, thr.status, thr.title));
-            }
-            sections.push(block);
-        }
-
-        let mut markdown = String::new();
-        for sec in sections {
-            if markdown.len() + sec.len() < char_budget {
-                if !markdown.is_empty() {
-                    markdown.push('\n');
-                }
-                markdown.push_str(sec.trim_end());
-                markdown.push('\n');
-            } else {
-                let remaining = char_budget.saturating_sub(markdown.len());
-                if remaining > 16 {
-                    let clipped: String = sec.chars().take(remaining - 4).collect();
-                    markdown.push_str(&clipped);
-                    markdown.push_str("...\n");
-                }
-                break;
-            }
-        }
-
-        let estimated_tokens = markdown.len().div_ceil(4);
-        Ok(ForumPrimeContext {
-            project: snap.project,
-            max_tokens: budget_tokens,
-            estimated_tokens,
-            markdown,
-            kept_decisions: kept.len(),
-            open_owner_questions: snap.unanswered_owner_questions,
-            active_tasks: active_tasks.len(),
-        })
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        forum_prime::build(&guard.conn, project, max_tokens)
     }
 
     // -------------------------------------------------------------------------
@@ -2602,6 +2500,61 @@ fn apply_remote_forum_post(
     Ok(())
 }
 
+fn insert_forum_question_locked(
+    conn: &SqliteConn,
+    fts5_enabled: bool,
+    hlc: &HlcStamp,
+    rec: &ForumQuestion,
+) -> Result<(), String> {
+    let aud_str = match rec.audience {
+        ForumQuestionAudience::Agent => "agent",
+        ForumQuestionAudience::Owner => "owner",
+    };
+    let mut env = serde_json::to_value(&rec).unwrap_or_default();
+    scrub_secrets(&mut env);
+    conn.execute(
+            "INSERT INTO plugin_forum__questions
+             (id, project, audience, author, question, answer, answered_by, promoted_decision_id, hlc, envelope_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6, ?7, ?8, ?8)",
+            &[
+                SqlVal::from(rec.id.as_str()),
+                SqlVal::from(rec.project.as_str()),
+                SqlVal::from(aud_str),
+                SqlVal::from(rec.author.as_str()),
+                SqlVal::from(rec.question.as_str()),
+                SqlVal::from(hlc.as_str()),
+                SqlVal::from(env.to_string()),
+                SqlVal::from(rec.created_at_secs),
+            ],
+        )?;
+    index_doc_locked(
+        conn,
+        fts5_enabled,
+        &format!("forum_question:{}", rec.id),
+        "forum_question",
+        &rec.project,
+        &rec.question,
+        &rec.question,
+        false,
+    )?;
+    Ok(())
+}
+fn project_dependencies(
+    conn: &SqliteConn,
+    task: &ForumTask,
+    stamp: &HlcStamp,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM plugin_forum__task_deps WHERE task_id=?1",
+        &[task.id.as_str().into()],
+    )?;
+    for dep in &task.depends_on {
+        conn.execute("INSERT OR IGNORE INTO plugin_forum__task_deps(task_id,depends_on_id,hlc) VALUES(?1,?2,?3)",
+            &[task.id.as_str().into(),dep.as_str().into(),stamp.as_str().into()])?;
+    }
+    Ok(())
+}
+
 fn apply_remote_forum_task(
     conn: &SqliteConn,
     ch: &SyncChange,
@@ -2654,6 +2607,7 @@ fn apply_remote_forum_task(
             SqlVal::from(t.updated_at_secs),
         ],
     )?;
+    project_dependencies(conn, &t, &ch.hlc)?;
     report.applied_rows += 1;
     Ok(())
 }
@@ -2978,6 +2932,79 @@ mod tests {
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
 
     #[test]
+    fn mission_forum_legacy_remote_dependencies_use_persisted_envelope() {
+        let db = VaporStore::open_in_memory("legacy").unwrap();
+        db.forum_claim_task(
+            "p",
+            "legacy",
+            "Legacy task",
+            "a",
+            &[],
+            &["upstream".into()],
+            1,
+        )
+        .unwrap();
+        // Earlier clients persisted the replicated envelope without refreshing the projection.
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "DELETE FROM plugin_forum__task_deps WHERE task_id='legacy'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            db.forum_snapshot("p").unwrap().tasks[0].depends_on,
+            ["upstream"]
+        );
+    }
+
+    #[test]
+    fn mission_forum_dependencies_survive_remote_projection() {
+        let db = VaporStore::open_in_memory("replica").unwrap();
+        let row = serde_json::json!({
+            "serverSeq":1,"namespace":"plugin:forum","table":"tasks","pk":"work","op":"upsert",
+            "hlc":HlcStamp::format(1000,0,"000000000000000a"),"fence":1,
+            "envelope":{"id":"work","project":"p","title":"Next","status":"claimed","fence":1,"depends_on":["earlier"],"updated_at_secs":1}
+        });
+        db.apply_remote_changes(&[serde_json::from_value(row).unwrap()], 1)
+            .unwrap();
+        assert_eq!(
+            db.forum_snapshot("p").unwrap().tasks[0].depends_on,
+            ["earlier"]
+        );
+    }
+
+    #[test]
+    fn mission_forum_brief_retains_active_decisions_beyond_display_window() {
+        let db = VaporStore::open_in_memory("local").unwrap();
+        db.forum_decide(
+            "p",
+            "governing decision",
+            "判断".repeat(150).as_str(),
+            ForumDecisionStatus::Kept,
+            "owner",
+            1,
+        )
+        .unwrap();
+        for i in 2..104 {
+            db.forum_decide(
+                "p",
+                "proposal",
+                "discuss",
+                ForumDecisionStatus::Proposed,
+                "agent",
+                i,
+            )
+            .unwrap();
+        }
+        let prime = db.forum_prime("p", 64).unwrap();
+        assert!(prime.markdown.contains("governing decision"));
+        assert!(prime.estimated_tokens <= 64);
+    }
+
+    #[test]
     fn imported_media_stays_local_and_is_found_using_its_model_vector() {
         let db = VaporStore::open_in_memory("device").unwrap();
         let vector = [17; 256];
@@ -2998,7 +3025,7 @@ mod tests {
         assert_eq!(db.outbox_len().unwrap(), 0);
     }
 
-    fn sample_task(id: &str, title: &str, updated_at: u64) -> TaskRecord {
+    pub(super) fn sample_task(id: &str, title: &str, updated_at: u64) -> TaskRecord {
         TaskRecord {
             id: id.to_string(),
             prompt: format!("implement {title}"),

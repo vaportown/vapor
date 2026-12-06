@@ -7,11 +7,13 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Vapor pools your local Claude Code, Codex, and Antigravity subscriptions behind one CLI and daemon (<code>vapor</code> + <code>vapord</code>), rotating rate-limited sessions in place on macOS and Linux (FSL-1.1-MIT).
+  Run Claude Code, Codex, and Antigravity across the subscriptions you already have. When an account reaches its limit, Vapor can continue the work in the same terminal pane on macOS or Linux.
   <br /><br />
   <a href="#install">Install</a>
   ·
   <a href="#quickstart">Quickstart</a>
+  ·
+  <a href="#missions">Missions</a>
   ·
   <a href="#how-vapor-routes-sessions">How it works</a>
   ·
@@ -78,6 +80,24 @@ Run `vapor pool status` at any time to inspect enrolled accounts, readiness, and
 
 `vapord` polls 5-hour and weekly usage, coordinates active account assignments, claims Codex resets, and runs plugins. Without `vapord`, `vapor claude` launches and switches accounts at a limit using enrollment order instead of live usage headroom.
 
+## Missions
+
+Give an agent a project to look after. A Mission holds a standing brief and can work through many goals, one pass at a time. After each pass, the agent records its result and what would make another visit worthwhile. A Mission can wait for a particular Forum answer, keep a schedule, or stay quiet until you call it back.
+
+For example, ask an agent to keep the first exercise in a synthesizer guide playable as presets change. Let it fix the steps it can verify and ask the musician about sound choices. When the musician answers, the next pass can pick up that decision in the same project.
+
+Check the installed CLI with `vapor mission --help`. In a Mission-enabled build, run these commands from the project directory:
+
+```sh
+vapor mission setup
+vapor mission list
+vapor routing preview taste
+```
+
+Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. Pause or end the Mission when you decide the work should stop. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
+
+Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine tasks. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Walk through a Mission](https://vapor.town/app#missions) · [Read the guide](https://vapor.town/docs/missions)
+
 ## Rotation at a quota limit
 
 <p align="center">
@@ -97,6 +117,8 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the account with the most headroom. Trailing arguments pass through (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` disable supervision helpers. |
 | `vapor` · `vapor tui` | Open the full-screen terminal workspace of accounts, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
+| `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
+| `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
 | `vapor pool import` | Discover local sign-ins (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, and `~/.config/vapor/profiles`). |
 | `vapor pool add --id claude:work --provider claude --label work --config-dir <dir>` | Enroll an additional sign-in directory. |
 | `vapor pool ls` · `vapor pool status` | List enrolled accounts, readiness, active session counts, and config directories. |

@@ -463,3 +463,58 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     );
     assert!(state.workspace_page.is_none());
 }
+
+#[test]
+fn steer_mission_and_recover_on_a_compact_terminal() {
+    use vapor_proto::missions::{Mission, MissionAction, MissionStatus};
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('5')),
+        Some(TuiAction::LoadMissions)
+    );
+    state.missions.push(serde_json::from_value::<Mission>(serde_json::json!({
+        "id":"guides", "host":"studio", "revision":7,"status":"active",
+        "brief":{"title":"Care for the guides","instructions":"Keep installation steps current.","project":"Guides",
+            "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
+            "estimate_microfuel":10000000,"wake":{"kind":"question","question_id":"q-release"}},
+        "balance_microfuel":-1000000,"goals":[{"title":"Try the installer","done":false}],
+        "last_result":"Tested the package.","active_run_id":null,"pending_wake":false
+    })).unwrap());
+    state.mission_notice = None;
+    state.handle_key(KeyCode::Enter);
+    let detail = checkpoint(&state, 60, "mission-detail.svg");
+    for label in [
+        "Care for the guides",
+        "Forum question q-release",
+        "Try the installer",
+        "-1.00 available",
+    ] {
+        assert!(detail.contains(label), "{label} missing from {detail}");
+    }
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(
+        state.handle_key(KeyCode::Char('p')),
+        Some(TuiAction::MissionControl {
+            id: "guides".into(),
+            host: "studio".into(),
+            revision: 7,
+            action: MissionAction::Pause
+        })
+    );
+    state.missions[0].status = MissionStatus::Paused;
+    assert!(checkpoint(&state, 60, "mission-paused.svg").contains("paused"));
+    state.missions.clear();
+    state.mission_notice = Some("Studio is offline".into());
+    assert!(checkpoint(&state, 60, "mission-offline.svg").contains("Studio is offline"));
+    assert_eq!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::LoadMissions)
+    );
+    state.mission_notice = None;
+    assert!(checkpoint(&state, 60, "mission-recovery.svg").contains("No Missions on this host"));
+}
