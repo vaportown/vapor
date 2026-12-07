@@ -1,5 +1,6 @@
 """Replay a Mission through the shipped daemon, Rex command, provider wrapper, and Trail."""
 import argparse
+from contextlib import closing
 import datetime
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -96,22 +98,28 @@ else:
     project=Path(os.environ["CLAUDE_CONFIG_DIR"])/"projects"/re.sub(r"[^A-Za-z0-9-]","-",os.getcwd())
     project.mkdir(parents=True,exist_ok=True)
     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    first = not (home/"native-run").exists()
+    second = not first and not (home/"second-native").exists()
+    third = not first and not second and not (home/"third-native").exists()
+    # The release-event pass uses 500 fuel at the fixture model's reference price.
+    usage = {"input_tokens": 400000, "output_tokens": 20000} if third else {"input_tokens": 105, "output_tokens": 11}
     rows=[{"type":"user","uuid":"prompt-"+ident,"timestamp":timestamp,"sessionId":ident,"message":{"content":"Repair the sample project"}},
           {"type":"assistant","uuid":"answer-"+ident,"timestamp":timestamp,"sessionId":ident,"message":{
-            "id":"r-"+ident,"model":"claude-fable-5","usage":{"input_tokens":105,"output_tokens":11},
+            "id":"r-"+ident,"model":"claude-fable-5","usage":usage,
             "stop_reason":"end_turn","content":[{"type":"text","text":"Repaired fixture."}]}}]
     (project/(ident+".jsonl")).write_text("".join(json.dumps(row)+chr(10) for row in rows))
     run=os.environ["VAPOR_TASK_ID"]
-    first = not (home/"native-run").exists()
-    second = not first and not (home/"second-native").exists()
     if first:
         (home/"native-run").write_text(run)
     elif second:
         assert "Favor paper white" in args[args.index("--")+1], "owner answer missing from next prompt"
         (home/"second-native").write_text(run)
-    else:
+    elif third:
         assert "review-published-17" in args[args.index("--")+1], "exact event missing in next prompt"
         (home/"third-native").write_text(run)
+    else:
+        assert not (home/"funded-native").exists(), "duplicate funded pass"
+        (home/"funded-native").write_text(run)
     deadline=time.monotonic()+30
     while not (home/"allow-checkpoint").is_file() and time.monotonic()<deadline: time.sleep(0.1)
     assert (home/"allow-checkpoint").is_file()
@@ -152,6 +160,7 @@ else:
                 if spare:
                     replay_spare(directory, home, env, sock, host, brief, profile)
                     return
+                brief.update(daily_microfuel=0, capacity_microfuel=400_000_000, estimate_microfuel=200_000_000)
                 created = command({"kind":"create","brief":brief}, 0, "create")
                 command({"kind":"wake"}, created["revision"], "wake")
                 command({"kind":"wake"}, created["revision"], "wake")
@@ -206,12 +215,38 @@ else:
                 command(event,revision,"publish")
                 command(event,revision,"publish")
                 eventually((home/"third-native").exists,"named event did not reach the native provider")
-                def all_settled():
+                def all_settled(count):
                     passes=history()
-                    return len(passes)==3 and all(p["actual_microfuel"] for p in passes)
-                eventually(all_settled,"event-driven pass did not settle",75)
+                    return len(passes)==count and all(p["actual_microfuel"] for p in passes)
+                eventually(lambda: all_settled(3),"event-driven pass did not settle",75)
                 assert view()["brief"]["wake"]=={"kind":"manual"}
                 assert len((home/"wrappers").read_text().splitlines())==3
+                spent = sum(p["actual_microfuel"] for p in history())
+                balance = brief["capacity_microfuel"] - spent
+                assert balance < 0 and view()["balance_microfuel"] == balance
+
+                waiting = command({"kind": "wake"}, view()["revision"], "after-overrun")
+                assert waiting["pending_wake"] and waiting["active_run_id"] is None
+                # A zero refill leaves no affordable start time. Check the saved
+                # schedule after the wake instead of racing the scheduler thread.
+                with closing(sqlite3.connect((home / "vapor.db").as_uri() + "?mode=ro", uri=True)) as db:
+                    eligibility = db.execute(
+                        "SELECT due, affordable_at FROM mission_records WHERE host=? AND id=?",
+                        (host, waiting["id"]),
+                    ).fetchone()
+                    assert eligibility == (None, None), eligibility
+
+                estimate = brief["estimate_microfuel"]
+                grant = {"kind": "grant", "microfuel": estimate - balance}
+                funded = command(grant, waiting["revision"], "fund-next-pass")
+                assert funded["balance_microfuel"] == estimate
+                assert command(grant, waiting["revision"], "fund-next-pass") == funded
+                eventually(lambda: all_settled(4), "the funded wake did not settle exactly once", 75)
+                final = history()[0]
+                assert (home/"funded-native").read_text() == final["id"]
+                assert final["reserved_microfuel"] == estimate
+                assert view()["balance_microfuel"] == estimate - final["actual_microfuel"]
+                assert len((home/"wrappers").read_text().splitlines()) == 4
             except BaseException:
                 log.flush()
                 print((home / "daemon.log").read_text()[-3000:], file=sys.stderr)
@@ -234,7 +269,7 @@ else:
                             os.killpg(int(pid),signal.SIGTERM)
                         except ProcessLookupError:
                             pass
-    print("Verified Mission restart, account recovery, priced checkpoints, pause, Forum answer, per-goal route and idempotent event wake.")
+    print("Verified Mission restart, account recovery, priced checkpoints, pause, Forum answer, per-goal route, event wake, and an overrun recovered by one grant.")
 
 
 def seed_calibration(home, trail, alias, epoch, reset, label):
