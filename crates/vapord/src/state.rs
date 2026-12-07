@@ -2428,7 +2428,11 @@ impl DaemonState {
         let row = &accounts[index];
         let generation = {
             let cache = self.inner.runtime.native_login.read().await;
-            if cache.reading.as_ref().is_some_and(|c| c.current(row)) {
+            if cache
+                .reading
+                .as_ref()
+                .is_some_and(|c| c.fresh_for_probe(row))
+            {
                 return;
             }
             cache.generation

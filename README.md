@@ -77,7 +77,7 @@ Studio · codex · Already in the pool
 Work · codex · Verify with `vapor pool qualify <managed-codex-id>`
 ```
 
-Codex sessions on managed accounts use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local account view shows the Google email and plan reported by the native status line.
+Codex sessions on managed accounts use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local account view shows the Google email and plan reported by the native status line. The daemon checks again on the first usage probe after 11 minutes. The displayed identity expires after 15 minutes or when a new check cannot verify it. Sync Accounts clears it and requests a fresh check.
 
 Run `vapor pool status` at any time to inspect enrolled accounts, readiness, and active session counts. On Linux, start the daemon with `vapord --state ~/.config/vapor/pool.json &` in place of `vapor daemon install`.
 
