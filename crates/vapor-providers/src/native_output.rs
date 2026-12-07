@@ -1,50 +1,51 @@
 //! Capture a bounded native CLI response without logging its contents.
 use std::{
     io::{self, Read},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    process::{Child, Command, ExitStatus, Stdio},
+    os::fd::AsRawFd,
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 pub(crate) fn read(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     limit: usize,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
-    command.stdin(Stdio::null());
     read_and_reap(command, timeout, limit, None)
 }
 
 /// A passive authority owns the app-server and its journal. Closing its stdin
 /// asks it to cancel and collect its child before the final process watchdog.
 pub(crate) fn read_observer(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     limit: usize,
     cleanup: Duration,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
-    let (control, input) = UnixStream::pair()?;
-    command.stdin(OwnedFd::from(input));
-    read_and_reap(command, timeout, limit, Some((control, cleanup)))
+    read_and_reap(command, timeout, limit, Some(cleanup))
 }
 
 fn read_and_reap(
     mut command: Command,
     timeout: Duration,
     limit: usize,
-    control: Option<(UnixStream, Duration)>,
+    cleanup: Option<Duration>,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
-    let (output, writer) = UnixStream::pair()?;
     let mut child = command
-        .stdout(OwnedFd::from(writer))
+        .stdin(if cleanup.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    drop(command);
+    let output = child.stdout.take().expect("requested piped stdout");
     let result = collect(output, &mut child, deadline, limit);
     if result.is_err() && child.try_wait()?.is_none() {
-        if let Some((input, grace)) = control {
-            drop(input);
+        if let Some(grace) = cleanup {
+            drop(child.stdin.take());
             let deadline = Instant::now() + grace;
             while child.try_wait()?.is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
@@ -59,7 +60,7 @@ fn read_and_reap(
 }
 
 fn collect(
-    mut output: UnixStream,
+    mut output: ChildStdout,
     child: &mut Child,
     deadline: Instant,
     limit: usize,
@@ -67,6 +68,11 @@ fn collect(
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Native status timed out");
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
+    let mut fd = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -74,13 +80,25 @@ fn collect(
         if remaining.is_zero() {
             return Err(timed_out());
         }
-        output.set_read_timeout(Some(remaining))?;
+        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: poll borrows this one initialized descriptor for the call.
+        // This function is the pipe's only reader. POLLHUP also wakes it to drain EOF.
+        let ready = unsafe { libc::poll(&mut fd, 1, wait_ms) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
         match output.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) if n <= limit - bytes.len() => bytes.extend_from_slice(&buffer[..n]),
             Ok(_) => return Err(io::Error::other("Native response too large")),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
             Err(e) => return Err(e),
         }
     }
@@ -99,6 +117,18 @@ fn collect(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn captures_native_status_from_a_pipe_even_on_nonzero_exit() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"test -p /dev/stdout || exit 2; printf '%s\n' '{"loggedIn":false}'; exit 1"#,
+        ]);
+        let (status, bytes) = read(command, Duration::from_secs(3), 65536).unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(bytes, b"{\"loggedIn\":false}\n");
+    }
 
     #[test]
     fn observer_can_finalize_after_the_read_deadline() {
