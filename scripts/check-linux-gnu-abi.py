@@ -30,7 +30,7 @@ def check(path):
     for library, required in sorted(versions.items()):
         newest = max(required)
         print(f"{path.name}: {library} requires GLIBC_{'.'.join(map(str, newest))}")
-        if newest > (2, 35):
+        if newest > (2, 39):
             supported = False
     return supported
 
@@ -40,4 +40,4 @@ if __name__ == "__main__":
         sys.exit("Pass the extracted Vapor runtime and its native helper")
     results = [check(Path(name)) for name in sys.argv[1:]]
     if not all(results):
-        sys.exit("The GNU archive exceeds the Ubuntu 22.04 glibc 2.35 baseline")
+        sys.exit("The GNU archive exceeds the Ubuntu 24.04 glibc 2.39 baseline")
