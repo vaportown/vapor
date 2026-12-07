@@ -375,6 +375,86 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A replacement that answers the handoff with Claude's limit menu, whose last choice
+    /// moves the account onto usage credits. Enter would answer that menu, so Vapor must
+    /// send nothing more once it is on screen.
+    #[test]
+    fn real_pty_rotation_sends_no_key_into_a_paid_usage_menu() {
+        let dir = unique_temp_dir("rotation-credits");
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script_b = dir.join("mock_claude_b.sh");
+        // After the first read (the typed handoff) the menu comes up; whatever arrives in
+        // the next three seconds is reported.
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 cat '{idle}'\n\
+                 stty raw -echo\n\
+                 dd bs=65536 count=1 >/dev/null 2>&1\n\
+                 cat '{limit}'\n\
+                 stty raw -echo min 0 time 30\n\
+                 more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 stty sane\n\
+                 printf \"\\r\\nAFTER_MENU=[%s]\\r\\n\" \"$more\"\n\
+                 exit 0\n"
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-session-credits".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec
+            });
+        runner
+            .run_with_writer(host_out.clone(), None)
+            .expect("PtySessionRunner should complete cleanly");
+        let captured = host_out.as_string();
+        let after = captured
+            .lines()
+            .find(|line| line.contains("AFTER_MENU="))
+            .unwrap_or_else(|| panic!("the mock never reported:\n{captured}"));
+        assert!(
+            after.contains("AFTER_MENU=[]"),
+            "a key reached the usage-credits menu: {after}"
+        );
+        assert!(
+            captured.contains(&vapor_vt::encode_osc_7501(
+                vapor_vt::ProgramStatus::Blocked,
+                "Continued on Account B: it offers paid usage; Vapor sent nothing",
+            )),
+            "expected the session to say why it stopped:\n{captured}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Mock clients redraw at once, so supervision can run at a fifth of its real waits.
     /// Not faster: on a loaded machine a mock takes tens of milliseconds to start `stty`
     /// or `cat`, and the waits have to stay well above that.

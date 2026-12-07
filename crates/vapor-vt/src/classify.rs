@@ -70,6 +70,58 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
 }
 
+/// Words of a choice that would move the account onto paid usage: usage credits, extra
+/// usage, pay-as-you-go billing or a plan upgrade.
+const PAID_USAGE_WORDS: [&str; 8] = [
+    "usage credits",
+    "switch to usage",
+    "extra usage",
+    "pay-as-you-go",
+    "pay as you go",
+    "upgrade plan",
+    "upgrade your plan",
+    "add funds",
+];
+
+/// Whether any client's screen offers a choice that would move the account onto paid
+/// usage: a menu row (pointed at, or numbered `N.`) whose label speaks of usage credits,
+/// extra usage, pay-as-you-go or a plan upgrade.
+///
+/// Vapor sends no automated key at all while this holds. Enter answers whatever choice is
+/// highlighted and a digit picks a choice outright, so a key meant for an editor or a
+/// folder question must never land on such a menu. The person's own keys are not held
+/// back.
+#[must_use]
+pub fn offers_paid_usage(screen: &VtScreen) -> bool {
+    offers_paid_usage_lines(&screen.visible_lines())
+}
+
+/// [`offers_paid_usage`] for screen lines read directly.
+#[must_use]
+pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let row = line
+            .trim()
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '|'))
+            .trim();
+        let label = row
+            .strip_prefix(['❯', '›', '>', '▶', '→', '*'])
+            .map(str::trim_start);
+        let numbered = |text: &str| {
+            text.split_once(". ").is_some_and(|(digits, rest)| {
+                (1..=2).contains(&digits.len())
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && !rest.is_empty()
+            })
+        };
+        let is_choice = label.is_some() || numbered(row);
+        is_choice && {
+            let lower = row.to_lowercase();
+            PAID_USAGE_WORDS.iter().any(|word| lower.contains(word))
+        }
+    })
+}
+
 /// Whether `screen` shows text typed into the client's editor and not yet sent: a draft
 /// that is not the client's own placeholder, with no turn in progress. Used to tell
 /// whether Enter after typed-in text started a turn or was taken as part of the text.
@@ -631,5 +683,33 @@ mod tests {
             ProviderKind::ClaudeCode,
             &feed_screen(12, 80, "RECEIVED: hi")
         ));
+    }
+    #[test]
+    fn a_paid_usage_choice_anywhere_on_screen_is_seen() {
+        use crate::samples::CLAUDE_LIMIT_MENU;
+        assert!(offers_paid_usage(&feed_screen(12, 80, CLAUDE_LIMIT_MENU)));
+        let lines = |rows: &[&str]| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        for rows in [
+            &[" ❯ 1. Stop and wait", "   2. Switch to usage credits"][..],
+            &[" ❯ 3. Switch to usage credits (pay-as-you-go)"],
+            &[
+                "│ ❯ 1. Stop and wait for limit to reset │",
+                "│   2. Buy extra usage │",
+            ],
+            &["   3. Upgrade your plan"],
+            &["› 2. Switch to usage", "     credits"],
+            &["❯ Switch to usage credits"],
+        ] {
+            assert!(offers_paid_usage_lines(&lines(rows)), "{rows:?}");
+        }
+        // Prose that mentions the words, as a transcript might, is not a choice.
+        for rows in [
+            &["⏺ Vapor never switches to usage credits on its own."][..],
+            &["  We should never pick extra usage by accident."],
+            &["❯ "],
+            &[" ❯ 1. Stop and wait for limit to reset", "   2. Wait here"],
+        ] {
+            assert!(!offers_paid_usage_lines(&lines(rows)), "{rows:?}");
+        }
     }
 }

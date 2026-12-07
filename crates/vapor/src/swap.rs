@@ -29,8 +29,8 @@ use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
     AntigravityState, CAPABILITY_REPLY, ClaudeCodeState, CodexState, FolderQuestion, ProgramStatus,
-    ScreenClassification, StatusFrame, VtScreen, classify, encode_osc_7501, read_folder_question,
-    shows_draft,
+    ScreenClassification, StatusFrame, VtScreen, classify, encode_osc_7501, offers_paid_usage,
+    read_folder_question, shows_draft,
 };
 
 use crate::autopilot::{
@@ -60,6 +60,9 @@ enum PromptDelivery {
     /// The person typed into the client while the prompt was going in; Enter was left to
     /// them.
     PersonTook,
+    /// The client showed a choice that would move the account onto paid usage, so no key
+    /// was sent.
+    PaidUsageOnScreen,
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the interactive loop checks whether the host terminal was resized.
@@ -464,6 +467,16 @@ impl LivePty {
         }
     }
 
+    /// Sends keys on the person's behalf, unless the client's screen offers a choice that
+    /// would move the account onto paid usage ([`offers_paid_usage`]): then nothing is sent
+    /// and the answer is `false`. Every automated key goes through here.
+    fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
+        if offers_paid_usage(&self.screen) {
+            return Ok(false);
+        }
+        self.write_bytes(bytes).map(|()| true)
+    }
+
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         let mut writer = self
             .writer
@@ -497,8 +510,12 @@ impl LivePty {
         // Whether the person has typed since this prompt went in: from then on the editor,
         // and anything Enter would send, is theirs.
         let typed_by_person = || person_typed().is_some_and(|ago| ago < typed_at.elapsed());
-        self.write_bytes(&typed)
-            .map_err(|e| format!("failed to write prompt to PTY: {e}"))?;
+        if !self
+            .send_keys(&typed)
+            .map_err(|e| format!("failed to write prompt to PTY: {e}"))?
+        {
+            return Ok(PromptDelivery::PaidUsageOnScreen);
+        }
 
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
         let step = pace.enter_delay.max(Duration::from_millis(1));
@@ -516,8 +533,12 @@ impl LivePty {
             if typed_by_person() {
                 return Ok(PromptDelivery::PersonTook);
             }
-            self.write_bytes(b"\r")
-                .map_err(|e| format!("failed to send prompt to PTY: {e}"))?;
+            if !self
+                .send_keys(b"\r")
+                .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
+            {
+                return Ok(PromptDelivery::PaidUsageOnScreen);
+            }
             // Only a finished frame without a draft counts: a frame part-way drawn, or not
             // yet redrawn at a new width, shows no draft either.
             let sent = self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
@@ -1083,7 +1104,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 typed_ago.is_some(),
                 &active.modes,
             ) {
-                let _ = active.write_bytes(key);
+                let _ = active.send_keys(key);
             }
             let answering = answerer.answering(now);
 
@@ -1157,7 +1178,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && let Some(run) = self.config.mission_run_id.as_deref()
             {
                 checkpoint_check = Instant::now();
-                if crate::trail::mission_checkpointed(run) && active.write_bytes(b"\x04").is_ok() {
+                if crate::trail::mission_checkpointed(run)
+                    && active.send_keys(b"\x04").unwrap_or(false)
+                {
                     exit_requested = true;
                 }
             }
@@ -1168,7 +1191,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let _ = active.write_bytes(&bytes);
+                    let _ = active.send_keys(&bytes);
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
@@ -1480,6 +1503,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if delivery == PromptDelivery::PersonTook {
                             break;
                         }
+                        if delivery == PromptDelivery::PaidUsageOnScreen {
+                            emit_osc_force(
+                                host_out,
+                                ProgramStatus::Blocked,
+                                &format!(
+                                    "Continued on {}: it offers paid usage; Vapor sent nothing",
+                                    active.account.label
+                                ),
+                                last_osc_status,
+                            )?;
+                            break;
+                        }
                         if delivery == PromptDelivery::LeftInEditor {
                             // Say so where it shows instead of leaving a session that looks
                             // busy and waits on nobody.
@@ -1749,7 +1784,7 @@ fn wait_for_replacement_admission(
             false,
             &rep.modes,
         ) {
-            let _ = rep.write_bytes(key);
+            let _ = rep.send_keys(key);
         }
         if view.folder_question.is_some() {
             continue;
