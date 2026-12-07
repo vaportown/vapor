@@ -1,6 +1,14 @@
 # Programmable routing
 
-Vapor has two routing decisions: where a dispatched prompt goes in Rex, and which eligible subscription receives a PTY lease. Both have deterministic defaults and optional policy hooks. Standalone `vapor claude`, `vapor codex`, and `vapor agy` use subscription routing without requiring Rex.
+Vapor can choose a model for a single task and open it in the project’s Rex window. It classifies an unpinned prompt as taste, complex, or routine work, then checks the host’s model preferences against its eligible accounts.
+
+```sh
+vapor dispatch --project studio "Draft the release notes for the new presets"
+```
+
+This prompt uses the taste preferences. Run `vapor routing setup` to change the family order or `vapor routing preview taste` from the project to see eligible models. Mission passes use the same preferences with the work class in the brief or checkpoint. [Model preferences and defaults](missions.md#choose-the-model)
+
+Passing `--provider`, setting `default_provider`, or selecting a provider through a rule or plugin pins the provider for that dispatch. A rule that only chooses a Rex window leaves model selection to your preferences. Standalone `vapor claude`, `vapor codex`, and `vapor agy` start with the named provider and use the ordinary account and tier policy.
 
 ## Dispatch rules
 
