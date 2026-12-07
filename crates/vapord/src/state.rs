@@ -2120,7 +2120,11 @@ impl DaemonState {
 
     /// Captures a point-in-time `PoolSnapshot`.
     pub async fn snapshot(&self) -> PoolSnapshot {
-        let mut snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
+        let snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
+        self.snapshot_with_facets(snapshot).await
+    }
+
+    async fn snapshot_with_facets(&self, mut snapshot: PoolSnapshot) -> PoolSnapshot {
         let mut bags = self
             .entity_facets(
                 "account",
@@ -2135,7 +2139,14 @@ impl DaemonState {
 
     /// Local presentation only; the relay, plugin, persistence and ranking snapshots retain their own scope.
     pub(crate) async fn local_snapshot(&self) -> PoolSnapshot {
-        let mut snapshot = self.snapshot().await;
+        let (snapshot, revisions) = {
+            let ledger = self.inner.ledger.read().await;
+            (
+                ledger.snapshot(Self::now_secs()),
+                ledger.account_revisions(),
+            )
+        };
+        let mut snapshot = self.snapshot_with_facets(snapshot).await;
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-native-login");
             account.facets.remove("vapor-managed-display");
@@ -2169,6 +2180,7 @@ impl DaemonState {
             account.facets.remove("vapor-trail-runway");
             if let Some(row) = bindings
                 .get(&account.id)
+                .filter(|b| revisions.get(&account.id) == Some(&b.revision))
                 .and_then(|b| b.current(account, snapshot.generated_at_secs))
                 .and_then(|b| b.runway.as_ref())
                 && row["resets_at"]
@@ -2289,19 +2301,13 @@ impl DaemonState {
     ) -> io::Result<(ImportAccountsResponse, bool)> {
         let _import = self.inner.runtime.account_import_lock.lock().await;
         let home = home_dir.to_path_buf();
-        let existing = self
-            .inner
-            .ledger
-            .read()
+        let scan = {
+            let ledger = self.inner.ledger.read().await;
+            vapor_providers::onboarding::EnrollmentScan::new(&ledger)
+        };
+        let discovered = crate::blocking::run(move || scan.discover(&home))
             .await
-            .accounts()
-            .cloned()
-            .collect::<Vec<_>>();
-        let discovered = crate::blocking::run(move || {
-            vapor_providers::onboarding::discover_local_inventory(&home, &existing)
-        })
-        .await
-        .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
             crate::qualification::apply_inventory(discovered, &mut ledger, self, scope)?
@@ -2313,6 +2319,9 @@ impl DaemonState {
             self.persist().await?;
             self.mission_accounts_changed();
             for acc in &applied.changed {
+                if acc.provider == ProviderKind::Claude && acc.usage.is_none() {
+                    crate::probe::invalidate_claude_reset_cache(&acc.id.0);
+                }
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
         }
@@ -2339,23 +2348,46 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// Marks an account as `AccountReadiness::Ready` without clobbering `usage` or racing
-    /// with background probes.
+    /// Releases an operator hold after checking the current local Claude login.
     pub async fn unhold_account(
         &self,
         account_id: &AccountId,
     ) -> io::Result<Option<AccountRecord>> {
+        use vapor_providers::claude_auth;
+        let (revision, profile) = {
+            let ledger = self.inner.ledger.read().await;
+            let Some(row) = ledger.get_account(account_id) else {
+                return Ok(None);
+            };
+            let profile = crate::trail::local_enrollment(row, self.host_id())
+                .then(|| claude_auth::enrolled_profile(row, &self.effective_home_dir()))
+                .flatten()
+                .map(Path::to_path_buf);
+            (ledger.account_revision(account_id), profile)
+        };
+        let native = match profile {
+            Some(path) => Some(claude_auth::readiness(
+                crate::trail::claude_status(&claude_auth::bin(), &path)
+                    .await
+                    .as_ref(),
+            )),
+            None => None,
+        };
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_readiness(account_id, AccountReadiness::Ready)
+            if ledger.account_revision(account_id) != revision {
+                return Ok(ledger.get_account(account_id).cloned());
+            }
+            if native.is_some() {
+                crate::probe::invalidate_claude_reset_cache(&account_id.0);
+            }
+            claude_auth::finish_unhold(&mut ledger, account_id, revision, native)
         };
-
         if let Some(ref stored) = updated {
             self.persist().await?;
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
         }
-
         Ok(updated)
     }
 
@@ -2466,9 +2498,9 @@ impl DaemonState {
     ) -> io::Result<PoolSnapshot> {
         let _probe_guard = self.inner.probe_lock.lock().await;
         let now = Self::now_secs();
-        let accounts = {
+        let (accounts, revisions) = {
             let ledger = self.inner.ledger.read().await;
-            ledger.snapshot(now).accounts
+            (ledger.snapshot(now).accounts, ledger.account_revisions())
         };
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
@@ -2497,72 +2529,86 @@ impl DaemonState {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
                 for (account, identity) in updated {
+                    if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
+                        continue;
+                    }
+                    let Some(current) = ledger.get_account(&account.id) else {
+                        continue;
+                    };
                     if account.provider == ProviderKind::Codex
                         && account
                             .id
                             .0
                             .starts_with(vapor_providers::managed_codex::PREFIX)
                     {
-                        if let Some(mut current) = ledger.get_account(&account.id).cloned()
-                            && current.provider == account.provider
-                            && current.host_id == account.host_id
-                            && current.pinned_host == account.pinned_host
-                            && current.config_dir == account.config_dir
-                        {
-                            if vapor_providers::onboarding::managed_readiness_owned(
+                        let fresh = account.usage.is_some();
+                        if current.readiness != account.readiness
+                            && vapor_providers::onboarding::managed_readiness_owned(
                                 &current.readiness,
-                            ) {
-                                if account.readiness == AccountReadiness::Ready
-                                    && current.readiness != AccountReadiness::Ready
-                                {
-                                    // A newly qualified identity may be an alias of an enrolled native or work seat.
-                                    needs_seat_comparison = true;
-                                } else {
-                                    current.readiness = account.readiness;
-                                }
+                            )
+                        {
+                            if account.readiness == AccountReadiness::Ready {
+                                // Check native and work aliases together before making a seat available.
+                                needs_seat_comparison = true;
+                            } else {
+                                ledger.set_account_readiness(&account.id, account.readiness);
                             }
-                            current.usage = account.usage;
-                            ledger.upsert_account(current.clone());
-                            stored.push((current, identity));
+                        }
+                        let stored_row = match account.usage {
+                            Some(usage) => ledger.update_account_usage(&account.id, usage),
+                            None => ledger.clear_account_usage(&account.id),
+                        };
+                        if let (Some(row), Some(version)) =
+                            (stored_row, ledger.account_revision(&account.id))
+                        {
+                            stored.push((row, identity, fresh, version));
                         }
                         continue;
                     }
-                    if let Some(current) = ledger.get_account(&account.id)
-                        && current.provider == account.provider
-                        && current.host_id == account.host_id
-                        && current.pinned_host == account.pinned_host
-                        && current.config_dir == account.config_dir
-                        && let Some(usage) = account.usage
-                        && let Some(rec) = ledger.update_account_usage(&account.id, usage)
+                    let before = accounts
+                        .iter()
+                        .find(|r| r.id == account.id)
+                        .expect("probed enrollment");
+                    if account.provider == ProviderKind::Claude
+                        && current.readiness != before.readiness
                     {
-                        stored.push((rec, identity));
+                        continue;
+                    }
+                    let clear = account.provider == ProviderKind::Claude
+                        && account.usage.is_none()
+                        && current.usage.is_some()
+                        && current.usage == before.usage;
+                    let mut updated = (account.provider == ProviderKind::Claude
+                        && account.readiness != current.readiness)
+                        .then(|| ledger.set_account_readiness(&account.id, account.readiness))
+                        .flatten();
+                    let fresh = account.usage.is_some();
+                    if let Some(usage) = account.usage {
+                        updated = ledger.update_account_usage(&account.id, usage);
+                    } else if clear {
+                        updated = ledger.clear_account_usage(&account.id);
+                    }
+                    if let Some(row) = updated {
+                        let version = ledger.account_revision(&row.id).expect("enrolled account");
+                        stored.push((row, identity, fresh, version));
                     }
                 }
                 stored
             };
 
             self.persist().await?;
-            for (stored, identity) in stored_accounts {
+            for (stored, identity, fresh, revision) in stored_accounts {
                 if let (Some(path), Some(identity)) = (&archive, identity)
                     && crate::trail::record(path, &stored, &identity).await
+                    && let Some(binding) =
+                        crate::trail::Binding::from_meter(&stored, identity.key, revision)
                 {
-                    bindings.insert(
-                        stored.id.clone(),
-                        crate::trail::Binding {
-                            key: identity.key,
-                            at: now,
-                            runway: None,
-                            profile_key: stored.config_dir.as_deref().and_then(|dir| {
-                                vapor_providers::trail::profile_key(Path::new(dir))
-                            }),
-                            profile: stored.config_dir.clone(),
-                            provider: stored.provider,
-                            originating_host: stored.host_id.clone(),
-                            pinned_host: stored.pinned_host.clone(),
-                        },
-                    );
+                    bindings.insert(stored.id.clone(), binding);
                 }
                 self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+                if !fresh {
+                    continue;
+                }
                 if let Some(usage) = stored.usage.clone() {
                     self.emit_event(PoolEvent::UsageObserved {
                         account_id: stored.id.clone(),
@@ -2633,20 +2679,33 @@ impl DaemonState {
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
-        let now = Self::now_secs();
-        let snap = self.snapshot().await;
-        let account = snap.accounts.iter().find(|a| &a.id == id)?;
+        let ledger = self.inner.ledger.read().await;
+        let account = ledger.get_account(id)?;
         let bindings = self.inner.runtime.trail_bindings.read().await;
-        let bound = bindings.get(id)?.current(account, now)?;
-        for lease in snap.leases.iter().filter(|lease| {
+        let now = Self::now_secs();
+        if let Some(token) = own {
+            let lease = ledger.get_lease(token)?;
+            if lease.expires_at_secs <= now
+                || &lease.account_id != id
+                || lease.provider != account.provider
+            {
+                return None;
+            }
+        }
+        let current = |account: &AccountRecord| {
+            let binding = bindings.get(&account.id)?;
+            (ledger.account_revision(&account.id) == Some(binding.revision))
+                .then_some(binding)?
+                .current(account, now)
+        };
+        let bound = current(account)?;
+        for lease in ledger.leases().filter(|lease| {
             lease.expires_at_secs > now
                 && Some(lease.token) != own
                 && lease.provider == account.provider
         }) {
-            let other = snap.accounts.iter().find(|a| a.id == lease.account_id)?;
-            if lease.account_id == *id
-                || bindings.get(&lease.account_id)?.current(other, now)?.key == bound.key
-            {
+            let other = ledger.get_account(&lease.account_id)?;
+            if lease.account_id == *id || current(other)?.key == bound.key {
                 return None;
             }
         }
@@ -2669,7 +2728,10 @@ impl DaemonState {
         }
         let account = ledger.get_account(&lease.account_id)?;
         let bindings = self.inner.runtime.trail_bindings.read().await;
-        let bound = bindings.get(&account.id)?.current(account, now)?;
+        let bound = bindings
+            .get(&account.id)
+            .filter(|b| ledger.account_revision(&account.id) == Some(b.revision))?
+            .current(account, now)?;
         let key = bound.profile_key.as_ref()?;
         let leases = self.inner.runtime.trail_leases.read().await;
         let (initial_profile, initial_account) = leases.get(&token)?;
@@ -2695,17 +2757,24 @@ impl DaemonState {
         model: Option<&str>,
     ) -> serde_json::Value {
         let now = Self::now_secs();
-        let accounts = self.snapshot().await.accounts;
-        let bindings = self.inner.runtime.trail_bindings.read().await.clone();
+        let (accounts, bindings) = {
+            let ledger = self.inner.ledger.read().await;
+            let mut bindings = self.inner.runtime.trail_bindings.read().await.clone();
+            bindings.retain(|id, binding| ledger.account_revision(id) == Some(binding.revision));
+            (ledger.snapshot(now).accounts, bindings)
+        };
         crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
     pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
-        let account = {
+        let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
-            ledger.get_account(account_id).cloned()
+            (
+                ledger.get_account(account_id).cloned(),
+                ledger.account_revision(account_id),
+            )
         };
 
         let Some(account) = account else {
@@ -2904,7 +2973,47 @@ impl DaemonState {
                 .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
             let journal_path = state_dir.join("claude-resets.json");
             let account_id_str = account.id.0.clone();
-            let expected_email = crate::probe::account_email_hint(&account).map(str::to_string);
+            let profile = account.config_dir.as_deref().map(Path::new);
+            let unique_local = crate::trail::local_enrollment(&account, self.host_id())
+                && self
+                    .inner
+                    .ledger
+                    .read()
+                    .await
+                    .accounts()
+                    .filter(|other| {
+                        other.provider == ProviderKind::Claude
+                            && other.config_dir == account.config_dir
+                            && crate::trail::local_enrollment(other, self.host_id())
+                    })
+                    .count()
+                    == 1;
+            let payer = match profile {
+                Some(profile) if unique_local && profile.is_absolute() && profile.is_dir() => {
+                    crate::trail::claude_status(&vapor_providers::claude_auth::bin(), profile)
+                        .await
+                        .and_then(|status| crate::probe::claude_reset_payer(&status, profile))
+                }
+                _ => None,
+            };
+            let Some(payer) = payer else {
+                return Ok(ClaimResetResponse {
+                    account_id: account.id,
+                    provider: account.provider,
+                    status: ClaimResetStatus::Unavailable,
+                    reason: Some(
+                        "Verify this profile's Claude sign-in before claiming its reset.".into(),
+                    ),
+                    claim_url: None,
+                    source: "native:claude-browser".into(),
+                });
+            };
+            if self.inner.ledger.read().await.account_revision(account_id) != revision {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Account changed during reset verification",
+                ));
+            }
             let now = Self::now_secs();
             let window_key = account
                 .usage
@@ -2919,7 +3028,7 @@ impl DaemonState {
                     &browser_url,
                     browser_token.as_deref(),
                     &account_id_str,
-                    expected_email.as_deref(),
+                    Some(&payer.email),
                     &window_key,
                     &journal_path,
                     now,
@@ -3025,6 +3134,7 @@ impl DaemonState {
                     .read()
                     .await
                     .get(&account.id)
+                && Some(binding.revision) == ledger.account_revision(&account.id)
                 && binding.current(account, now).is_some()
                 && let Some(key) = &binding.profile_key
             {
@@ -3587,6 +3697,115 @@ mod tests {
         );
     }
 
+    async fn metered_mission_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":id, "provider":"codex", "label":"Fixture", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+            "usage":{"observed_at_secs":now,"groups":[],"earned_reset_available":false}
+        }))
+        .unwrap();
+        let mut ledger = state.inner.ledger.write().await;
+        ledger.upsert_account(account.clone());
+        let revision = ledger.account_revision(&account.id).unwrap();
+        let binding = crate::trail::Binding::from_meter(&account, id.into(), revision).unwrap();
+        state
+            .inner
+            .runtime
+            .trail_bindings
+            .write()
+            .await
+            .insert(account.id.clone(), binding);
+        account
+    }
+
+    fn mission_lease(state: &DaemonState, account: &AccountRecord, now: u64) -> Lease {
+        Lease {
+            token: LeaseToken(1),
+            session_id: vapor_proto::SessionId("session".into()),
+            host_id: state.host_id().clone(),
+            account_id: account.id.clone(),
+            provider: account.provider,
+            tier: vapor_proto::ModelTier::Standard,
+            acquired_at_secs: now,
+            expires_at_secs: now + 60,
+        }
+    }
+
+    #[tokio::test]
+    async fn mission_spare_capacity_requires_the_run_to_still_hold_its_lease() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let target = metered_mission_account(&state, "target-payer", now).await;
+        let lease = mission_lease(&state, &target, now);
+        let token = lease.token;
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .restore_leases(vec![lease], now);
+        assert_eq!(
+            state
+                .mission_capacity_binding(&target.id, Some(token))
+                .await,
+            Some(("target-payer".into(), now))
+        );
+        state.inner.ledger.write().await.release(token);
+        assert_eq!(
+            state
+                .mission_capacity_binding(&target.id, Some(token))
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn mission_spare_capacity_requires_the_current_target_enrollment() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let target = metered_mission_account(&state, "target-payer", now).await;
+        assert_eq!(
+            state.mission_capacity_binding(&target.id, None).await,
+            Some(("target-payer".into(), now))
+        );
+        {
+            let mut ledger = state.inner.ledger.write().await;
+            ledger.remove_account(&target.id, false).unwrap();
+            ledger.upsert_account(target.clone());
+        }
+        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+    }
+
+    #[tokio::test]
+    async fn mission_spare_capacity_cannot_exclude_a_competing_payer_from_stale_evidence() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let target = metered_mission_account(&state, "target-payer", now).await;
+        let other = metered_mission_account(&state, "other-payer", now).await;
+        let lease = mission_lease(&state, &other, now);
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .restore_leases(vec![lease], now);
+        assert_eq!(
+            state.mission_capacity_binding(&target.id, None).await,
+            Some(("target-payer".into(), now))
+        );
+        {
+            let mut ledger = state.inner.ledger.write().await;
+            ledger.set_account_readiness(
+                &other.id,
+                AccountReadiness::Held {
+                    reason: "owner".into(),
+                },
+            );
+            ledger.set_account_readiness(&other.id, AccountReadiness::Ready);
+        }
+        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+    }
+
     #[tokio::test]
     async fn measured_runway_is_visible_only_in_direct_local_snapshots() {
         use axum::{
@@ -3604,22 +3823,34 @@ mod tests {
         .unwrap();
         state.upsert_account(account.clone()).await.unwrap();
         let measured = serde_json::json!({"bucket":"primary","resets_at":now+3600,"samples":4,"status":"reset_first"});
-        state.inner.runtime.trail_bindings.write().await.insert(
-            account.id,
-            crate::trail::Binding {
-                key: "fixture".into(),
-                at: now,
-                profile: None,
-                profile_key: None,
-                provider: account.provider,
-                originating_host: None,
-                pinned_host: None,
-                runway: Some(measured.clone()),
-            },
-        );
+        let revision = state
+            .inner
+            .ledger
+            .read()
+            .await
+            .account_revision(&account.id)
+            .unwrap();
+        // Serialized profiles can report different sample times within one pass.
+        for sample in [now - 5, now] {
+            let mut captured = account.clone();
+            captured.usage.as_mut().unwrap().observed_at_secs = sample;
+            let binding =
+                crate::trail::Binding::from_meter(&captured, "fixture".into(), revision).unwrap();
+            assert_eq!(binding.current(&captured, now).unwrap().at, sample);
+        }
+        let mut binding =
+            crate::trail::Binding::from_meter(&account, "fixture".into(), revision).unwrap();
+        binding.runway = Some(measured.clone());
+        state
+            .inner
+            .runtime
+            .trail_bindings
+            .write()
+            .await
+            .insert(account.id.clone(), binding);
         for (router, local) in [
             (crate::http::router(state.clone()), true),
-            (crate::http::relay_router(state), false),
+            (crate::http::relay_router(state.clone()), false),
         ] {
             for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
                 let response = router
@@ -3637,6 +3868,13 @@ mod tests {
                 );
             }
         }
+        state.remove_account(&account.id, false).await.unwrap();
+        state.upsert_account(account).await.unwrap();
+        assert!(
+            !state.local_snapshot().await.accounts[0]
+                .facets
+                .contains_key("vapor-trail-runway")
+        );
     }
 
     #[test]

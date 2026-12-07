@@ -24,7 +24,7 @@ pub struct ManagedCodexSeat {
 pub struct Observation {
     pub reason: String,
     pub usage: Option<UsageSnapshot>,
-    pub subject: Option<String>,
+    pub payer_key: Option<String>,
     pub plan: Option<String>,
 }
 
@@ -81,58 +81,30 @@ fn arguments(home: &Path, op: &str) -> Vec<String> {
 }
 
 fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> {
-    let mut child = Command::new(node()?)
+    let mut command = Command::new(node()?);
+    command
         .args(arguments(home, op))
         .args(key)
         .current_dir(std::env::temp_dir())
         .env("HOME", home)
         .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let deadline = Instant::now()
-        + Duration::from_secs(match op {
-            "inventory" => 8,
-            "qualify" => 90,
-            _ => 30,
-        });
-    let mut output = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("Diocles pipe missing"))?;
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let result = (|| {
-            let mut bytes = vec![];
-            (&mut output).take(131073).read_to_end(&mut bytes)?;
-            Ok::<_, io::Error>(bytes)
-        })();
-        let _ = send.send(result);
-    });
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other("Diocles authority unavailable"));
-            }
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Diocles authority timeout",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let bytes = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Diocles pipe timeout"))??;
-    if bytes.len() > 131072 {
-        return Err(io::Error::other("Diocles response too large"));
+        .env_remove("NODE_PATH");
+    let (status, bytes) = if matches!(op, "qualify" | "observe") {
+        command.arg("--watch-parent");
+        // The bridge cancels first. EOF also asks the manager to finalize its journal.
+        // Verification allows two 15s startup RPCs after its 60s soft deadline.
+        // Both paths leave a separate grace period for native close and journal finalization.
+        crate::native_output::read_observer(
+            command,
+            Duration::from_secs(if op == "qualify" { 90 } else { 35 }),
+            131072,
+            Duration::from_secs(15),
+        )?
+    } else {
+        crate::native_output::read(command, Duration::from_secs(8), 131072)?
+    };
+    if !status.success() {
+        return Err(io::Error::other("Diocles authority unavailable"));
     }
     Ok(bytes)
 }

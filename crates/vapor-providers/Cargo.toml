@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc = { workspace = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 serde = { workspace = true }

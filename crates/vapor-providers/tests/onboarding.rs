@@ -321,3 +321,150 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
         2
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+
+    const CHILD: &str = "VAPOR_FIXTURE_CLAUDE_DISCOVERY";
+    if env::var_os(CHILD).is_none() {
+        let home = env::temp_dir().join(format!(
+            "vapor-claude-onboarding-{:032x}",
+            rand::random::<u128>()
+        ));
+        let dir = home.join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        let bin = home.join("mock-claude");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+[ "$*" = "auth status --json" ] || exit 19
+[ "$CLAUDE_CODE_OAUTH_TOKEN" = "fixture-only" ] || exit 20
+case "$(cat "$CLAUDE_CONFIG_DIR/mode")" in
+  out) echo '{"loggedIn":false}'; exit 1;;
+  in) echo '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0;;
+  *) echo 'temporarily unavailable'; exit 2;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_claude_discovery_distinguishes_signed_out_from_unavailable",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env(CHILD, "1")
+            .env("VAPOR_CLAUDE_BIN", bin)
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-only")
+            .status()
+            .unwrap();
+        fs::remove_dir_all(home).unwrap();
+        assert!(result.success());
+        return;
+    }
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let mode = home.join(".claude/mode");
+    let mut ledger = PoolLedger::new();
+    let sync = |ledger: &mut PoolLedger| {
+        let existing = ledger.accounts().cloned().collect::<Vec<_>>();
+        vapor_providers::onboarding::discover_local_inventory(&home, &existing)
+            .apply(ledger)
+            .response
+    };
+    fs::write(&mode, "out").unwrap();
+    let id = AccountId("claude:default".into());
+    let receipt = sync(&mut ledger);
+    let entry = receipt
+        .inventory
+        .iter()
+        .find(|r| r.account_id.as_ref() == Some(&id))
+        .unwrap();
+    assert_eq!(entry.reason.as_deref(), Some("signed_out"));
+    assert_ne!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    fs::write(&mode, "broken").unwrap();
+    sync(&mut ledger);
+    assert_ne!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    fs::write(&mode, "in").unwrap();
+    sync(&mut ledger);
+    assert_eq!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    fs::write(&mode, "broken").unwrap();
+    sync(&mut ledger);
+    assert_eq!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    // A newer proof can be committed while discovery finishes the other providers.
+    fs::write(&mode, "in").unwrap();
+    let baseline = ledger.accounts().cloned().collect::<Vec<_>>();
+    let delayed = vapor_providers::onboarding::discover_local_inventory(&home, &baseline);
+    ledger.set_account_readiness(&id, AccountReadiness::SignedOut);
+    let receipt = delayed.apply(&mut ledger).response;
+    assert_eq!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::SignedOut
+    );
+    assert_eq!(
+        receipt
+            .inventory
+            .iter()
+            .find(|r| r.account_id.as_ref() == Some(&id))
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("signed_out")
+    );
+    // On a second scan even an identical replacement must keep its own sign-in.
+    let delayed = vapor_providers::onboarding::EnrollmentScan::new(&ledger).discover(&home);
+    let replacement = ledger.get_account(&id).unwrap().clone();
+    ledger.remove_account(&id, false).unwrap();
+    ledger.upsert_account(replacement);
+    let receipt = delayed.apply(&mut ledger);
+    assert!(receipt.changed.is_empty());
+    assert_eq!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::SignedOut
+    );
+    fs::write(&mode, "out").unwrap();
+    sync(&mut ledger);
+    assert_ne!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    let hold = AccountReadiness::Held {
+        reason: "owner pause".into(),
+    };
+    let meter = vapor_proto::UsageSnapshot {
+        observed_at_secs: 1,
+        five_hour: None,
+        weekly: None,
+        groups: Vec::new(),
+        earned_reset_available: true,
+    };
+    ledger.update_account_usage(&id, meter.clone());
+    sync(&mut ledger);
+    assert!(ledger.get_account(&id).unwrap().usage.is_none());
+    ledger.update_account_usage(&id, meter);
+    ledger.set_account_readiness(&id, hold.clone());
+    sync(&mut ledger);
+    assert_eq!(ledger.get_account(&id).unwrap().readiness, hold);
+    assert!(ledger.get_account(&id).unwrap().usage.is_none());
+    ledger.set_account_readiness(&id, hold.clone());
+    fs::write(&mode, "in").unwrap();
+    sync(&mut ledger);
+    assert_eq!(ledger.get_account(&id).unwrap().readiness, hold);
+}

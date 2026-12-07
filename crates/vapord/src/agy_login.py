@@ -38,6 +38,43 @@ except (OSError, ValueError, AttributeError):
 """
 
 
+class SessionStillRunning(RuntimeError):
+    """The collector could not reap its own subprocess within the deadline."""
+
+
+def close_session(child, master):
+    try:
+        if child is None or child.poll() is not None:
+            return
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            # AGY saves its local state after the last status frame.
+            child.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            may_escalate = True
+        except (PermissionError, ProcessLookupError):
+            may_escalate = False
+    finally:
+        os.close(master)
+
+    try:
+        # Dropping our terminal can finish an already-draining session.
+        child.wait(timeout=1)
+        return
+    except subprocess.TimeoutExpired:
+        if may_escalate:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except (PermissionError, ProcessLookupError):
+                pass
+    try:
+        # A denied signal can race a normal exit. Only the wait proves exit.
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        raise SessionStillRunning() from None
+
+
 def observe(binary):
     # A new private working directory has no project settings or trusted tools.
     with tempfile.TemporaryDirectory(prefix="vapor-agy-") as directory:
@@ -76,20 +113,13 @@ def observe(binary):
         finally:
             if slave is not None:
                 os.close(slave)
-            if child is not None and child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                    child.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-                except ProcessLookupError:
-                    child.wait()
-            os.close(master)
+            close_session(child, master)
 
 
 if __name__ == "__main__":
     try:
         print(json.dumps(observe(sys.argv[1])))
+    except SessionStillRunning:
+        sys.exit(3)
     except (ValueError, OSError):
         sys.exit(1)

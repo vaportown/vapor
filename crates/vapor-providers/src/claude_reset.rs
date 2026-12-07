@@ -199,19 +199,29 @@ pub fn decide_action(
         };
     }
 
-    if let Some(expected) = expected_email.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(actual) = observation
+    let page = observation.url.split(['?', '#']).next().unwrap_or_default();
+    if page.strip_suffix('/').unwrap_or(page) != DEFAULT_CLAUDE_USAGE_URL {
+        return InspectionDecision::NotClaimed {
+            reason: "Claude redirected away from the supported usage page".into(),
+        };
+    }
+
+    if let Some(expected) = expected_email.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(actual) = observation
             .signed_in_email
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        && !expected.eq_ignore_ascii_case(actual)
-    {
-        return InspectionDecision::NotClaimed {
-            reason: format!(
-                "Signed-in account ({actual}) does not match expected account ({expected})"
-            ),
+        else {
+            return InspectionDecision::NotClaimed {
+                reason: "Waiting for the signed-in account email".into(),
+            };
         };
+        if !expected.eq_ignore_ascii_case(actual) {
+            return InspectionDecision::NotClaimed {
+                reason: "Signed-in account does not match the expected account".into(),
+            };
+        }
     }
 
     let matches: Vec<&CandidateControl> = observation
@@ -225,17 +235,6 @@ pub fn decide_action(
             if !observation.hydrated {
                 InspectionDecision::NotClaimed {
                     reason: "Claude usage page did not finish loading".to_string(),
-                }
-            } else if !observation
-                .url
-                .to_ascii_lowercase()
-                .contains("/settings/usage")
-            {
-                InspectionDecision::NotClaimed {
-                    reason: format!(
-                        "Claude redirected away from /settings/usage ({})",
-                        observation.url
-                    ),
                 }
             } else {
                 InspectionDecision::NotOffered {
@@ -386,13 +385,25 @@ pub const CONFIRM_DIALOG_INSPECTION_JS: &str = r#"(() => {
 
 /// Generates a safe JavaScript snippet that clicks the exact selector once if visible and enabled.
 pub fn click_control_js(selector: &str) -> String {
+    click_for_account_js(selector, None)
+}
+
+fn click_for_account_js(selector: &str, expected_email: Option<&str>) -> String {
     let encoded = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let email = serde_json::to_string(&expected_email).expect("optional string");
     format!(
         r#"(() => {{
   const selector = {encoded};
+  if (location.origin !== 'https://claude.ai' || !['/settings/usage','/settings/usage/'].includes(location.pathname)) return false;
+  const expected = {email};
+  if (expected) {{
+    const emails = new Set((document.body?.innerText.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}\b/g) || []).map(s => s.toLowerCase()));
+    if (emails.size !== 1 || !emails.has(expected.trim().toLowerCase())) return false;
+  }}
   if (!selector) return false;
   const el = document.querySelector(selector);
   if (!el) return false;
+  if ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').toLowerCase() !== 'reset for free') return false;
   if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
   const style = window.getComputedStyle(el);
   if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {{
@@ -595,7 +606,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         };
     }
 
-    let click_expr = click_control_js(&selector);
+    let click_expr = click_for_account_js(&selector, expected_email);
     let clicked = match client.eval_js(&tab_id, &click_expr, deadline) {
         Ok(val) => val.as_bool() == Some(true),
         Err(_) => false,
@@ -618,7 +629,11 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
             && let Ok(candidates) = serde_json::from_str::<Vec<CandidateControl>>(raw)
             && let Some(confirm_selector) = decide_confirm_action(&candidates)
         {
-            let _ = client.eval_js(&tab_id, &click_control_js(&confirm_selector), deadline);
+            let _ = client.eval_js(
+                &tab_id,
+                &click_for_account_js(&confirm_selector, expected_email),
+                deadline,
+            );
             break;
         }
     }
@@ -1321,6 +1336,18 @@ mod tests {
             decide_action(&offer_obs, Some("bob@example.com")),
             InspectionDecision::NotClaimed { .. }
         ));
+        for redirected in [
+            "https://claude.ai/login",
+            "https://other.example/settings/usage",
+            "http://claude.ai/settings/usage",
+        ] {
+            let mut other_page = offer_obs.clone();
+            other_page.url = redirected.into();
+            assert!(matches!(
+                decide_action(&other_page, Some("alice@example.com")),
+                InspectionDecision::NotClaimed { .. }
+            ));
+        }
 
         // Cloudflare / anti-bot challenge must never be misclassified as NotOffered.
         let mut challenge_obs = obs.clone();
@@ -1358,7 +1385,7 @@ mod tests {
             "url": DEFAULT_CLAUDE_USAGE_URL,
             "readyState": "complete",
             "hydrated": true,
-            "signedInEmail": "benzguo@gmail.com",
+            "signedInEmail": "seat@example.org",
             "isLoginPage": false,
             "candidates": [
                 {
@@ -1370,11 +1397,25 @@ mod tests {
                 }
             ]
         });
-        let mock = MockBrowser::new(vec!["claude:benzguo"], obs);
+        let mut missing_email = obs.clone();
+        missing_email["signedInEmail"] = Value::Null;
+        let unverified = MockBrowser::new(vec!["claude:fixture"], missing_email);
+        let outcome = check_claude_reset_with_transport(
+            &unverified,
+            "claude:fixture",
+            Some("seat@example.org"),
+            Duration::from_secs(5),
+        );
+        assert!(
+            !outcome.is_offer_ready(),
+            "a control alone cannot establish its payer"
+        );
+        assert_eq!(*unverified.closed.lock().unwrap(), 1);
+        let mock = MockBrowser::new(vec!["claude:fixture"], obs);
         let outcome = check_claude_reset_with_transport(
             &mock,
-            "claude:benzguo",
-            Some("benzguo@gmail.com"),
+            "claude:fixture",
+            Some("seat@example.org"),
             Duration::from_secs(5),
         );
         assert!(outcome.is_offer_ready());
@@ -1388,7 +1429,7 @@ mod tests {
             "url": DEFAULT_CLAUDE_USAGE_URL,
             "readyState": "complete",
             "hydrated": true,
-            "signedInEmail": "benzguo@gmail.com",
+            "signedInEmail": "seat@example.org",
             "isLoginPage": false,
             "candidates": [
                 {
@@ -1400,7 +1441,6 @@ mod tests {
                 }
             ]
         });
-        let mock = MockBrowser::new(vec!["claude:benzguo"], obs);
 
         let dir =
             std::env::temp_dir().join(format!("vapor-claude-reset-test-{}", std::process::id()));
@@ -1408,11 +1448,39 @@ mod tests {
         let journal = dir.join("claude-resets.json");
         let _ = fs::remove_file(&journal);
 
+        for (url, email) in [
+            (DEFAULT_CLAUDE_USAGE_URL, None),
+            (DEFAULT_CLAUDE_USAGE_URL, Some("another@example.org")),
+            (
+                "https://other.example/settings/usage",
+                Some("seat@example.org"),
+            ),
+        ] {
+            let mut observation = obs.clone();
+            observation["url"] = url.into();
+            observation["signedInEmail"] = json!(email);
+            let browser = MockBrowser::new(vec!["claude:fixture"], observation);
+            let result = claim_claude_reset_with_transport(
+                &browser,
+                "claude:fixture",
+                Some("seat@example.org"),
+                "1796698740",
+                &journal,
+                1_796_538_905,
+                Duration::from_secs(10),
+            );
+            assert_eq!(result.status, ClaimResetStatus::NotClaimed);
+            assert_eq!(*browser.clicks.lock().unwrap(), 0);
+            assert_eq!(*browser.closed.lock().unwrap(), 1);
+            assert!(!journal.exists());
+        }
+
+        let mock = MockBrowser::new(vec!["claude:fixture"], obs);
         let started = mock.now();
         let first = claim_claude_reset_with_transport(
             &mock,
-            "claude:benzguo",
-            Some("benzguo@gmail.com"),
+            "claude:fixture",
+            Some("seat@example.org"),
             "1796698740",
             &journal,
             1_796_538_905,
@@ -1429,8 +1497,8 @@ mod tests {
         // Second attempt in the same weekly window must be blocked by the journal without clicking.
         let second = claim_claude_reset_with_transport(
             &mock,
-            "claude:benzguo",
-            Some("benzguo@gmail.com"),
+            "claude:fixture",
+            Some("seat@example.org"),
             "1796698740",
             &journal,
             1_796_538_910,

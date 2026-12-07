@@ -39,6 +39,18 @@ const bindingFields = [
 ];
 const sameBinding = (a, b) => bindingFields.every((field) => a[field] === b[field]);
 const noop = () => {};
+// Only the official reader owns the client and its process group. Let it collect
+// the child and finalize the receipt even if Vapor stops waiting for a result.
+const observer = ["observe", "qualify"].includes(op) ? new AbortController() : null;
+const cancel = () => observer?.abort();
+const watchParent = observer && vapor === "--watch-parent";
+if (observer) {
+  process.once("SIGTERM", cancel);
+  process.once("SIGHUP", cancel);
+  if (watchParent) process.stdin.once("end", cancel).resume();
+}
+const readBudget = observer ? setTimeout(cancel, op === "observe" ? 25_000 : 60_000) : null;
+readBudget?.unref();
 async function run() {
   const bin = [
     join(home, ".local/bin/oh"),
@@ -119,12 +131,16 @@ async function run() {
       identity: qualification?.accountKey || null,
     };
   }
-  const records = await Promise.all(cfg.localCodex.profiles.map(inspect));
-  if (op === "inventory") return report(records);
-  const i = records.findIndex((r) => r.profile_key === key);
-  if (i < 0 || !sha(key)) denied("unavailable");
-  const p = cfg.localCodex.profiles[i],
-    row = records[i];
+  if (op === "inventory") {
+    const records = [];
+    for (const profile of cfg.localCodex.profiles) records.push(await inspect(profile));
+    return report(records);
+  }
+  if (!sha(key)) denied("unavailable");
+  const p = cfg.localCodex.profiles.find((candidate) =>
+    basename(dirname(profiles.codexProfileHomes(cfg, candidate.id).work.home)) === key);
+  if (!p) denied("unavailable");
+  const row = await inspect(p);
   const loadSeat = async () => {
     const current = await load();
     if (current.localCodex?.enabled !== true || current.device?.id !== cfg.device.id ||
@@ -146,13 +162,35 @@ async function run() {
   const routeBinding = (profile) => createHash("sha256")
     .update(JSON.stringify([configPath, cfg.device.id, p.id, p.email, ...bindingFields.map((field) => profile[field])]))
     .digest("hex");
+  // Native initialization completes before the manager can record its client.
+  // Bound those first RPCs, then let the manager collect each client on cancellation.
+  const native = observer ? await module("resets") : null;
+  if (observer && typeof native.createCodexClient !== "function") denied("unavailable");
+  const createClient = async (options) => {
+    const transport = new AbortController();
+    const client = await native.createCodexClient({
+      ...options, timeoutMs: op === "observe" ? 3_000 : 15_000, signal: transport.signal,
+    });
+    let collected;
+    const close = () => collected ??= client.close();
+    const stopClient = () => {
+      transport.abort();
+      close().catch(noop);
+    };
+    if (observer.signal.aborted) stopClient();
+    else observer.signal.addEventListener("abort", stopClient, { once: true });
+    return Object.assign(Object.create(client), { close });
+  };
   if (op === "qualify") {
     if (row.reason === "qualification_expired") {
+      const current = await loadSeat();
+      if (observer.signal.aborted) denied("unavailable");
       const proof = await profiles.qualifyCodexProfile({
-        config: cfg,
+        config: current,
         id: p.id,
+        createClient,
       });
-      if (proof?.state !== "collected")
+      if (observer.signal.aborted || proof?.state !== "collected")
         return report({
           ...row,
           reason: proof?.reason === "profile_busy" ? "busy" : "unavailable",
@@ -201,15 +239,19 @@ async function run() {
     return report({ identity: routeBinding(bound), models: result.result });
   }
   if (op === "observe") {
-    const none = { reason: row.reason, usage: null, subject: null, plan: null };
-    if (!row.ready && !["quota_limited", "reserve_held"].includes(row.reason)) return report(none);
-    const profile = await profiles.resolveCodexProfile({
-      config: await loadSeat(),
-      id: p.id,
-    });
-    const result = await profiles.withQualifiedClient(
-      { config: cfg, id: p.id },
-      async (client, identity, status) => {
+    const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
+    const unavailable = () => report({ ...none, reason: "unavailable" });
+    if (!row.ready && !["quota_limited", "reserve_held", "needs_reconciliation", "busy"].includes(row.reason)) return report(none);
+    if (typeof profiles.withQualifiedUsage !== "function" || !sha(row.identity)) return unavailable();
+    const current = await loadSeat();
+    const profile = await profiles.resolveCodexProfile({ config: current, id: p.id, requireQualified: false });
+    if (observer.signal.aborted || profile.profileKey !== key) return unavailable();
+    const result = await profiles.withQualifiedUsage(
+      { config: current, id: p.id, createClient, includeTrailPayer: true },
+      async (_unused, identity, status) => {
+        if (observer.signal.aborted || identity?.id !== p.id || !identity.emailMatchesExpected ||
+            identity.accountKey !== row.identity || status?.accountKey !== row.identity)
+          denied("unavailable");
         const windows = status?.windows || [],
           now = Math.floor(Date.now() / 1000);
         const bucket = (kind, defaultSecs) => {
@@ -236,41 +278,9 @@ async function run() {
         }
         const quota = capacity.summarizeCodexWindows(status, Date.now());
         const reason = quota.quotaLimited ? "quota_limited" : row.reason === "reserve_held" ? "reserve_held" : "ready";
-        const native = await client.request("account/read", {
-            refreshToken: false,
-          }),
-          limits = await client.request("account/rateLimits/read", {});
-        const account = limits?.accountId ?? limits?.account_id,
-          declared = native?.account?.accountId ?? native?.account?.account_id ?? native?.account?.id,
-          plan =
-            native?.account?.planType || limits?.rateLimits?.planType || null;
-        if (
-          (declared != null && account != null && declared !== account) ||
-          native?.account?.type !== "chatgpt" ||
-          native.account.email?.trim().toLowerCase() !== p.email ||
-          !identity?.emailMatchesExpected
-        )
-          denied("unavailable");
-        const subject =
-          typeof account !== "string"
-            ? null
-            : [
-                  "plus",
-                  "pro",
-                  "prolite",
-                  "promax",
-                  "pro_lite",
-                  "pro_plus",
-                  "free",
-                  "go",
-                ].includes(plan)
-              ? account
-              : JSON.stringify([account, p.email]);
         return {
           quota,
           reason,
-          subject,
-          plan,
           usage:
             five_hour || weekly
               ? {
@@ -284,27 +294,44 @@ async function run() {
         };
       },
     );
-    if (result.state !== "collected")
-      return report({ ...none, reason: "unavailable" });
+    if (observer.signal.aborted || result?.state !== "collected" || result.custodyCollected !== true || result.identity?.accountKey !== row.identity || !result.result)
+      return ["busy", "needs_reconciliation"].includes(row.reason) ? report(none) : unavailable();
     const { quota, ...observation } = result.result;
     await sessions.managedProfileLock(profile, async () => {
+      if (observer.signal.aborted) denied("unavailable");
       const version = revision();
-      const latest = await profiles.resolveCodexProfile({config: await loadSeat(), id: p.id});
-      if (!sameBinding(latest, profile) || latest.profileKey !== key || latest.accountKey !== row.identity)
+      const currentPolicy = await loadSeat();
+      const latest = await profiles.resolveCodexProfile({ config: currentPolicy, id: p.id });
+      // An unresolved snapshot has no qualification key before the passive reader recovers it.
+      if (!sameBinding({ ...profile, accountKey: row.identity }, latest) || latest.profileKey !== key || latest.accountKey !== row.identity)
         denied("unavailable");
       const file = join(profile.lockDir, "runtime-state.json");
       const ledger = (await files.readJSON(file, { optional: true })) ?? {
         version: 1,
       };
+      if (currentPolicy.reserveLastAccount === true) {
+        const family = await capacity.localCodexCapacity(currentPolicy, Date.now(), {
+          refresh: false,
+          reserveOnly: true,
+          inspect: request => request.id === p.id
+            ? { ...latest, qualified: true, blocked: false, busy: false }
+            : profiles.inspectCodexProfileQualification(request),
+        });
+        if (!quota.quotaLimited && family?.holdBack !== false) observation.reason = "reserve_held";
+      }
+      if (observer.signal.aborted || ledger.version !== 1 || ledger.uncertain) denied("unavailable");
       unchanged(version);
-      if (
-        ledger.version === 1 &&
-        !ledger.uncertain &&
-        capacity.applyCodexQuota(ledger, quota, Date.now())
-      )
-        await files.writePrivate(file, ledger);
+      if (!capacity.applyCodexQuota(ledger, quota, Date.now())) denied("unavailable");
+      await files.writePrivate(file, ledger);
       unchanged(version);
-    });
+    }, { deadlineAt: Date.now() + 2_000, signal: observer.signal });
+    if (observer.signal.aborted) return unavailable();
+    // Only the manager's final, collected result can attest this key. Its
+    // internal profile/qualification key is a different hash.
+    const payer = result.trailPayer;
+    observation.payer_key = sha(payer?.accountKey) ? payer.accountKey : null;
+    observation.plan = observation.payer_key && typeof payer.plan === "string" &&
+      /^[a-zA-Z0-9 ._()-]{1,79}$/.test(payer.plan) ? payer.plan : null;
     return report(observation);
   }
   if (op !== "launch" || !row.ready)
@@ -526,4 +553,11 @@ try {
       `Managed Codex launch declined (${reasons.has(e?.reason) ? e.reason : "unavailable"}).\n`,
     );
   process.exitCode = 1;
+} finally {
+  if (observer) {
+    clearTimeout(readBudget);
+    process.off("SIGTERM", cancel);
+    process.off("SIGHUP", cancel);
+    if (watchParent) process.stdin.destroy();
+  }
 }

@@ -3017,6 +3017,7 @@ dependencies = [
 name = "vapor-providers"
 version = "0.7.0"
 dependencies = [
+ "libc",
  "proptest",
  "rand 0.9.5",
  "serde",
