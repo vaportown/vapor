@@ -163,7 +163,7 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
   <img alt="Terminal showing Codex continuing on the same account after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex account hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that account. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex account hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that account. `vapord` also redeems one without a running session when a usage check shows a native account at 100% with more than an hour until it resets. Held and Diocles-managed accounts are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
 
 ### Rex task dispatch and `routing.toml`
 

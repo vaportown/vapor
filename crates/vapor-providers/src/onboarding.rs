@@ -178,7 +178,7 @@ use crate::managed_codex::valid_key as digest;
 
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 
-fn duplicate_readiness(state: &AccountReadiness) -> bool {
+pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
 }
 

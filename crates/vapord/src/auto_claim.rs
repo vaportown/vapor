@@ -1,0 +1,323 @@
+//! The usage probe redeems a banked Codex reset for an exhausted native account.
+
+//!
+//! Reset credits are consumable, so every condition must hold on a native reading from
+//! this probe pass, and an attempt that may have spent a credit is never retried here.
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
+
+use crate::state::DaemonState;
+
+/// A natural reset this close is not worth a credit.
+const MIN_WAIT_SECS: u64 = 3_600;
+
+/// `VAPOR_AUTO_CLAIM_RESET`: unset, empty, or a plain "on" leaves automatic claims on.
+pub(crate) fn enabled(value: Option<&str>) -> bool {
+    matches!(value, None | Some("" | "1" | "true" | "on" | "yes"))
+}
+
+fn exhausted(row: &AccountRecord, now: u64) -> bool {
+    let usable = match &row.readiness {
+        AccountReadiness::Ready => true,
+        AccountReadiness::Limited { .. } => {
+            !vapor_providers::onboarding::duplicate_readiness(&row.readiness)
+        }
+        AccountReadiness::Held { .. } | AccountReadiness::SignedOut => false,
+    };
+    row.provider == ProviderKind::Codex
+        && !row.id.0.starts_with(vapor_providers::managed_codex::PREFIX)
+        && usable
+        && row.usage.as_ref().is_some_and(|usage| {
+            usage.earned_reset_available
+                && [&usage.five_hour, &usage.weekly]
+                    .into_iter()
+                    .flatten()
+                    .any(|window| {
+                        window.used >= BasisPoints(10_000)
+                            && window
+                                .resets_at_secs
+                                .is_some_and(|reset| reset > now.saturating_add(MIN_WAIT_SECS))
+                    })
+        })
+}
+
+impl DaemonState {
+    #[cfg(test)]
+    pub(crate) fn set_auto_claim_reset(&self, on: bool) {
+        self.auto_claim_flag().store(on, Ordering::Relaxed);
+    }
+
+    /// Claims for each natively observed account that qualifies. The caller holds the
+    /// probe lock, so automatic claims never overlap.
+    pub(crate) async fn auto_claim_resets(&self, observed: &[AccountId], codex_bin: &str) {
+        // Without persisted state there is no private journal to remember an attempt.
+        let Some(state_path) = self.state_path() else {
+            return;
+        };
+        if !self.auto_claim_flag().load(Ordering::Relaxed) {
+            return;
+        }
+        let journal = state_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::state::default_home_dir().join(".config/vapor"))
+            .join("codex-resets.json");
+        for id in observed {
+            let now = Self::now_secs();
+            let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {
+                continue;
+            };
+            if vapor_providers::codex_rpc::automatic_claim_blocked(&journal, &id.0, now)
+                || !self.begin_auto_claim(id, now).await
+            {
+                continue;
+            }
+            match self.claim_codex_reset(row, codex_bin).await {
+                Ok(response) => eprintln!(
+                    "vapord: automatic reset claim for {}: {:?} ({})",
+                    id.0,
+                    response.status,
+                    response.reason.as_deref().unwrap_or("no reason given")
+                ),
+                Err(err) => eprintln!("vapord: automatic reset claim for {} failed: {err}", id.0),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::state::DaemonState;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+
+    /// A disposable Codex app-server. Control files beside it choose the meter and the
+    /// consume result, and every consume request appends one line to `consumed`.
+    const MOCK: &str = r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+root = pathlib.Path(sys.argv[0]).parent
+def read(name, default):
+    path = root / name
+    return path.read_text() if path.exists() else default
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    kind = msg.get('method')
+    reply = {'id': msg['id']}
+    if kind == 'initialize': reply['result'] = {}
+    elif kind == 'account/read':
+        reply['result'] = {'account': {'type': 'chatgpt', 'email': 'seat@example.test', 'planType': 'pro'}}
+    elif kind == 'account/rateLimits/read':
+        used = 0 if (root / 'restored').exists() else float(read('used', '100'))
+        window = {'usedPercent': used, 'windowDurationMins': 10080,
+                  'resetsAt': int(time.time()) + int(read('reset_in', '86400'))}
+        credits = [{'creditId': 'credit', 'status': 'available', 'resetType': 'codexRateLimits'}]
+        reply['result'] = {'rateLimits': {'secondary': window},
+                           'ordinaryUsageAllowed': used < 100,
+                           'rateLimitResetCredits': {'credits': [] if (root / 'no_credit').exists() else credits}}
+    elif kind == 'account/rateLimitResetCredit/consume':
+        with open(root / 'consumed', 'a') as log: log.write('1\n')
+        mode = read('mode', 'ok')
+        if mode == 'error': reply['error'] = {'code': 1, 'message': 'lost'}
+        else:
+            if mode == 'ok': (root / 'restored').write_text('')
+            reply['result'] = {'outcome': 'reset'}
+    print(json.dumps(reply), flush=True)
+"#;
+
+    struct Fixture {
+        home: PathBuf,
+        bin: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().to_path_buf();
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            fs::write(home.join(".codex/auth.json"), "{}\n").unwrap();
+            let bin = home.join("codex");
+            fs::write(&bin, MOCK).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                home,
+                bin,
+                _dir: dir,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            fs::write(self.home.join(name), value).unwrap();
+        }
+
+        fn consumed(&self) -> usize {
+            fs::read_to_string(self.home.join("consumed")).map_or(0, |log| log.lines().count())
+        }
+
+        async fn state(&self) -> DaemonState {
+            let state = DaemonState::load_or_new(
+                Default::default(),
+                Some(self.home.join("pool.json")),
+                None,
+            )
+            .unwrap();
+            if state.snapshot().await.accounts.is_empty() {
+                state.upsert_account(self.account()).await.unwrap();
+            }
+            state
+        }
+
+        fn account(&self) -> AccountRecord {
+            AccountRecord {
+                facets: Default::default(),
+                id: AccountId("codex:default".into()),
+                provider: ProviderKind::Codex,
+                label: "Codex (default)".into(),
+                host_id: None,
+                pinned_host: None,
+                config_dir: Some(self.home.join(".codex").to_string_lossy().into_owned()),
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            }
+        }
+
+        async fn probe(&self, state: &DaemonState) {
+            let bin = self.bin.to_str().unwrap();
+            state
+                .probe_local_usage_with_home_and_bins(&self.home, "missing", "missing", bin)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_claims_once_for_an_exhausted_native_account() {
+        let fixture = Fixture::new();
+        let state = fixture.state().await;
+        fixture.probe(&state).await;
+        assert_eq!(fixture.consumed(), 1);
+        let row = state.snapshot().await.accounts.remove(0);
+        assert_eq!(row.usage.unwrap().weekly.unwrap().used.0, 0);
+        // A second exhaustion inside the cooldown waits, including after a restart.
+        fs::remove_file(fixture.home.join("restored")).unwrap();
+        fixture.probe(&state).await;
+        fixture.probe(&fixture.state().await).await;
+        assert_eq!(fixture.consumed(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_the_credit_when_a_condition_is_missing() {
+        for (file, value) in [("used", "99"), ("reset_in", "3500"), ("no_credit", "")] {
+            let fixture = Fixture::new();
+            fixture.set(file, value);
+            fixture.probe(&fixture.state().await).await;
+            assert_eq!(fixture.consumed(), 0, "{file}={value}");
+        }
+        let fixture = Fixture::new();
+        let state = fixture.state().await;
+        let id = fixture.account().id;
+        state.hold_account(&id, "maintenance".into()).await.unwrap();
+        fixture.probe(&state).await;
+        assert_eq!(fixture.consumed(), 0, "held");
+
+        let fixture = Fixture::new();
+        let state = fixture.state().await;
+        state.set_auto_claim_reset(false);
+        fixture.probe(&state).await;
+        assert_eq!(fixture.consumed(), 0, "opted out");
+    }
+
+    #[tokio::test]
+    async fn uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown() {
+        for mode in ["error", "unconfirmed"] {
+            let fixture = Fixture::new();
+            fixture.set("mode", mode);
+            fixture.probe(&fixture.state().await).await;
+            assert_eq!(fixture.consumed(), 1);
+            // Age the journal past the cooldown, then restart.
+            let path = fixture.home.join("codex-resets.json");
+            let mut journal: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let past = DaemonState::now_secs() - 2 * 86_400;
+            journal["entries"][0]["created_at_secs"] = past.into();
+            journal["entries"][0]["updated_at_secs"] = past.into();
+            fs::write(&path, journal.to_string()).unwrap();
+            fixture.probe(&fixture.state().await).await;
+            assert_eq!(fixture.consumed(), 1, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_refreshes_the_native_login_display() {
+        let fixture = Fixture::new();
+        fixture.set("used", "10");
+        let state = fixture.state().await;
+        fixture.probe(&state).await;
+        let row = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(row.label, "seat@example.test (local)");
+        assert_eq!(row.facets["vapor-native-login"]["plan"], "pro");
+    }
+
+    #[test]
+    fn ineligible_rows_never_qualify() {
+        let fixture = Fixture::new();
+        let now = 1_000;
+        let mut row = fixture.account();
+        row.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(10_000),
+                resets_at_secs: Some(now + 3_601),
+                window_secs: 604_800,
+            }),
+            earned_reset_available: true,
+            ..Default::default()
+        });
+        assert!(super::exhausted(&row, now));
+        let mut managed = row.clone();
+        managed.id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
+        let mut duplicate = row.clone();
+        duplicate.readiness = AccountReadiness::Limited {
+            reason: "Duplicate provider seat".into(),
+            resets_at_secs: None,
+        };
+        let mut signed_out = row.clone();
+        signed_out.readiness = AccountReadiness::SignedOut;
+        let mut unknown_reset = row.clone();
+        unknown_reset
+            .usage
+            .as_mut()
+            .and_then(|usage| usage.weekly.as_mut())
+            .unwrap()
+            .resets_at_secs = None;
+        for other in [managed, duplicate, signed_out, unknown_reset] {
+            assert!(!super::exhausted(&other, now), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn opt_out_values() {
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("on"),
+            Some("yes"),
+        ] {
+            assert!(super::enabled(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("false"), Some("off"), Some("no")] {
+            assert!(!super::enabled(off), "{off:?}");
+        }
+    }
+}
