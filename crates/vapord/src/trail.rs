@@ -183,6 +183,7 @@ pub(crate) fn archive() -> Option<std::path::PathBuf> {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
+    pub revision: u64,
     pub runway: Option<Value>,
     pub profile_key: Option<String>,
     pub key: String,
@@ -194,6 +195,23 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub fn from_meter(account: &AccountRecord, key: String, revision: u64) -> Option<Self> {
+        Some(Self {
+            key,
+            at: account.usage.as_ref()?.observed_at_secs,
+            revision,
+            runway: None,
+            profile_key: account
+                .config_dir
+                .as_deref()
+                .and_then(|dir| vapor_providers::trail::profile_key(Path::new(dir))),
+            profile: account.config_dir.clone(),
+            provider: account.provider,
+            originating_host: account.host_id.clone(),
+            pinned_host: account.pinned_host.clone(),
+        })
+    }
+
     pub fn current(&self, account: &AccountRecord, now: u64) -> Option<&Self> {
         (self.provider == account.provider
             && account.config_dir == self.profile

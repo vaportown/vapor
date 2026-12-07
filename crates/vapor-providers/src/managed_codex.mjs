@@ -41,7 +41,7 @@ const sameBinding = (a, b) => bindingFields.every((field) => a[field] === b[fiel
 const noop = () => {};
 // Only the official reader owns the client and its process group. Let it collect
 // the child and finalize the receipt even if Vapor stops waiting for a result.
-const observer = op === "observe" ? new AbortController() : null;
+const observer = ["observe", "qualify"].includes(op) ? new AbortController() : null;
 const cancel = () => observer?.abort();
 const watchParent = observer && vapor === "--watch-parent";
 if (observer) {
@@ -49,7 +49,7 @@ if (observer) {
   process.once("SIGHUP", cancel);
   if (watchParent) process.stdin.once("end", cancel).resume();
 }
-const readBudget = observer ? setTimeout(cancel, 25_000) : null;
+const readBudget = observer ? setTimeout(cancel, op === "observe" ? 25_000 : 60_000) : null;
 readBudget?.unref();
 async function run() {
   const bin = [
@@ -157,13 +157,35 @@ async function run() {
   const unchanged = (version) => {
     if (manager.configPath() !== configPath || revision() !== version) denied("unavailable");
   };
+  // Native initialization completes before the manager can record its client.
+  // Bound those first RPCs, then let the manager collect each client on cancellation.
+  const native = observer ? await module("resets") : null;
+  if (observer && typeof native.createCodexClient !== "function") denied("unavailable");
+  const createClient = async (options) => {
+    const transport = new AbortController();
+    const client = await native.createCodexClient({
+      ...options, timeoutMs: op === "observe" ? 3_000 : 15_000, signal: transport.signal,
+    });
+    let collected;
+    const close = () => collected ??= client.close();
+    const stopClient = () => {
+      transport.abort();
+      close().catch(noop);
+    };
+    if (observer.signal.aborted) stopClient();
+    else observer.signal.addEventListener("abort", stopClient, { once: true });
+    return Object.assign(Object.create(client), { close });
+  };
   if (op === "qualify") {
     if (row.reason === "qualification_expired") {
+      const current = await loadSeat();
+      if (observer.signal.aborted) denied("unavailable");
       const proof = await profiles.qualifyCodexProfile({
-        config: cfg,
+        config: current,
         id: p.id,
+        createClient,
       });
-      if (proof?.state !== "collected")
+      if (observer.signal.aborted || proof?.state !== "collected")
         return report({
           ...row,
           reason: proof?.reason === "profile_busy" ? "busy" : "unavailable",
@@ -178,34 +200,9 @@ async function run() {
     const unavailable = () => report({ ...none, reason: "unavailable" });
     if (!row.ready && !["quota_limited", "reserve_held", "needs_reconciliation", "busy"].includes(row.reason)) return report(none);
     if (typeof profiles.withQualifiedUsage !== "function" || !sha(row.identity)) return unavailable();
-    const native = await module("resets");
-    if (typeof native.createCodexClient !== "function") return unavailable();
     const current = await loadSeat();
     const profile = await profiles.resolveCodexProfile({ config: current, id: p.id, requireQualified: false });
     if (observer.signal.aborted || profile.profileKey !== key) return unavailable();
-    // The factory's first two RPCs precede the manager taking delivery of
-    // the client. Give them a per-request limit and apply any pending cancel
-    // as soon as the manager can collect the recorded child through close().
-    const transport = new AbortController();
-    const createClient = async (options) => {
-      const client = await native.createCodexClient({
-        ...options,
-        timeoutMs: 3_000,
-        signal: transport.signal,
-      });
-      // Earlier passive readers have bounded close() but ignore AbortSignal.
-      // The manager must receive the same positive collection evidence even
-      // when its caller requests shutdown first.
-      let collected;
-      const close = () => collected ??= client.close();
-      const stopClient = () => {
-        transport.abort();
-        close().catch(noop);
-      };
-      if (observer.signal.aborted) stopClient();
-      else observer.signal.addEventListener("abort", stopClient, { once: true });
-      return Object.assign(Object.create(client), { close });
-    };
     const result = await profiles.withQualifiedUsage(
       { config: current, id: p.id, createClient, includeTrailPayer: true },
       async (_unused, identity, status) => {

@@ -428,6 +428,17 @@ esac
             .as_deref(),
         Some("signed_out")
     );
+    // On a second scan even an identical replacement must keep its own sign-in.
+    let delayed = vapor_providers::onboarding::EnrollmentScan::new(&ledger).discover(&home);
+    let replacement = ledger.get_account(&id).unwrap().clone();
+    ledger.remove_account(&id, false).unwrap();
+    ledger.upsert_account(replacement);
+    let receipt = delayed.apply(&mut ledger);
+    assert!(receipt.changed.is_empty());
+    assert_eq!(
+        ledger.get_account(&id).unwrap().readiness,
+        AccountReadiness::SignedOut
+    );
     fs::write(&mode, "out").unwrap();
     sync(&mut ledger);
     assert_ne!(

@@ -207,6 +207,14 @@ impl PoolLedger {
         self.accounts.get(id).map(|(revision, _)| *revision)
     }
 
+    /// Revisions for committing provider observations collected outside the ledger lock.
+    pub fn account_revisions(&self) -> BTreeMap<AccountId, u64> {
+        self.accounts
+            .iter()
+            .map(|(id, (revision, _))| (id.clone(), *revision))
+            .collect()
+    }
+
     /// Returns a reference to a live lease by fencing token.
     pub fn get_lease(&self, token: LeaseToken) -> Option<&Lease> {
         self.leases.get(&token)

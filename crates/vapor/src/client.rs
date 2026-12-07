@@ -20,7 +20,7 @@ use vapor_proto::{
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
     RemoveAccountResponse, TaskRecord,
 };
-use vapor_providers::onboarding::{LocalAccountInventory, discover_local_inventory};
+use vapor_providers::onboarding::{EnrollmentScan, LocalAccountInventory};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -891,11 +891,16 @@ impl VaporClient {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
-        let existing = fb.snapshot()?.accounts;
-        let discovered =
-            tokio::task::spawn_blocking(move || discover_local_inventory(&home, &existing))
-                .await
-                .map_err(|e| e.to_string())?;
+        let scan = {
+            let pool = fb
+                .state
+                .lock()
+                .map_err(|_| "pool mutex poisoned".to_owned())?;
+            EnrollmentScan::new(&pool.ledger)
+        };
+        let discovered = tokio::task::spawn_blocking(move || scan.discover(&home))
+            .await
+            .map_err(|e| e.to_string())?;
         fb.import_accounts(discovered)
     }
 

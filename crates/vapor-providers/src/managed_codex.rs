@@ -89,20 +89,19 @@ fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> 
         .env("HOME", home)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH");
-    let (status, bytes) = if op == "observe" {
+    let (status, bytes) = if matches!(op, "qualify" | "observe") {
         command.arg("--watch-parent");
-        // The JS soft deadline is 25s. At 35s, EOF asks the owner to abort.
-        // Two 3s startup RPCs, native close (up to 4s), journal fsync and
-        // release of the profile lock have a separate final cleanup allowance.
+        // The bridge cancels first. EOF also asks the manager to finalize its journal.
+        // Verification allows two 15s startup RPCs after its 60s soft deadline.
+        // Both paths leave a separate grace period for native close and journal finalization.
         crate::native_output::read_observer(
             command,
-            Duration::from_secs(35),
+            Duration::from_secs(if op == "qualify" { 90 } else { 35 }),
             131072,
             Duration::from_secs(15),
         )?
     } else {
-        let timeout = Duration::from_secs(if op == "qualify" { 90 } else { 8 });
-        crate::native_output::read(command, timeout, 131072)?
+        crate::native_output::read(command, Duration::from_secs(8), 131072)?
     };
     if !status.success() {
         return Err(io::Error::other("Diocles authority unavailable"));

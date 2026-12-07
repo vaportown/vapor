@@ -29,7 +29,16 @@ export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
 export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
 export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
-export const qualifyCodexProfile=async()=>{if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'}};
+export const qualifyCodexProfile=async options=>{
+ if(flag('pauseVerify')){
+   const client=await options.createClient({});
+   writeFileSync(join(base,'verify-started'),'');
+   await client.collected;
+   writeFileSync(join(base,'verify-finished'),'');
+   return {state:'blocked'};
+ }
+ if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'};
+};
 export const resolveCodexProfile=async({config})=>({profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),executable:join(base,'client'),lockDir:base,home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite')});
 export const directCodexEnvironment=(p,env)=>({...env,CODEX_HOME:p.home,CODEX_SQLITE_HOME:p.sqliteHome});
 export const verifyCodexProfileAuth=async()=>{
@@ -148,6 +157,16 @@ def main(binary):
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
+        (home/'pauseVerify').touch(); (home/'expired').touch()
+        with subprocess.Popen(command('qualify',KEY,'--watch-parent'),stdin=subprocess.PIPE,stdout=subprocess.PIPE) as verifier:
+            deadline=time.monotonic()+3
+            while not (home/'verify-started').exists() and time.monotonic()<deadline and verifier.poll() is None:
+                time.sleep(.01)
+            assert (home/'verify-started').exists()
+            verifier.stdin.close()
+            assert verifier.wait(timeout=5) in (0,1) and (home/'verify-finished').exists()
+        assert (home/'expired').exists()
+        (home/'pauseVerify').unlink(); assert read('qualify',KEY)['ready']
         obs=read('observe',KEY); assert obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
         assert obs['payer_key']=='8'*64 and obs['plan']=='plus'
         for flag in ['legacyPayer','badPayer']:

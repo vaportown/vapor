@@ -44,14 +44,46 @@ const CLAUDE_RESET_CACHE_TTL_NOT_CONNECTED_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 struct CachedClaudeResetCheck {
-    resets_at_secs: Option<u64>,
     offer_ready: bool,
     checked_at_secs: u64,
     ttl_secs: u64,
 }
 
-fn claude_reset_cache() -> &'static Mutex<HashMap<String, CachedClaudeResetCheck>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CachedClaudeResetCheck>>> = OnceLock::new();
+/// Browser cookies and CLI credentials can change independently of a pool label or ID.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ClaudeResetPayer {
+    pub key: String,
+    pub email: String,
+}
+
+pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<ClaudeResetPayer> {
+    let identity = crate::trail::claude_identity(status, profile)?;
+    let email = status["email"].as_str()?.trim();
+    let (name, domain) = email.split_once('@')?;
+    if name.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || email.len() > 254
+        || email.bytes().any(|c| !c.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(ClaudeResetPayer {
+        key: identity.key,
+        email: email.to_ascii_lowercase(),
+    })
+}
+
+struct ClaudeResetSlot {
+    payer_key: String,
+    resets_at_secs: Option<u64>,
+    reading: OnceLock<CachedClaudeResetCheck>,
+}
+
+type ResetCache = HashMap<String, Arc<ClaudeResetSlot>>;
+
+fn claude_reset_cache() -> &'static Mutex<ResetCache> {
+    static CACHE: OnceLock<Mutex<ResetCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -68,16 +100,7 @@ pub fn invalidate_claude_reset_cache(account_id: &str) {
 /// (for example, right after signing in via `Connect claude.ai…`).
 pub fn invalidate_negative_claude_reset_caches() {
     if let Ok(mut guard) = claude_reset_cache().lock() {
-        guard.retain(|_, entry| entry.offer_ready);
-    }
-}
-
-pub(crate) fn account_email_hint(account: &AccountRecord) -> Option<&str> {
-    let trimmed = account.label.trim();
-    if trimmed.contains('@') {
-        Some(trimmed)
-    } else {
-        None
+        guard.retain(|_, slot| slot.reading.get().is_some_and(|r| r.offer_ready));
     }
 }
 
@@ -215,14 +238,14 @@ pub(crate) async fn probe_observations(
         jobs.spawn(async move {
             let mut account = account;
             let mut readiness_changed = false;
+            let mut reset_payer = None;
             let profile = account.config_dir.as_deref().map(Path::new);
             let observed = match account.provider {
                 ProviderKind::Claude => {
                     use vapor_proto::AccountReadiness;
                     use vapor_providers::claude_auth;
                     let scope = profile.filter(|p| {
-                        local_claude
-                            || (collect_identity && unique_profile && p.is_absolute() && p.is_dir())
+                        local_claude || (unique_profile && p.is_absolute() && p.is_dir())
                     });
                     let before = match scope {
                         Some(path) => crate::trail::claude_status(&bin, path).await,
@@ -260,6 +283,11 @@ pub(crate) async fn probe_observations(
                                 || ["accountId", "orgId", "email", "authMethod", "apiProvider"]
                                     .iter()
                                     .any(|key| a[key] != b[key]);
+                            if !discard && unique_profile {
+                                reset_payer = claude_reset_payer(a, path).filter(|initial| {
+                                    claude_reset_payer(b, path).as_ref() == Some(initial)
+                                });
+                            }
                             if !discard && collect_identity && unique_profile {
                                 identity = crate::trail::claude_identity(a, path).filter(|first| {
                                     Some(first) == crate::trail::claude_identity(b, path).as_ref()
@@ -322,8 +350,14 @@ pub(crate) async fn probe_observations(
                 return readiness_changed.then_some((idx, account, None));
             };
             if account.provider == ProviderKind::Claude {
-                usage.earned_reset_available =
-                    verify_claude_reset_offer(&account, &usage, now_secs).await;
+                usage.earned_reset_available = verify_claude_reset_offer(
+                    &account,
+                    &usage,
+                    now_secs,
+                    &bin,
+                    reset_payer.as_ref(),
+                )
+                .await;
             }
             account.usage = Some(usage);
             Some((idx, account, identity))
@@ -390,35 +424,76 @@ async fn probe_claude_usage_native(
     })
 }
 
+/// Each request owns one slot. Invalidation or replacement prevents a late result
+/// from reintroducing an old credit after a new browser login or payer switch.
+fn reset_slot(id: &str, key: &str, reset: Option<u64>, now: u64) -> Option<Arc<ClaudeResetSlot>> {
+    let mut cache = claude_reset_cache().lock().ok()?;
+    if let Some(slot) = cache.get(id)
+        && slot.payer_key == key
+        && slot.resets_at_secs == reset
+        && slot.reading.get().is_some_and(|r| {
+            now.checked_sub(r.checked_at_secs)
+                .is_some_and(|age| age < r.ttl_secs)
+        })
+    {
+        return Some(Arc::clone(slot));
+    }
+    let slot = Arc::new(ClaudeResetSlot {
+        payer_key: key.to_owned(),
+        resets_at_secs: reset,
+        reading: OnceLock::new(),
+    });
+    cache.insert(id.to_owned(), Arc::clone(&slot));
+    Some(slot)
+}
+
+fn finish_reset_check(
+    id: &str,
+    slot: &Arc<ClaudeResetSlot>,
+    reading: CachedClaudeResetCheck,
+) -> bool {
+    let Ok(cache) = claude_reset_cache().lock() else {
+        return false;
+    };
+    let current = cache
+        .get(id)
+        .is_some_and(|active| Arc::ptr_eq(active, slot));
+    let offered = reading.offer_ready;
+    current && slot.reading.set(reading).is_ok() && offered
+}
+
 async fn verify_claude_reset_offer(
     account: &AccountRecord,
     snapshot: &UsageSnapshot,
     now_secs: u64,
+    bin: &str,
+    payer: Option<&ClaudeResetPayer>,
 ) -> bool {
-    if !is_weekly_reset_candidate(snapshot, now_secs) {
+    let Some((payer, path)) = payer
+        .zip(account.config_dir.as_deref().map(Path::new))
+        .filter(|_| is_weekly_reset_candidate(snapshot, now_secs))
+    else {
+        invalidate_claude_reset_cache(&account.id.0);
         return false;
+    };
+    let reset = snapshot.weekly.as_ref().and_then(|w| w.resets_at_secs);
+    let Some(slot) = reset_slot(&account.id.0, &payer.key, reset, now_secs) else {
+        return false;
+    };
+    if let Some(reading) = slot.reading.get() {
+        return reading.offer_ready;
     }
-
-    let resets_at = snapshot.weekly.as_ref().and_then(|w| w.resets_at_secs);
-    if let Ok(guard) = claude_reset_cache().lock()
-        && let Some(entry) = guard.get(&account.id.0)
-        && entry.resets_at_secs == resets_at
-        && now_secs.saturating_sub(entry.checked_at_secs) < entry.ttl_secs
-    {
-        return entry.offer_ready;
-    }
-
     let browser_url = resolve_browser_url();
     let browser_token = resolve_browser_token();
     let profile = account.id.0.clone();
-    let expected_email = account_email_hint(account).map(str::to_string);
+    let expected_email = payer.email.clone();
 
     let outcome = crate::blocking::run(move || {
         check_claude_reset_via_browser(
             &browser_url,
             browser_token.as_deref(),
             &profile,
-            expected_email.as_deref(),
+            Some(&expected_email),
             CLAUDE_BROWSER_CHECK_TIMEOUT,
         )
     })
@@ -439,19 +514,24 @@ async fn verify_claude_reset_offer(
         }
     };
 
-    if let Ok(mut guard) = claude_reset_cache().lock() {
-        guard.insert(
-            account.id.0.clone(),
-            CachedClaudeResetCheck {
-                resets_at_secs: resets_at,
-                offer_ready,
-                checked_at_secs: now_secs,
-                ttl_secs,
-            },
-        );
+    // The browser check may have taken several seconds. Recheck the native payer
+    // before returning the result or retaining it for subsequent probes.
+    let current = crate::trail::claude_status(bin, path)
+        .await
+        .as_ref()
+        .and_then(|v| claude_reset_payer(v, path));
+    if current.as_ref() != Some(payer) {
+        return false;
     }
-
-    offer_ready
+    finish_reset_check(
+        &account.id.0,
+        &slot,
+        CachedClaudeResetCheck {
+            offer_ready,
+            checked_at_secs: now_secs,
+            ttl_secs,
+        },
+    )
 }
 
 async fn probe_codex_usage_native(
@@ -966,6 +1046,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_reset_offer_requires_current_native_payer() {
+        let account = sample_account("claude:reset-payer-test", "Old label", ProviderKind::Claude);
+        let snapshot = UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(10_000),
+                resets_at_secs: Some(100_000),
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        };
+        let first = serde_json::json!({"loggedIn":true,"authMethod":"claude.ai","orgId":"org-a","accountId":"seat","email":"A@example.org"});
+        let mut second = first.clone();
+        second["orgId"] = "org-b".into();
+        let a = claude_reset_payer(&first, Path::new("/profile")).unwrap();
+        let b = claude_reset_payer(&second, Path::new("/profile")).unwrap();
+        assert_ne!(a.key, b.key);
+        assert_eq!(a.email, "a@example.org");
+        let mut unknown = first.clone();
+        unknown["email"] = Value::Null;
+        assert!(claude_reset_payer(&unknown, Path::new("/profile")).is_none());
+
+        let id = &account.id.0;
+        let slot_a = reset_slot(id, &a.key, Some(100_000), 100).unwrap();
+        let credit = || CachedClaudeResetCheck {
+            offer_ready: true,
+            checked_at_secs: 100,
+            ttl_secs: 300,
+        };
+        assert!(finish_reset_check(id, &slot_a, credit()));
+        assert!(
+            reset_slot(id, &a.key, Some(100_000), 101)
+                .unwrap()
+                .reading
+                .get()
+                .unwrap()
+                .offer_ready
+        );
+        let slot_b = reset_slot(id, &b.key, Some(100_000), 101).unwrap();
+        assert!(slot_b.reading.get().is_none());
+        assert!(!finish_reset_check(id, &slot_a, credit()));
+        assert!(!verify_claude_reset_offer(&account, &snapshot, 101, "/no-provider", None).await);
+        assert!(!finish_reset_check(id, &slot_b, credit()));
+
+        let in_flight = reset_slot(id, &a.key, Some(100_000), 102).unwrap();
+        let current = reset_slot(id, &b.key, Some(100_000), 102).unwrap();
+        assert!(!finish_reset_check(id, &in_flight, credit()));
+        assert!(current.reading.get().is_none());
+        assert!(finish_reset_check(id, &current, credit()));
+        invalidate_claude_reset_cache(id);
+    }
+
+    #[tokio::test]
     async fn probes_claude_and_codex_from_vapor_usage_json() {
         let home = unique_temp_dir("capacity");
         let vapor_cfg = home.join(".config/vapor");
@@ -1385,6 +1520,10 @@ fi
             Some(&fresh),
             "an undated cache must not override the new payer's first meter"
         );
+        fs::write(profile.join("status"), r#"{"loggedIn":false}"#).unwrap();
+        let declined = state.claim_reset(&native.id).await.unwrap();
+        assert_eq!(declined.status, vapor_proto::ClaimResetStatus::Unavailable);
+        assert_eq!(declined.source, "native:claude-browser");
         // Even a repeated hold with the same reason supersedes an earlier unhold.
         state
             .hold_account(&native.id, "maintenance".into())
@@ -1449,6 +1588,40 @@ fi
             );
             fs::remove_file(entered).unwrap();
         }
+        // A delayed negative status belongs to the enrollment that started the probe.
+        state.upsert_account(native.clone()).await.unwrap();
+        fs::write(profile.join("status"), r#"{"loggedIn":false}"#).unwrap();
+        let refresh = state.clone();
+        let root = home.clone();
+        let mut pending = tokio::spawn(async move {
+            refresh
+                .probe_local_usage_with_home_and_bins(
+                    &root,
+                    "missing",
+                    bin.to_str().unwrap(),
+                    "missing",
+                )
+                .await
+                .unwrap()
+        });
+        tokio::select! {
+            _ = &mut pending => panic!("probe finished before checking native auth"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("native probe never started"),
+            _ = async { while !profile.join("entered").exists() { tokio::task::yield_now().await; } } => {}
+        }
+        state.remove_account(&native.id, false).await.unwrap();
+        state.upsert_account(native.clone()).await.unwrap();
+        std::io::Write::write_all(&mut signal, b"ok\n").unwrap();
+        let snapshot = pending.await.unwrap();
+        assert_eq!(
+            snapshot
+                .accounts
+                .iter()
+                .find(|r| r.id == native.id)
+                .unwrap()
+                .readiness,
+            AccountReadiness::Ready
+        );
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ pub use crate::managed_codex::ManagedCodexSeat as ManagedCandidate;
 pub struct LocalAccountInventory {
     candidates: Vec<Candidate>,
     claude_baseline: Vec<AccountRecord>,
+    enrollment_revisions: Option<BTreeMap<AccountId, u64>>,
     notices: Vec<ImportInventoryRow>,
     native_displays: Vec<NativeCodexDisplay>,
     managed_displays: Vec<ManagedCodexDisplay>,
@@ -41,6 +42,27 @@ pub struct AppliedImport {
     pub changed: Vec<AccountRecord>,
     pub native_displays: Vec<NativeCodexDisplay>,
     pub managed_displays: Vec<ManagedCodexDisplay>,
+}
+
+/// Capture the enrolled rows and their revisions together before starting native commands.
+pub struct EnrollmentScan {
+    accounts: Vec<AccountRecord>,
+    revisions: BTreeMap<AccountId, u64>,
+}
+
+impl EnrollmentScan {
+    pub fn new(ledger: &PoolLedger) -> Self {
+        Self {
+            accounts: ledger.accounts().cloned().collect(),
+            revisions: ledger.account_revisions(),
+        }
+    }
+
+    pub fn discover(self, home: &std::path::Path) -> LocalAccountInventory {
+        let mut inventory = discover_local_inventory(home, &self.accounts);
+        inventory.enrollment_revisions = Some(self.revisions);
+        inventory
+    }
 }
 
 /// Read the declared local profile sources. Other machines' directories and
@@ -456,6 +478,23 @@ impl LocalAccountInventory {
             let requested = target == Some(&record.id);
             let known = existing(ledger, &record);
             let mut id = known.clone().unwrap_or_else(|| record.id.clone());
+            // An explicit removal during discovery wins over the old native reading.
+            if provider == ProviderKind::Claude
+                && known.is_none()
+                && self.claude_baseline.iter().any(|old| {
+                    old.id == record.id
+                        || old
+                            .config_dir
+                            .as_deref()
+                            .map(clean_path)
+                            .is_some_and(|dir| {
+                                Some(dir) == record.config_dir.as_deref().map(clean_path)
+                            })
+                })
+            {
+                skipped.push(record.id);
+                continue;
+            }
             if let Some(ref known_id) = known
                 && let Some(prior) = ledger.get_account(known_id)
                 && (!local(prior)
@@ -535,7 +574,11 @@ impl LocalAccountInventory {
                                 && old.pinned_host == current.pinned_host
                                 && old.readiness == current.readiness
                         });
-                        if unchanged {
+                        let same_enrollment =
+                            self.enrollment_revisions.as_ref().is_none_or(|versions| {
+                                versions.get(&id).copied() == ledger.account_revision(&id)
+                            });
+                        if unchanged && same_enrollment {
                             let next =
                                 crate::claude_auth::updated(&current.readiness, &record.readiness);
                             let clear = current.usage.is_some()
