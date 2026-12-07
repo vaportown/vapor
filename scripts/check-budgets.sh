@@ -19,12 +19,19 @@ PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --rel
 printf '%s\n' "$PERF_OUT"
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
-python3 "$ROOT_DIR/scripts/test-surface-session.py" "$ROOT_DIR/target/release"
-python3 "$ROOT_DIR/scripts/test-managed-codex.py" --vapor "$ROOT_DIR/target/release/vapor"
-python3 "$ROOT_DIR/scripts/test-account-onboarding.py" "$ROOT_DIR/target/release"
-VAPOR_BIN_MB="$(python3 -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/(1024*1024), 2))" "$ROOT_DIR/target/release/vapor")"
-VAPORD_BIN_MB="$(python3 -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/(1024*1024), 2))" "$ROOT_DIR/target/release/vapord")"
-PERF_OUT="$(printf '%s\nPERF_METRIC vapor_bin_mb=%s\nPERF_METRIC vapord_bin_mb=%s\n' "$PERF_OUT" "$VAPOR_BIN_MB" "$VAPORD_BIN_MB")"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+release="$stage/release"
+sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
+python3 "$ROOT_DIR/scripts/test-surface-session.py" "$release"
+python3 "$ROOT_DIR/scripts/test-managed-codex.py" --vapor "$release/vapor"
+python3 "$ROOT_DIR/scripts/test-account-onboarding.py" "$release"
+python3 "$ROOT_DIR/scripts/test-runtime-footprint.py" "$release"
+python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord" "$release/vapor"
+python3 "$ROOT_DIR/scripts/test-install-concurrency.py" "$ROOT_DIR/scripts/install.sh" "$release"
+SIZES="$(python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release")"
+printf '%s\n' "$SIZES"
+PERF_OUT="$(printf '%s\n%s\n' "$PERF_OUT" "$SIZES")"
 
 python3 - "$ROOT_DIR/budgets.json" "$ELAPSED_MS" "$PERF_OUT" <<'PY'
 import json, os, re, sys

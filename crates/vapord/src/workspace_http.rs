@@ -31,6 +31,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         )
         .route("/v1/forum/posts", post(create_post))
         .route("/v1/forum/questions/{id}/answer", post(answer))
+        .route("/v1/forum/questions/{id}", get(question))
         .route("/v1/blobs/{sha}", get(blob))
         .route("/v1/ml/{capability}", post(ml))
 }
@@ -379,6 +380,19 @@ struct Answer {
     keep_decision: bool,
 }
 
+async fn question(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let host = state.host_id().0.clone();
+    let project = scope.project.clone();
+    let question = stored(state, &scope, move |db| db.forum_question(&project, &id))
+        .await?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "question not found".into()))?;
+    Ok(Json(serde_json::json!({"host":host,"question":question})))
+}
+
 async fn answer(
     State(state): State<DaemonState>,
     Query(scope): Query<Scope>,
@@ -388,8 +402,10 @@ async fn answer(
     if input.answer.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Supply an answer".into()));
     }
-    stored(state, &scope, move |db| {
-        db.forum_answer_question(
+    let project = scope.project.clone();
+    let question = stored(state.clone(), &scope, move |db| {
+        db.forum_answer_question_in_project(
+            (!project.is_empty()).then_some(project.as_str()),
             &id,
             "owner",
             &input.answer,
@@ -398,8 +414,9 @@ async fn answer(
         )
         .map(|(q, _)| q)
     })
-    .await
-    .map(Json)
+    .await?;
+    state.mission_wake().notify_one();
+    Ok(Json(question))
 }
 
 async fn blob(

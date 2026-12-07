@@ -1,10 +1,10 @@
 //! Local Diocles work seats. Keys select authority bindings, never executable paths.
 use serde::Deserialize;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use vapor_core::contracts::SpawnSpec;
 use vapor_proto::{AccountRecord, UsageSnapshot};
 
@@ -132,6 +132,88 @@ pub fn inventory(home: &Path) -> io::Result<Vec<ManagedCodexSeat>> {
     }
     Ok(rows)
 }
+/// Only the profile manager can open the qualified app server for a managed seat.
+pub(crate) fn models(home: &Path, key: &str, deadline: Instant) -> io::Result<String> {
+    if !valid_key(key) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Diocles binding",
+        ));
+    }
+    let mut command = Command::new(node()?);
+    command
+        .args(arguments(home, "models"))
+        .arg(key)
+        .current_dir(std::env::temp_dir())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH");
+    catalog_output(home, key, command, deadline)
+}
+
+fn catalog_output(
+    home: &Path,
+    key: &str,
+    mut command: Command,
+    deadline: Instant,
+) -> io::Result<String> {
+    use std::collections::BTreeSet;
+    use std::sync::{LazyLock, Mutex};
+    static PENDING: LazyLock<Mutex<BTreeSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
+    let binding = (home.to_owned(), key.to_owned());
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= 4 || !pending.insert(binding.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Managed model check in progress",
+            ));
+        }
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // Diocles closes the app server and archive under its work-profile lock. A
+    // short preview timeout cannot kill that transaction or launch another one.
+    let worker_binding = binding.clone();
+    let worker = std::thread::Builder::new()
+        .name("vapor-seat-catalog".into())
+        .spawn(move || {
+            let result = (|| {
+                let mut child = command
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                let mut bytes = Vec::new();
+                let read = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("Missing catalog pipe"))?
+                    .take(131073)
+                    .read_to_end(&mut bytes);
+                let status = child.wait()?;
+                read?;
+                if !status.success() || bytes.len() > 131072 {
+                    return Err(io::Error::other("Managed model check unavailable"));
+                }
+                String::from_utf8(bytes).map_err(io::Error::other)
+            })();
+            PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&worker_binding);
+            let _ = send.send(result);
+        });
+    if let Err(e) = worker {
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&binding);
+        return Err(e);
+    }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Managed model check timed out"))?
+}
+
 pub fn observe(home: &Path, key: &str) -> io::Result<Observation> {
     if !valid_key(key) {
         return Err(io::Error::other("Invalid Diocles binding"));
@@ -177,10 +259,50 @@ pub fn spawn_spec(
             .into_owned(),
         argv,
         env: vec![
+            ("VAPOR_MANAGED_CODEX_MODEL_BINDING".into(), String::new()),
             ("NODE_OPTIONS".into(), String::new()),
             ("NODE_PATH".into(), String::new()),
         ],
         cwd: cwd.into(),
         initial_prompt_via_queue: true,
     })
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn expired_preview_leaves_the_authority_time_to_close_its_work_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-managed-catalog-{:032x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&dir).args([
+            "-c",
+            "while test ! -f release; do sleep 0.02; done; touch finalized; echo '[]'",
+        ]);
+        let result = catalog_output(
+            &dir,
+            "seat",
+            command,
+            Instant::now() + Duration::from_millis(20),
+        );
+        let blocked = catalog_output(&dir, "seat", Command::new("/usr/bin/true"), Instant::now());
+        std::fs::write(dir.join("release"), "").unwrap();
+        let stop = Instant::now() + Duration::from_secs(5);
+        while !dir.join("finalized").is_file() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finalized = dir.join("finalized").is_file();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            finalized,
+            "The timed-out model check must let the profile manager finish its operation"
+        );
+    }
 }

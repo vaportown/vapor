@@ -64,11 +64,12 @@ pub async fn run(
             }
             job.device = Some(reply.device);
             if !reply.changes.is_empty() {
-                let state = state.clone();
+                let receiver = state.clone();
                 let db = db.clone();
-                crate::blocking::run(move || state.merge_remote_tasks(&db, &reply.changes))
+                crate::blocking::run(move || receiver.merge_remote_tasks(&db, &reply.changes))
                     .await
                     .map_err(|e| e.to_string())??;
+                state.mission_wake().notify_one();
             }
             if job.pull && !reply.more {
                 next_pull = tokio::time::Instant::now() + Duration::from_secs(300);

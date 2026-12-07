@@ -22,6 +22,12 @@ pub struct RexSpawnResult {
 
 /// Abstraction over Rex CLI operations so `vapord` can be tested deterministically with a mock.
 pub trait RexClient: Send + Sync {
+    /// Check whether the transport is available before a durable launch claim.
+    /// In-process clients can launch without an external binary.
+    fn check_launch_available(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Lists currently open Rex sessions and their windows/blocks.
     fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String>;
 
@@ -182,6 +188,14 @@ impl CliRexClient {
 }
 
 impl RexClient for CliRexClient {
+    fn check_launch_available(&self) -> Result<(), String> {
+        let binary = self.resolve_binary()?;
+        if !is_executable_file(&binary) {
+            return Err("Waiting for the Rex executable".into());
+        }
+        Ok(())
+    }
+
     fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
         let raw = self.run_rex(&[
             "session".to_string(),

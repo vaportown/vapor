@@ -505,12 +505,15 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             vapor_app_core::WorkspaceTab::Sessions => {
                 "/ search · n dispatch · r rename · Enter detail · Esc back"
             }
+            vapor_app_core::WorkspaceTab::Missions => {
+                "n new · w wake · p pause/resume · [ ] pages · r refresh"
+            }
             vapor_app_core::WorkspaceTab::Forum => "j/k select thread · Enter open · Esc back",
             vapor_app_core::WorkspaceTab::Plugins if state.workspace_page.is_some() => {
                 "j/k scroll · Esc pages"
             }
             vapor_app_core::WorkspaceTab::Plugins => "j/k select page · Enter open",
-            _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins",
+            _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins   5 Missions",
         };
         frame.render_widget(
             Paragraph::new(if page_hyperlink(state, frame.area()).is_some() {
@@ -525,6 +528,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             ("2 Pool", 13, '2'),
             ("3 Forum", 22, '3'),
             ("4 Plugins", 32, '4'),
+            ("5 Missions", 44, '5'),
         ] {
             let tab = Rect::new(
                 rows[1].x.saturating_add(x),
@@ -536,7 +540,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             state.record(tab, crate::pointer::WidgetId::Tab(key));
         }
         frame.render_widget(
-            Paragraph::new("1 Sessions   2 Pool   3 Forum   4 Plugins   q Quit")
+            Paragraph::new("1 Sessions   2 Pool   3 Forum   4 Plugins   5 Missions   q Quit")
                 .style(Style::default().fg(ACCENT)),
             rows[1],
         );
@@ -545,7 +549,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     let status_text = state
         .status_message
         .as_deref()
-        .unwrap_or("1 Sessions   2 Pool   3 Forum   4 Plugins");
+        .unwrap_or("1 Sessions   2 Pool   3 Forum   4 Plugins   5 Missions");
     let status_line = Paragraph::new(Line::from(vec![
         Span::styled(" ● ", Style::default().fg(READY)),
         Span::styled(status_text, Style::default().fg(TEXT_PRIMARY)),

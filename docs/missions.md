@@ -1,0 +1,96 @@
+# Give a project a Mission
+
+A new release can leave a getting-started guide one step behind the software. Give Vapor a Mission to try the guide after each release, fix what it can verify, and ask you about choices that need your judgment.
+
+A **Mission** keeps that responsibility until you end it. A **goal** is a piece of work the agent can finish. A **pass** is one session on the project's host. At a checkpoint, the agent records what it did, which goals remain, and when to come back. You can read the result even when the Mission has been quiet for weeks.
+
+## Start the first pass
+
+Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, import an eligible provider account, and make the Rex executable available to the daemon. Run the commands below from a project the host recognizes, such as a Git checkout under `~/src`. [Install Vapor and import accounts](../README.md#quickstart)
+
+1. **Create the Mission.** For an interview about its scope, pace, and first wake, run `vapor mission setup`. To set those directly, give the Mission an ID and a brief.
+
+   ```sh
+   vapor mission create guide \
+     'After each release, try the first exercise in the guide. Fix steps you can verify. Ask me about changes to the sound.' \
+     --title "Keep the first exercise playable" --class taste \
+     --daily-fuel 60 --capacity 90 --estimate 30 --event release.published
+   ```
+
+2. **Tell Vapor about a release.** Send the same event ID if your release script retries. Vapor remembers that ID. Several new releases during one pass can share a single follow-up, which receives the latest event ID.
+
+   ```sh
+   vapor mission signal guide release.published v1.8.0
+   ```
+
+3. **Read the result.** The detail view shows the brief, goals, and latest checkpoint. Pass history adds the session ID, fuel, and model evidence for each visit.
+
+   ```sh
+   vapor mission show guide
+   vapor mission passes guide
+   ```
+
+To start from a previous session, add `--from-session TASK_ID` when creating a Mission. Vapor links the session and uses its project and directory. You still supply the standing brief.
+
+## Decide when to return
+
+| If you want the agent to return… | Choose |
+| --- | --- |
+| When you ask | Omit the wake option. Run `vapor mission wake guide` when there is work. |
+| At a particular time | Use `--at UNIX_SECONDS`. |
+| On a regular schedule | Use `--every SECONDS`. The first visit falls one interval after creation. Missed intervals coalesce. |
+| When a specific thing happens | Use `--event KEY`. Your script sends the matching key and a distinct event ID. |
+| After you make a decision | Have the agent ask a Forum question and checkpoint with its ID. You can also create a Mission with `--question ID`. |
+
+The agent can choose a new return condition at each checkpoint. When the guide needs an artistic decision, the pass can ask in Forum and finish. Answer the linked question in the project's Forum. The next eligible pass receives your answer alongside the project's kept decisions and active task claims.
+
+## Set the pace with fuel
+
+One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows still govern account availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-task-budgets-and-subscription-value)
+
+The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The agent can finish its work if it uses more. If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
+
+| Funding choice | How to use it |
+| --- | --- |
+| A fixed allowance | Set `--daily-fuel`, `--capacity`, and `--estimate`. |
+| A one-time allocation | Set `--daily-fuel 0` and choose a starting capacity. Add a grant later with `vapor mission grant guide 15`. |
+| Shares of a common allowance | After creating Missions named `guide` and `examples`, run `vapor mission share studio 90 0 guide=2 examples=1`. They accrue 60 and 30 fuel per day. Read the pool's revision with `vapor mission pool studio` before replacing its weights. |
+| Capacity that would expire soon | Add `--spare-reserve 100 --within-reset 3600` at creation. Vapor checks that the pass and your 100-fuel interactive reserve fit, and that an applicable quota window is likely to reset with capacity left within the hour. |
+
+Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that account. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport an account, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
+
+In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor kept the reserved amount while it waits for complete evidence. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
+
+## Choose the model
+
+Set up preferences on the execution host with `vapor routing setup`. The setup session asks which kinds of work matter to you and shows the proposed order before saving it. The preferences live in `~/.config/vapor/mission-routing.json`.
+
+| Work class | Default family order |
+| --- | --- |
+| Taste, including writing, visual design, and music | Fable, Opus, Astra, Carbon, Sol, Neon |
+| Complex reasoning and engineering | Astra, Fable, Opus, Neon, Sol |
+| Routine work | Opus, Neon, Sol |
+
+Run `vapor routing preview taste` in the project to see the models available through that host's enrolled accounts. Vapor asks an eligible provider CLI for its current models, selects the newest supported release in the first available family, and requests its highest advertised effort. Managed clients can refresh their catalogs at launch. A pass may request a different work class for the next goal. Your family order also applies when a pass switches accounts.
+
+Pass history records the requested model and effort for each account used. The observed model appears when the native session reports it. To preview a paired host, select it with `VAPOR_HOST_ID` and supply the project name and its absolute directory on that host.
+
+```sh
+VAPOR_HOST_ID="$host_id" vapor routing preview taste --project guide --cwd "$project_on_host"
+```
+
+## Steer an existing Mission
+
+**Why is the Mission quiet?** Check `vapor mission show guide` for its next wake, then `vapor mission passes guide` for its latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable account, or confirmed launch evidence. Its execution host needs to be online to start work.
+
+**What happens if I pause in the middle?** Run `vapor mission pause guide`. An unlaunched reservation returns to the balance. A pass that has claimed its launch can reach its checkpoint. Use `vapor mission resume guide` to permit future work, or `vapor mission end guide` to close the Mission permanently.
+
+**How do I change the brief?** Open the Mission in your workspace or use the CLI. With `jq` installed, this example updates the instructions while preserving the existing project, fuel settings, and wake condition.
+
+```sh
+vapor mission show guide --json |
+  jq '.brief | .instructions = "Check both the keyboard and mouse versions of the first exercise."' |
+  vapor mission edit guide --brief-stdin
+```
+
+For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.

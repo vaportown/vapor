@@ -567,6 +567,32 @@ pub async fn execute_rpc(
             ["", "v1", "health" | "snapshot" | "tasks" | "projects"]
             | ["", "v1", "history", "tasks"],
         ) => true,
+        ("GET", ["", "v1", "fuel-pools", id]) => {
+            id.len() <= 128
+                && !id.is_empty()
+                && *id != "commands"
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }
+        ("POST", ["", "v1", "fuel-pools", "commands"]) => true,
+        ("GET", ["", "v1", "routing", "preferences"])
+        | ("POST", ["", "v1", "routing", "preview"]) => true,
+        ("GET", ["", "v1", "forum", "questions", id]) => {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }
+        ("GET", ["", "v1", "missions"]) | ("POST", ["", "v1", "missions", "commands"]) => true,
+        ("GET", ["", "v1", "missions", id] | ["", "v1", "missions", id, "passes"]) => {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
         ("GET", ["", "v1", "ui", "pages"]) => true,
         ("GET", ["", "v1", "ui", "pages", id]) => vapor_proto::valid_workspace_page_id(id),
@@ -655,6 +681,14 @@ pub async fn execute_rpc(
             );
         }
     };
+
+    if matches!(segments.get(2), Some(&"missions" | &"fuel-pools")) && collected.len() > 800 * 1024
+    {
+        return (
+            413,
+            serde_json::json!({"error":"Use a smaller Mission page or read the record on its host"}),
+        );
+    }
 
     if status == 200 && matches!(segments.as_slice(), ["", "v1", "blobs", _]) {
         use base64::Engine;
@@ -824,6 +858,8 @@ mod tests {
             ("POST", "/v1/plugins/reload"),
             ("POST", "/v1/leases/acquire"),
             ("POST", "/v1/tasks/id/attach"),
+            ("POST", "/v1/missions/checkpoint"),
+            ("POST", "/v1/missions/runs/run/checkpoint"),
         ] {
             assert_eq!(
                 execute_rpc(&app, method, path, Some(serde_json::json!({})))

@@ -82,17 +82,34 @@ main() {
     base_url="https://github.com/${REPO}/releases/download/${version}"
 
     tmpdir="$(mktemp -d)"
-    vapor_stage=""
-    vapord_stage=""
-    host_stage=""
-    trail_stage=""
+    stage_dir=""
+    publishing=false
     cleanup() {
-        if [ -n "$trail_stage" ]; then rm -f "$trail_stage"; fi
-        if [ -n "$host_stage" ]; then rm -f "$host_stage"; fi
-        # These are exact mktemp-owned paths; never sweep sibling stage names.
-        if [ -n "$vapor_stage" ]; then rm -f "$vapor_stage"; fi
-        if [ -n "$vapord_stage" ]; then rm -f "$vapord_stage"; fi
+        status=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        restore_failed=false
+        if [ "$publishing" = true ]; then
+            # The destination lock is still held. A staged file disappears only
+            # after its atomic rename. Restore exactly the names already published.
+            for name in vapord vapor vapor-plugin-host "$trail_name"; do
+                [ -n "$name" ] && [ ! -e "$stage_dir/$name" ] || continue
+                if [ -e "$stage_dir/previous/$name" ] || [ -L "$stage_dir/previous/$name" ]; then
+                    mv -f "$stage_dir/previous/$name" "$INSTALL_DIR/$name" || restore_failed=true
+                elif [ -f "$stage_dir/previous/absent-$name" ]; then
+                    rm -f "$INSTALL_DIR/$name" || restore_failed=true
+                fi
+            done
+        fi
+        if [ "$restore_failed" = true ]; then
+            printf '%s\n' "Previous Vapor files are in $stage_dir/previous. Retry the installer." >&2
+            status=1
+        elif [ -n "$stage_dir" ]; then
+            # This private directory was created by this invocation on the destination filesystem.
+            rm -rf "$stage_dir"
+        fi
         rm -rf "$tmpdir"
+        exit "$status"
     }
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
@@ -116,9 +133,21 @@ main() {
 
     tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
     extract_dir="${tmpdir}/vapor-${version}-${target}"
-    if [ ! -f "${extract_dir}/vapor" ] || [ ! -f "${extract_dir}/vapord" ]; then
-        err "release archive missing vapor or vapord binaries"
-    fi
+    for name in vapor vapord; do
+        if [ ! -f "$extract_dir/$name" ] || [ -L "$extract_dir/$name" ]; then
+            err "expected a regular $name executable in the release"
+        fi
+    done
+    shared_runtime=false
+    case "$version" in
+        v0.[0-6].*) ;; # These releases ship independent CLI and daemon images.
+        *)
+            [ "$extract_dir/vapor" -ef "$extract_dir/vapord" ] || err "release runtime links do not match"
+            [ -f "$extract_dir/vapor-plugin-host" ] && [ ! -L "$extract_dir/vapor-plugin-host" ] || err "missing plugin host"
+            [ ! "$extract_dir/vapor" -ef "$extract_dir/vapor-plugin-host" ] || err "plugin host must have its own executable"
+            shared_runtime=true
+            ;;
+    esac
 
     # Older Vapor releases predate the Trail bundle. A current archive must be complete.
     trail_name=""
@@ -134,6 +163,36 @@ main() {
         esac
     fi
     mkdir -p "$INSTALL_DIR"
+    # Stage both verified binaries on the destination filesystem before publishing
+    # either path. Rename keeps a running executable's original inode intact.
+    stage_dir="$(mktemp -d "${INSTALL_DIR}/.vapor-install.XXXXXX")"
+    cp "$extract_dir/vapor" "$stage_dir/vapor"
+    if [ "$shared_runtime" = true ]; then
+        ln "$stage_dir/vapor" "$stage_dir/vapord"
+    else
+        cp "$extract_dir/vapord" "$stage_dir/vapord"
+    fi
+    chmod 755 "$stage_dir/vapor" "$stage_dir/vapord"
+    if [ -n "$trail_name" ]; then
+        cp "$extract_dir/$trail_name" "$stage_dir/$trail_name"
+        chmod 644 "$stage_dir/$trail_name"
+    fi
+    if [ -f "$extract_dir/vapor-plugin-host" ]; then
+        cp "$extract_dir/vapor-plugin-host" "$stage_dir/vapor-plugin-host"
+        chmod 755 "$stage_dir/vapor-plugin-host"
+    fi
+    # All publishers lock the destination directory inode. Closing fd 9 releases
+    # the kernel lock, including on interruption. No lockfile survives a crash.
+    exec 9< "$INSTALL_DIR"
+    if command -v flock >/dev/null 2>&1; then
+        flock -x 9
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e 'open(my $fd, "<&=9") or die $!; flock($fd, 2) or die $!'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+    else
+        err "install requires flock, Perl, or Python 3 to coordinate concurrent upgrades"
+    fi
     for binary in vapor vapord vapor-plugin-host; do
         if [ -d "${INSTALL_DIR}/${binary}" ]; then
             err "install destination is a directory: ${INSTALL_DIR}/${binary}"
@@ -144,35 +203,28 @@ main() {
         err "install destination is a directory: ${INSTALL_DIR}/${trail_name}"
     fi
 
-    # Stage both verified binaries on the destination filesystem before publishing
-    # either path. Rename keeps a running executable's original inode intact.
-    vapor_stage="$(mktemp "${INSTALL_DIR}/.vapor-install.XXXXXX")"
-    vapord_stage="$(mktemp "${INSTALL_DIR}/.vapord-install.XXXXXX")"
-    cp "${extract_dir}/vapor" "$vapor_stage"
-    cp "${extract_dir}/vapord" "$vapord_stage"
-    chmod 755 "$vapor_stage" "$vapord_stage"
+    mkdir "$stage_dir/previous"
+    for name in vapor vapord vapor-plugin-host "$trail_name"; do
+        [ -n "$name" ] && [ -f "$stage_dir/$name" ] || continue
+        if [ -f "$INSTALL_DIR/$name" ] || [ -L "$INSTALL_DIR/$name" ]; then
+            ln -P "$INSTALL_DIR/$name" "$stage_dir/previous/$name"
+        elif [ -e "$INSTALL_DIR/$name" ]; then
+            err "install destination must be a file: $INSTALL_DIR/$name"
+        else
+            : > "$stage_dir/previous/absent-$name"
+        fi
+    done
+    publishing=true
     if [ -n "$trail_name" ]; then
-        trail_stage="$(mktemp "${INSTALL_DIR}/.vapor-trail-install.XXXXXX")"
-        cp "${extract_dir}/${trail_name}" "$trail_stage"
-        chmod 644 "$trail_stage"
+        mv -f "$stage_dir/$trail_name" "$INSTALL_DIR/$trail_name"
     fi
-    if [ -f "${extract_dir}/vapor-plugin-host" ]; then
-        host_stage="$(mktemp "${INSTALL_DIR}/.vapor-plugin-host-install.XXXXXX")"
-        cp "${extract_dir}/vapor-plugin-host" "$host_stage"
-        chmod 755 "$host_stage"
+    if [ -f "$stage_dir/vapor-plugin-host" ]; then
+        mv -f "$stage_dir/vapor-plugin-host" "$INSTALL_DIR/vapor-plugin-host"
     fi
-    if [ -n "$trail_stage" ]; then
-        mv -f "$trail_stage" "${INSTALL_DIR}/${trail_name}"
-        trail_stage=""
-    fi
-    if [ -n "$host_stage" ]; then
-        mv -f "$host_stage" "${INSTALL_DIR}/vapor-plugin-host"
-        host_stage=""
-    fi
-    mv -f "$vapor_stage" "${INSTALL_DIR}/vapor"
-    vapor_stage=""
-    mv -f "$vapord_stage" "${INSTALL_DIR}/vapord"
-    vapord_stage=""
+    mv -f "$stage_dir/vapor" "$INSTALL_DIR/vapor"
+    mv -f "$stage_dir/vapord" "$INSTALL_DIR/vapord"
+    publishing=false
+    exec 9<&-
 
     log ""
     log "Installed vapor and vapord to ${INSTALL_DIR}"

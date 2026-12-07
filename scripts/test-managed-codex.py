@@ -46,7 +46,24 @@ export const verifyCodexProfileAuth=async()=>{
  if(flag('enableReserveAtAuth')){const path=configPath();const cfg=JSON.parse(readFileSync(path));cfg.reserveLastAccount=true;writeFileSync(path,JSON.stringify(cfg));}
  return {identityVerified:true,accountKey:'3'.repeat(64),status:{}};
 };
-export const withQualifiedClient=async()=>{writeFileSync(join(base,'unsafe-generic'),'');throw Error('Generic operations are forbidden for observation');};
+export const withQualifiedClient=async(_args,fn)=>{
+ if(process.argv[1]!=='models'){
+   writeFileSync(join(base,'unsafe-generic'),'');throw Error('Generic operations are forbidden for observation');
+ }
+ const client={request:async(n,params)=>{
+   if(n!=='model/list')throw Error('Unexpected model discovery RPC');
+   if(params.includeHidden!==false || params.limit!==100) throw Error('Unexpected discovery parameters');
+   if(params.cursor==='second' && flag('changeSeatDuringModels')) {
+     const current=configPath(), cfg=JSON.parse(readFileSync(current));
+     cfg.changedHome=true;writeFileSync(current,JSON.stringify(cfg));
+   }
+   const model=id=>({model:id,supportedReasoningEfforts:[{reasoningEffort:'ultra'}]});
+   return params.cursor===null
+     ? {data:[model('gpt-12-astra'),{...model('gpt-99-astra'),hidden:true}],nextCursor:'second'}
+     : {data:[model('gpt-13-astra')],nextCursor:null};
+ }};
+ return {state:flag('lostAuthority')?'blocked':'collected',result:await fn(client,{emailMatchesExpected:true,accountKey:'3'.repeat(64)})};
+};
 export const createCodexClient=async({signal})=>{
  let done;
  const collected=new Promise(resolve=>{done=resolve;});
@@ -113,10 +130,10 @@ h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'recor
 ''');client.chmod(0o700)
 
 
-def run_on_pty(argv):
+def run_on_pty(argv, env=None):
     pid, master = pty.fork()
     if pid == 0:
-        os.execv(argv[0], argv)
+        os.execve(argv[0], argv, env if env is not None else os.environ)
     output = bytearray()
     deadline = time.monotonic() + 15
     try:
@@ -157,6 +174,25 @@ def main(binary):
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
+        catalog=read('models',KEY)
+        assert len(catalog['identity'])==64 and [row['model'] for row in catalog['models']]==['gpt-12-astra','gpt-13-astra']
+        original=canonical.read_text()
+        (home/'changeSeatDuringModels').touch()
+        interrupted=subprocess.run(command('models',KEY),capture_output=True,timeout=5)
+        assert interrupted.returncode and not interrupted.stdout, 'Published a catalog after the seat changed'
+        (home/'changeSeatDuringModels').unlink()
+        canonical.write_text(original)
+        moved=json.loads(original); moved['changedHome']=True; canonical.write_text(json.dumps(moved))
+        stale=subprocess.run(command('launch',KEY,binary,'--model','gpt-13-astra'),env={**os.environ,'VAPOR_MANAGED_CODEX_MODEL_BINDING':catalog['identity']},capture_output=True,timeout=5)
+        assert stale.returncode and not (home/'record').exists() and b'unavailable' in stale.stderr
+        canonical.write_text(original)
+        assert read('models',KEY)['identity']==catalog['identity']
+        assert subprocess.run(command('models',FOREIGN),capture_output=True,timeout=5).returncode
+        (home/'lostAuthority').touch()
+        assert subprocess.run(command('models',KEY),capture_output=True,timeout=5).returncode
+        (home/'lostAuthority').unlink()
+        changed=subprocess.run(command('launch',KEY,binary,'--model','gpt-13-astra'),env={**os.environ,'VAPOR_MANAGED_CODEX_MODEL_BINDING':'4'*64},capture_output=True,timeout=5)
+        assert changed.returncode and not (home/'record').exists()
         (home/'pauseVerify').touch(); (home/'expired').touch()
         with subprocess.Popen(command('qualify',KEY,'--watch-parent'),stdin=subprocess.PIPE,stdout=subprocess.PIPE) as verifier:
             deadline=time.monotonic()+3
@@ -173,13 +209,13 @@ def main(binary):
             (home/flag).touch(); older=read('observe',KEY)
             assert older['usage'] and older['payer_key'] is None and older['plan'] is None
             (home/flag).unlink()
-        assert not (home/'unsafe-generic').exists()
         (home/'weeklyOnly').touch(); weekly=read('observe',KEY)['usage']; assert weekly['five_hour'] is None and weekly['weekly']['used']==3400; (home/'weeklyOnly').unlink()
         for flag in ['identityConflict','finalChanged','uncollected','fenced','genericOnly']:
             (home/flag).touch()
             rejected=subprocess.run(command('observe',KEY),capture_output=True,timeout=5)
             assert rejected.returncode or json.loads(rejected.stdout)['usage'] is None
             (home/flag).unlink()
+        assert not (home/'unsafe-generic').exists(), 'Passive usage attempted a generic provider operation'
         (home/'abandoned-passive').touch(); assert read('observe',KEY)['usage'] and not (home/'abandoned-passive').exists()
         (home/'pauseRead').touch()
         for legacy_close in [False, True]:
@@ -219,7 +255,8 @@ def main(binary):
         assert all(s['reason']=='reserve_held' for s in read('inventory')) and read('observe',KEY)['reason']=='reserve_held'
         (home/'anotherSpent').unlink(); (home/'enableReserveAtAuth').unlink()
         assert all(s['ready'] for s in read('inventory'))  # Both seats have room with reserve enabled.
-        status, output = run_on_pty(command('launch',KEY,binary,'--model','fixture'))
+        status, output = run_on_pty(command('launch',KEY,binary,'--model','fixture'),
+                                    {**os.environ, 'VAPOR_MANAGED_CODEX_MODEL_BINDING':read('models',KEY)['identity']})
         assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
         assert not (home/'record').exists()
         print('Managed work seat identity, assignment, denied override, quota, PTY foreground group and custody cleanup passed.')

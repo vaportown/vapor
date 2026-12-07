@@ -1,0 +1,95 @@
+-- This host is the sole writer of scheduling and accounting state. None of these
+-- tables feed the replication outbox. Paired clients send conditional commands.
+CREATE TABLE IF NOT EXISTS mission_records (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    project TEXT NOT NULL,
+    data TEXT NOT NULL,
+    due INTEGER,
+    affordable_at INTEGER,
+    waiting_question TEXT
+);
+CREATE INDEX IF NOT EXISTS mission_due ON mission_records(host, due, id) WHERE due IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mission_question ON mission_records(waiting_question, project) WHERE waiting_question IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mission_host ON mission_records(host, id);
+CREATE TABLE IF NOT EXISTS mission_commands (
+    host TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    response TEXT NOT NULL,
+    PRIMARY KEY(host, request_id)
+);
+CREATE TABLE IF NOT EXISTS mission_runs (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    mission_id TEXT NOT NULL REFERENCES mission_records(id),
+    reserve INTEGER NOT NULL CHECK(reserve > 0),
+    started INTEGER NOT NULL,
+    brief_generation INTEGER NOT NULL,
+    admission TEXT NOT NULL,
+    launch_claimed INTEGER NOT NULL DEFAULT 0,
+    checkpoint TEXT,
+    settled INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    actual INTEGER CHECK(actual >= 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS mission_active_run ON mission_runs(mission_id) WHERE settled=0;
+CREATE INDEX IF NOT EXISTS mission_run_history ON mission_runs(host,id);
+CREATE INDEX IF NOT EXISTS mission_due_recovery ON mission_runs(host,retry_at,id) WHERE actual IS NULL;
+CREATE INDEX IF NOT EXISTS mission_run_recovery ON mission_runs(host,id) WHERE actual IS NULL;
+CREATE TABLE IF NOT EXISTS mission_question_receipts (
+    mission_id TEXT NOT NULL REFERENCES mission_records(id),
+    question TEXT NOT NULL,
+    PRIMARY KEY(mission_id,question)
+);
+CREATE TRIGGER IF NOT EXISTS mission_forum_insert AFTER INSERT ON plugin_forum__questions
+WHEN NEW.answer IS NOT NULL
+BEGIN
+    UPDATE mission_records SET due=affordable_at
+    WHERE waiting_question=NEW.id AND project=NEW.project;
+END;
+CREATE TRIGGER IF NOT EXISTS mission_forum_answer AFTER UPDATE OF answer ON plugin_forum__questions
+WHEN NEW.answer IS NOT NULL AND OLD.answer IS NOT NEW.answer
+BEGIN
+    UPDATE mission_records SET due=affordable_at
+    WHERE waiting_question=NEW.id AND project=NEW.project;
+END;
+
+CREATE INDEX IF NOT EXISTS forum_open_questions
+ON plugin_forum__questions(project, updated_at_secs DESC, id) WHERE answer IS NULL;
+CREATE INDEX IF NOT EXISTS forum_active_tasks
+ON plugin_forum__tasks(project, updated_at_secs DESC, id) WHERE status IN ('claimed','in_progress');
+CREATE INDEX IF NOT EXISTS mission_pass_history ON mission_runs(host, mission_id, started DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS mission_fuel_pools (
+    host TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(host,id)
+);
+CREATE TABLE IF NOT EXISTS mission_pool_commands (
+    host TEXT NOT NULL, request TEXT NOT NULL, command TEXT NOT NULL, response TEXT NOT NULL,
+    PRIMARY KEY(host,request)
+);
+
+CREATE TABLE IF NOT EXISTS mission_event_receipts (
+    mission_id TEXT NOT NULL REFERENCES mission_records(id),
+    event_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    PRIMARY KEY (mission_id, event_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mission_capacity_holds (
+    host TEXT NOT NULL, account TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES mission_runs(id),
+    finished_at INTEGER, PRIMARY KEY(host,account)
+);
+CREATE INDEX IF NOT EXISTS mission_hold_run ON mission_capacity_holds(run_id);
+
+-- Keep a replayable allowance history only while a price is provisional.
+CREATE TABLE IF NOT EXISTS mission_fuel_anchors (
+    mission TEXT PRIMARY KEY REFERENCES mission_records(id), snapshot TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_fuel_entries (
+    seq INTEGER PRIMARY KEY, mission TEXT NOT NULL REFERENCES mission_records(id),
+    at_secs INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT
+);
+CREATE INDEX IF NOT EXISTS mission_fuel_replay ON mission_fuel_entries(mission,seq);
+CREATE UNIQUE INDEX IF NOT EXISTS mission_fuel_run ON mission_fuel_entries(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mission_live_or_pricing_due ON mission_runs(host,settled,retry_at,id) WHERE actual IS NULL;

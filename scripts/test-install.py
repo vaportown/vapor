@@ -57,11 +57,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
     shutil.copy2(shipped_daemon, installed / "vapord")
     executable(installed / "vapor", "#!/bin/sh\nprintf 'previous CLI\\n'\n")
     if cli_binary:
-        shutil.copy2(cli_binary, payload / "vapor")
+        assert cli_binary.samefile(daemon_binary), "release installer fixture must use the shipped hardlink"
+        os.link(shipped_daemon, payload / "vapor")
+        shutil.copy2(cli_binary.with_name("vapor-plugin-host"), payload / "vapor-plugin-host")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.1.1.pyz"
+    companion = "vapor-trail-0.1.3.pyz"
     (payload / companion).write_bytes(b"fixture companion")
+    expected_names = {"vapor", "vapord", companion, ".vapor-install.user-owned"}
+    if cli_binary:
+        expected_names.add("vapor-plugin-host")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
     executable(tools / "curl", r'''#!/usr/bin/env python3
@@ -87,7 +92,9 @@ if name.endswith(".tar.gz"):
         # Stored gzip still exercises real extraction and checksums; release
         # compression ratio is not part of this inode/state regression.
         with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-            for binary in ("vapor", "vapord", "vapor-trail-0.1.1.pyz"):
+            for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.1.3.pyz"):
+                if not (payload / binary).exists():
+                    continue
                 package.add(payload / binary, arcname=f"{directory}/{binary}")
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
@@ -98,7 +105,7 @@ else:
     shutil.copyfile(payload / name, out)
 ''')
     environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
-                       VAPOR_VERSION=f"v{version}", VAPOR_INSTALL_DIR=str(installed),
+                       VAPOR_VERSION=f"v{version}" if cli_binary else "v0.6.6", VAPOR_INSTALL_DIR=str(installed),
                        TEST_INSTALL_PAYLOAD=str(payload))
 
     def install(expect_success=True, destination=installed):
@@ -106,6 +113,10 @@ else:
         result = subprocess.run(["sh", str(installer)], env=env, capture_output=True, text=True, timeout=30)
         assert (result.returncode == 0) == expect_success, (result.stdout, result.stderr)
 
+    home = root / "home"
+    home.mkdir()
+    fixture_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root),
+                   "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
     plugins = root / "plugins"
     plugins.mkdir()
     sock, state = root / "daemon.sock", root / "pool.json"
@@ -116,7 +127,7 @@ else:
         daemon = subprocess.Popen([str(installed / "vapord"), "--socket", str(sock),
                                    "--state", str(state), "--plugins-dir", str(plugins),
                                    "--probe-interval-secs", "0"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=fixture_env)
         try:
             ready = queue.Queue()
             threading.Thread(target=lambda: ready.put(daemon.stderr.readline()), daemon=True).start()
@@ -139,6 +150,13 @@ else:
                 for name in before:
                     assert (installed / name).stat().st_ino != before[name], (name, "inode overwritten")
                     assert digest(installed / name) == digest(payload / name)
+                assert (installed / "vapor").samefile(installed / "vapord") == bool(cli_binary)
+                if cli_binary:
+                    assert not (installed / "vapord").is_symlink()
+                    assert not (installed / "vapor").samefile(installed / "vapor-plugin-host")
+                    for name in ("vapor", "vapord"):
+                        observed = subprocess.check_output([str(installed / name), "--version"], env=fixture_env, text=True, timeout=10)
+                        assert observed.strip() == f"{name} {version}"
                 assert daemon.poll() is None, "installer stopped the existing daemon"
                 for name, stream in (("vapor", old_cli), ("vapord", old_daemon)):
                     assert os.fstat(stream.fileno()).st_ino == original_inodes[name]
@@ -147,13 +165,17 @@ else:
                 live = request(sock, "GET", "/v1/snapshot")
                 assert live["leases"] == snapshot["leases"] and live["accounts"] == snapshot["accounts"]
                 assert state.read_bytes() == state_bytes, "installer modified daemon state"
-                assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", companion, sentinel.name}
+                assert {item.name for item in installed.iterdir()} == expected_names
 
             # A failed second staging copy must publish neither binary and clean only owned stages.
             current = {name: ((installed / name).stat().st_ino, digest(installed / name))
                        for name in ("vapor", "vapord")}
-            executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
-            executable(tools / "cp", r'''#!/usr/bin/env python3
+            fail_stage = "ln" if cli_binary else "cp"
+            if cli_binary:
+                executable(tools / "ln", "#!/bin/sh\nexit 23\n")
+            else:
+                executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
+                executable(tools / "cp", r'''#!/usr/bin/env python3
 import pathlib, shutil, sys
 source, destination = map(pathlib.Path, sys.argv[-2:])
 if source.name == "vapord":
@@ -163,9 +185,20 @@ shutil.copyfile(source, destination)
             install(expect_success=False)
             assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
                                for name in current}, "failed staging partially published an upgrade"
-            assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", companion, sentinel.name}
+            assert {item.name for item in installed.iterdir()} == expected_names
             assert sentinel.read_text() == "foreign file must survive installer cleanup"
             assert daemon.poll() is None and state.read_bytes() == state_bytes
+            if cli_binary:
+                # Roll back to the separate-image layout while the first process holds its lease.
+                (tools / fail_stage).unlink()
+                (payload / "vapor").unlink()
+                executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
+                environment["VAPOR_VERSION"] = "v0.6.6"
+                install()
+                assert not (installed / "vapor").samefile(installed / "vapord")
+                assert digest(installed / "vapord") == digest(shipped_daemon)
+                assert request(sock, "GET", "/v1/snapshot")["leases"] == snapshot["leases"]
+                assert state.read_bytes() == state_bytes
         finally:
             if daemon.poll() is None:
                 daemon.terminate()
@@ -174,7 +207,7 @@ shutil.copyfile(source, destination)
         assert daemon.returncode == 0
 
     # A directory (including a symlink to one) must never turn rename into a move-inside.
-    (tools / "cp").unlink()
+    (tools / fail_stage).unlink(missing_ok=True)
     blocked = root / "blocked"
     blocked.mkdir()
     executable(blocked / "vapor", "#!/bin/sh\nprintf 'preserve me\\n'\n")

@@ -2,6 +2,7 @@
 pub mod contracts;
 pub mod dispatch;
 pub mod lease;
+pub mod mission_routing;
 pub mod naming;
 pub mod ranking;
 pub mod rotation;

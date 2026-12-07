@@ -12,6 +12,8 @@ pub mod host_identity;
 pub mod import;
 pub mod interrupted;
 pub mod managed_codex;
+pub mod mission_receipts;
+pub mod mission_routing;
 pub mod native_codex_display;
 mod native_output;
 pub mod onboarding;

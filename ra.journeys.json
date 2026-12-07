@@ -1,6 +1,27 @@
 {
   "version": 1,
   "journeys": {
+    "mission-lifecycle": {
+      "title": "Start a Mission and return after a Forum answer",
+      "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
+      "steps": [
+        {"action":"Give the project an ongoing brief, start a pass, and checkpoint its progress.","expect":"The host records one linked session and its reserved fuel."},
+        {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."}
+      ],
+      "run":["python3","scripts/test-mission-lifecycle.py","target/debug"],
+      "sources":["scripts/test-mission-lifecycle.py","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
+    },
+    "steer-mission": {
+      "title": "Read a Mission and decide when it returns",
+      "start": "Open the actual terminal workspace with a synthetic Mission.",
+      "steps": [
+        {"action":"Open Missions and inspect its brief, goals and next return.","expect":"The same project and pending Forum question appear on a compact terminal.","image":"mission-detail.svg"},
+        {"action":"Request a pause and reload the host state.","expect":"The request carries the revision that was displayed and the updated row shows paused.","image":"mission-paused.svg"},
+        {"action":"Open an unavailable host and retry after reconnecting.","expect":"The connection failure is distinguishable from a connected host with no Missions.","image":"mission-recovery.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","steer_mission"],
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
     "onboard-codex-work": {
       "title": "Import and launch a managed Codex account",
       "start": "A temporary home contains two synthetic work seats. One has an expired check and the other belongs to another host.",

@@ -1010,6 +1010,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
 #[derive(Default)]
 struct MockRexState {
+    inspect_launch: Option<vapor_store::VaporStore>,
     sessions: Vec<RexSessionInfo>,
     next_id: usize,
     focus_calls: Vec<(String, Option<String>, Option<String>)>,
@@ -1060,6 +1061,15 @@ impl RexClient for MockRexClient {
         _provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
         let mut st = self.inner.lock().unwrap();
+        if let Some(db) = &st.inspect_launch {
+            let tasks = db.list_tasks().map_err(|error| error.to_string())?;
+            if !tasks
+                .iter()
+                .any(|task| task.id == _task_id && task.state == TaskState::Launching)
+            {
+                return Err("missing durable launch intent".into());
+            }
+        }
         st.next_id += 1;
         let sess_id = format!("rex-sess-{}", st.next_id);
         let win_id = format!("rex-win-{}", st.next_id);
@@ -3468,4 +3478,15 @@ async fn history_is_scoped_to_the_addressed_host_and_rejects_partial_cursors() {
         404
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, _home) = state_with_project("mission-launch", &mock);
+    mock.inner.lock().unwrap().inspect_launch = Some(state.vapor_store().unwrap());
+    state
+        .dispatch_task(dispatch_req("review the project"))
+        .await
+        .unwrap();
 }

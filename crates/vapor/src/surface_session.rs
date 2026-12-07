@@ -208,6 +208,10 @@ impl SurfaceFeed {
                 }
                 Ok(SurfaceUpdate::Snapshot) => self.showing_fallback = false,
                 Ok(SurfaceUpdate::Denied) => {
+                    state.missions.clear();
+                    state.mission_history.clear();
+                    state.mission_detail = false;
+                    state.mission_notice = Some("Access to this host ended.".into());
                     self.frames.close();
                     return FeedStatus::Denied;
                 }

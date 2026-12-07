@@ -1,0 +1,100 @@
+//! Read active Forum context independently of the display snapshot's recent history.
+use crate::{ForumPrimeContext, SqlVal, SqliteConn};
+use std::fmt::Write;
+
+pub(super) fn build(
+    conn: &SqliteConn,
+    project: &str,
+    max_tokens: usize,
+) -> Result<ForumPrimeContext, String> {
+    let budget = max_tokens.clamp(32, 8192);
+    let bytes = budget * 4;
+    let all = project.trim().is_empty() || project == "*";
+    let scope = if all { "" } else { " AND project=?1" };
+    let project_param = [SqlVal::from(project)];
+    let params = if all { &[][..] } else { &project_param[..] };
+    let mut brief = format!("# Vapor Forum Prime — `{project}`");
+    let count = |table: &str, condition: &str| -> Result<usize, String> {
+        Ok(conn.query(
+            &format!("SELECT COUNT(*) FROM plugin_forum__{table} WHERE {condition}{scope}"),
+            params,
+        )?[0]
+            .get_u64(0) as usize)
+    };
+    let kept = count("decisions", "status='kept'")?;
+    let open = count("questions", "answer IS NULL AND audience='owner'")?;
+    let active = count("tasks", "status IN ('claimed','in_progress')")?;
+    let sections = [
+        (
+            "Kept Decisions",
+            "decisions",
+            "status='kept'",
+            "substr(title,1,1024) || ': ' || substr(summary,1,8192)",
+            100,
+        ),
+        (
+            "Open Questions",
+            "questions",
+            "answer IS NULL",
+            "'[' || audience || '] (' || substr(author,1,256) || ') ' || substr(question,1,8192)",
+            100,
+        ),
+        (
+            "Active Fenced Claims",
+            "tasks",
+            "status IN ('claimed','in_progress')",
+            "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence || '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
+            100,
+        ),
+        (
+            "Recent Answers",
+            "questions",
+            "answer IS NOT NULL",
+            "substr(question,1,1024) || ': ' || substr(answer,1,8192)",
+            5,
+        ),
+        (
+            "Recent Threads",
+            "threads",
+            "1",
+            "id || ' [' || status || '] ' || substr(title,1,1024)",
+            5,
+        ),
+    ];
+    for (label, table, condition, line, limit) in sections {
+        if brief.len() >= bytes {
+            break;
+        }
+        let sql = format!(
+            "SELECT {line} FROM plugin_forum__{table} WHERE {condition}{scope}
+            ORDER BY updated_at_secs DESC,id LIMIT {limit}"
+        );
+        let rows = conn.query(&sql, params)?;
+        if !rows.is_empty() {
+            write!(brief, "\n\n## {label}").unwrap();
+        }
+        for row in rows {
+            writeln!(brief, "\n- {}", row.get_string(0)).unwrap();
+            if brief.len() >= bytes {
+                break;
+            }
+        }
+    }
+    if brief.len() > bytes {
+        let mut end = bytes - 4;
+        while !brief.is_char_boundary(end) {
+            end -= 1
+        }
+        brief.truncate(end);
+        brief.push_str("...\n");
+    }
+    Ok(ForumPrimeContext {
+        project: project.into(),
+        max_tokens: budget,
+        estimated_tokens: brief.len().div_ceil(4),
+        markdown: brief,
+        kept_decisions: kept,
+        open_owner_questions: open,
+        active_tasks: active,
+    })
+}

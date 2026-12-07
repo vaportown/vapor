@@ -14,10 +14,17 @@ pub enum WorkspaceTab {
     Pool,
     Forum,
     Plugins,
+    Missions,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [Self; 4] = [Self::Sessions, Self::Pool, Self::Forum, Self::Plugins];
+    pub const ALL: [Self; 5] = [
+        Self::Sessions,
+        Self::Pool,
+        Self::Forum,
+        Self::Plugins,
+        Self::Missions,
+    ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -26,6 +33,7 @@ impl WorkspaceTab {
             Self::Pool => "Pool",
             Self::Forum => "Forum",
             Self::Plugins => "Plugins",
+            Self::Missions => "Missions",
         }
     }
 
@@ -36,6 +44,7 @@ impl WorkspaceTab {
             Self::Pool => '2',
             Self::Forum => '3',
             Self::Plugins => '4',
+            Self::Missions => '5',
         }
     }
 }

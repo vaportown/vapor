@@ -233,12 +233,21 @@ impl Binding {
 }
 
 pub(crate) fn local_enrollment(account: &AccountRecord, host: &vapor_proto::HostId) -> bool {
-    let matches = |id: &vapor_proto::HostId| id == host || id.0 == crate::state::local_hostname();
-    account.host_id.as_ref().is_none_or(matches)
-        && account
-            .pinned_host
-            .as_ref()
-            .is_none_or(|id| matches(id) || id.0 == "local")
+    vapor_providers::host_identity::local_enrollment(
+        account,
+        Some(host),
+        &crate::state::local_hostname(),
+    )
+}
+
+pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId) -> bool {
+    local_enrollment(account, host)
+        && vapor_core::ranking::is_account_eligible(
+            account,
+            account.pinned_host.as_ref().unwrap_or(host),
+            &[],
+            false,
+        )
 }
 
 pub(crate) async fn advise(

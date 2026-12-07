@@ -280,6 +280,51 @@ pub fn probe_codex_usage_sync(
     )
 }
 
+/// Lists the models offered to this signed-in Codex profile. Both identity reads
+/// share the handshake and deadline with every page of the model list.
+pub(crate) fn mission_models(
+    bin: &str,
+    dir: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<Vec<Value>, String> {
+    let mut client = AppServerClient::spawn(bin, Some(dir), deadline, Some(cwd))?;
+    let identity = |client: &mut AppServerClient| {
+        let reply = client.call("account/read", json!({"refreshToken":false}), deadline)?;
+        let account = parse_account_identity(&reply);
+        if account.account_type.as_deref() != Some("chatgpt")
+            || (account.account_id.is_none() && account.email.is_none())
+        {
+            return Err("Sign in to the enrolled Codex subscription profile".to_string());
+        }
+        Ok::<_, String>(account)
+    };
+    let before = identity(&mut client)?;
+    let mut models = Vec::new();
+    let mut cursor = None::<String>;
+    for _ in 0..8 {
+        let page = client.call(
+            "model/list",
+            json!({"cursor":cursor,"limit":100,"includeHidden":false}),
+            deadline,
+        )?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| rows.len() <= 100)
+            .ok_or("Invalid Codex model page")?;
+        models.extend(rows.iter().filter(|row| row["hidden"] != true).cloned());
+        match &page["nextCursor"] {
+            Value::Null => {
+                verify_account_stable(&before, &identity(&mut client)?)?;
+                return Ok(models);
+            }
+            Value::String(s) if !s.is_empty() && s.len() <= 256 => cursor = Some(s.clone()),
+            _ => return Err("Invalid Codex model cursor".into()),
+        }
+    }
+    Err("Codex model catalog exceeded eight pages".into())
+}
+
 /// Qualifies a wrapped child's actual native configuration, including project-local options.
 /// This call is read-only and never redeems credits.
 pub fn probe_codex_child_usage(

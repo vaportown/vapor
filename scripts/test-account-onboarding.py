@@ -1,4 +1,5 @@
 """Run account discovery, qualification, and dispatch against a synthetic profile manager."""
+import json
 import os
 import pty
 import runpy
@@ -65,9 +66,9 @@ def verify(bins, home, fixture):
         VAPOR_DAEMON_URL="unix://" + str(sock),
     )
 
-    def cli(*args):
+    def cli(*args, cwd=home):
         return subprocess.check_output(
-            [bins / "vapor", *args], env=env, cwd=home, text=True, timeout=35
+            [bins / "vapor", *args], env=env, cwd=cwd, text=True, timeout=35
         )
 
     daemon = subprocess.Popen(
@@ -86,6 +87,12 @@ def verify(bins, home, fixture):
         cli("pool", "qualify", "codex:managed:" + fixture["KEY"])
         second = cli("pool", "import")
         assert "Already in the pool" in second and "another machine" in second, second
+        project = home / "src" / "studio"
+        (project / ".git").mkdir(parents=True)
+        routes = json.loads(cli("routing", "preview", "complex", cwd=project))["routes"]
+        assert routes[0]["account_id"] == "codex:managed:" + fixture["KEY"], routes
+        assert (routes[0]["model"], routes[0]["effort"]) == ("gpt-13-astra", "ultra"), routes
+        assert fixture["FOREIGN"] not in json.dumps(routes) and "gpt-99-astra" not in json.dumps(routes)
         launch_codex(bins / "vapor", home, env)
         assert not (home / "record").exists(), "Managed session did not close"
         print("Verified discovery, qualification, repeated sync, managed PTY launch, and release.")

@@ -243,6 +243,9 @@ where
                 }
                 on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
             }
+            if state.workspace == vapor_app_core::WorkspaceTab::Missions {
+                on_tick_or_action(Some(TuiAction::LoadMissions), &mut state);
+            }
             let icons = state.missing_icons(area);
             if !icons.is_empty() {
                 on_tick_or_action(Some(TuiAction::LoadIcons(icons)), &mut state);

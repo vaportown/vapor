@@ -69,10 +69,25 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
     }
 }
 
+pub(crate) fn mission_segment_started(
+    run: &str,
+    token: vapor_proto::LeaseToken,
+) -> std::io::Result<()> {
+    let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("missing HOME"))?;
+    vapor_providers::mission_receipts::start_segment(std::path::Path::new(&home), run, token)
+}
+
+pub(crate) fn mission_checkpointed(run: &str) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| {
+        vapor_providers::mission_receipts::checkpointed(std::path::Path::new(&home), run)
+    })
+}
+
 /// All paths here come from the wrapper's own child and are confined to the
 /// provider profile. Directory-wide modification time cannot identify a writer.
 #[derive(Clone)]
 pub(crate) struct NativeSource {
+    pub mission_run_id: Option<String>,
     pub bin: String,
     pub profile_key: String,
     pub kind: ProviderKind,
@@ -168,7 +183,7 @@ impl NativeSource {
                 .join("projects")
                 .join(vapor_providers::claude::slug_for_cwd(&self.cwd)),
             ProviderKind::Codex => self.profile.join("sessions"),
-            ProviderKind::Antigravity => return None,
+            ProviderKind::Antigravity => self.profile.join("brain"),
         }
         .canonicalize()
         .ok()?;
@@ -191,6 +206,19 @@ impl NativeSource {
                     stem.get(stem.len().saturating_sub(36)..)
                 }
                 ProviderKind::Claude if path.parent() == Some(root.as_path()) => Some(stem),
+                ProviderKind::Antigravity if stem == "transcript" => {
+                    let rel = path.strip_prefix(&root).ok()?;
+                    let mut parts = rel.iter();
+                    let id = parts.next().and_then(|s| s.to_str());
+                    if parts.eq([".system_generated", "logs", "transcript.jsonl"]
+                        .iter()
+                        .map(std::ffi::OsStr::new))
+                    {
+                        id
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
@@ -328,6 +356,24 @@ impl Tracker {
         session: &vapor_proto::SessionId,
         source: &NativeSource,
     ) {
+        if let Some(run) = source.mission_run_id.as_deref()
+            && let Some(home) = std::env::var_os("HOME")
+            && let Some((id, path)) = source.receipt_source()
+        {
+            let harness = match source.kind {
+                ProviderKind::Codex => "codex",
+                ProviderKind::Claude => "claude",
+                ProviderKind::Antigravity => "antigravity",
+            };
+            let receipt = vapor_providers::mission_receipts::Source {
+                harness: harness.into(),
+                id,
+                path,
+            };
+            let home = std::path::Path::new(&home);
+            let _ = vapor_providers::mission_receipts::observe(home, run, token, &receipt);
+            let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
+        }
         let previous = self.previous.take();
         let Some(binding) = transport.trail_binding(token) else {
             return;
@@ -517,10 +563,8 @@ const CLAUDE_BILLING_ENV: &[&str] = &[
 /// Custom billing routes, including API or cloud sessions, cannot use the enrollment's
 /// subscription evidence. Only instrument the ordinary local interactive form.
 pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKind) -> bool {
-    if !matches!(
-        (kind, spec.program.as_str()),
-        (ProviderKind::Claude, "claude") | (ProviderKind::Codex, "codex")
-    ) {
+    if !vapor_providers::mission_routing::metered_program(kind, std::path::Path::new(&spec.program))
+    {
         return false;
     }
     let markers: &[&str] = match kind {
@@ -541,6 +585,9 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     }
     // A queued prompt follows "--". It can contain arbitrary prose.
     let mut args = spec.argv.iter().take_while(|s| *s != "--");
+    if vapor_providers::mission_routing::metered_options(kind, args.clone().map(String::as_str)) {
+        return true;
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" | "-m" if args.next().is_some() => {}
@@ -603,6 +650,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-before-turn-{id}"));
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
+            mission_run_id: None,
             kind: ProviderKind::Claude,
             bin: "claude".into(),
             cwd: "/workspace".into(),
@@ -636,6 +684,7 @@ mod tests {
         )
         .unwrap();
         let source = NativeSource {
+            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/".into(),

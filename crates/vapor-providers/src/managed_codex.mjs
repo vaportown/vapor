@@ -1,7 +1,7 @@
 // Embedded in the provider adapter. The Diocles installation owns account configuration,
 // qualification, authentication, quota and process custody. Never read native auth files.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -157,6 +157,11 @@ async function run() {
   const unchanged = (version) => {
     if (manager.configPath() !== configPath || revision() !== version) denied("unavailable");
   };
+  // Route selection can outlive this bridge invocation. Match the qualified
+  // account and launcher from discovery without exporting private profile paths.
+  const routeBinding = (profile) => createHash("sha256")
+    .update(JSON.stringify([configPath, cfg.device.id, p.id, p.email, ...bindingFields.map((field) => profile[field])]))
+    .digest("hex");
   // Native initialization completes before the manager can record its client.
   // Bound those first RPCs, then let the manager collect each client on cancellation.
   const native = observer ? await module("resets") : null;
@@ -194,6 +199,44 @@ async function run() {
       return report(await inspect(p));
     }
     return report(row);
+  }
+  if (op === "models") {
+    if (!row.ready || !sha(row.identity)) denied(row.reason);
+    const version = revision();
+    const current = await loadSeat();
+    const bound = await profiles.resolveCodexProfile({ config: current, id: p.id });
+    if (bound.profileKey !== key || bound.accountKey !== row.identity) denied("unavailable");
+    const until = Date.now() + 8000;
+    const result = await profiles.withQualifiedClient(
+      { config: current, id: p.id },
+      async (client, identity) => {
+        if (!identity?.emailMatchesExpected || identity.accountKey !== row.identity) denied("unavailable");
+        const models = [];
+        let cursor = null;
+        for (let i = 0; i < 8; i++) {
+          if (Date.now() >= until) denied("unavailable");
+          const page = await client.request("model/list", { cursor, limit: 100, includeHidden: false });
+          if (!Array.isArray(page?.data) || page.data.length > 100) denied("unavailable");
+          for (const model of page.data) {
+            if (model?.hidden === true) continue;
+            const id = model?.model ?? model?.id;
+            if (typeof id !== "string" || id.length > 160 || !Array.isArray(model?.supportedReasoningEfforts)) continue;
+            models.push({ model: id, supportedReasoningEfforts: model.supportedReasoningEfforts.slice(0, 16).map(e => ({
+              reasoningEffort: typeof e?.reasoningEffort === "string" ? e.reasoningEffort.slice(0, 16) : null,
+            })) });
+          }
+          if (page.nextCursor == null) return models;
+          if (typeof page.nextCursor !== "string" || !page.nextCursor || page.nextCursor.length > 256) denied("unavailable");
+          cursor = page.nextCursor;
+        }
+        denied("unavailable");
+      },
+    );
+    if (result.state !== "collected") denied("unavailable");
+    const latest = await profiles.resolveCodexProfile({ config: await loadSeat(), id: p.id });
+    if (!sameBinding(bound, latest)) denied("unavailable");
+    unchanged(version);
+    return report({ identity: routeBinding(bound), models: result.result });
   }
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
@@ -293,7 +336,9 @@ async function run() {
   }
   if (op !== "launch" || !row.ready)
     denied(row.reason === "ready" ? "unavailable" : row.reason);
-  const bound = await profiles.resolveCodexProfile({ config: cfg, id: p.id });
+  const routedIdentity = process.env.VAPOR_MANAGED_CODEX_MODEL_BINDING;
+  const bound = await profiles.resolveCodexProfile({ config: await loadSeat(), id: p.id });
+  if (routedIdentity && (!sha(routedIdentity) || routedIdentity !== routeBinding(bound))) denied("unavailable");
   const opts = clientArgs(args);
   let child,
     completed,
