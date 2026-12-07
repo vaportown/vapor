@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/in
 curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
 ```
 
-The Vapor 0.7.4 GNU archive for x86_64 Linux runs on Ubuntu 24.04 LTS and 26.04 LTS. It targets glibc 2.39 and uses the system SQLite library. Linux ARM64 has a separate musl archive. [Download Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4)
+Since Vapor 0.7.3, the x86_64 GNU archive has supported Ubuntu 24.04 LTS and 26.04 LTS. It targets glibc 2.39 and uses the system SQLite library. On Linux ARM64, choose the musl archive. [Download the latest CLI release](https://github.com/vaportown/vapor/releases/latest)
 
 The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 
@@ -174,7 +174,7 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
   <img alt="Terminal showing Codex continuing on the same account after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex account hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that account. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex account hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that account. `vapord` also redeems one without a running session when a usage check shows a native account at 100% with more than an hour until it resets. Held and Diocles-managed accounts are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
 
 ### Rex task dispatch and `routing.toml`
 

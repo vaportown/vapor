@@ -4,6 +4,7 @@ mod command;
 pub use command::run_from_env;
 
 mod agy_login;
+mod auto_claim;
 mod blocking;
 pub mod http;
 mod missions;

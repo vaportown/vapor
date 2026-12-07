@@ -216,7 +216,7 @@ pub fn load_routing_config(home_dir: &Path) -> (Option<PathBuf>, RoutingConfig) 
     }
 }
 
-fn default_home_dir() -> PathBuf {
+pub(crate) fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -360,6 +360,9 @@ struct RuntimeNotes {
     auto_rename_interval_ms: AtomicU64,
     /// Serializes Rex pane relabelling so rapid renames always apply in order.
     relabel_lock: Mutex<()>,
+    auto_claim_reset: std::sync::atomic::AtomicBool,
+    /// When each account was last claimed for automatically.
+    auto_claims: Mutex<BTreeMap<AccountId, u64>>,
 }
 
 impl Default for RuntimeNotes {
@@ -378,6 +381,11 @@ impl Default for RuntimeNotes {
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
             relabel_lock: Mutex::new(()),
+            auto_claim_reset: crate::auto_claim::enabled(
+                std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
+            )
+            .into(),
+            auto_claims: Mutex::default(),
         }
     }
 }
@@ -2475,6 +2483,71 @@ impl DaemonState {
         *self.inner.runtime.managed_codex_displays.write().await = (now, displays);
     }
 
+    pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.inner.runtime.auto_claim_reset
+    }
+
+    pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
+        self.inner.ledger.read().await.get_account(id).cloned()
+    }
+
+    /// Records an automatic attempt unless one is already inside the cooldown.
+    pub(crate) async fn begin_auto_claim(&self, id: &AccountId, now: u64) -> bool {
+        let mut claims = self.inner.runtime.auto_claims.lock().await;
+        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
+        if claims
+            .get(id)
+            .is_some_and(|at| now.saturating_sub(*at) < cooldown)
+        {
+            return false;
+        }
+        claims.insert(id.clone(), now);
+        true
+    }
+
+    /// Keeps the local login shown for native Codex profiles ahead of its 15-minute expiry.
+    async fn refresh_native_codex_display(
+        &self,
+        rows: &[AccountRecord],
+        bin: &str,
+        home: &Path,
+        now: u64,
+    ) {
+        use vapor_providers::native_codex_display::NativeCodexDisplay;
+        // Native helpers consult the OS user's keychain, so another home is not inspected.
+        if !cfg!(test) && std::env::var_os("HOME").is_none_or(|own| Path::new(&own) != home) {
+            return;
+        }
+        // An explicit sync captures the same observations.
+        let Ok(_import) = self.inner.runtime.account_import_lock.try_lock() else {
+            return;
+        };
+        for row in rows {
+            let current = self
+                .inner
+                .runtime
+                .native_codex_displays
+                .read()
+                .await
+                .iter()
+                .any(|display| display.fresh_for_probe(row, now));
+            if current {
+                continue;
+            }
+            let (row, home, bin) = (row.clone(), home.to_owned(), bin.to_owned());
+            let observed =
+                crate::blocking::run(move || NativeCodexDisplay::observe(&row, &home, &bin, now))
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(display) = observed {
+                let mut displays = self.inner.runtime.native_codex_displays.write().await;
+                displays.retain(|old| old.id() != display.id());
+                displays.push(display);
+            }
+        }
+    }
+
     /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,
     /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` and `PoolEvent::UsageObserved`
     /// for each updated account, and returns the updated [`PoolSnapshot`].
@@ -2524,15 +2597,22 @@ impl DaemonState {
                 archive.is_some(),
             ),
             self.refresh_native_login(&accounts, agy_bin, home_dir),
-            self.refresh_managed_display(&accounts, home_dir, now)
+            async {
+                // Sequential: both take the import lock without waiting.
+                self.refresh_managed_display(&accounts, home_dir, now).await;
+                self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now)
+                    .await;
+            }
         );
+        let mut native_codex = Vec::new();
         let mut bindings = BTreeMap::new();
         let mut needs_seat_comparison = false;
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
-                for (account, identity) in updated {
+                for (account, identity, native) in updated {
+                    let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
                         continue;
                     }
@@ -2587,6 +2667,9 @@ impl DaemonState {
                         .then(|| ledger.set_account_readiness(&account.id, account.readiness))
                         .flatten();
                     let fresh = account.usage.is_some();
+                    if native {
+                        native_codex.push(account.id.clone());
+                    }
                     if let Some(usage) = account.usage {
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
@@ -2674,6 +2757,7 @@ impl DaemonState {
                     .await;
             });
         }
+        self.auto_claim_resets(&native_codex, codex_bin).await;
         Ok(self.snapshot().await)
     }
 
@@ -2770,6 +2854,118 @@ impl DaemonState {
         crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
+    /// The native Codex claim, journaled beside the pool state. It starts no follow-up
+    /// probe, so the probe pass can call it.
+    pub(crate) async fn claim_codex_reset(
+        &self,
+        account: AccountRecord,
+        codex_bin: &str,
+    ) -> io::Result<ClaimResetResponse> {
+        let owner_home = default_home_dir();
+        let profile = account
+            .config_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+            .unwrap_or_else(|| owner_home.join(".codex"));
+        if account
+            .id
+            .0
+            .starts_with(vapor_providers::managed_codex::PREFIX)
+            || vapor_providers::managed_codex::owns_profile(&owner_home, &profile)
+        {
+            return Ok(ClaimResetResponse {
+                account_id: account.id.clone(),
+                provider: account.provider,
+                status: ClaimResetStatus::Unavailable,
+                reason: Some("This account's reset is managed by Diocles".into()),
+                claim_url: None,
+                source: "diocles".into(),
+            });
+        }
+        let codex_bin = codex_bin.to_owned();
+        let config_dir = account.config_dir.as_deref().map(PathBuf::from);
+        let state_dir = self
+            .inner
+            .state_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
+        let journal_path = state_dir.join("codex-resets.json");
+        let account_id_str = account.id.0.clone();
+        let now = Self::now_secs();
+
+        let outcome = crate::blocking::run(move || {
+            vapor_providers::codex_rpc::claim_codex_reset_sync(
+                &codex_bin,
+                config_dir.as_deref(),
+                &account_id_str,
+                &journal_path,
+                now,
+                CODEX_CLAIM_TIMEOUT,
+            )
+        })
+        .await
+        .map_err(io::Error::other)?;
+
+        match outcome {
+            Ok(claim) => {
+                if claim.status == ClaimResetStatus::Restored {
+                    let stored = {
+                        let mut ledger = self.inner.ledger.write().await;
+                        let mut updated = ledger
+                            .get_account(&account.id)
+                            .cloned()
+                            .unwrap_or_else(|| account.clone());
+                        if let Some(usage) = claim.updated_usage {
+                            updated.usage = Some(usage);
+                        }
+                        // A hold placed while the claim ran stays in force.
+                        if !matches!(updated.readiness, AccountReadiness::Held { .. })
+                            || matches!(account.readiness, AccountReadiness::Held { .. })
+                        {
+                            updated.readiness = AccountReadiness::Ready;
+                        }
+                        ledger.upsert_account(updated);
+                        ledger
+                            .get_account(&account.id)
+                            .cloned()
+                            .expect("account was just upserted")
+                    };
+
+                    self.persist().await?;
+                    self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+                    if let Some(usage) = stored.usage.clone() {
+                        self.emit_event(PoolEvent::UsageObserved {
+                            account_id: stored.id.clone(),
+                            provider: stored.provider,
+                            usage,
+                        });
+                    }
+                }
+
+                Ok(ClaimResetResponse {
+                    account_id: account.id,
+                    provider: account.provider,
+                    status: claim.status,
+                    reason: claim.reason,
+                    claim_url: None,
+                    source: "native:codex".to_string(),
+                })
+            }
+            Err(err) => Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::NotClaimed,
+                reason: Some(err),
+                claim_url: None,
+                source: "native:codex".to_string(),
+            }),
+        }
+    }
+
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
     pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
@@ -2800,106 +2996,8 @@ impl DaemonState {
         };
 
         if account.provider == ProviderKind::Codex {
-            let owner_home = default_home_dir();
-            let profile = account
-                .config_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| owner_home.join(".codex"));
-            if account
-                .id
-                .0
-                .starts_with(vapor_providers::managed_codex::PREFIX)
-                || vapor_providers::managed_codex::owns_profile(&owner_home, &profile)
-            {
-                return Ok(ClaimResetResponse {
-                    account_id: account_id.clone(),
-                    provider: account.provider,
-                    status: ClaimResetStatus::Unavailable,
-                    reason: Some("This account's reset is managed by Diocles".into()),
-                    claim_url: None,
-                    source: "diocles".into(),
-                });
-            }
-            let codex_bin = crate::probe::resolve_codex_bin();
-            let config_dir = account.config_dir.as_deref().map(PathBuf::from);
-            let state_dir = self
-                .inner
-                .state_path
-                .as_deref()
-                .and_then(Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
-            let journal_path = state_dir.join("codex-resets.json");
-            let account_id_str = account.id.0.clone();
-            let now = Self::now_secs();
-
-            let outcome = crate::blocking::run(move || {
-                vapor_providers::codex_rpc::claim_codex_reset_sync(
-                    &codex_bin,
-                    config_dir.as_deref(),
-                    &account_id_str,
-                    &journal_path,
-                    now,
-                    CODEX_CLAIM_TIMEOUT,
-                )
-            })
-            .await
-            .map_err(io::Error::other)?;
-
-            match outcome {
-                Ok(claim) => {
-                    if claim.status == ClaimResetStatus::Restored {
-                        let stored = {
-                            let mut ledger = self.inner.ledger.write().await;
-                            let mut updated = ledger
-                                .get_account(&account.id)
-                                .cloned()
-                                .unwrap_or_else(|| account.clone());
-                            if let Some(usage) = claim.updated_usage {
-                                updated.usage = Some(usage);
-                            }
-                            updated.readiness = AccountReadiness::Ready;
-                            ledger.upsert_account(updated);
-                            ledger
-                                .get_account(&account.id)
-                                .cloned()
-                                .expect("account was just upserted")
-                        };
-
-                        self.persist().await?;
-                        self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
-                        if let Some(usage) = stored.usage.clone() {
-                            self.emit_event(PoolEvent::UsageObserved {
-                                account_id: stored.id.clone(),
-                                provider: stored.provider,
-                                usage,
-                            });
-                        }
-                    }
-
-                    return Ok(ClaimResetResponse {
-                        account_id: account.id,
-                        provider: account.provider,
-                        status: claim.status,
-                        reason: claim.reason,
-                        claim_url: None,
-                        source: "native:codex".to_string(),
-                    });
-                }
-                Err(err) => {
-                    return Ok(ClaimResetResponse {
-                        account_id: account.id,
-                        provider: account.provider,
-                        status: ClaimResetStatus::NotClaimed,
-                        reason: Some(err),
-                        claim_url: None,
-                        source: "native:codex".to_string(),
-                    });
-                }
-            }
+            let bin = crate::probe::resolve_codex_bin();
+            return self.claim_codex_reset(account, &bin).await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());

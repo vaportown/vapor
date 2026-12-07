@@ -56,13 +56,46 @@ impl NativeCodexDisplay {
             observed,
         })
     }
+    /// Asks the profile's own Codex app-server who is signed in. Vapor-created and
+    /// Diocles-owned profiles keep their labels.
+    pub fn observe(row: &AccountRecord, home: &Path, bin: &str, now: u64) -> Option<Self> {
+        let profile = Path::new(row.config_dir.as_deref()?);
+        if !Self::presentable(row)
+            || profile.starts_with(home.join(".config/vapor/profiles"))
+            || crate::managed_codex::owns_profile(home, profile)
+        {
+            return None;
+        }
+        let stamp = ProfileStamp::read(profile)?;
+        let timeout = std::time::Duration::from_secs(5);
+        let login = crate::codex_rpc::onboarding_login(bin, profile, false, timeout)?;
+        Self::capture(row, stamp, login.email, login.plan, now)
+    }
+
+    pub fn id(&self) -> &AccountId {
+        &self.id
+    }
+
+    /// False once the observation nears expiry or the sign-in file changes.
+    pub fn fresh_for_probe(&self, row: &AccountRecord, now: u64) -> bool {
+        row.id == self.id
+            && row.config_dir.as_deref().map(Path::new) == Some(&self.profile)
+            && now >= self.observed
+            && now - self.observed < 600
+            && ProfileStamp::read(&self.profile).as_ref() == Some(&self.stamp)
+    }
+
+    fn presentable(row: &AccountRecord) -> bool {
+        row.provider == ProviderKind::Codex
+            && row.host_id.is_none()
+            && row.pinned_host.is_none()
+            && matches!(row.label.as_str(), "Codex (default)" | "Codex (env)")
+    }
+
     pub fn present(&self, row: &mut AccountRecord, now: u64) {
-        if row.provider != ProviderKind::Codex
+        if !Self::presentable(row)
             || row.id != self.id
-            || row.host_id.is_some()
-            || row.pinned_host.is_some()
             || row.config_dir.as_deref().map(Path::new) != Some(&self.profile)
-            || !matches!(row.label.as_str(), "Codex (default)" | "Codex (env)")
             || now < self.observed
             || now - self.observed >= 900
             || ProfileStamp::read(&self.profile).as_ref() != Some(&self.stamp)
