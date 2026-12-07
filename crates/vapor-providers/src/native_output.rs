@@ -11,18 +11,49 @@ pub(crate) fn read(
     timeout: Duration,
     limit: usize,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
+    command.stdin(Stdio::null());
+    read_and_reap(command, timeout, limit, None)
+}
+
+/// A passive authority owns the app-server and its journal. Closing its stdin
+/// asks it to cancel and collect its child before the final process watchdog.
+pub(crate) fn read_observer(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+    cleanup: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let (control, input) = UnixStream::pair()?;
+    command.stdin(OwnedFd::from(input));
+    read_and_reap(command, timeout, limit, Some((control, cleanup)))
+}
+
+fn read_and_reap(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+    control: Option<(UnixStream, Duration)>,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
     let (output, writer) = UnixStream::pair()?;
     let mut child = command
-        .stdin(Stdio::null())
         .stdout(OwnedFd::from(writer))
         .stderr(Stdio::null())
         .spawn()?;
-    drop(command); // The child owns the only remaining writer.
+    drop(command);
     let result = collect(output, &mut child, deadline, limit);
     if result.is_err() && child.try_wait()?.is_none() {
-        child.kill()?;
-        child.wait()?;
+        if let Some((input, grace)) = control {
+            drop(input);
+            let deadline = Instant::now() + grace;
+            while child.try_wait()?.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+            child.wait()?;
+        }
     }
     result
 }
@@ -68,6 +99,30 @@ fn collect(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn observer_can_finalize_after_the_read_deadline() {
+        let directory =
+            std::env::temp_dir().join(format!("vapor-observer-{:x}", rand::random::<u128>()));
+        fs::create_dir(&directory).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&directory)
+            .args(["-c", "read -r control; echo collected > result"]);
+        let error = read_observer(
+            command,
+            Duration::from_millis(100),
+            1024,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            fs::read_to_string(directory.join("result")).unwrap(),
+            "collected\n"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn deadline_closes_stdout_even_if_a_helper_inherited_it() {

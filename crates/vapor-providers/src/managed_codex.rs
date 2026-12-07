@@ -24,7 +24,7 @@ pub struct ManagedCodexSeat {
 pub struct Observation {
     pub reason: String,
     pub usage: Option<UsageSnapshot>,
-    pub subject: Option<String>,
+    pub payer_key: Option<String>,
     pub plan: Option<String>,
 }
 
@@ -89,12 +89,21 @@ fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> 
         .env("HOME", home)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH");
-    let timeout = Duration::from_secs(match op {
-        "inventory" => 8,
-        "qualify" => 90,
-        _ => 30,
-    });
-    let (status, bytes) = crate::native_output::read(command, timeout, 131072)?;
+    let (status, bytes) = if op == "observe" {
+        command.arg("--watch-parent");
+        // The JS soft deadline is 25s. At 35s, EOF asks the owner to abort.
+        // Two 3s startup RPCs, native close (up to 4s), journal fsync and
+        // release of the profile lock have a separate final cleanup allowance.
+        crate::native_output::read_observer(
+            command,
+            Duration::from_secs(35),
+            131072,
+            Duration::from_secs(15),
+        )?
+    } else {
+        let timeout = Duration::from_secs(if op == "qualify" { 90 } else { 8 });
+        crate::native_output::read(command, timeout, 131072)?
+    };
     if !status.success() {
         return Err(io::Error::other("Diocles authority unavailable"));
     }

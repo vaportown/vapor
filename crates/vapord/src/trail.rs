@@ -17,6 +17,13 @@ impl Identity {
         if subject.is_empty() || subject.len() > 1024 {
             return None;
         }
+        Self::from_key(account_key(kind, subject), plan)
+    }
+
+    pub(crate) fn from_key(key: String, plan: Option<&str>) -> Option<Self> {
+        if !vapor_providers::managed_codex::valid_key(&key) {
+            return None;
+        }
         let plan = plan
             .filter(|x| {
                 !x.is_empty()
@@ -27,10 +34,7 @@ impl Identity {
                     })
             })
             .map(str::to_owned);
-        Some(Self {
-            key: account_key(kind, subject),
-            plan,
-        })
+        Some(Self { key, plan })
     }
 }
 

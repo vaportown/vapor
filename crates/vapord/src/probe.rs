@@ -32,6 +32,9 @@ use vapor_providers::claude_reset::{
 use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
+// The daemon already serializes probe passes. A permit owned by the blocking
+// job also survives a disconnected request until its authority finishes cleanup.
+static MANAGED_OBSERVER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -151,7 +154,9 @@ pub(crate) async fn probe_observations(
                 let home = home_dir.to_owned();
                 jobs.spawn(async move {
                     let observed = if account.config_dir.is_none() {
+                        let permit = MANAGED_OBSERVER.acquire().await.ok()?;
                         crate::blocking::run(move || {
+                            let _permit = permit;
                             vapor_providers::managed_codex::observe(&home, &key)
                         })
                         .await
@@ -167,9 +172,9 @@ pub(crate) async fn probe_observations(
                     account.readiness =
                         vapor_providers::onboarding::managed_readiness(reason == "ready", reason);
                     let identity = observed.as_ref().and_then(|o| {
-                        o.subject
-                            .as_deref()
-                            .and_then(|s| Identity::new(ProviderKind::Codex, s, o.plan.as_deref()))
+                        o.payer_key
+                            .clone()
+                            .and_then(|key| Identity::from_key(key, o.plan.as_deref()))
                     });
                     account.usage = observed.and_then(|o| o.usage);
                     Some((idx, account, identity))

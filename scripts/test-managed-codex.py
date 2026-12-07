@@ -28,7 +28,7 @@ const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
 export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
-export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
+export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
 export const qualifyCodexProfile=async()=>{if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'}};
 export const resolveCodexProfile=async({config})=>({profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),executable:join(base,'client'),lockDir:base,home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite')});
 export const directCodexEnvironment=(p,env)=>({...env,CODEX_HOME:p.home,CODEX_SQLITE_HOME:p.sqliteHome});
@@ -37,13 +37,34 @@ export const verifyCodexProfileAuth=async()=>{
  if(flag('enableReserveAtAuth')){const path=configPath();const cfg=JSON.parse(readFileSync(path));cfg.reserveLastAccount=true;writeFileSync(path,JSON.stringify(cfg));}
  return {identityVerified:true,accountKey:'3'.repeat(64),status:{}};
 };
-export const withQualifiedClient=async(_args,fn)=>{
- const first={kind:'primary',usedPercent:12,windowDurationMins:300,resetsAt:2100000000};
- const second={kind:'secondary',usedPercent:34,windowDurationMins:10080,resetsAt:2100000000};
- const windows=flag('weeklyOnly')?[{...second,kind:'primary'}]:[first,second];
- const account={type:'chatgpt',email:'one@example.test',planType:'plus',accountId:flag('identityConflict')?'other':'mock'};
- const client={request:async n=>n==='account/read'?{account}:{accountId:'mock'}};
- return {state:'collected',result:await fn(client,{emailMatchesExpected:true},{windows})};
+export const withQualifiedClient=async()=>{writeFileSync(join(base,'unsafe-generic'),'');throw Error('Generic operations are forbidden for observation');};
+export const createCodexClient=async({signal})=>{
+ let done;
+ const collected=new Promise(resolve=>{done=resolve;});
+ return { signal:flag('legacyClose')?new AbortController().signal:signal, collected,
+   close:async()=>{done();return {stopped:true,groupGone:true};} };
+};
+export const withQualifiedUsage=flag('genericOnly')?undefined:async(options,read)=>{
+ if(flag('fenced')) return {state:'blocked',reason:'profile_quarantined'};
+ if(flag('abandoned-passive')) unlinkSync(join(base,'abandoned-passive'));
+ const client=await options.createClient({});
+ const lock=join(base,'reader-lock');writeFileSync(lock,'',{flag:'wx'});
+ try {
+   if(flag('pauseRead')){
+     writeFileSync(join(base,'reader-started'),'');
+     await Promise.race([client.collected,new Promise(resolve=>{if(client.signal.aborted)resolve();else client.signal.addEventListener('abort',resolve,{once:true});})]);
+     return {state:'blocked',reason:'profile_client_unavailable'};
+   }
+   const first={kind:'primary',usedPercent:12,windowDurationMins:300,resetsAt:2100000000};
+   const second={kind:'secondary',usedPercent:34,windowDurationMins:10080,resetsAt:2100000000};
+   const windows=flag('weeklyOnly')?[{...second,kind:'primary'}]:[first,second];
+   const identity={id:'one',accountKey:'3'.repeat(64),emailMatchesExpected:true};
+   const status={windows,accountKey:flag('identityConflict')?'4'.repeat(64):identity.accountKey};
+   const result=await read(undefined,identity,status);
+   if(options.includeTrailPayer!==true)throw Error('missing opt-in');
+   const trailPayer=flag('legacyPayer')?undefined:{accountKey:flag('badPayer')?'wrong':'8'.repeat(64),plan:'plus'};
+   return {state:flag('finalChanged')?'blocked':'collected',custodyCollected:!flag('uncollected'),identity,result,trailPayer};
+ }finally { await client.close(); unlinkSync(lock); }
 };
 export const summarizeCodexWindows=()=>({quotaLimited:flag('limited')});
 export const modelHold=()=>null;
@@ -70,7 +91,7 @@ def setup(home):
     source = home / 'owner/runner/src'
     source.mkdir(parents=True)
     (source/'fixture.mjs').write_text(FIXTURE)
-    for name in ['config','codex-profiles','account-policy','local-codex-capacity','managed-sessions','files']:
+    for name in ['config','codex-profiles','account-policy','local-codex-capacity','managed-sessions','files','resets']:
         (source / f'{name}.mjs').write_text("export * from './fixture.mjs';\n")
     owner = source.parent / 'bin/diocles'; owner.parent.mkdir(); owner.write_text('fixture'); owner.chmod(0o700)
     alias = home / '.local/bin/diocles'; alias.parent.mkdir(parents=True); alias.symlink_to(owner)
@@ -127,9 +148,33 @@ def main(binary):
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
-        obs=read('observe',KEY); assert obs['subject']=='mock' and obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
+        obs=read('observe',KEY); assert obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
+        assert obs['payer_key']=='8'*64 and obs['plan']=='plus'
+        for flag in ['legacyPayer','badPayer']:
+            (home/flag).touch(); older=read('observe',KEY)
+            assert older['usage'] and older['payer_key'] is None and older['plan'] is None
+            (home/flag).unlink()
+        assert not (home/'unsafe-generic').exists()
         (home/'weeklyOnly').touch(); weekly=read('observe',KEY)['usage']; assert weekly['five_hour'] is None and weekly['weekly']['used']==3400; (home/'weeklyOnly').unlink()
-        (home/'identityConflict').touch(); conflict=subprocess.run(command('observe',KEY),capture_output=True,timeout=5); assert conflict.returncode and not conflict.stdout; (home/'identityConflict').unlink()
+        for flag in ['identityConflict','finalChanged','uncollected','fenced','genericOnly']:
+            (home/flag).touch()
+            rejected=subprocess.run(command('observe',KEY),capture_output=True,timeout=5)
+            assert rejected.returncode or json.loads(rejected.stdout)['usage'] is None
+            (home/flag).unlink()
+        (home/'abandoned-passive').touch(); assert read('observe',KEY)['usage'] and not (home/'abandoned-passive').exists()
+        (home/'pauseRead').touch()
+        for legacy_close in [False, True]:
+            if legacy_close: (home/'legacyClose').touch()
+            with subprocess.Popen(command('observe',KEY,'--watch-parent'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as reader:
+                deadline=time.monotonic()+4
+                while not (home/'reader-started').exists() and reader.poll() is None and time.monotonic()<deadline: time.sleep(.01)
+                assert (home/'reader-started').exists()
+                reader.stdin.close()
+                assert reader.wait(timeout=5) in [0,1]
+                assert not (home/'reader-lock').exists()
+            (home/'reader-started').unlink()
+        (home/'pauseRead').unlink()
+        assert read('observe',KEY)['usage']
         bad=subprocess.run(command('launch',KEY,binary,'--config','model_provider="other"'),capture_output=True,timeout=5);assert bad.returncode and not (home/'record').exists()
         (home/'limited').touch(); denied=subprocess.run(command('launch',KEY,binary),capture_output=True,timeout=5);assert denied.returncode and not (home/'record').exists();(home/'limited').unlink()
         config_path=canonical
