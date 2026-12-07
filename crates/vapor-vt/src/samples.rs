@@ -38,7 +38,7 @@ pub const CODEX_USAGE_LIMIT: &str = "\x1b[2J\x1b[H■ You’ve hit your usage li
 /// Codex's folder question about [`FOLDER`], pointer on the accepting choice. `CodexState`
 /// has no state for it (it classifies as `Unknown`); [`crate::read_folder_question`] reads
 /// it. Accepting takes Enter.
-pub const CODEX_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H\r\n  Folder access\r\n  /tmp/vapor-fixture/project\r\n\r\n  Trust this folder? Codex can read, edit, and run files.\r\n\r\n› 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n\r\n  enter continue · esc back";
+pub const CODEX_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H\r\n  Folder access\r\n  /tmp/vapor-fixture/project\r\n\r\n  Trust this folder? Codex can read, edit, and run files.\r\n\r\n› 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n\r\n  enter continue · esc back · ⌃c quit";
 
 /// Antigravity with an empty composer: `AntigravityState::EmptyInputBox`.
 pub const ANTIGRAVITY_IDLE: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\n? for shortcuts       auto · Gemini 4 Carbon · medium";
