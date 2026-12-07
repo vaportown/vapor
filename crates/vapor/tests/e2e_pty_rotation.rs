@@ -448,7 +448,7 @@ mod unix_e2e {
         assert!(
             captured.contains(&vapor_vt::encode_osc_7501(
                 vapor_vt::ProgramStatus::Blocked,
-                "Continued on Account B: it offers paid usage; Vapor sent nothing",
+                "Continued on Account B: it offers paid usage; handoff typed, Enter held back",
             )),
             "expected the session to say why it stopped:\n{captured}"
         );

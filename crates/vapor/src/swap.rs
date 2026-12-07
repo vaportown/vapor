@@ -43,6 +43,8 @@ const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
 /// to be drawn,
 const PROMPT_DRAWN_STEPS: u32 = 20;
+/// this long quiet before the text goes in,
+const PROMPT_SETTLE_STEPS: u32 = 3;
 /// this long when the client draws nothing at all in answer,
 const PROMPT_NO_ECHO_STEPS: u32 = 7;
 /// and this long after each Enter for the editor to empty.
@@ -60,9 +62,11 @@ enum PromptDelivery {
     /// The person typed into the client while the prompt was going in; Enter was left to
     /// them.
     PersonTook,
-    /// The client showed a choice that would move the account onto paid usage, so no key
-    /// was sent.
+    /// The client showed a choice that would move the account onto paid usage (or was
+    /// part-way through drawing) before anything was typed, so no key was sent.
     PaidUsageOnScreen,
+    /// The text went in, then the client showed such a choice, so Enter was held back.
+    EnterWithheld,
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the interactive loop checks whether the host terminal was resized.
@@ -470,8 +474,10 @@ impl LivePty {
     /// Sends keys on the person's behalf, unless the client's screen offers a choice that
     /// would move the account onto paid usage ([`offers_paid_usage`]): then nothing is sent
     /// and the answer is `false`. Every automated key goes through here.
+    ///
+    /// A frame part-way drawn is not read, so nothing is sent then either.
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
-        if offers_paid_usage(&self.screen) {
+        if !self.screen.frame_complete() || offers_paid_usage(&self.screen) {
             return Ok(false);
         }
         self.write_bytes(bytes).map(|()| true)
@@ -504,6 +510,16 @@ impl LivePty {
         person_typed: impl Fn() -> Option<Duration>,
     ) -> Result<PromptDelivery, String> {
         let collapsed = collapse_prompt_line(line);
+        let step = pace.enter_delay.max(Duration::from_millis(1));
+        // A client can open a dialog just after its first empty prompt. Let it settle, so
+        // the text goes to the editor and not to a menu drawn a moment later.
+        let settle_from = Instant::now();
+        self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
+            let now = Instant::now();
+            now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
+                && now.duration_since(pty.last_output) >= step * PROMPT_SETTLE_STEPS
+                && pty.screen.frame_complete()
+        })?;
         let typed = self.modes.typed_text(&collapsed);
         let typed_at = Instant::now();
         let output_before = self.last_output;
@@ -518,7 +534,6 @@ impl LivePty {
         }
 
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
-        let step = pace.enter_delay.max(Duration::from_millis(1));
         self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
             let now = Instant::now();
             let quiet = now.duration_since(pty.last_output) >= step;
@@ -537,7 +552,7 @@ impl LivePty {
                 .send_keys(b"\r")
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
-                return Ok(PromptDelivery::PaidUsageOnScreen);
+                return Ok(PromptDelivery::EnterWithheld);
             }
             // Only a finished frame without a draft counts: a frame part-way drawn, or not
             // yet redrawn at a new width, shows no draft either.
@@ -1509,6 +1524,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 ProgramStatus::Blocked,
                                 &format!(
                                     "Continued on {}: it offers paid usage; Vapor sent nothing",
+                                    active.account.label
+                                ),
+                                last_osc_status,
+                            )?;
+                            break;
+                        }
+                        if delivery == PromptDelivery::EnterWithheld {
+                            emit_osc_force(
+                                host_out,
+                                ProgramStatus::Blocked,
+                                &format!(
+                                    "Continued on {}: it offers paid usage; handoff typed, Enter held back",
                                     active.account.label
                                 ),
                                 last_osc_status,
