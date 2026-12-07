@@ -31,6 +31,12 @@ use vapord::state::DaemonState;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// macOS can delay a burst of freshly spawned shell fixtures beyond the production
+// routing deadline. Limit independent process fixtures, keeping each case's own
+// concurrent requests, deadlines, process groups, and receipts intact.
+#[cfg(target_os = "macos")]
+static NATIVE_FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -439,6 +445,8 @@ async fn websocket_pushes_initial_snapshot_and_live_events() {
 
 #[tokio::test]
 async fn reaper_expires_stale_leases_and_reset_hook_runs() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let dir = unique_temp_dir("reaper-hook");
     let hook_out = dir.join("hook.out");
     let hook_cmd = format!(
@@ -569,6 +577,8 @@ async fn unix_socket_serves_health_endpoint() {
 #[cfg(unix)]
 #[tokio::test]
 async fn plugins_list_and_test_endpoints() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = unique_temp_dir("plugins-api");
@@ -627,28 +637,39 @@ async fn plugins_list_and_test_endpoints() {
 #[cfg(unix)]
 #[tokio::test]
 async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = unique_temp_dir("emit-event");
-    let plugin_dir = dir.join("session-observer");
+    let dir = tempfile::tempdir().expect("create private observer directory");
+    let plugin_dir = dir.path().join("session-observer");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
-    let observed_file = dir.join("observed.json");
+    let fifo = plugin_dir.join("observed.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create observer receipt pipe")
+            .success()
+    );
+    let pipe = tokio::net::unix::pipe::OpenOptions::new();
+    let receipt = pipe.open_receiver(&fifo).unwrap();
+    // Until the hook opens its end, keep the reader from seeing a premature EOF.
+    let _initial_writer = pipe.open_sender(&fifo).unwrap();
     let script = plugin_dir.join("observe.sh");
+    // Raw JSON cannot contain NUL. Emit it only after cat has copied all of stdin.
     std::fs::write(
         &script,
-        format!("#!/bin/sh\ncat > \"{}\"\n", observed_file.display()),
+        "#!/bin/sh\nexec > observed.fifo\ncat && printf '\\000'\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let manifest = format!(
-        "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
-        script.display()
-    );
+    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"./observe.sh\"]\n";
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
 
-    let registry = PluginRegistry::load_from_dir(&dir);
+    let registry = PluginRegistry::load_from_dir(dir.path());
     let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
     let (addr, handle) = spawn_test_server(state).await;
 
@@ -711,30 +732,147 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     assert_eq!(ev2, emit_req.event);
 
     // 2. Observer plugin receives the same event JSON on stdin.
-    let mut plugin_payload = None;
-    for _ in 0..40 {
-        if let Ok(content) = std::fs::read_to_string(&observed_file)
-            && !content.is_empty()
-        {
-            plugin_payload = Some(content);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let raw = plugin_payload.expect("observer plugin wrote stdin payload");
-    let observed: PoolEvent = serde_json::from_str(&raw).expect("parse plugin stdin payload");
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(receipt).read_until(0, &mut raw),
+    )
+    .await
+    .expect("observer did not finish its receipt within 10 seconds")
+    .expect("read observer stdin");
+    assert_eq!(raw.pop(), Some(0), "missing observer completion marker");
+    let observed: PoolEvent = serde_json::from_slice(&raw).expect("parse plugin stdin payload");
     assert_eq!(observed, emit_req.event);
 
     handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Import and submitted reset claims can both start native usage probes. Give these API
+// tests a private environment, including the background work that outlives the response.
+#[cfg(unix)]
+fn account_fixture_home(test: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const FIXTURE: &str = "VAPOR_TEST_ACCOUNT_API_HOME";
+    const PREFIX: &str = "vapord-account-api-";
+    const MARKER: &str = ".fixture-owner";
+    let temp_root = std::env::temp_dir().canonicalize().unwrap();
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        let path = PathBuf::from(path);
+        assert!(
+            path.parent() == Some(temp_root.as_path())
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(PREFIX.as_bytes()))
+                && std::env::var_os("HOME").as_deref() == Some(path.as_os_str())
+                && path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+                && path
+                    .join(MARKER)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 == 0)
+                && std::fs::read_to_string(path.join(MARKER)).is_ok_and(|owner| owner == test),
+            "account fixture requires the parent-created private test home"
+        );
+        return Some(path);
+    }
+    let home = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&temp_root)
+        .unwrap();
+    std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(home.path().join(MARKER))
+        .unwrap()
+        .write_all(test.as_bytes())
+        .unwrap();
+    let claude = home.path().join("fixture-claude");
+    std::fs::write(&claude, r#"#!/bin/sh
+case "$*" in
+  "auth status --json")
+    [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ] || exit 1
+    : > "$HOME/fixture-status-read"
+    echo '{"loggedIn":true}' ;;
+  *"-p /usage")
+    [ -z "$CLAUDE_CONFIG_DIR" ] || exit 1
+    echo '{"type":"result","num_turns":0,"total_cost_usd":0,"result":"Current session: 25% used · resets 3pm (UTC)"}' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TMPDIR", &temp_root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("VAPOR_CLAUDE_BIN", claude)
+        .env("VAPOR_CODEX_BIN", home.path().join("unavailable-codex"))
+        .env(FIXTURE, home.path())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "{test} failed in the isolated account fixture"
+    );
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn account_fixture_rejects_an_external_home_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_root = std::env::temp_dir().canonicalize().unwrap();
+    let home = tempfile::Builder::new()
+        .prefix("vapord-account-api-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&temp_root)
+        .unwrap();
+    let claude = home.path().join(".claude.json");
+    let codex = home.path().join(".codex/auth.json");
+    std::fs::create_dir(codex.parent().unwrap()).unwrap();
+    for file in [&claude, &codex] {
+        std::fs::write(file, "existing fixture data").unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "import_accounts_is_insert_only_and_preserves_existing_state",
+        ])
+        .env_clear()
+        .env("PATH", home.path())
+        .env("TMPDIR", &temp_root)
+        .env("HOME", home.path())
+        .env("VAPOR_TEST_ACCOUNT_API_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("parent-created private test home"));
+    for file in [&claude, &codex] {
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "existing fixture data"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn claim_reset_dispatches_to_claude_capability_plugin() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = unique_temp_dir("claim-reset-plugin");
+    let Some(dir) = account_fixture_home("claim_reset_dispatches_to_claude_capability_plugin")
+    else {
+        return;
+    };
     let plugin_dir = dir.join("claude-reset");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
@@ -757,6 +895,7 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
 
     let registry = PluginRegistry::load_from_dir(&dir);
     let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
+    let mut events = state.subscribe();
     let (addr, handle) = spawn_test_server(state).await;
 
     let acc = make_account("claude-work", ProviderKind::Claude);
@@ -782,30 +921,52 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
         Some("https://claude.ai/settings/usage")
     );
 
+    let usage = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let PoolEvent::UsageObserved {
+                account_id, usage, ..
+            } = events.recv().await.unwrap()
+                && account_id.0 == "claude-work"
+            {
+                return usage;
+            }
+        }
+    })
+    .await
+    .expect("the submitted claim must refresh usage through the fixture provider");
+    assert_eq!(usage.five_hour.unwrap().used, BasisPoints(2500));
+
     handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn import_accounts_is_insert_only_and_preserves_existing_state() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
+    #[cfg(unix)]
+    let Some(home) =
+        account_fixture_home("import_accounts_is_insert_only_and_preserves_existing_state")
+    else {
+        return;
+    };
+    #[cfg(not(unix))]
     let home = unique_temp_dir("import-home");
     let state_path = home.join("state/pool.json");
 
     let claude_dir = home.join(".claude");
     std::fs::create_dir_all(&claude_dir).unwrap();
-    std::fs::write(
-        home.join(".claude.json"),
-        r#"{"oauthAccount":{"emailAddress":"dev@example.com"}}"#,
-    )
-    .unwrap();
+    use std::io::Write;
+    std::fs::File::create_new(home.join(".claude.json"))
+        .unwrap()
+        .write_all(br#"{"oauthAccount":{"emailAddress":"dev@example.com"}}"#)
+        .unwrap();
 
     let codex_dir = home.join(".codex");
     std::fs::create_dir_all(&codex_dir).unwrap();
-    std::fs::write(
-        codex_dir.join("auth.json"),
-        r#"{"email":"codex@example.com"}"#,
-    )
-    .unwrap();
+    std::fs::File::create_new(codex_dir.join("auth.json"))
+        .unwrap()
+        .write_all(br#"{"email":"codex@example.com"}"#)
+        .unwrap();
 
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
         .with_home_dir(home.clone());
@@ -871,6 +1032,12 @@ async fn import_accounts_is_insert_only_and_preserves_existing_state() {
     assert_eq!(resp2.skipped.len(), 2);
 
     handle.abort();
+    #[cfg(unix)]
+    assert!(
+        home.join("fixture-status-read").is_file(),
+        "the fixture must handle native Claude sign-in checks"
+    );
+    #[cfg(not(unix))]
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -882,7 +1049,8 @@ async fn hold_unhold_and_delete_account_endpoints() {
     std::fs::create_dir_all(&profile_dir).unwrap();
     std::fs::write(profile_dir.join("sentinel.txt"), "do-not-delete").unwrap();
 
-    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None);
+    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
+        .with_home_dir(dir.clone());
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
@@ -1878,6 +2046,8 @@ set_provider = "codex"
 #[cfg(unix)]
 #[tokio::test]
 async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing_endpoint() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = unique_temp_dir("routing-plugin-ok");
@@ -1969,6 +2139,8 @@ timeout_secs = 5
 #[cfg(unix)]
 #[tokio::test]
 async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
     // 1. Failing (non-zero exit) plugin fails open to deterministic default_plan.
@@ -2056,6 +2228,8 @@ fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> Plugin
 #[cfg(unix)]
 #[tokio::test]
 async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let dir = unique_temp_dir("select-account");
     let registry = routing_hook(&dir, "select_account", r#"{"account_id":"preferred"}"#);
     let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
@@ -2112,6 +2286,8 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
 #[cfg(unix)]
 #[tokio::test]
 async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let dir = unique_temp_dir("invalid-routing");
     let home = dir.join("home");
     let config = home.join(".config/vapor");
@@ -2158,6 +2334,8 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
 #[cfg(unix)]
 #[tokio::test]
 async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     for (index, output, bucket, cap_override) in [
         (0, r#"{"session_label":"ops"}"#, "ci", false),
         (1, r#"{"project":"ops"}"#, "ci", false),
@@ -2704,6 +2882,8 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     if support::rerun_in_installed_layout(
         "dispatch_persists_model_title_and_content_addressed_icon",
     ) {
@@ -2930,6 +3110,8 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
 #[cfg(unix)]
 #[tokio::test]
 async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("name-plugin", &mock);
     let plugins = dir.join("plugins");
@@ -3070,6 +3252,8 @@ esac"#,
 #[cfg(unix)]
 #[tokio::test]
 async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("lifecycle-plugin", &mock);
     let plugins = dir.join("plugins");
@@ -3159,6 +3343,8 @@ printf '%s\n' "$payload" >> payloads.jsonl"#,
 #[cfg(unix)]
 #[tokio::test]
 async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("target-proj", &mock);
     std::fs::create_dir_all(dir.join("home/src/other-proj/.git")).unwrap();
@@ -3235,6 +3421,8 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
 #[cfg(unix)]
 #[tokio::test]
 async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("unpin-race", &mock);
     let plugins = dir.join("plugins");
