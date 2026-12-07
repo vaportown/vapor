@@ -1965,6 +1965,84 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
 }
 
 #[tokio::test]
+async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
+    use ProviderKind::{Antigravity, Codex};
+    enum Expected {
+        Class(&'static str),
+        Pin(ProviderKind),
+    }
+    use Expected::{Class, Pin};
+
+    let home = unique_temp_dir("dispatch-work-class");
+    let config = home.join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    let routing_path = config.join("routing.toml");
+    let state_path = home.join("pool.json");
+    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
+        .with_home_dir(home.clone())
+        .with_plugins(PluginRegistry::default())
+        .with_rex_client(Arc::new(MockRexClient::new()));
+    let mut expected = Vec::new();
+    let provider_rule = "[[rules]]\nprompt_contains = ['architecture']\nset_provider = 'codex'";
+    let pane_rule = "[[rules]]\nprompt_contains = ['headline']\nset_pane = 'editorial-review'";
+    let default = "default_provider = 'antigravity'";
+    for (prompt, provider, policy, route) in [
+        ("Draft release notes", None, None, Class("taste")),
+        ("Review the architecture", None, None, Class("complex")),
+        ("Rename a fixture", None, None, Class("routine")),
+        ("Draft release notes", Some(Codex), None, Pin(Codex)),
+        (
+            "Review the architecture",
+            None,
+            Some(provider_rule),
+            Pin(Codex),
+        ),
+        ("Polish the headline", None, Some(pane_rule), Class("taste")),
+        ("Draft release notes", None, Some(default), Pin(Antigravity)),
+    ] {
+        if let Some(policy) = policy {
+            std::fs::write(&routing_path, policy).unwrap();
+        }
+        let task = state
+            .dispatch_task(DispatchRequest {
+                provider,
+                ..dispatch_req(prompt)
+            })
+            .await
+            .unwrap()
+            .task;
+        if prompt == "Polish the headline" {
+            assert_eq!(task.title, "editorial-review");
+        }
+        expected.push((task.id, route));
+    }
+    drop(state);
+
+    let restored =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
+    for (id, route) in expected {
+        let task = restored.get_task(&id).expect("persisted dispatch task");
+        match route {
+            Class(class) => assert_eq!(
+                task.facets["vapor.routing"]["work_class"], class,
+                "{}",
+                task.prompt
+            ),
+            Pin(provider) => {
+                assert_eq!(task.provider, provider, "{}", task.prompt);
+                assert!(
+                    !task.facets.contains_key("vapor.routing"),
+                    "{}",
+                    task.prompt
+                );
+            }
+        }
+    }
+    drop(restored);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
 async fn declarative_routing_toml_overrides_window_pane_and_provider() {
     let dir = unique_temp_dir("routing-toml");
     let home = dir.join("home");
@@ -2094,7 +2172,7 @@ timeout_secs = 5
         .with_home_dir(home.clone())
         .with_plugins(registry)
         .with_rex_client(mock_rex.clone());
-    let (addr, handle) = spawn_test_server(state).await;
+    let (addr, handle) = spawn_test_server(state.clone()).await;
 
     // Verify GET /v1/routing reports active route_dispatch plugin.
     let (status, body) = http_request(addr, "GET", "/v1/routing", None).await;
@@ -2131,6 +2209,17 @@ timeout_secs = 5
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].label, "ops");
     assert_eq!(sessions[0].windows[0].label.as_deref(), Some("canary"));
+
+    let task = state
+        .dispatch_task(DispatchRequest {
+            provider: None,
+            ..req
+        })
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(task.provider, ProviderKind::Codex);
+    assert!(!task.facets.contains_key("vapor.routing"));
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2395,6 +2484,10 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
         } else {
             "target-window"
         };
+        assert_eq!(
+            response.task.facets["vapor.routing"]["work_class"],
+            "routine"
+        );
         assert_eq!(
             response.task.rex_window.as_deref(),
             Some(expected),
