@@ -57,6 +57,8 @@ The example starts with 90 fuel. Its allowance refills continuously at 60 fuel p
 | Shares of a common allowance | After creating Missions named `guide` and `examples`, run `vapor mission share studio 90 0 guide=2 examples=1`. They accrue 60 and 30 fuel per day. Read the pool's revision with `vapor mission pool studio` before replacing its weights. |
 | Capacity that would expire soon | Add `--spare-reserve 100 --within-reset 3600` at creation. Vapor checks that the pass and your 100-fuel interactive reserve fit, and that an applicable quota window is likely to reset with capacity left within the hour. |
 
+Use Vapor 0.7.2 or later on the execution host to read or replace a shared allowance over Cloud Relay. Both operations return the complete set of Mission IDs and weights. You can also run `vapor mission pool studio` directly on the host.
+
 Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that account. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport an account, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
 
 In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor kept the reserved amount while it waits for complete evidence. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.

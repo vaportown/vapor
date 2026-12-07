@@ -193,12 +193,12 @@ struct IncomingRelayMessage {
 }
 
 #[derive(Debug, Serialize)]
-struct RpcResponseMessage {
+struct RpcResponseMessage<T> {
     #[serde(rename = "type")]
     kind: &'static str,
     request_id: String,
     status: u16,
-    body: Value,
+    body: T,
 }
 
 /// Outcome of a single relay connection attempt.
@@ -502,12 +502,31 @@ async fn handle_incoming_text(rpc_router: &Router, text: &str) -> Option<String>
     let path = msg.path.as_deref().unwrap_or("/");
 
     let (status, body) = execute_rpc(rpc_router, method, path, msg.body).await;
-    let resp = RpcResponseMessage {
+    let mut resp = RpcResponseMessage {
         kind: "rpc_response",
         request_id,
         status,
         body,
     };
+    if status == 200 && path.starts_with("/v1/fuel-pools/") {
+        // The pool's public schema contains a map of Mission IDs. A Mission can
+        // be named config_dir or transcript_path without containing a private path.
+        match serde_json::from_value::<vapor_proto::missions::MissionFuelPool>(resp.body.take()) {
+            Ok(pool) => {
+                return serde_json::to_string(&RpcResponseMessage {
+                    kind: resp.kind,
+                    request_id: resp.request_id,
+                    status,
+                    body: pool,
+                })
+                .ok();
+            }
+            Err(_) => {
+                resp.status = 502;
+                resp.body = serde_json::json!({"error":"Invalid fuel pool response"});
+            }
+        }
+    }
     serialize_remote_message(&resp).ok()
 }
 
@@ -517,8 +536,8 @@ pub fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Every egress path uses this boundary, including RPCs, so credential-directory
-/// bindings and private transcript locations never leave the host.
+/// Redact private host paths from events, snapshots and general RPC payloads.
+/// Fuel pool responses use their explicit public schema.
 fn serialize_remote_message(value: &impl Serialize) -> Result<String, serde_json::Error> {
     fn redact(value: &mut Value) {
         match value {
@@ -725,6 +744,59 @@ mod tests {
     use tokio::sync::mpsc;
     use vapor_core::RoutingPolicy;
     use vapor_proto::{AccountId, AccountReadiness, HostId, ProviderKind};
+
+    #[tokio::test]
+    async fn relay_reads_back_every_mission_share_from_the_host() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_host_id(HostId("studio".into()));
+        let weights =
+            serde_json::json!({"config_dir": 2, "transcript_path": 3, "authorization": 1});
+        let db = state.vapor_store().unwrap();
+        for id in weights.as_object().unwrap().keys() {
+            let create = serde_json::from_value(serde_json::json!({
+                "request_id":id, "host":"studio", "mission_id":id, "expected_revision":0,
+                "action":{"kind":"create","brief":{"title":id,"project":"docs","cwd":"/docs",
+                    "instructions":"Maintain the guide","work_class":"routine","daily_microfuel":10,
+                    "capacity_microfuel":20,"estimate_microfuel":2,"wake":{"kind":"manual"}}}
+            }))
+            .unwrap();
+            db.mission_command("studio", &create, 1).unwrap();
+        }
+        let router = relay_router(state);
+        let command = serde_json::json!({"request_id":"set-shares","host":"studio","pool_id":"guides",
+            "expected_revision":0,"daily_microfuel":60,"weights":weights});
+        for (method, path, body) in [
+            ("POST", "/v1/fuel-pools/commands", command),
+            ("GET", "/v1/fuel-pools/guides", Value::Null),
+        ] {
+            let request = serde_json::json!({"type":"rpc_request","request_id":"wire",
+                "method":method,"path":path,"body":body});
+            let wire = handle_incoming_text(&router, &request.to_string())
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(response["status"], 200, "{response}");
+            assert_eq!(response["body"]["weights"], weights, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_rejects_private_paths_in_fuel_pool_weights() {
+        let router = Router::new().route(
+            "/v1/fuel-pools/guides",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "id":"guides","host":"studio","revision":1,"daily_microfuel":60,
+                    "weights":{"config_dir":"/private/provider"}
+                }))
+            }),
+        );
+        let request = r#"{"type":"rpc_request","request_id":"read","method":"GET","path":"/v1/fuel-pools/guides"}"#;
+        let wire = handle_incoming_text(&router, request).await.unwrap();
+        let response: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(response["status"], 502);
+        assert!(!wire.contains("/private/provider"));
+    }
 
     #[test]
     fn relay_golden_fixture_matches_rust_types_and_redaction_boundary() {

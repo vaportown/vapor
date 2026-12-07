@@ -41,6 +41,8 @@ pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+// Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
+const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Parsed daemon transport endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +718,12 @@ impl VaporClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
+        let io_timeout =
+            if method == "POST" && path.split('?').next() == Some("/v1/routing/preview") {
+                ROUTING_PREVIEW_TIMEOUT
+            } else {
+                IO_TIMEOUT
+            };
         http_request_async_with_auth(
             ep,
             method,
@@ -723,7 +731,7 @@ impl VaporClient {
             body,
             self.bearer_token.as_deref(),
             CONNECT_TIMEOUT,
-            IO_TIMEOUT,
+            io_timeout,
         )
         .await
     }
@@ -1651,6 +1659,17 @@ impl VaporClient {
         if !(200..300).contains(&response.status) {
             let message = match response.status {
                 404 => "The Mission or endpoint is unavailable on this host.",
+                409 if relay
+                    && resource.starts_with("/v1/fuel-pools/")
+                    && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(
+                        |error| {
+                            error.pointer("/error/code").and_then(|code| code.as_str())
+                                == Some("HOST_UPDATE_REQUIRED")
+                        },
+                    ) =>
+                {
+                    "Update the selected host to Vapor 0.7.2 or later, or run the fuel pool command directly on it."
+                }
                 409 => {
                     "The Mission changed or the request conflicts with a previous command. Read its current state."
                 }
@@ -2896,6 +2915,91 @@ exit 1
         assert_eq!(accounts.len(), 2);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn relay_pool_upgrade_and_revision_conflict_have_distinct_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
+        let client = VaporClient::new(&url, None).unwrap();
+        for (code, expected) in [
+            (
+                "HOST_UPDATE_REQUIRED",
+                "Update the selected host to Vapor 0.7.2",
+            ),
+            ("REVISION_CONFLICT", "Read its current state"),
+        ] {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                let body = serde_json::json!({"error":{"code":code}}).to_string();
+                let response = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::join!(
+                serve,
+                client.mission_request::<bool>(
+                    "GET",
+                    "/v1/fuel-pools/guides",
+                    Some("studio"),
+                    None
+                )
+            );
+            assert!(result.unwrap_err().contains(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_routing_preview_outlasts_an_ordinary_relay_request() {
+        use tokio::io::AsyncBufReadExt;
+
+        for (method, resource, should_complete) in [
+            ("POST", "/v1/routing/preview", true),
+            ("GET", "/v1/routing/preferences", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
+            let client = VaporClient::new(&url, None).unwrap();
+            let call = tokio::spawn(async move {
+                client
+                    .mission_request::<bool>(method, resource, Some("studio"), None)
+                    .await
+            });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut first_line = String::new();
+            tokio::io::BufReader::new(&mut stream)
+                .read_line(&mut first_line)
+                .await
+                .unwrap();
+            assert_eq!(
+                first_line,
+                format!("{method} /api/relay{resource}?host_id=studio HTTP/1.1\r\n")
+            );
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(23)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            if should_complete {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
+                    .await
+                    .unwrap();
+            }
+            drop(stream);
+            let result = call.await.unwrap();
+            if should_complete {
+                assert!(result.unwrap());
+            } else {
+                assert!(result.unwrap_err().contains("timed out"));
+            }
+        }
     }
 
     #[tokio::test]
