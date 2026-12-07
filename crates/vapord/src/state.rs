@@ -492,6 +492,10 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn rex_available(&self) -> bool {
+        self.inner.rex_client.check_launch_available().is_ok()
+    }
+
     pub(crate) async fn mission_process_exited(&self, id: &str) -> bool {
         let Some((session, block)) =
             vapor_providers::mission_receipts::rex_identity(&self.effective_home_dir(), id)
@@ -1438,6 +1442,52 @@ impl DaemonState {
         self.inner.plugins.list_info()
     }
 
+    /// Resolve one project without scanning the catalog, reading plugin facets, or
+    /// applying the capped display list to a background Mission.
+    pub(crate) async fn mission_project_directory(
+        &self,
+        project: &str,
+        cwd: &str,
+    ) -> Result<PathBuf, String> {
+        let project = project.to_owned();
+        let candidate = PathBuf::from(cwd);
+        let src = self.effective_home_dir().join("src");
+        let rex = self.inner.rex_client.clone();
+        crate::blocking::run(move || {
+            if !candidate.is_absolute() || project.is_empty() {
+                return Err("Choose an absolute project directory.".into());
+            }
+            let path = candidate
+                .canonicalize()
+                .map_err(|_| "The project directory is unavailable.")?;
+            if !path.is_dir() {
+                return Err("Choose a project directory.".into());
+            }
+            if Path::new(&project).file_name().and_then(|s| s.to_str()) == Some(project.as_str())
+                && !project.starts_with('.')
+                && src.join(&project).canonicalize().ok().as_deref() == Some(path.as_path())
+                && path.join(".git").exists()
+            {
+                return Ok(path);
+            }
+            let matches = rex.list_sessions().unwrap_or_default().iter().any(|s| {
+                s.cwd.as_ref().is_some_and(|cwd| {
+                    (s.label == project
+                        || Path::new(cwd).file_name().and_then(|s| s.to_str())
+                            == Some(project.as_str()))
+                        && Path::new(cwd).canonicalize().ok().as_deref() == Some(path.as_path())
+                })
+            });
+            if matches {
+                Ok(path)
+            } else {
+                Err("Select a project and its matching directory on this host.".into())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Lists known local git repositories under `~/src` merged with active Rex sessions.
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let home = self.effective_home_dir();
@@ -1521,10 +1571,16 @@ impl DaemonState {
         let home = self.effective_home_dir();
         let default_cwd = home.to_string_lossy().into_owned();
         let rex_for_list = Arc::clone(&self.inner.rex_client);
-        let mut rex_sessions =
-            crate::blocking::run(move || rex_for_list.list_sessions().unwrap_or_default())
-                .await
-                .unwrap_or_default();
+        let needs_claim = mission.is_some();
+        let mut rex_sessions = crate::blocking::run(move || {
+            if needs_claim {
+                rex_for_list.check_launch_available()?;
+            }
+            Ok::<_, String>(rex_for_list.list_sessions().unwrap_or_default())
+        })
+        .await
+        .map_err(|error| DispatchError::Failed(error.to_string()))?
+        .map_err(DispatchError::Failed)?;
         let home_for_scan = home.clone();
         let host_id = self.inner.host_id.clone();
         let host_for_scan = host_id.clone();
@@ -2572,17 +2628,29 @@ impl DaemonState {
     }
 
     /// A fresh provider-confirmed subscription identity and a quiet lease pool for that seat.
-    pub(crate) async fn mission_capacity_binding(&self, id:&AccountId, own:Option<LeaseToken>) -> Option<(String,u64)> {
-        let now=Self::now_secs();
-        let snap=self.snapshot().await;
-        let account=snap.accounts.iter().find(|a| &a.id==id)?;
-        let bindings=self.inner.runtime.trail_bindings.read().await;
-        let bound=bindings.get(id)?.current(account,now)?;
-        for lease in snap.leases.iter().filter(|lease|lease.expires_at_secs>now && Some(lease.token)!=own && lease.provider==account.provider) {
-            let other=snap.accounts.iter().find(|a|a.id==lease.account_id)?;
-            if lease.account_id==*id || bindings.get(&lease.account_id)?.current(other,now)?.key==bound.key {return None;}
+    pub(crate) async fn mission_capacity_binding(
+        &self,
+        id: &AccountId,
+        own: Option<LeaseToken>,
+    ) -> Option<(String, u64)> {
+        let now = Self::now_secs();
+        let snap = self.snapshot().await;
+        let account = snap.accounts.iter().find(|a| &a.id == id)?;
+        let bindings = self.inner.runtime.trail_bindings.read().await;
+        let bound = bindings.get(id)?.current(account, now)?;
+        for lease in snap.leases.iter().filter(|lease| {
+            lease.expires_at_secs > now
+                && Some(lease.token) != own
+                && lease.provider == account.provider
+        }) {
+            let other = snap.accounts.iter().find(|a| a.id == lease.account_id)?;
+            if lease.account_id == *id
+                || bindings.get(&lease.account_id)?.current(other, now)?.key == bound.key
+            {
+                return None;
+            }
         }
-        Some((bound.key.clone(),bound.at))
+        Some((bound.key.clone(), bound.at))
     }
 
     pub(crate) async fn trail_lease_binding(

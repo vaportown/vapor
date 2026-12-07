@@ -91,6 +91,7 @@ pub struct MissionEvent {
 pub enum MissionAction {
     Create { brief: MissionBrief },
     Edit { brief: MissionBrief },
+    DisableSpareCapacity,
     Pause,
     Resume,
     End,
@@ -132,6 +133,8 @@ pub struct MissionRun {
 pub struct MissionList {
     pub host: String,
     pub missions: Vec<Mission>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// Whole-day fuel divided among this host's Missions using integer weights.

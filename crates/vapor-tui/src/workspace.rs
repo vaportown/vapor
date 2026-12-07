@@ -650,7 +650,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
     {
         let next = match &m.brief.wake {
             MissionWake::Manual => "On request".to_owned(),
-            MissionWake::Event {key} => format!("Event {key}"),
+            MissionWake::Event { key } => format!("Event {key}"),
             MissionWake::At { at_secs } => format!("At {at_secs} (Unix seconds)"),
             MissionWake::Interval {
                 every_secs,
@@ -669,7 +669,17 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
                 m.brief.daily_microfuel as f64 / 1e6
             )),
             Line::from(format!("Return    {next}")),
+            Line::from(format!("Model preferences    {:?}", m.pass_work_class())),
         ];
+        if let Some(pool) = &m.funding_pool {
+            lines.push(Line::from(format!("Fuel pool    {pool}")));
+        }
+        if let Some(policy) = &m.brief.spare_capacity {
+            lines.push(Line::from(format!(
+                "Interactive reserve    {:.2} fuel",
+                policy.interactive_reserve_microfuel as f64 / 1e6
+            )));
+        }
         for goal in &m.goals {
             lines.push(Line::from(format!(
                 "[{}] {}",
@@ -680,6 +690,11 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         if let Some(result) = &m.last_result {
             lines.push(Line::from(""));
             lines.push(Line::from(result.as_str()));
+        }
+        if !state.mission_history.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::styled("Recent passes", Style::default().fg(ACCENT)));
+            lines.extend(state.mission_history.iter().map(|s| Line::from(s.as_str())));
         }
         frame.render_widget(
             Paragraph::new(lines)
@@ -708,7 +723,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         let label = match m.status {
             MissionStatus::Ended => "ended",
             MissionStatus::Paused => "paused",
-            MissionStatus::Active if m.active_run_id.is_some() => "working",
+            MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
             MissionStatus::Active
                 if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
             {

@@ -37,11 +37,7 @@ fn read(
         length: meta.len(),
         cwd: cwd.into(),
         profile: a.config_dir.clone().unwrap_or_default(),
-        profile_key: a
-            .config_dir
-            .as_deref()
-            .and_then(|p| trail::profile_key(Path::new(p)))
-            .ok_or("Cannot identify account profile")?,
+        profile_key: binding_key(a).ok_or("Cannot identify account profile")?,
         account: a.id.clone(),
     };
     let stamp = Instant::now();
@@ -59,11 +55,7 @@ fn read(
         a,
         deadline.min(Instant::now() + PROBE_TIMEOUT),
     );
-    if a.config_dir
-        .as_deref()
-        .and_then(|p| trail::profile_key(Path::new(p)))
-        .as_ref()
-        != Some(&key.profile_key)
+    if binding_key(a).as_ref() != Some(&key.profile_key)
         || bin.canonicalize().ok().as_ref() != Some(&key.binary)
         || !bin
             .metadata()

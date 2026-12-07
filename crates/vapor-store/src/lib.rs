@@ -8,6 +8,7 @@
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
 pub mod facets;
+mod forum_claims;
 mod forum_merge;
 mod forum_prime;
 pub mod hlc;
@@ -1396,101 +1397,6 @@ impl VaporStore {
         })
     }
 
-    /// Claims or updates a fenced Forum task (`fence = current_fence + 1`), recording advisory
-    /// file paths and dependencies while reporting overlapping active claims in the same project.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forum_claim_task(
-        &self,
-        project: &str,
-        task_id: &str,
-        title: &str,
-        assignee: &str,
-        advisory_paths: &[String],
-        depends_on: &[String],
-        now_secs: u64,
-    ) -> Result<ForumClaimOutcome, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ms = (now_secs.saturating_mul(1000)).max(now_ms_system());
-        let hlc = guard.stamp(now_ms)?;
-
-        guard.conn.with_tx(|conn| {
-        let cur_fence = conn
-            .query(
-                "SELECT fence FROM plugin_forum__tasks WHERE id = ?1",
-                &[SqlVal::from(task_id)],
-            )?
-            .first()
-            .map(|r| r.get_i64(0))
-            .unwrap_or(0);
-        let next_fence = cur_fence + 1;
-
-        // Check advisory path overlaps against other claimed tasks in this project.
-        let peer_rows = conn.query(
-            "SELECT id, advisory_paths_json FROM plugin_forum__tasks
-             WHERE project = ?1 AND id != ?2 AND status = 'claimed'",
-            &[SqlVal::from(project), SqlVal::from(task_id)],
-        )?;
-        let mut overlapping_tasks = Vec::new();
-        for row in peer_rows {
-            let peer_paths: Vec<String> =
-                row.json(1).unwrap_or_default();
-            if paths_overlap(advisory_paths, &peer_paths) {
-                overlapping_tasks.push(row.get_string(0));
-            }
-        }
-
-        let task = ForumTask {
-            id: task_id.to_string(),
-            project: project.to_string(),
-            title: title.to_string(),
-            status: "claimed".to_string(),
-            assignee: Some(assignee.to_string()),
-            fence: next_fence,
-            advisory_paths: advisory_paths.to_vec(),
-            depends_on: depends_on.to_vec(),
-            updated_at_secs: now_secs,
-        };
-        let paths_json =
-            serde_json::to_string(&task.advisory_paths).unwrap_or_else(|_| "[]".into());
-        let mut env = serde_json::to_value(&task).unwrap_or_default();
-        scrub_secrets(&mut env);
-
-        conn.execute(
-            "INSERT INTO plugin_forum__tasks
-             (id, project, title, status, assignee, fence, advisory_paths_json, hlc, envelope_json, updated_at_secs)
-             VALUES (?1, ?2, ?3, 'claimed', ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               project = excluded.project,
-               title = excluded.title,
-               status = excluded.status,
-               assignee = excluded.assignee,
-               fence = excluded.fence,
-               advisory_paths_json = excluded.advisory_paths_json,
-               hlc = excluded.hlc,
-               envelope_json = excluded.envelope_json,
-               updated_at_secs = excluded.updated_at_secs",
-            &[
-                SqlVal::from(task.id.as_str()),
-                SqlVal::from(task.project.as_str()),
-                SqlVal::from(task.title.as_str()),
-                SqlVal::from(assignee),
-                SqlVal::from(next_fence),
-                SqlVal::from(paths_json),
-                SqlVal::from(hlc.as_str()),
-                SqlVal::from(env.to_string()),
-                SqlVal::from(now_secs),
-            ],
-        )?;
-
-        project_dependencies(conn, &task, &hlc)?;
-
-        Ok(ForumClaimOutcome {
-            task,
-            overlapping_tasks,
-        })
-        })
-    }
-
     /// Asks a peer `agent` or `owner` question in `@vapor/forum`.
     pub fn forum_ask_question(
         &self,
@@ -1752,8 +1658,7 @@ impl VaporStore {
             };
             deps.sort_unstable();
             deps.dedup();
-            let advisory_paths: Vec<String> =
-                r.json(6).unwrap_or_default();
+            let advisory_paths: Vec<String> = r.json(6).unwrap_or_default();
             tasks.push(ForumTask {
                 id: tid,
                 project: r.get_string(1),
@@ -2182,6 +2087,22 @@ fn apply_change(
         }
         return Ok(());
     }
+    // Check the original scope before merging field timestamps. A newer local
+    // project field must not legitimize a foreign envelope's higher claim fence.
+    if known_forum
+        && ch.table == "tasks"
+        && ch.op == "upsert"
+        && let Some(project) = ch.envelope.get("project").and_then(Value::as_str)
+        && !conn
+            .query(
+                "SELECT 1 FROM plugin_forum__tasks WHERE id=?1 AND project!=?2",
+                &[ch.pk.as_str().into(), project.into()],
+            )?
+            .is_empty()
+    {
+        report.skipped_stale_fields += 1;
+        return Ok(());
+    }
     let merged;
     let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" {
         merged = forum_merge::merge(conn, ch)?;
@@ -2505,7 +2426,7 @@ fn insert_forum_question_locked(
         ForumQuestionAudience::Agent => "agent",
         ForumQuestionAudience::Owner => "owner",
     };
-    let mut env = serde_json::to_value(&rec).unwrap_or_default();
+    let mut env = serde_json::to_value(rec).unwrap_or_default();
     scrub_secrets(&mut env);
     conn.execute(
             "INSERT INTO plugin_forum__questions
@@ -2563,13 +2484,18 @@ fn apply_remote_forum_task(
     let remote_fence = ch.fence.max(t.fence);
     if let Some(row) = conn
         .query(
-            "SELECT fence, hlc FROM plugin_forum__tasks WHERE id = ?1",
+            "SELECT fence, hlc, project FROM plugin_forum__tasks WHERE id = ?1",
             &[SqlVal::from(t.id.as_str())],
         )?
         .first()
     {
         let local_fence = row.get_i64(0);
         let local_hlc = HlcStamp(row.get_string(1));
+        // An existing claim ID cannot be relocated by a stale replica's envelope.
+        if row.get_string(2) != t.project {
+            report.skipped_stale_fields += 1;
+            return Ok(());
+        }
         if remote_fence < local_fence || (remote_fence == local_fence && ch.hlc < local_hlc) {
             report.skipped_stale_fields += 1;
             return Ok(());
@@ -2925,6 +2851,44 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
+
+    #[test]
+    fn forum_claim_stays_with_one_project_and_holder() {
+        let db = VaporStore::open_in_memory("claims").unwrap();
+        let claim = |project: &str, holder: &str| {
+            db.forum_claim_task(project, "work", "Review", holder, &[], &[], 1)
+        };
+        let a = claim("sample", "run-a").unwrap();
+        assert!(claim("foreign", "run-a").is_err());
+        assert!(claim("sample", "other").is_err());
+        assert_eq!(db.forum_snapshot("sample").unwrap().tasks[0], a.task);
+        let current = db
+            .forum_update_claim(&a.task, "new title", &["src".into()], &[], 2)
+            .unwrap();
+        assert!(db.forum_release_claim(&a.task, 3).is_err());
+        let mut foreign = current.task.clone();
+        foreign.project = "elsewhere".into();
+        assert!(db.forum_release_claim(&foreign, 3).is_err());
+        let released = db.forum_release_claim(&current.task, 4).unwrap();
+        assert_eq!(released.status, "ready");
+        let reclaimed = claim("sample", "other").unwrap();
+        assert!(reclaimed.task.fence > released.fence);
+        assert!(
+            db.forum_update_claim(&a.task, "stale", &[], &[], 5)
+                .is_err()
+        );
+        assert_eq!(reclaimed.task, claim("sample", "other").unwrap().task);
+        let remote = serde_json::json!({"serverSeq":1,"namespace":"plugin:forum","table":"tasks","pk":"work","op":"upsert",
+            "hlc":HlcStamp::format(20000,0,"000000000000000a"),"fence":100,
+            "envelope":{"id":"work","project":"foreign","title":"Misplaced","status":"claimed","fence":100,"assignee":"intruder","updated_at_secs":20}});
+        db.apply_remote_changes(&[serde_json::from_value(remote).unwrap()], 1)
+            .unwrap();
+        assert_eq!(
+            db.forum_snapshot("sample").unwrap().tasks[0],
+            reclaimed.task
+        );
+        assert!(db.forum_snapshot("foreign").unwrap().tasks.is_empty());
+    }
 
     #[test]
     fn mission_forum_legacy_remote_dependencies_use_persisted_envelope() {

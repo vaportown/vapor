@@ -138,7 +138,14 @@ pub trait PoolTransport: Send + Sync {
     fn release_lease(&self, token: LeaseToken) -> Result<(), String>;
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String>;
     /// A spare-capacity pass requires an exact live lease and fresh host forecast.
-    fn permits_spare_capacity(&self, _run:&str, _token: LeaseToken, _model:&str) -> Result<bool,String> { Ok(false) }
+    fn permits_spare_capacity(
+        &self,
+        _run: &str,
+        _token: LeaseToken,
+        _model: &str,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
     fn trail_binding(&self, _token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
         None
     }

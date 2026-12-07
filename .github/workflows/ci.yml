@@ -46,7 +46,7 @@ jobs:
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
           DIFF="$(git diff --name-only "$BASE" "$HEAD")"
-          echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-app-core)/|Cargo\.(toml|lock)|\.github/workflows/ci\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -78,6 +78,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests & enforce performance budgets
         run: bash scripts/check-budgets.sh
+      - name: Verify Mission recovery and spare-capacity admission
+        run: |
+          bash scripts/stage-trail.sh target/release
+          python3 scripts/test-mission-lifecycle.py target/release
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)

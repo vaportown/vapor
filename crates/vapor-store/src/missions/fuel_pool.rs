@@ -91,6 +91,7 @@ impl VaporStore {
                     mission.funding_pool = pool;
                     mission.brief.daily_microfuel = daily;
                     mission.revision += 1;
+                    settlement::policy(db,&ledger)?;
                     ledger.save(db)?;
                 }
             }
@@ -102,6 +103,37 @@ impl VaporStore {
             db.execute("INSERT INTO mission_pool_commands(host,request,command,response) VALUES(?1,?2,?3,?4)",
                 &[host.into(),cmd.request_id.as_str().into(),payload.into(),result.into()])?;
             Ok(pool)
+        })
+    }
+}
+
+impl VaporStore {
+    /// Serialize background use of one verified subscription. A later pass
+    /// requires an observation taken after the preceding wrapper finished.
+    pub fn mission_hold_capacity(
+        &self,
+        host: &str,
+        run: &str,
+        account: &str,
+        observed: u64,
+    ) -> Result<bool, String> {
+        validate_time(observed)?;
+        validate_id(account)?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clock.device_hex16() != crate::normalize_device_hex16(host) {
+            return Ok(false);
+        }
+        guard.conn.with_tx(|db| {
+            let active = db.query("SELECT 1 FROM mission_runs WHERE host=?1 AND id=?2 AND settled=0 AND checkpoint IS NULL",&[host.into(),run.into()])?;
+            if active.is_empty() {return Ok(false);}
+            let previous=db.query("SELECT run_id,finished_at FROM mission_capacity_holds WHERE host=?1 AND account=?2",&[host.into(),account.into()])?;
+            if let Some(old)=previous.first() {
+                if old.get_string(0)==run {return Ok(true);}
+                if old.0.get(1).and_then(SqlVal::as_i64).is_none_or(|end| i128::from(observed)<=i128::from(end)) {return Ok(false);}
+            }
+            db.execute("INSERT INTO mission_capacity_holds(host,account,run_id,finished_at) VALUES(?1,?2,?3,NULL)
+                ON CONFLICT(host,account) DO UPDATE SET run_id=excluded.run_id,finished_at=NULL",&[host.into(),account.into(),run.into()])?;
+            Ok(true)
         })
     }
 }
@@ -124,28 +156,5 @@ mod tests {
             BTreeMap::from([("a".into(), 1), ("b".into(), 1), ("c".into(), 0)])
         );
         assert!(shares(1, &BTreeMap::from([("a".into(), 0)])).is_err());
-    }
-}
-
-impl VaporStore {
-    /// Serialize background use of one verified subscription. A later pass
-    /// requires an observation taken after the preceding wrapper finished.
-    pub fn mission_hold_capacity(&self, host:&str, run:&str, account:&str, observed:u64) -> Result<bool,String> {
-        validate_time(observed)?;
-        validate_id(account)?;
-        let guard=self.inner.lock().unwrap_or_else(|e|e.into_inner());
-        if guard.clock.device_hex16()!=crate::normalize_device_hex16(host) {return Ok(false);}
-        guard.conn.with_tx(|db| {
-            let active = db.query("SELECT 1 FROM mission_runs WHERE host=?1 AND id=?2 AND settled=0 AND checkpoint IS NULL",&[host.into(),run.into()])?;
-            if active.is_empty() {return Ok(false);}
-            let previous=db.query("SELECT run_id,finished_at FROM mission_capacity_holds WHERE host=?1 AND account=?2",&[host.into(),account.into()])?;
-            if let Some(old)=previous.first() {
-                if old.get_string(0)==run {return Ok(true);}
-                if old.get_opt_string(1).and_then(|s|s.parse::<u64>().ok()).is_none_or(|end|observed<=end) {return Ok(false);}
-            }
-            db.execute("INSERT INTO mission_capacity_holds(host,account,run_id,finished_at) VALUES(?1,?2,?3,NULL)
-                ON CONFLICT(host,account) DO UPDATE SET run_id=excluded.run_id,finished_at=NULL",&[host.into(),account.into(),run.into()])?;
-            Ok(true)
-        })
     }
 }

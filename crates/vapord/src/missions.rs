@@ -85,23 +85,98 @@ struct Page {
     limit: Option<usize>,
 }
 
+/// Read in small indexed batches. Large briefs and checkpoints must fit the
+/// hosted WebSocket frame along with its envelope and any relay redaction.
+fn bounded_page<T: serde::Serialize>(
+    after: Option<String>,
+    limit: usize,
+    mut read: impl FnMut(Option<&str>, usize) -> Result<Vec<T>, String>,
+    id: impl Fn(&T) -> &str,
+) -> Result<(Vec<T>, Option<String>), ApiError> {
+    if !(1..=256).contains(&limit) {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "Choose a page size from 1 to 256",
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut cursor = after;
+    let mut size = 0;
+    loop {
+        let take = 8.min(limit + 1 - rows.len());
+        let batch = read(cursor.as_deref(), take).map_err(conflict)?;
+        let complete = batch.len() < take;
+        for row in batch {
+            let bytes = serde_json::to_vec(&row)
+                .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .len()
+                + 1;
+            if size + bytes > 720 * 1024 || rows.len() == limit {
+                if rows.is_empty() {
+                    return Err(failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "This record exceeds the Mission page limit",
+                    ));
+                }
+                return Ok((rows, cursor));
+            }
+            size += bytes;
+            cursor = Some(id(&row).to_owned());
+            rows.push(row);
+        }
+        if complete {
+            return Ok((rows, None));
+        }
+    }
+}
+
 async fn list(
     State(state): State<DaemonState>,
     Query(page): Query<Page>,
 ) -> Result<Json<MissionList>, ApiError> {
-    let host = &state.host_id().0;
-    let rows = store(&state)?
-        .missions(
-            host,
-            page.after.as_deref(),
+    let host = state.host_id().0.clone();
+    let db = store(&state)?;
+    let now = DaemonState::now_secs();
+    crate::blocking::run(move || {
+        let (missions, next_cursor) = bounded_page(
+            page.after,
             page.limit.unwrap_or(64),
-            DaemonState::now_secs(),
-        )
-        .map_err(conflict)?;
-    Ok(Json(MissionList {
-        host: host.clone(),
-        missions: rows,
-    }))
+            |cursor, limit| db.missions(&host, cursor, limit, now),
+            |m| &m.id,
+        )?;
+        Ok(Json(MissionList {
+            host,
+            missions,
+            next_cursor,
+        }))
+    })
+    .await
+    .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
+}
+
+fn pass_state(entry: &StoredMissionRun, home: &FsPath, rex_available: bool) -> &'static str {
+    if !entry.launch_claimed {
+        return if entry.actual_microfuel.is_some() {
+            "cancelled_before_launch"
+        } else if !rex_available {
+            "waiting_for_rex"
+        } else {
+            "waiting_for_route_or_capacity"
+        };
+    }
+    if entry.actual_microfuel.is_some() {
+        return "measured";
+    }
+    if entry.estimated_settlement {
+        return "estimated";
+    }
+    if entry.checkpoint.is_some() {
+        return "checkpointed";
+    }
+    if mission_receipts::wrapper_claimed(home, &entry.run.id).unwrap_or(false) {
+        return "running";
+    }
+    "awaiting_launch_confirmation"
 }
 
 async fn passes(
@@ -113,31 +188,43 @@ async fn passes(
     let db = store(&state)?;
     let home = state.effective_home_dir();
     let data = crate::blocking::run(move || {
-        let runs =
-            db.mission_passes(&host, &id, page.after.as_deref(), page.limit.unwrap_or(16))?;
-        let mut passes = Vec::with_capacity(runs.len());
-        for entry in runs {
-            let run = &entry.run;
-            let routes = vapor_providers::mission_routing::run_routes(&home, &run.id)?;
-            passes.push(json!({
-                "id": run.id,
-                "mission_id": run.mission_id,
-                "started_at_secs": run.started_at_secs,
-                "reserved_microfuel": run.reserved_microfuel,
-                "work_class": entry.admission.pass_work_class(),
-                "project": entry.admission.brief.project,
-                "launch_claimed": entry.launch_claimed,
-                "checkpoint": entry.checkpoint,
-                "estimated_settlement": entry.estimated_settlement,
-                "actual_microfuel": entry.actual_microfuel,
-                "routes": routes
-            }));
-        }
-        Ok::<_, String>(json!({"host": host, "passes": passes}))
+        let (passes, next_cursor) = bounded_page(
+            page.after,
+            page.limit.unwrap_or(16),
+            |cursor, limit| {
+                let runs = db.mission_passes(&host, &id, cursor, limit)?;
+                let rex_available = !runs
+                    .iter()
+                    .any(|run| !run.launch_claimed && run.actual_microfuel.is_none())
+                    || state.rex_available();
+                let mut passes = Vec::with_capacity(runs.len());
+                for entry in runs {
+                    let run = &entry.run;
+                    let routes = vapor_providers::mission_routing::run_routes(&home, &run.id)?;
+                    passes.push(json!({
+                        "id": run.id,
+                        "mission_id": run.mission_id,
+                        "started_at_secs": run.started_at_secs,
+                        "state": pass_state(&entry,&home,rex_available),
+                        "retry_at_secs": (entry.retry_at_secs>0).then_some(entry.retry_at_secs),
+                        "reserved_microfuel": run.reserved_microfuel,
+                        "work_class": entry.admission.pass_work_class(),
+                        "project": entry.admission.brief.project,
+                        "launch_claimed": entry.launch_claimed,
+                        "checkpoint": entry.checkpoint,
+                        "estimated_settlement": entry.estimated_settlement,
+                        "actual_microfuel": entry.actual_microfuel,
+                        "routes": routes
+                    }));
+                }
+                Ok(passes)
+            },
+            |p| p["id"].as_str().unwrap_or_default(),
+        )?;
+        Ok::<_, ApiError>(json!({"host":host,"passes":passes,"next_cursor":next_cursor}))
     })
     .await
-    .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    .map_err(conflict)?;
+    .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))??;
     Ok(Json(data))
 }
 
@@ -154,7 +241,7 @@ async fn read(
 
 async fn command(
     State(state): State<DaemonState>,
-    Json(mut cmd): Json<MissionCommand>,
+    Json(cmd): Json<MissionCommand>,
 ) -> Result<Json<Mission>, ApiError> {
     if cmd.host != state.host_id().0 {
         return Err(failure(
@@ -162,27 +249,77 @@ async fn command(
             "Mission targets a different host",
         ));
     }
-    if let MissionAction::Create { brief } | MissionAction::Edit { brief } = &mut cmd.action {
-        brief.cwd = verified_cwd(&state, brief)
-            .await
-            .map_err(|error| failure(StatusCode::BAD_REQUEST, error))?
-            .to_str()
-            .ok_or_else(|| failure(StatusCode::BAD_REQUEST, "invalid project directory"))?
-            .to_owned();
+    let db = store(&state)?;
+    let host = &state.host_id().0;
+    if let Some(saved) = db.mission_command_replay(host, &cmd).map_err(conflict)? {
+        return Ok(Json(saved));
     }
-    if let MissionAction::Create { brief } = &cmd.action && let Some(source) = &brief.source_task_id {
-        let task = store(&state)?.get_task(source).map_err(conflict)?.or_else(||state.get_task(source))
-            .ok_or_else(||failure(StatusCode::BAD_REQUEST,"Select an existing project session"))?;
-        if task.host_id.as_ref().is_some_and(|h| h != state.host_id()) || task.project != brief.project ||
-            std::fs::canonicalize(&task.cwd).ok().as_deref() != Some(std::path::Path::new(&brief.cwd)) {
-            return Err(failure(StatusCode::BAD_REQUEST,"The session belongs to a different project or host"));
+    let resolved = async {
+        let mut cwd = None;
+        if let MissionAction::Create { brief } | MissionAction::Edit { brief } = &cmd.action {
+            let path = verified_cwd(&state, brief)
+                .await
+                .map_err(|e| failure(StatusCode::BAD_REQUEST, e))?;
+            cwd = Some(
+                path.to_str()
+                    .ok_or_else(|| failure(StatusCode::BAD_REQUEST, "Invalid project directory"))?
+                    .to_owned(),
+            );
         }
+        if let MissionAction::Create { brief } = &cmd.action
+            && let Some(source) = &brief.source_task_id
+        {
+            let task = db
+                .get_task(source)
+                .map_err(conflict)?
+                .or_else(|| state.get_task(source))
+                .ok_or_else(|| {
+                    failure(
+                        StatusCode::BAD_REQUEST,
+                        "Select an existing project session",
+                    )
+                })?;
+            if task.host_id.as_ref().is_some_and(|h| h != state.host_id())
+                || task.project != brief.project
+                || std::fs::canonicalize(&task.cwd).ok().as_deref()
+                    != cwd.as_deref().map(FsPath::new)
+            {
+                return Err(failure(
+                    StatusCode::BAD_REQUEST,
+                    "The session belongs to a different project or host",
+                ));
+            }
+        }
+        Ok(cwd)
     }
-    let record = store(&state)?
-        .mission_command(&state.host_id().0, &cmd, DaemonState::now_secs())
+    .await;
+    let cwd = match resolved {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            return db
+                .mission_command_replay(host, &cmd)
+                .map_err(conflict)?
+                .map(Json)
+                .ok_or(err);
+        }
+    };
+    let record = db
+        .mission_command_with_cwd(host, &cmd, cwd.as_deref(), DaemonState::now_secs())
         .map_err(conflict)?;
     state.mission_wake().notify_one();
     Ok(Json(record))
+}
+
+// A stored pass may outlive the Rex session that introduced this project.
+fn admitted_directory(brief: &MissionBrief) -> Result<PathBuf, String> {
+    let path = FsPath::new(&brief.cwd);
+    let verified = path
+        .canonicalize()
+        .map_err(|_| "The Mission project is unavailable.")?;
+    if verified != path || !verified.is_dir() {
+        return Err("The Mission project directory changed.".into());
+    }
+    Ok(verified)
 }
 
 async fn verified_cwd(state: &DaemonState, brief: &MissionBrief) -> Result<PathBuf, String> {
@@ -277,13 +414,16 @@ async fn context(
             "this Mission pass already checkpointed",
         ));
     }
-    let cwd = verified_cwd(&state, &run.admission.brief)
-        .await
-        .map_err(conflict)?;
+    let cwd = admitted_directory(&run.admission.brief).map_err(conflict)?;
     let prompt = pass_prompt(&store(&state)?, &run).map_err(conflict)?;
     mission_receipts::claim_wrapper(&state.effective_home_dir(), &id, body.pid)
         .map_err(|e| failure(StatusCode::CONFLICT, e))?;
-    Ok(Json((prompt, run.admission.pass_work_class(), cwd, run.admission.brief.spare_capacity.is_some())))
+    Ok(Json((
+        prompt,
+        run.admission.pass_work_class(),
+        cwd,
+        run.admission.brief.spare_capacity.is_some(),
+    )))
 }
 
 fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String> {
@@ -328,10 +468,11 @@ impl DaemonState {
             vapor_providers::mission_routing::resolve_for_launch(&home, &cwd, class, &accounts)
         })
         .await
-        .map_err(|e| e.to_string())??
-        ;
+        .map_err(|e| e.to_string())??;
         for route in routes {
-            if record.admission.brief.spare_capacity.is_none() || capacity::permitted(self,record,&route.account_id,&route.model,None).await? {
+            if record.admission.brief.spare_capacity.is_none()
+                || capacity::permitted(self, record, &route.account_id, &route.model, None).await?
+            {
                 return Ok(route.provider);
             }
         }
@@ -344,10 +485,8 @@ impl DaemonState {
         record: &StoredMissionRun,
     ) -> Result<(), String> {
         let brief = &record.admission.brief;
-        let cwd = verified_cwd(self, brief).await?;
-        let provider = self
-            .mission_provider(record, cwd)
-            .await?;
+        let cwd = admitted_directory(brief)?;
+        let provider = self.mission_provider(record, cwd).await?;
         self.launch_resolved_mission(db, record, provider).await
     }
 
@@ -395,18 +534,67 @@ impl DaemonState {
         } else {
             false
         };
+        if finished.is_none() && r.checkpoint.is_none() && !r.estimated_settlement {
+            // A Rex exit before /context carries no provider usage. Otherwise
+            // give startup two minutes from the durable dispatch claim, not the
+            // reservation time (which can precede account availability).
+            let db = db.clone();
+            let home = home.clone();
+            let host = host.clone();
+            let pass = r.run.clone();
+            let refunded = crate::blocking::run(move || {
+                if !observed_exit {
+                    if now.saturating_sub(pass.started_at_secs) < 120
+                        || mission_receipts::wrapper_claimed(&home, &pass.id)
+                            .map_err(|e| e.to_string())?
+                    {
+                        return Ok(false);
+                    }
+                    let claimed_at = db
+                        .get_task(&pass.id)?
+                        .map_or(pass.started_at_secs, |t| t.created_at_secs);
+                    if now.saturating_sub(claimed_at) < 120 {
+                        return Ok(false);
+                    }
+                }
+                let fenced = mission_receipts::fence_unstarted_wrapper(&home, &pass.id)
+                    .map_err(|e| e.to_string())?;
+                if fenced {
+                    db.mission_refund_fenced_launch(&host, &pass, now)?;
+                }
+                Ok::<_, String>(fenced)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if refunded {
+                return Ok(());
+            }
+        }
         if !r.estimated_settlement && finished.is_none() && !observed_exit {
             return Ok(());
         }
-        if r.checkpoint.is_none() {
-            db.mission_checkpoint(host,&MissionCheckpoint{run_id:r.run.id.clone(),
-                result:"The session exited before recording its checkpoint. Review the session before waking this Mission.".into(),
-                goals:r.admission.goals.clone(),next_work_class:None,next_wake:MissionWake::Manual},now)?;
-        }
         let actual = measured(&home, &r.run).await;
-        if !r.estimated_settlement || actual.is_some() {
-            db.mission_settle(host, &r.run.id, actual, now)?;
-        }
+        let host = host.clone();
+        let db = db.clone();
+        let run = r.clone();
+        // A newly priced pass may reconcile several holds and intervening
+        // owner grants. Keep its database transaction off the async executor.
+        crate::blocking::run(move || {
+            if run.checkpoint.is_none() {
+                let checkpoint = MissionCheckpoint {
+                    run_id: run.run.id.clone(),
+                    result: "The session exited before recording its checkpoint. Review the session before waking this Mission.".into(),
+                    goals: run.admission.goals.clone(),
+                    next_work_class: None,
+                    next_wake: MissionWake::Manual,
+                };
+                db.mission_checkpoint(&host,&checkpoint,now)?;
+            }
+            if !run.estimated_settlement || actual.is_some() {
+                db.mission_settle(&host, &run.run.id, actual, now)?;
+            }
+            Ok::<_,String>(())
+        }).await.map_err(|err|err.to_string())??;
         Ok(())
     }
 
@@ -543,6 +731,210 @@ mod tests {
         (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
     }
 
+    #[test]
+    fn mission_page_cursor_survives_a_byte_cut_before_the_item_limit() {
+        let records = (0..9)
+            .map(|i| (i.to_string(), "long text ".repeat(15000)))
+            .collect::<Vec<_>>();
+        let page = |after| {
+            bounded_page(
+                after,
+                8,
+                |cursor, qty| {
+                    Ok(records
+                        .iter()
+                        .filter(|r| cursor.is_none_or(|id| r.0.as_str() > id))
+                        .take(qty)
+                        .cloned()
+                        .collect())
+                },
+                |r| &r.0,
+            )
+        };
+        let (first, next) = page(None).unwrap();
+        assert!(first.len() < 8);
+        assert_eq!(next.as_deref(), first.last().map(|r| r.0.as_str()));
+        let mut all = first;
+        let mut cursor = next;
+        while cursor.is_some() {
+            let (more, next) = page(cursor).unwrap();
+            assert!(!more.is_empty());
+            all.extend(more);
+            cursor = next;
+        }
+        assert_eq!(all, records);
+    }
+
+    #[tokio::test]
+    async fn lost_create_reply_survives_a_missing_source_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("src").join("sample");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(temp.path().to_owned());
+        let host = state.host_id().0.clone();
+        let app = crate::http::router(state);
+        let brief = json!({"title":"Test","project":"sample","cwd":project,"instructions":"Keep the guide usable",
+            "work_class":"taste","daily_microfuel":100,"capacity_microfuel":150,"estimate_microfuel":40,"wake":{"kind":"manual"}});
+        let mut cmd = json!({"host":host,"mission_id":"docs","request_id":"retry","expected_revision":0,"action":{"kind":"create","brief":brief}});
+        let (status, created) = post(app.clone(), "/v1/missions/commands", cmd.clone(), None).await;
+        assert_eq!(status, 200);
+        std::fs::rename(&project, temp.path().join("moved")).unwrap();
+        let (status, saved) = post(app.clone(), "/v1/missions/commands", cmd.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(created, saved);
+        cmd["action"]["brief"]["title"] = json!("Changed");
+        assert_eq!(post(app, "/v1/missions/commands", cmd, None).await.0, 409);
+    }
+
+    #[test]
+    fn an_unstarted_fence_and_wrapper_can_never_both_win() {
+        let home = tempfile::tempdir().unwrap();
+        for n in 0..8 {
+            let run = format!("mission-{n:032x}");
+            mission_receipts::prepare(home.path(), &run).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (fenced, claimed) = std::thread::scope(|scope| {
+                let racer = scope.spawn(|| {
+                    start.wait();
+                    mission_receipts::claim_wrapper(home.path(), &run, 42).is_ok()
+                });
+                start.wait();
+                (
+                    mission_receipts::fence_unstarted_wrapper(home.path(), &run).unwrap(),
+                    racer.join().unwrap(),
+                )
+            });
+            assert_ne!(fenced, claimed);
+            assert_eq!(
+                mission_receipts::fence_unstarted_wrapper(home.path(), &run).unwrap(),
+                fenced
+            );
+            assert_eq!(
+                mission_receipts::wrapper_claimed(home.path(), &run).unwrap(),
+                claimed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_launch_claim_refunds_once_and_fences_a_late_wrapper() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("src").join("sample");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let rex = temp.path().join("rex");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&rex, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(temp.path().to_owned())
+            .with_rex_client(std::sync::Arc::new(crate::CliRexClient::with_binary(rex)));
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let now = DaemonState::now_secs();
+        let app = crate::http::router(state.clone());
+        let brief = json!({"title":"Guide","project":"sample","cwd":cwd,"instructions":"Review the guide",
+            "work_class":"taste","daily_microfuel":0,"capacity_microfuel":100,"estimate_microfuel":40,"wake":{"kind":"at","at_secs":1}});
+        let create = json!({"host":host,"mission_id":"lost","request_id":"create","expected_revision":0,
+            "action":{"kind":"create","brief":brief}});
+        assert_eq!(
+            post(app.clone(), "/v1/missions/commands", create, None)
+                .await
+                .0,
+            200
+        );
+        let first = db.mission_admit(&host, now).unwrap().unwrap();
+        let reserved = db.mission_run(&host, &first.id).unwrap().unwrap();
+        assert!(
+            state
+                .launch_resolved_mission(&db, &reserved, ProviderKind::Claude)
+                .await
+                .is_err()
+        );
+        let claimed = db.mission_run(&host, &first.id).unwrap().unwrap();
+        assert!(claimed.launch_claimed);
+        state
+            .reconcile_mission(&db, &claimed, now + 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.mission(&host, "lost", now + 30)
+                .unwrap()
+                .unwrap()
+                .balance_microfuel,
+            60
+        );
+        state
+            .reconcile_mission(&db, &claimed, now + 600)
+            .await
+            .unwrap();
+        let recovered = db.mission(&host, "lost", now + 600).unwrap().unwrap();
+        assert_eq!(recovered.balance_microfuel, 100);
+        assert!(recovered.active_run_id.is_none() && recovered.pending_wake);
+        let token = mission_receipts::capability(temp.path(), &first.id).unwrap();
+        let ctx = format!("/v1/missions/runs/{}/context", first.id);
+        assert_eq!(
+            post(
+                app.clone(),
+                &ctx,
+                json!({"capability":token,"pid":std::process::id()}),
+                None
+            )
+            .await
+            .0,
+            409
+        );
+        state
+            .reconcile_mission(&db, &claimed, now + 600)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.mission(&host, "lost", now + 600).unwrap().unwrap(),
+            recovered
+        );
+        let next = db.mission_admit(&host, now + 600).unwrap().unwrap();
+        assert_ne!(first.id, next.id);
+        // A pause arriving between the Rex claim and its timeout holds the
+        // restored wake. Ending the Mission suppresses it entirely.
+        for (action, at) in [("pause", now + 1200), ("end", now + 3600)] {
+            let current = if action == "pause" {
+                next.clone()
+            } else {
+                db.mission_admit(&host, at).unwrap().unwrap()
+            };
+            let reserved = db.mission_run(&host, &current.id).unwrap().unwrap();
+            assert!(
+                state
+                    .launch_resolved_mission(&db, &reserved, ProviderKind::Claude)
+                    .await
+                    .is_err()
+            );
+            let r = db.mission_run(&host, &current.id).unwrap().unwrap();
+            let rev = db.mission(&host, "lost", at).unwrap().unwrap().revision;
+            let stop = json!({"host":host,"mission_id":"lost","request_id":action,"expected_revision":rev,"action":{"kind":action}});
+            assert_eq!(
+                post(app.clone(), "/v1/missions/commands", stop, None)
+                    .await
+                    .0,
+                200
+            );
+            state.reconcile_mission(&db, &r, at + 600).await.unwrap();
+            let restored = db.mission(&host, "lost", at + 600).unwrap().unwrap();
+            assert_eq!(restored.balance_microfuel, 100);
+            assert_eq!(restored.pending_wake, action == "pause");
+            assert!(db.mission_admit(&host, at + 600).unwrap().is_none());
+            if action == "pause" {
+                let resume = json!({"host":host,"mission_id":"lost","request_id":"resume","expected_revision":restored.revision,"action":{"kind":"resume"}});
+                assert_eq!(
+                    post(app.clone(), "/v1/missions/commands", resume, None)
+                        .await
+                        .0,
+                    200
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn mission_authority_checkpoint_and_incomplete_receipt_survive_recovery() {
         let temp = tempfile::tempdir().unwrap();
@@ -584,8 +976,34 @@ mod tests {
         assert!(!r.launch_claimed);
         assert_eq!(db.mission_due_recoveries(&host, now, 8).unwrap().len(), 0);
         let id = &r.run.id;
-        mission_receipts::prepare(temp.path(), id).unwrap();
-        assert!(db.mission_claim_launch(&host, id).unwrap());
+        // Rex may not be installed when a Mission's account first becomes ready.
+        // A definitely missing executable must leave the reservation retryable.
+        assert!(
+            state
+                .launch_resolved_mission(&db, &r, ProviderKind::Claude)
+                .await
+                .is_err()
+        );
+        assert!(!db.mission_run(&host, id).unwrap().unwrap().launch_claimed);
+        // Once Rex is executable, even a nonzero exit cannot exclude an
+        // already-created session. The supervisor keeps that claim on recovery.
+        use std::os::unix::fs::PermissionsExt;
+        let rex = temp.path().join("unavailable");
+        std::fs::write(
+            &rex,
+            "#!/bin/sh
+exit 1
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            state
+                .launch_resolved_mission(&db, &r, ProviderKind::Claude)
+                .await
+                .is_err()
+        );
+        assert!(db.mission_run(&host, id).unwrap().unwrap().launch_claimed);
         let cap = mission_receipts::capability(temp.path(), id).unwrap();
         let path = format!("/v1/missions/runs/{id}/context");
         let selected = json!({"capability":cap,"pid":std::process::id()});
@@ -598,6 +1016,26 @@ mod tests {
         assert_eq!(
             post(app.clone(), &path, selected, Some("owner")).await.0,
             409
+        );
+
+        // An already admitted wrapper may work past the grace period. A lost
+        // Rex acknowledgement cannot cancel it or return its fuel.
+        state
+            .reconcile_mission(
+                &db,
+                &db.mission_run(&host, id).unwrap().unwrap(),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        assert!(db.mission_run(&host, id).unwrap().unwrap().launch_claimed);
+        assert_eq!(
+            db.mission(&host, "sample", now)
+                .unwrap()
+                .unwrap()
+                .active_run_id
+                .as_deref(),
+            Some(id.as_str())
         );
 
         let cp = json!({"run_id":id,"result":"Wrote a summary.","goals":[],"next_wake":{"kind":"manual"}});

@@ -1005,9 +1005,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     config,
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
-                        Some(action @ (TuiAction::LoadMissions | TuiAction::NextMissions | TuiAction::PreviousMissions
-                            | TuiAction::SetupMission | TuiAction::MissionControl { .. })) => {
-                            mission_panel.borrow_mut().start(action, state, &client, &handle);
+                        Some(
+                            action @ (TuiAction::LoadMissions
+                            | TuiAction::MissionHistory { .. }
+                            | TuiAction::NextMissions
+                            | TuiAction::PreviousMissions
+                            | TuiAction::SetupMission
+                            | TuiAction::MissionControl { .. }),
+                        ) => {
+                            mission_panel
+                                .borrow_mut()
+                                .start(action, state, &client, &handle);
                         }
                         Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
                             Ok(snap) => {
@@ -1155,7 +1163,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                     },
                     |state| {
-                        if status.get() != FeedStatus::Denied { mission_panel.borrow_mut().collect(state); }
+                        if status.get() != FeedStatus::Denied {
+                            mission_panel.borrow_mut().collect(state, &client, &handle);
+                        }
                         if status.get() == FeedStatus::Active
                             && let Some(session) = &mut *feed.borrow_mut()
                         {
@@ -1659,8 +1669,15 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 config.initial_prompt = Some(prompt);
             } else if let Some(tid) = &task_id {
                 let task = client.get_task(tid).await?;
-                if let Some(class) = task.facets.get("vapor.routing").and_then(|v| v.get("work_class")) {
-                    config.mission_class = Some(serde_json::from_value(class.clone()).map_err(|_| "Unknown work class in dispatched task")?);
+                if let Some(class) = task
+                    .facets
+                    .get("vapor.routing")
+                    .and_then(|v| v.get("work_class"))
+                {
+                    config.mission_class = Some(
+                        serde_json::from_value(class.clone())
+                            .map_err(|_| "Unknown work class in dispatched task")?,
+                    );
                 }
                 config.initial_prompt = Some(task.prompt);
             }

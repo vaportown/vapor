@@ -25,6 +25,10 @@ pub enum TuiAction {
     ProbeNow,
     LoadForum,
     LoadMissions,
+    MissionHistory {
+        id: String,
+        host: String,
+    },
     NextMissions,
     PreviousMissions,
     SetupMission,
@@ -62,6 +66,7 @@ pub struct TuiState {
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
     pub mission_detail: bool,
+    pub mission_history: Vec<String>,
     pub mission_notice: Option<String>,
     pub mission_cursors: Vec<String>,
     pub mission_has_next: bool,
@@ -113,6 +118,7 @@ impl TuiState {
             missions: Vec::new(),
             mission_selection: 0,
             mission_detail: false,
+            mission_history: Vec::new(),
             mission_notice: Some("Loading Missions…".into()),
             mission_cursors: Vec::new(),
             mission_has_next: false,
@@ -528,9 +534,14 @@ impl TuiState {
                     }
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Missions => {
-                    self.mission_detail = self.missions.get(self.mission_selection).is_some();
+                    let m = self.missions.get(self.mission_selection)?;
+                    self.mission_detail = true;
+                    self.mission_history.clear();
                     self.page_scroll.set(0);
-                    return None;
+                    return Some(TuiAction::MissionHistory {
+                        id: m.id.clone(),
+                        host: m.host.clone(),
+                    });
                 }
                 KeyIntent::Dismiss if self.workspace == WorkspaceTab::Missions => {
                     self.mission_detail = false;

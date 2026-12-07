@@ -1,13 +1,17 @@
 """Replay a Mission through the shipped daemon, Rex command, provider wrapper, and Trail."""
+import argparse
+import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-import runpy
+import uuid
 
 http = runpy.run_path(str(Path(__file__).with_name("test-trail.py")))
 request = http["request"]
@@ -39,7 +43,7 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory):
+def replay(directory, spare=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -74,11 +78,16 @@ args=sys.argv[1:]
 home=Path.home()
 if args[:1]==["auth"]:
     print(json.dumps({"loggedIn":True,"apiProvider":"firstParty","authMethod":"claude.ai",
-          "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat"}))
+          "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat","subscriptionType":"pro"}))
+elif "/usage" in args and (home/"fixture-reset").is_file():
+    reset=datetime.datetime.fromtimestamp(int((home/"fixture-reset").read_text()),datetime.timezone.utc)
+    print(json.dumps({"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},
+        "usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 32% used · resets "+reset.strftime("%I:%M%p").lower()+" (UTC)"}))
 elif "stream-json" in args:
+    model=(home/"fixture-model").read_text() if (home/"fixture-model").exists() else "claude-fable-5"
     message=json.loads(sys.stdin.readline())
     print(json.dumps({"type":"control_response","response":{"request_id":message["request_id"],"response":{
-          "models":[{"value":"fable","resolvedModel":"claude-fable-5","supportedEffortLevels":["low","max"]}]}}}))
+          "models":[{"value":"fable","resolvedModel":model,"supportedEffortLevels":["low","max"]}]}}}))
 else:
     assert args[args.index("--model")+1]=="claude-fable-5"
     assert args[args.index("--effort")+1]=="max"
@@ -140,11 +149,14 @@ else:
                     return request(sock, "GET", "/v1/missions/sample")
                 def history():
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
+                if spare:
+                    replay_spare(directory, home, env, sock, host, brief, profile)
+                    return
                 created = command({"kind":"create","brief":brief}, 0, "create")
                 command({"kind":"wake"}, created["revision"], "wake")
                 command({"kind":"wake"}, created["revision"], "wake")
                 run = eventually(lambda:view()["active_run_id"], "did not reserve fuel")
-                assert len(history()) == 1 and not history()[0]["launch_claimed"]
+                assert len(history()) == 1 and history()[0]["state"] == "waiting_for_route_or_capacity"
                 assert not (home / "wrappers").exists()
                 # A stopped daemon reopens the reserved pass and reuses its original ID.
                 daemon.terminate()
@@ -166,7 +178,7 @@ else:
                     passes=history()
                     return passes[0] if passes and passes[0]["actual_microfuel"] is not None else None
                 completed=eventually(settled, "terminal wrapper and complete receipts did not settle", 75)
-                assert completed["actual_microfuel"] > 0
+                assert completed["state"] == "measured" and completed["actual_microfuel"] > 0
                 assert completed["checkpoint"]["goals"][0]["done"]
                 assert completed["routes"][0]["requested_model"] == "claude-fable-5"
                 assert completed["routes"][0]["observed_model"] == "claude-fable-5"
@@ -187,6 +199,7 @@ else:
                 eventually(both_settled,"second pass did not settle",75)
                 assert view()["brief"]["wake"]=={"kind":"event","key":"review.published"}
                 assert view()["brief"]["work_class"]=="taste"
+                assert history()[0]["state"]=="measured"
                 assert history()[0]["work_class"]=="complex"
                 event={"kind":"signal","key":"review.published","event_id":"review-published-17"}
                 revision=view()["revision"]
@@ -224,5 +237,134 @@ else:
     print("Verified Mission restart, account recovery, priced checkpoints, pause, Forum answer, per-goal route and idempotent event wake.")
 
 
+def seed_calibration(home, trail, alias, epoch, reset, label):
+    """Write native Claude turns and matching quota readings through Trail's supported commands."""
+    root = home / ("calibration-" + label)
+    root.mkdir()
+    sid = str(uuid.uuid4())
+    rows = []
+    meters = []
+    def stamp(seconds):
+        return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat()
+
+    for i in range(9):
+        at = epoch - (8 - i) * 300
+        # The daemon supplies the final current reading after verifying the login.
+        if i < 8 or label == "stale":
+            meters.append(dict(account=alias, provider="anthropic", bucket="primary", plan="pro",
+                               at=at, reset=reset, used=4*i))
+        if i:
+            rows.extend([
+                {"type":"user", "uuid":f"input-{i}", "sessionId":sid, "timestamp":stamp(at-2),
+                 "message":{"content":"Play the example."}},
+                {"type":"assistant", "uuid":f"output-{i}", "sessionId":sid, "timestamp":stamp(at-1),
+                 "message":{"id":f"receipt-{label}-{i}", "model":"claude-fable-5",
+                            "usage":{"input_tokens":4000,"output_tokens":0}, "stop_reason":"end_turn",
+                            "content":[{"type":"text","text":"Played."}]}},
+            ])
+    (root / (sid + ".jsonl")).write_text("".join(json.dumps(row)+"\n" for row in rows))
+    trail(["sync","--claude",str(root),"--account",alias])
+    trail(["meter-batch"], meters)
+
+
+def replay_spare(directory, home, env, sock, host, brief, profile):
+    def trail(args, data=None):
+        output = subprocess.check_output(
+            [directory / "vapor", "trail", *args],
+            env=env, timeout=20, input=json.dumps(data).encode() if data is not None else None,
+        )
+        return json.loads(output) if args[0] == "forecast" else None
+
+    alias = hashlib.sha256(b'anthropic:["fixture-org","fixture-seat"]').hexdigest()
+    epoch = int(time.time())
+    reset = ((epoch + 1200) // 60) * 60
+    (home / "fixture-reset").write_text(str(reset))
+
+    def forecast(model, fuel):
+        return trail(["forecast", "--account", alias, "--model", model, "--fuel", str(fuel)])
+
+    def command(name, action, revision=0):
+        return request(sock, "POST", "/v1/missions/commands", {
+            "host": host, "mission_id": name, "action": action,
+            "request_id": name + "-" + action["kind"], "expected_revision": revision,
+        })
+
+    def passes(name):
+        return request(sock, "GET", "/v1/missions/" + name + "/passes")["passes"]
+
+    def start(name, reserve, within_secs=1500):
+        admission = dict(brief, spare_capacity={
+            "interactive_reserve_microfuel": reserve * 1_000_000, "within_secs": within_secs,
+        })
+        created = command(name, {"kind": "create", "brief": admission})
+        command(name, {"kind": "wake"}, created["revision"])
+
+    def wait_for_refusal(name):
+        def refused():
+            rows = passes(name)
+            return rows and rows[0]["state"] == "waiting_for_route_or_capacity" and rows[0]["retry_at_secs"]
+
+        eventually(refused, "capacity check did not defer " + name)
+        assert not (home / "wrappers").exists(), "Unqualified capacity launched a wrapper"
+        item = request(sock, "GET", "/v1/missions/" + name)
+        command(name, {"kind": "end"}, item["revision"])
+
+    def set_model(model):
+        (home / "fixture-model").write_text(model)
+        # An updated provider CLI invalidates the cached capability list.
+        os.utime(home / "bin" / "claude", None)
+
+    request(sock, "POST", "/v1/accounts", {
+        "id": "claude:fixture", "label": "Fixture", "provider": "claude", "host_id": None,
+        "pinned_host": None, "config_dir": str(profile), "readiness": "ready", "usage": None,
+        "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True,
+    })
+    seed_calibration(home, trail, alias, epoch - 4200, reset, "stale")
+    stale = forecast("claude-fable-5", 2)
+    assert stale["fit"] == "unknown" and stale["buckets"][0]["stale"] is True, stale
+    start("stale", 1)
+    wait_for_refusal("stale")
+
+    seed_calibration(home, trail, alias, epoch, reset, "fresh")
+    request(sock, "POST", "/v1/probe")
+    known = forecast("claude-fable-5", 2)
+    assert known["has_reference_price"] and known["fit"] == "yes", known
+    meter, = known["buckets"]
+    assert meter["stale"] is False and meter["reset_before_exhaustion_at_recent_pace"], meter
+    assert meter["validation"]["held_out"] >= 3 and meter["resets_at"] == reset, meter
+
+    start("distant-reset", 1, within_secs=60)
+    wait_for_refusal("distant-reset")
+    assert forecast("claude-fable-5", 10001)["fit"] == "no"
+    start("reserve", 10000)
+    wait_for_refusal("reserve")
+    set_model("claude-fable-9999")
+    assert forecast("claude-fable-9999", 2)["has_reference_price"] is False
+    start("unpriced", 1)
+    wait_for_refusal("unpriced")
+
+    set_model("claude-fable-5")
+    (home / "allow-checkpoint").touch()
+    start("guide", 1)
+
+    def measured():
+        rows = passes("guide")
+        return rows[0] if rows and rows[0]["state"] == "measured" else None
+
+    receipt = eventually(measured, "qualified spare-capacity pass did not launch and settle", 75)
+    assert receipt["actual_microfuel"] > 0, receipt
+    assert receipt["routes"][0]["requested_model"] == receipt["routes"][0]["observed_model"] == "claude-fable-5", receipt
+    assert len((home / "wrappers").read_text().splitlines()) == 1
+    print("Verified calibrated spare-capacity launch and measured settlement. Stale usage, a distant reset, "
+          "insufficient reserve, and an unpriced model all deferred the pass.")
+
+
 if __name__ == "__main__":
-    replay(Path(sys.argv[1]) if len(sys.argv)>1 else Path("target/debug"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
+    parser.add_argument("--case", choices=("lifecycle", "spare", "all"), default="all")
+    options = parser.parse_args()
+    if options.case in ("lifecycle", "all"):
+        replay(options.directory)
+    if options.case in ("spare", "all"):
+        replay(options.directory, spare=True)

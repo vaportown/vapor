@@ -1,6 +1,7 @@
 //! Host-local Mission scheduling and fuel accounting.
 mod fuel_pool;
 mod question;
+mod settlement;
 use super::{SqlVal, SqliteConn, VaporStore};
 use crate::sqlite_ffi::SqlRow;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -19,6 +20,7 @@ pub struct StoredMissionRun {
     pub checkpoint: Option<MissionCheckpoint>,
     pub estimated_settlement: bool,
     pub retry_count: u32,
+    pub retry_at_secs: u64,
     pub actual_microfuel: Option<i64>,
 }
 
@@ -32,7 +34,7 @@ struct Ledger {
     // During a reservation, track the balance that would exist without its debit.
     // A refund restores at most those savings, including explicit owner grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    refundable_balance: Option<(i64,i64)>,
+    refundable_balance: Option<(i64, i64)>,
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<String, String> {
@@ -92,9 +94,21 @@ fn validate_wake(wake: &MissionWake) -> Result<(), String> {
 }
 fn validate_brief(brief: &MissionBrief) -> Result<(), String> {
     validate_id(&brief.project)?;
-    if let Some(id) = &brief.source_task_id { validate_id(id)?; }
-    if brief.spare_capacity.as_ref().is_some_and(|c| c.interactive_reserve_microfuel < 0 || c.within_secs == 0 || c.within_secs > 7*86400 || brief.estimate_microfuel.checked_add(c.interactive_reserve_microfuel).is_none()) {
-        return Err("Choose a valid interactive fuel reserve and a reset window of up to seven days".into());
+    if let Some(id) = &brief.source_task_id {
+        validate_id(id)?;
+    }
+    if brief.spare_capacity.as_ref().is_some_and(|c| {
+        c.interactive_reserve_microfuel < 0
+            || c.within_secs == 0
+            || c.within_secs > 7 * 86400
+            || brief
+                .estimate_microfuel
+                .checked_add(c.interactive_reserve_microfuel)
+                .is_none_or(|n| n > 1_i64 << 52)
+    }) {
+        return Err(
+            "Choose a valid interactive fuel reserve and a reset window of up to seven days".into(),
+        );
     }
     if brief.project == "*"
         || brief.title.trim().is_empty()
@@ -112,22 +126,28 @@ fn validate_brief(brief: &MissionBrief) -> Result<(), String> {
     }
     validate_wake(&brief.wake)
 }
-fn accrue_balance(balance:i64,remainder:i64,elapsed:u64,brief:&MissionBrief)->(i64,i64) {
+fn accrue_balance(balance: i64, remainder: i64, elapsed: u64, brief: &MissionBrief) -> (i64, i64) {
     // Explicit owner grants can exceed the savings cap.
-    if balance >= brief.capacity_microfuel { return (balance,0) }
-    let total=i128::from(elapsed)*i128::from(brief.daily_microfuel)+i128::from(remainder);
-    let value=i128::from(balance)+total/DAY;
-    if value>=i128::from(brief.capacity_microfuel){ (brief.capacity_microfuel,0) }
-    else { (value as i64,(total%DAY) as i64) }
+    if balance >= brief.capacity_microfuel {
+        return (balance, 0);
+    }
+    let total = i128::from(elapsed) * i128::from(brief.daily_microfuel) + i128::from(remainder);
+    let value = i128::from(balance) + total / DAY;
+    if value >= i128::from(brief.capacity_microfuel) {
+        (brief.capacity_microfuel, 0)
+    } else {
+        (value as i64, (total % DAY) as i64)
+    }
 }
 impl Ledger {
-    fn accrue(&mut self, now:u64) {
-        let elapsed=now.saturating_sub(self.accrued_at);
-        self.accrued_at=self.accrued_at.max(now);
-        let b=&self.mission.brief;
-        (self.mission.balance_microfuel,self.remainder) = accrue_balance(self.mission.balance_microfuel,self.remainder,elapsed,b);
-        if let Some((balance,remainder))=self.refundable_balance{
-            self.refundable_balance=Some(accrue_balance(balance,remainder,elapsed,b));
+    fn accrue(&mut self, now: u64) {
+        let elapsed = now.saturating_sub(self.accrued_at);
+        self.accrued_at = self.accrued_at.max(now);
+        let b = &self.mission.brief;
+        (self.mission.balance_microfuel, self.remainder) =
+            accrue_balance(self.mission.balance_microfuel, self.remainder, elapsed, b);
+        if let Some((balance, remainder)) = self.refundable_balance {
+            self.refundable_balance = Some(accrue_balance(balance, remainder, elapsed, b));
         }
     }
 
@@ -219,35 +239,52 @@ fn get(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Option<Ledger>
 fn require(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Ledger, String> {
     get(db, host, id, now)?.ok_or_else(|| "Mission not found on this host".into())
 }
-fn interval_after(next: u64, every: u64, now: u64) -> Result<u64, String> {
-    if next > now {
-        return Ok(next);
+fn interval_after(first: u64, every: u64, now: u64) -> MissionWake {
+    // The last representable occurrence is still work. Beyond SQLite's
+    // timestamp range there is no next deadline for this schedule.
+    if every == 0 {
+        return MissionWake::Manual;
     }
-    next.checked_add(
-        ((now - next) / every + 1)
-            .checked_mul(every)
-            .ok_or("Mission interval overflow")?,
-    )
-    .filter(|v| *v <= MAX_CLOCK)
-    .ok_or_else(|| "Mission interval overflow".into())
+    let elapsed = u128::from(now.saturating_sub(first));
+    let every_wide = u128::from(every);
+    let next = u128::from(first) + (elapsed / every_wide + 1) * every_wide;
+    if next > u128::from(MAX_CLOCK) {
+        return MissionWake::Manual;
+    }
+    MissionWake::Interval {
+        every_secs: every,
+        next_at_secs: next as u64,
+    }
+}
+
+fn command_replay(
+    db: &SqliteConn,
+    host: &str,
+    cmd: &MissionCommand,
+    payload: &str,
+) -> Result<Option<Mission>, String> {
+    let previous = db.query(
+        "SELECT command,response FROM mission_commands WHERE host=?1 AND request_id=?2",
+        &[host.into(), cmd.request_id.as_str().into()],
+    )?;
+    let Some(row) = previous.first() else {
+        return Ok(None);
+    };
+    if row.get_string(0) != payload {
+        return Err("Mission request ID reused with different command".into());
+    }
+    decode(&row.get_string(1)).map(Some)
 }
 
 fn apply_command(
     db: &SqliteConn,
     host: &str,
     cmd: &MissionCommand,
+    request: String,
     now: u64,
 ) -> Result<Mission, String> {
-    let request = encode(cmd)?;
-    let previous = db.query(
-        "SELECT command,response FROM mission_commands WHERE host=?1 AND request_id=?2",
-        &[host.into(), cmd.request_id.as_str().into()],
-    )?;
-    if let Some(row) = previous.first() {
-        if row.get_string(0) != request {
-            return Err("Mission request ID reused with different command".into());
-        }
-        return decode(&row.get_string(1));
+    if let Some(previous) = command_replay(db, host, cmd, &request)? {
+        return Ok(previous);
     }
     let mut ledger = if let MissionAction::Create { brief } = &cmd.action {
         validate_brief(brief)?;
@@ -296,9 +333,27 @@ fn apply_command(
         if mission.revision != cmd.expected_revision || mission.status == MissionStatus::Ended {
             return Err("Mission revision or lifecycle conflict".into());
         }
+        // A reserved pass has a snapshot of the old capacity policy. Reconsider it
+        // under the new policy before launch while preserving its reason to wake.
+        let capacity_changed = match &cmd.action {
+            MissionAction::DisableSpareCapacity => mission.brief.spare_capacity.is_some(),
+            MissionAction::Edit { brief } => {
+                brief.spare_capacity.is_some()
+                    && brief.spare_capacity != mission.brief.spare_capacity
+            }
+            _ => false,
+        };
+        if capacity_changed {
+            release_unclaimed(db, host, &mut ledger)?;
+        }
+        let mission = &mut ledger.mission;
         match &cmd.action {
             MissionAction::Edit { brief } => {
-                validate_brief(brief)?;
+                let mut brief = brief.clone();
+                if brief.spare_capacity.is_none() {
+                    brief.spare_capacity = mission.brief.spare_capacity.clone();
+                }
+                validate_brief(&brief)?;
                 if brief.project != mission.brief.project {
                     return Err("Mission project is immutable".into());
                 }
@@ -309,23 +364,31 @@ fn apply_command(
                         "Edit the shared fuel pool to change this Mission's daily allowance".into(),
                     );
                 }
-                if brief.source_task_id.is_some() && brief.source_task_id != mission.brief.source_task_id {
+                if brief.source_task_id.is_some()
+                    && brief.source_task_id != mission.brief.source_task_id
+                {
                     return Err("The Mission's source session is immutable".into());
                 }
                 let source = mission.brief.source_task_id.clone();
-                mission.brief = brief.clone();
+                mission.brief = brief;
                 mission.brief.source_task_id = source;
                 mission.next_work_class = None;
                 ledger.brief_generation += 1;
+                settlement::policy(db, &ledger)?;
             }
             MissionAction::Pause | MissionAction::End => {
-                mission.status = if cmd.action==MissionAction::Pause { MissionStatus::Paused } else { MissionStatus::Ended };
+                mission.status = if cmd.action == MissionAction::Pause {
+                    MissionStatus::Paused
+                } else {
+                    MissionStatus::Ended
+                };
                 if mission.status == MissionStatus::Ended {
                     mission.pending_wake = false;
                     mission.pending_event = None;
                 }
-                release_unclaimed(db,host,&mut ledger)?;
+                release_unclaimed(db, host, &mut ledger)?;
             }
+            MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,
             MissionAction::Resume => mission.status = MissionStatus::Active,
             MissionAction::Wake => mission.pending_wake = true,
             MissionAction::Signal { key, event_id } => {
@@ -341,13 +404,14 @@ fn apply_command(
                 mission.pending_wake = true;
             }
             MissionAction::Grant { microfuel } if *microfuel > 0 => {
-                if let Some((balance,_)) = &mut ledger.refundable_balance {
-                    *balance = balance.checked_add(*microfuel).ok_or("Mission balance overflow")?;
-                }
-                mission.balance_microfuel = mission
-                    .balance_microfuel
-                    .checked_add(*microfuel)
-                    .ok_or("Mission balance overflow")?;
+                settlement::record(
+                    db,
+                    &mission.id,
+                    ledger.accrued_at,
+                    &settlement::Entry::Grant(*microfuel),
+                    None,
+                )?;
+                ledger.grant(*microfuel)?;
             }
             _ => return Err("invalid Mission command".into()),
         }
@@ -379,11 +443,7 @@ fn record_command(
 
 // The command and claim share an immediate transaction. After claim, the
 // process may already exist even if Rex has not acknowledged it.
-fn release_unclaimed(
-    db: &SqliteConn,
-    host: &str,
-    ledger: &mut Ledger,
-) -> Result<(), String> {
+fn release_unclaimed(db: &SqliteConn, host: &str, ledger: &mut Ledger) -> Result<(), String> {
     let mission = &mut ledger.mission;
     let Some(id) = mission.active_run_id.as_deref() else {
         return Ok(());
@@ -393,7 +453,7 @@ fn release_unclaimed(
         return Ok(());
     }
     let record = run_value(&row)?;
-    if mission.status == MissionStatus::Paused {
+    if mission.status != MissionStatus::Ended {
         mission.pending_wake = true;
         if ledger.brief_generation == row.get_u64(8) {
             if mission.pending_event.is_none() {
@@ -409,14 +469,27 @@ fn release_unclaimed(
             mission.brief.wake = record.admission.brief.wake;
         }
     }
-    if let Some((balance,remainder)) = ledger.refundable_balance.take() {
-        mission.balance_microfuel=balance;
-        ledger.remainder=remainder;
+    settlement::record(
+        db,
+        &mission.id,
+        ledger.accrued_at,
+        &settlement::Entry::Finish(record.run.reserved_microfuel),
+        Some(id),
+    )?;
+    if let Some((balance, remainder)) = ledger.refundable_balance.take() {
+        mission.balance_microfuel = balance;
+        ledger.remainder = remainder;
     } else {
         // A legacy in-flight run predates the recorded savings ceiling.
-        mission.balance_microfuel=mission.balance_microfuel.checked_add(record.run.reserved_microfuel).ok_or("Mission balance overflow")?;
+        mission.balance_microfuel = mission
+            .balance_microfuel
+            .checked_add(record.run.reserved_microfuel)
+            .ok_or("Mission balance overflow")?;
     }
-    db.execute("DELETE FROM mission_capacity_holds WHERE run_id=?1", &[id.into()])?;
+    db.execute(
+        "DELETE FROM mission_capacity_holds WHERE run_id=?1",
+        &[id.into()],
+    )?;
     db.execute("UPDATE mission_runs SET actual=0,settled=1,retry_at=0,retry_count=0 WHERE id=?1 AND host=?2 AND launch_claimed=0 AND settled=0", &[id.into(),host.into()])?;
     mission.active_run_id = None;
     Ok(())
@@ -442,10 +515,7 @@ fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, St
             every_secs,
             next_at_secs,
         } if next_at_secs <= now => {
-            mission.brief.wake = MissionWake::Interval {
-                every_secs,
-                next_at_secs: interval_after(next_at_secs, every_secs, now)?,
-            };
+            mission.brief.wake = interval_after(next_at_secs, every_secs, now);
         }
         MissionWake::Question { question_id }
             if answered(db, &mission.brief.project, &question_id)? =>
@@ -486,9 +556,15 @@ fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, St
     mission.pending_wake = false;
     mission.pending_event = None;
     mission.next_work_class = None;
-    ledger.refundable_balance=Some((mission.balance_microfuel,ledger.remainder));
-    mission.balance_microfuel -= run.reserved_microfuel;
+    settlement::record(
+        db,
+        &mission.id,
+        ledger.accrued_at,
+        &settlement::Entry::Reserve(run.reserved_microfuel),
+        None,
+    )?;
     mission.revision += 1;
+    ledger.reserve(run.reserved_microfuel)?;
     ledger.save(db)?;
     Ok(Some(run))
 }
@@ -515,6 +591,31 @@ impl VaporStore {
         cmd: &MissionCommand,
         now: u64,
     ) -> Result<Mission, String> {
+        self.mission_command_with_cwd(host, cmd, None, now)
+    }
+
+    pub fn mission_command_replay(
+        &self,
+        host: &str,
+        cmd: &MissionCommand,
+    ) -> Result<Option<Mission>, String> {
+        if host != cmd.host {
+            return Err("Mission command targets another host".into());
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
+            return Err("Mission command targets another host".into());
+        }
+        command_replay(&guard.conn, host, cmd, &encode(cmd)?)
+    }
+
+    pub fn mission_command_with_cwd(
+        &self,
+        host: &str,
+        cmd: &MissionCommand,
+        verified_cwd: Option<&str>,
+        now: u64,
+    ) -> Result<Mission, String> {
         validate_time(now)?;
         validate_id(host)?;
         validate_mission_id(&cmd.mission_id)?;
@@ -526,7 +627,17 @@ impl VaporStore {
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Err("Mission command targets another host".into());
         }
-        guard.conn.with_tx(|db| apply_command(db, host, cmd, now))
+        let request = encode(cmd)?;
+        let mut normalized = cmd.clone();
+        if let Some(cwd) = verified_cwd
+            && let MissionAction::Create { brief } | MissionAction::Edit { brief } =
+                &mut normalized.action
+        {
+            brief.cwd = cwd.to_owned();
+        }
+        guard
+            .conn
+            .with_tx(|db| apply_command(db, host, &normalized, request, now))
     }
 
     pub fn mission(&self, host: &str, id: &str, now: u64) -> Result<Option<Mission>, String> {
@@ -574,6 +685,35 @@ impl VaporStore {
         }
         guard.conn.with_tx(|db| admit(db, host, now))
     }
+    /// Refund only after the host has durably fenced this pass's unstarted
+    /// wrapper. Reset the launch claim and return fuel in one transaction.
+    pub fn mission_refund_fenced_launch(
+        &self,
+        host: &str,
+        pass: &MissionRun,
+        now: u64,
+    ) -> Result<(), String> {
+        validate_time(now)?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
+            return Err("Mission recovery targets another host".into());
+        }
+        guard.conn.with_tx(|db| {
+            let mut ledger = require(db, host, &pass.mission_id, now)?;
+            if ledger.mission.active_run_id.as_deref() != Some(&pass.id) {
+                return Ok(());
+            }
+            let count = db.execute("UPDATE mission_runs SET launch_claimed=0 WHERE host=?1 AND id=?2 AND mission_id=?3 AND launch_claimed=1 AND settled=0 AND checkpoint IS NULL",
+                &[host.into(), pass.id.as_str().into(), pass.mission_id.as_str().into()])?;
+            if count == 1 {
+                release_unclaimed(db, host, &mut ledger)?;
+                ledger.mission.revision += 1;
+                ledger.save(db)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Persist the initial session and consume the right to launch in one transaction.
     /// A duplicate controller gets false. A task ID collision cannot overwrite history.
     pub fn mission_claim_launch_with_task(
@@ -637,7 +777,7 @@ fn page_limit(limit: usize) -> Result<SqlVal, String> {
     Ok((limit as i64).into())
 }
 
-const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count";
+const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at";
 fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
     let actual = row.0.get(7).and_then(SqlVal::as_i64);
     Ok(StoredMissionRun {
@@ -649,6 +789,7 @@ fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
         },
         admission: decode(&row.get_string(9))?,
         retry_count: row.get_u64(10) as u32,
+        retry_at_secs: row.get_u64(11),
         launch_claimed: row.get_i64(4) != 0,
         checkpoint: row.get_opt_string(5).map(|s| decode(&s)).transpose()?,
         estimated_settlement: row.get_i64(6) != 0 && actual.is_none(),
@@ -721,16 +862,34 @@ impl VaporStore {
     ) -> Result<Vec<StoredMissionRun>, String> {
         validate_time(now)?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        page_limit(limit)?;
         let sql = format!(
-            "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND actual IS NULL AND retry_at<=?2
-            ORDER BY retry_at,id LIMIT ?3"
+            "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND settled=?2
+            AND actual IS NULL AND retry_at<=?3 ORDER BY retry_at,id LIMIT ?4"
         );
-        guard
-            .conn
-            .query(&sql, &[host.into(), now.into(), page_limit(limit)?])?
-            .iter()
-            .map(run_value)
-            .collect()
+        let due = |settled: i64, count: usize| {
+            guard.conn.query(
+                &sql,
+                &[
+                    host.into(),
+                    settled.into(),
+                    now.into(),
+                    (count as i64).into(),
+                ],
+            )
+        };
+        let mut rows = due(0, limit)?;
+        // A backlog of slow pricing jobs cannot hide live sessions. Keep one
+        // quarter of each reconciliation batch available for late receipts.
+        let price_slots = if limit == 1 && !rows.is_empty() {
+            0
+        } else {
+            (limit / 4).max(1)
+        };
+        let prices = due(1, price_slots)?;
+        rows.truncate(limit - prices.len());
+        rows.extend(prices);
+        rows.iter().map(run_value).collect()
     }
     pub fn mission_next_recovery(&self, host: &str) -> Result<Option<u64>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -895,12 +1054,12 @@ impl VaporStore {
                 // Keep the existing interval's phase when an agent returns its starting schedule.
                 if let MissionWake::Interval {
                     every_secs,
-                    ref mut next_at_secs,
+                    next_at_secs,
                 } = s.mission.brief.wake
-                    && *next_at_secs <= run.run.started_at_secs
+                    && next_at_secs <= run.run.started_at_secs
                 {
-                    *next_at_secs =
-                        interval_after(*next_at_secs, every_secs, run.run.started_at_secs)?;
+                    s.mission.brief.wake =
+                        interval_after(next_at_secs, every_secs, run.run.started_at_secs);
                 }
             }
             s.mission.revision += 1;
@@ -945,26 +1104,29 @@ impl VaporStore {
                 }
                 s.mission.active_run_id = None;
             }
-            if let Some(actual) = actual_microfuel {
-                let delta = i128::from(run.run.reserved_microfuel)-i128::from(actual);
-                let mut balance = i128::from(s.mission.balance_microfuel) + delta;
-                if !run.estimated_settlement && let Some((ceiling, remainder)) = s.refundable_balance && balance >= i128::from(ceiling) {
-                    balance=i128::from(ceiling);
-                    s.remainder=remainder;
-                }
-                s.mission.balance_microfuel = i64::try_from(balance).map_err(|_| "Mission balance overflow")?;
-                // A correction for an older estimated pass also applies to the
-                // counterfactual savings of a currently open, different pass.
-                if run.estimated_settlement && let Some((ceiling,_))=&mut s.refundable_balance {
-                    *ceiling=i64::try_from(i128::from(*ceiling)+delta).map_err(|_| "Mission balance overflow")?;
-                }
+            if !run.estimated_settlement {
+                if actual_microfuel.is_none(){ settlement::start(db,&s)?; }
+                settlement::record(db,&s.mission.id,s.accrued_at,&settlement::Entry::Finish(run.run.reserved_microfuel),Some(id))?;
+                s.charge(run.run.reserved_microfuel,actual_microfuel)?;
             }
-            if !run.estimated_settlement { s.refundable_balance=None; }
             db.execute("UPDATE mission_capacity_holds SET finished_at=coalesce(finished_at,?2) WHERE run_id=?1", &[id.into(),now.into()])?;
             db.execute(
                 "UPDATE mission_runs SET actual=?2,settled=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into(), actual_microfuel.map_or(SqlVal::Null, Into::into)],
             )?;
+            if run.estimated_settlement && !settlement::replay(db,&mut s,id)? {
+                // Only development snapshots from before financial journaling
+                // can have an estimate without its history. A missing historical
+                // cap/grant timeline cannot substantiate extra savings.
+                let delta=run.run.reserved_microfuel-actual_microfuel.unwrap_or(run.run.reserved_microfuel);
+                if delta<0 {
+                    settlement::record(db,&s.mission.id,s.accrued_at,&settlement::Entry::Grant(delta),None)?;
+                    s.mission.balance_microfuel=s.mission.balance_microfuel.checked_add(delta).ok_or("Mission balance overflow")?;
+                    if let Some((balance,_))=&mut s.refundable_balance{
+                        *balance=balance.checked_add(delta).ok_or("Mission balance overflow")?;
+                    }
+                }
+            }
             s.mission.revision += 1;
             s.save(db)?;
             Ok(s.mission)

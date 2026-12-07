@@ -27,6 +27,10 @@ find_tla2tools() {
 }
 
 if ! java -version >/dev/null 2>&1; then
+    if [[ "${CI:-false}" == "true" ]]; then
+        echo "Formal CI requires a Java runtime to check every model." >&2
+        exit 1
+    fi
     echo "==> Java runtime not installed; skipping TLC model checking."
     exit 0
 fi
@@ -61,6 +65,14 @@ echo "==> Running TLC on PoolLease.tla..."
     java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
         -deadlock -workers auto -metadir "$TMP_META/pool" \
         -config PoolLease.cfg PoolLease.tla
+)
+
+echo "==> Running TLC on MissionPass.tla..."
+(
+    cd "$SCRIPT_DIR"
+    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+        -deadlock -workers auto -metadir "$TMP_META/mission" \
+        -config MissionPass.cfg MissionPass.tla
 )
 
 echo "==> All TLA+ checks and trace validations passed."

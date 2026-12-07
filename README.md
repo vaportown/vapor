@@ -99,7 +99,7 @@ vapor routing preview taste
 
 Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. Pause or end the Mission when you decide the work should stop. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
 
-Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine tasks. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Walk through a Mission](https://vapor.town/app#missions) · [Read the guide](https://vapor.town/docs/missions)
+Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine tasks. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
 ## Rotation at a quota limit
 
@@ -225,7 +225,7 @@ vapor pool status
 
 - **Credentials stay local.** Each account signs in through `claude`, `codex`, or `agy` on disk; Vapor never proxies API traffic, stores OAuth tokens, or raises vendor limits.
 - **Rotation starts a fresh process.** Replies cut off mid-stream stop at the limit, and Antigravity sessions stay on their launch account (`agy` emits no in-band limit signal).
-- **Rex is optional.** Only `vapor dispatch` and the Mac app launcher require [Rex](https://www.superlogical.com/rex); `vapor claude`, rotation, and attention tracking work in Ghostty, iTerm2, tmux, VS Code, or SSH.
+- **Rex is optional.** Mission passes, `vapor dispatch`, and the Mac app launcher use [Rex](https://www.superlogical.com/rex); `vapor claude`, rotation, and attention tracking work in Ghostty, iTerm2, tmux, VS Code, or SSH.
 
 ## Vapor suite
 

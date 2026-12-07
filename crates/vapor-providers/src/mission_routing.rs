@@ -1,5 +1,5 @@
 //! Select an enrolled account, a released model, and its highest advertised effort.
-use crate::{adapter_for, antigravity, claude_usage, codex_rpc, trail};
+use crate::{adapter_for, antigravity, claude_usage, codex_rpc, managed_codex, trail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -28,19 +28,55 @@ pub struct ModelRoute {
     pub program: PathBuf,
     #[serde(skip)]
     profile_key: String,
+    #[serde(skip)]
+    managed_identity: Option<String>,
+}
+
+fn managed_seat(account: &AccountRecord) -> Option<&str> {
+    if account.provider != ProviderKind::Codex || account.config_dir.is_some() {
+        return None;
+    }
+    account
+        .id
+        .0
+        .strip_prefix(managed_codex::PREFIX)
+        .filter(|key| managed_codex::valid_key(key))
+}
+
+fn binding_key(account: &AccountRecord) -> Option<String> {
+    if let Some(key) = managed_seat(account) {
+        return Some(format!("managed:{key}"));
+    }
+    account
+        .config_dir
+        .as_deref()
+        .and_then(|dir| trail::profile_key(Path::new(dir)))
 }
 
 impl ModelRoute {
+    pub fn bind_spawn(&self, spec: &mut vapor_core::contracts::SpawnSpec) -> Result<(), String> {
+        if let Some(identity) = &self.managed_identity {
+            if Path::new(&spec.program) != self.program {
+                return Err("The managed Codex launcher changed after model discovery".into());
+            }
+            let (_, value) = spec
+                .env
+                .iter_mut()
+                .find(|(k, _)| k == "VAPOR_MANAGED_CODEX_MODEL_BINDING")
+                .ok_or("Missing managed Codex launcher binding")?;
+            value.clone_from(identity);
+        } else {
+            spec.program = self.program.to_string_lossy().into_owned();
+        }
+        Ok(())
+    }
     /// A route is bound to the directory that supplied its catalog, even when an
     /// account is removed and re-enrolled under the same public ID.
     pub fn matches_account(&self, account: &AccountRecord) -> bool {
         self.provider == account.provider
             && self.account_id == account.id
-            && account
-                .config_dir
-                .as_deref()
-                .and_then(|dir| trail::profile_key(Path::new(dir)))
-                .is_some_and(|key| key == self.profile_key)
+            && binding_key(account).is_some_and(|key| key == self.profile_key)
+            && managed_seat(account).is_some() == self.managed_identity.is_some()
     }
 
     /// These options accompany the adapter's exact --model argument.
@@ -228,6 +264,7 @@ struct Offer {
     version: Vec<u32>,
     model: String,
     effort: &'static str,
+    managed_identity: Option<String>,
 }
 
 fn offer(kind: ProviderKind, id: &str, effort: &'static str, offered_id: &str) -> Option<Offer> {
@@ -237,6 +274,7 @@ fn offer(kind: ProviderKind, id: &str, effort: &'static str, offered_id: &str) -
         version,
         model: offered_id.to_owned(),
         effort,
+        managed_identity: None,
     })
 }
 
@@ -284,11 +322,27 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
         .collect()
 }
 
+/// Canonical versioned model for a Trail catalog lookup. This checks the vendor and
+/// native ID shape. Only Trail can confirm that this exact release has a price.
+pub fn forecast_model(provider: ProviderKind, native_id: &str) -> Option<&str> {
+    let candidate = if provider == ProviderKind::Antigravity
+        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max")) =
+            native_id.rsplit_once('-')
+    {
+        base
+    } else {
+        native_id
+    };
+    let (family, _) = ModelFamily::release(candidate)?;
+    (family.provider() == provider).then_some(candidate)
+}
+
 fn agy_offers(raw: &str) -> Vec<Offer> {
     antigravity::parse_agy_models(raw)
         .iter()
         .filter_map(|m| {
-            let (id, level) = m.id.rsplit_once('-')?;
+            let id = forecast_model(ProviderKind::Antigravity, &m.id)?;
+            let level = m.id.strip_prefix(id)?.strip_prefix('-')?;
             offer(
                 ProviderKind::Antigravity,
                 id,
@@ -306,6 +360,24 @@ fn probe(
     account: &AccountRecord,
     deadline: Instant,
 ) -> Result<Vec<Offer>, String> {
+    if let Some(key) = managed_seat(account) {
+        let raw = managed_codex::models(home, key, deadline).map_err(|e| e.to_string())?;
+        #[derive(Deserialize)]
+        struct Catalog {
+            identity: String,
+            models: Vec<Value>,
+        }
+        let catalog: Catalog =
+            serde_json::from_str(&raw).map_err(|_| "Invalid managed model catalog")?;
+        if !managed_codex::valid_key(&catalog.identity) || catalog.models.len() > 800 {
+            return Err("Invalid managed model binding".into());
+        }
+        let mut offers = codex_offers(&catalog.models);
+        for offer in &mut offers {
+            offer.managed_identity = Some(catalog.identity.clone());
+        }
+        return Ok(offers);
+    }
     let profile = Path::new(
         account
             .config_dir
@@ -404,7 +476,7 @@ fn managed(home: &Path, bin: &Path, kind: ProviderKind) -> bool {
     }
 }
 
-/// Reserve one update attempt per provider per six hours, across wrapper processes.
+/// Check a managed provider every six hours after success, or retry a failed update after a minute.
 /// The native updater decides whether a release is available and handles installation.
 fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
     if !managed(home, bin, kind) {
@@ -423,8 +495,16 @@ fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
     stamp
         .try_lock()
         .map_err(|_| "Another Mission is checking for a provider update")?;
+    let result = refresh_locked(home, bin, &mut stamp);
+    // Other threads can fork while this descriptor is open. End the lock here
+    // even if a child briefly holds an inherited copy before executing.
+    let unlock = stamp.unlock().map_err(|e| e.to_string());
+    result.and(unlock)
+}
+
+fn refresh_locked(home: &Path, bin: &Path, stamp: &mut File) -> Result<(), String> {
     let mut last = String::new();
-    (&stamp)
+    (&*stamp)
         .take(32)
         .read_to_string(&mut last)
         .map_err(|e| e.to_string())?;
@@ -438,13 +518,16 @@ fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
     {
         return Ok(());
     }
-    use std::io::Seek;
-    stamp
-        .rewind()
-        .and_then(|_| stamp.set_len(0))
-        .and_then(|_| writeln!(stamp, "{now}"))
-        .and_then(|_| stamp.sync_all())
-        .map_err(|e| e.to_string())?;
+    if let Some(started) = last
+        .trim()
+        .strip_prefix("retry ")
+        .and_then(|s| s.parse::<u64>().ok())
+        && started <= now
+        && now - started < 60
+    {
+        return Err("Waiting to retry the provider update".into());
+    }
+    write_refresh_stamp(stamp, &format!("retry {now}"))?;
     let cmd = |arg: &str| {
         let mut c = Command::new(bin);
         c.arg(arg).current_dir(home);
@@ -458,7 +541,17 @@ fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
         Instant::now() + Duration::from_secs(45),
     )?;
     capture(&mut cmd(version_arg), None, Instant::now() + PROBE_TIMEOUT)?;
-    Ok(())
+    write_refresh_stamp(stamp, &now.to_string())
+}
+
+fn write_refresh_stamp(stamp: &mut File, value: &str) -> Result<(), String> {
+    use std::io::Seek;
+    stamp
+        .rewind()
+        .and_then(|_| stamp.set_len(0))
+        .and_then(|_| writeln!(stamp, "{value}"))
+        .and_then(|_| stamp.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 pub fn resolve(
@@ -543,11 +636,7 @@ fn resolve_using(
                 continue;
             }
         };
-        let Some(profile_key) = a
-            .config_dir
-            .as_deref()
-            .and_then(|dir| trail::profile_key(Path::new(dir)))
-        else {
+        let Some(profile_key) = binding_key(a) else {
             continue;
         };
         offers.sort_by(|a, b| {
@@ -574,6 +663,7 @@ fn resolve_using(
                         effort: o.effort.into(),
                         program: bin.clone(),
                         profile_key: profile_key.clone(),
+                        managed_identity: o.managed_identity,
                     },
                 ));
             }

@@ -1,39 +1,60 @@
-# Missions in Vapor
+# Mission delivery plan and evidence
 
-## Outcome
+Missions give a project a standing brief, one execution host, and a record of what happened between visits. Owners can start from a project or session and steer the same Mission from the CLI, terminal workspace, or native client. [Owner guide](missions.md)
 
-Give a project continuing attention until its owner pauses or ends the Mission. A Mission keeps its brief, goals, fuel allowance, next wake, and linked sessions across restarts. Forum supplies shared questions, claims, and kept decisions. Trail prices attributable work in integer microfuel. An owner can steer the same Mission from the terminal or native workspace.
+## Design decisions
 
-Ordinary dispatch, account credentials, subscription limits, and Forum records retain their current owners. The first release must preserve existing local data through additive SQLite changes. The CLI, mobile replicas, and hosted clients must never start a second scheduler for a Mission. The project retains its providers and deployment infrastructure.
+- **Authority.** The host stores each request ID and conditional revision. It verifies the project before admission and captures the brief for that pass. Paired clients send commands to the host. Each local wrapper can checkpoint only its own run.
+- **Lifetime.** One Mission can pursue many goals. A checkpoint chooses a manual, timed, interval, named-event, or exact Forum-question wake. Competing wake reasons coalesce. End is an owner command.
+- **Recovery.** Reservation, launch claim, and process exit are distinct states. The host writes the claim and initial task row together before invoking Rex. Missing Rex leaves a reservation retryable. An uncertain acknowledgement keeps the launch claim until the host has process evidence. Pause refunds an unclaimed reservation. A claimed pass can checkpoint and finish.
+- **Fuel.** The host accrues allowance up to the savings cap and reserves the estimate before launch. Trail prices correlated native sessions and workers. Provisional settlement keeps its estimate. A late price takes effect at the original settlement time, preserving subsequent caps, grants, and reservations. Shares divide a daily rate. Spare capacity additionally requires a matching account, a reference price, and a usable quota forecast.
+- **Routing.** The host stores editable family preferences for taste, complex, and routine work. It resolves the account's available model IDs, requests the highest supported effort, and records requested and observed models separately. Model selection and workspace permissions have separate authority.
+- **Forum.** Decisions, claims, and answers belong to the project. A question wake names one project question and survives beyond the recent-question display limit. Claim updates and release check the local holder and fence. Disconnected peers can make competing initial claims until their records converge.
 
-## Behavior and boundaries
+## Phase status at the December 6 integration checkpoint
 
-Each Mission belongs to a project and one execution host. Only the host can reserve fuel, start a pass, or settle it. Store a durable run ID before external dispatch. Combine reasons to wake while a pass is active. On an uncertain launch, reconcile against that ID before considering another launch. A pause or exhausted allowance prevents new work and lets admitted work reach a checkpoint. New goals require a new admission. A prompt, a Forum reply, or a fallback account cannot expand the owner's authority.
+| Phase | Work owner | Evidence at integration | Remaining release gate |
+| --- | --- | --- | --- |
+| 1. Shared contract | Core integration | Typed host commands, immutable run identity, old optional-field decoding, and separate owners for policy, account enrollment, and process execution | Workspace-wide validation on the integrated candidate |
+| 2. Forum and ledger | Store and runtime | All 45 store tests passed, including duplicate commands, raced claims, exact question wakes, SQLite reopen, delayed prices in both orders, and cross-project claim rejection | Independent review and required core checks |
+| 3. Execution and receipts | Runtime and Trail | The 0.7.0 CLI and daemon completed the packaged lifecycle journey with verified Trail 0.1.3. Three passes settled after restart, pause, a Forum answer, and a named event. A fourth used calibrated spare capacity. | Release archive checks on the final build for each executable target |
+| 4. Routing | Providers | 100 provider unit tests passed. A terminal fixture exercised ranked cross-provider handoff. Managed Codex discovery and launch verified the account and authority profile in a separate fixture. | Required core checks. A production account's current model access and quota require its own observations. |
+| 5. Terminal, Mac, and iPhone | Client and integration | The terminal detail and recovery journey, the Mac `missions` journey, and the iPhone `ios-cloud-state-recovery` journey passed with synthetic data. Native wire and recovery tests covered a lost grant response, scope preservation, and pagination. | Pin the released core SDK, finish native review, publish the signed app, and verify install and update |
+| 6. Product and documentation | Editorial and integration | Core owner guide and README, site Mission and Forum pages, and standalone Forum documentation updated. Local relay integration covered authenticated Mission controls, exact questions, and paged history. | Production site deployment, link checks, and public download readback |
+| 7. Verification and delivery | Integration | Independent review produced regressions for premature dispatch, interval overflow, stale Forum edits, and late receipts. TLC checked 1,480 distinct states with two competing controllers. | Final core PR gates, remote merge, immutable release assets, and downstream publication and installation checks |
 
-At a checkpoint the agent records its result, evidence, goals, and a time, explicit event, or exact Forum question worth returning for. Calendar commitments retain their clock and coalesce missed occurrences. A quiet Mission can wait indefinitely. Accrue allowance up to the savings cap, reserve the estimate, then settle measured planning, work, retries, and descendants once. Unpriced work retains a visible estimate. Never spend an inferred zero or convert a subscription percentage directly to fuel. Relative shares and expiring-capacity policies must honor owner reserves and verified account meters.
+## Reproduce the runtime evidence
 
-The owner's policy orders families separately for taste (Fable, Opus, Astra, Carbon, Sol, Neon), complex work (Astra, Fable, Opus, Neon, Sol), and other work (Opus, Neon, Sol). Use the maximum available effort. Resolve the newest family member for the enrolled account, refresh outdated managed CLIs, and verify the model actually used. Honor this floor on handoff. Dynamic workflow consent is separate from other provider permissions.
+Build both binaries and stage the pinned public Trail release beside them. The journey runs a real daemon, CLI, and PTY wrapper in a temporary home. Rex, provider accounts, native transcripts, and usage meters are fixtures.
 
-## Implementation phases
+```sh
+cargo build -p vapor -p vapord --bins
+bash scripts/stage-trail.sh target/debug
+python3 scripts/test-mission-lifecycle.py target/debug
+```
 
-| Phase | Status | Depends on | Write owner and deliverable | Acceptance and focused validation |
-| --- | --- | --- | --- | --- |
-| 1. Shared contract | Initial contract tested | Design review | Integrator owns wire types, core contracts, manifests, locks, generated integration, and phase log | One typed host API; existing clients decode unrelated fields. Run cargo test -p vapor-proto. |
-| 2. Forum and persistent ledger | Storage tests passed, recovery in review | 1 | Store worker owns vapor-store, Forum queries, and migration tests | One admission and settlement under competing writers; exact question wake beyond display limits; repaired remote dependency projections; reopen, clock rollback, controller replay, stale answers. Run cargo test -p vapor-store. |
-| 3. Execution and fuel receipts | In progress | 1, joins 2 and 4 | Runtime worker owns vapord, Mission dispatch, CLI checkpoint and Trail integration; Trail package changes if required | Actual supervised process, stable task and receipt identity, genuine process or checkpoint evidence, interval and event wakes, optional funding policies, uncertain-launch recovery, atomic pause, and staged accounting. Run cargo test -p vapord mission, cargo test -p vapor mission, and a fixture-backed lifecycle journey. |
-| 4. Routing preferences | In review | 1 | Routing worker owns provider discovery, policy, launch adapter, and supervised handoff; coordinate wrapper files with runtime | Preview and execution agree for all classes; fresh CLI and provider capability probes, max effort, quality floor, eligible fallback, bounded transient recovery, and dynamic workflow grants within scope. Verify with provider CLI fixtures and cargo test -p vapor-providers, cargo test -p vapor-core. |
-| 5. Native and terminal experience | In progress | 1, joins 2 through 4 | Client worker owns app-core, TUI, and vapor-mac. Integrator owns shared specs and SDK release pins | Create from brief or session, review and edit instructions, interview routing preferences, preview, inspect goals, wait, wake, pause and end; same host-selected Mission across surfaces. Replay a common task and meaningful recovery on Mac, iOS, and terminal. |
-| 6. Product and documentation | In progress | Can prepare alongside 2 through 5; release follows verified capabilities | Editorial worker owns vaportown, vapor-forum docs, and public entry points in each affected README | Refresh landing, App, Forum, routing, docs, copyable examples, and README introductions. Consistent status, accessibility, mobile navigation, HTML and Markdown. Run node scripts/verify.mjs in Forum; run npm run typecheck, npm run test:unit, npm run build, relevant integration and pinned browser journeys on site. |
-| 7. Verification and delivery | In progress | 1 through 6 | Integrator owns cross-repo joins and release. Separate implementation and final reviewers | Adversarial restart/concurrency/fallback review, seeded tests, measured estimates, query plans, bounded lists, idle scheduling cost, UI checkpoints, proof of data migration and recovery. Run each repository's gates below. |
+The repository also registers the journey as `ra walk mission-lifecycle`. Its two cases verify these outcomes.
 
-## Verification and release
+1. The restarted host retains the reservation. Account recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts one third pass.
+2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.
 
-Use exact production paths against synthetic data for retries, restarts, duplicate manual and timed starts, exhausted accounts, delayed usage, offline answers, paged history, and cross-host ownership. Capture an indexed wake lookup at realistic history sizes and compare with a quiet daemon. Review observations and limits separately from product claims.
+The verified 0.1.3 zipapp had SHA-256 `07b4a1f07d38e33227c454d8a9db96a381a7484abfc738a7bfb5f9d7ceffbc79`. The release workflow reruns the journey against extracted binaries and their packaged companion. A successful fixture run establishes the package path and its behavior. Each production subscription supplies its own model and quota evidence.
 
-Keep disjoint edits in their assigned worktrees. Record shared contract changes here before using them. After convergence run bash scripts/verify-repo.sh, cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, and cargo test --workspace. Use bash specs/check.sh for changed specs and required formal gates for changed protocols. Run aggregate gates on the host scheduler, Mac UI on the mac-ui lane and pinned browser journeys on the browser lane. Use the signed SDK and Browser pins plus the Mac release and installation gates in vapor-mac/AGENTS.md. Run affected site integration, simulation, public hygiene, and CI. Keep drafts under independent review, queue exact-head squash after review, verify remote main, release dependent artifacts in order, install and verify the signed app and check the public site.
+## Storage and scheduling checks
 
-## Implementation log
+The SQLite regression inserts 10,000 Mission records and gives one a deadline. It verifies that the query finds nothing one second before the deadline, finds the due row at the deadline, and uses the `mission_due` index. Another regression places a live session behind nine overdue estimated receipts. The live session appears first in the recovery batch. The supervisor runs at most two probes concurrently and backs off each unresolved receipt on its own schedule. [Store regressions](../crates/vapor-store/src/missions/tests.rs)
 
-2026-12-06. The initial adversarial reviews traced three failure cases to source: dispatch can precede the task write, a remote Forum task can lose dependency projection, and the latest 100 rows can omit a linked unanswered question. The contract gives each Mission a home host, revision, durable request ID, and distinct run ID. Phases 2 through 4 enter implementation with those cases as regression targets.
+On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host.
 
-2026-12-06. The standalone Forum documentation is on main at `13e592e`. Trail 0.1.2 published from `60def46`; its immutable Python archive matches the repeated local builds. A terminal fixture verified cross-provider handoff. The site relay integration exercised authenticated routing, exact Forum question reads, Mission controls, and history pagination in workerd. The baseline Mac journey passed on the scheduled native lane.
+The Mission model covers admission, competing launch claims, controller restart, cancellation before a worker starts, pause, end, and late measured settlement. TLC generated 8,869 states and exhausted 1,480 distinct states at depth 17 without an invariant violation. The model holds the allowance fixed. SQLite tests exercise refill, savings caps, and explicit grants. [Formal model and reproduction instructions](../specs/README.md)
+
+## Delivery sequence
+
+1. Run the core repository, format, Clippy, workspace-test, and applicable formal gates on the integrated candidate.
+2. Review the pushed commit independently, queue the protected merge, and verify remote main.
+3. Verify the immutable core release assets, installation, protocol version, and packaged journey before pinning dependents.
+4. Publish the signed native update against the released SDK. Verify the installed app and update path. Check the deployed site, documentation, and public download links.
+
+## Earlier milestones
+
+On December 6, review identified a Rex launch before the durable task write, a dropped Forum dependency projection after sync, and linked questions outside the newest 100 rows. The integration added regressions for each. The standalone Forum documentation reached main at `13e592e`. Trail 0.1.2 introduced attributable Mission receipts, and 0.1.3 added the native model pricing checks used by the final fixture.

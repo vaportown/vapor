@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary, payload / "vapor")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.1.2.pyz"
+    companion = "vapor-trail-0.1.3.pyz"
     (payload / companion).write_bytes(b"fixture companion")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
@@ -87,7 +87,7 @@ if name.endswith(".tar.gz"):
         # Stored gzip still exercises real extraction and checksums; release
         # compression ratio is not part of this inode/state regression.
         with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-            for binary in ("vapor", "vapord", "vapor-trail-0.1.2.pyz"):
+            for binary in ("vapor", "vapord", "vapor-trail-0.1.3.pyz"):
                 package.add(payload / binary, arcname=f"{directory}/{binary}")
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")

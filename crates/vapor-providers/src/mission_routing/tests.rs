@@ -175,6 +175,19 @@ esac
     refresh(&env.0, &external, ProviderKind::Claude).unwrap();
 }
 
+#[test]
+fn failed_native_update_is_never_reported_as_current() {
+    let env = Installation::new();
+    let cmd = env.script(".local/share/claude/versions/9.1",
+        "#!/bin/sh\ncase \"$1\" in update) echo attempted >> updates; exit 1;; *) echo 9.1;; esac\n");
+    assert!(refresh(&env.0, &cmd, ProviderKind::Claude).is_err());
+    assert!(refresh(&env.0, &cmd, ProviderKind::Claude).is_err());
+    assert_eq!(
+        fs::read_to_string(env.0.join("updates")).unwrap(),
+        "attempted\n"
+    );
+}
+
 proptest! {
     #[test]
     fn capability_parser_does_not_execute_unrecognized_text(bytes in proptest::collection::vec(any::<u8>(),0..600)){
@@ -184,4 +197,74 @@ proptest! {
             prop_assert!(EFFORTS.contains(&offer.effort));
         }
     }
+}
+
+#[test]
+fn registered_work_seat_binds_the_verified_identity_to_the_manager_launch_only() {
+    let env = Installation::new();
+    let mut seat = env.account(ProviderKind::Codex);
+    seat.id = AccountId(format!("{}{}", managed_codex::PREFIX, "a".repeat(64)));
+    seat.config_dir = None;
+    let route = ModelRoute {
+        account_id: seat.id.clone(),
+        provider: ProviderKind::Codex,
+        family: ModelFamily::Astra,
+        model: "gpt-9-astra".into(),
+        effort: "ultra".into(),
+        program: "/usr/bin/node".into(),
+        profile_key: binding_key(&seat).unwrap(),
+        managed_identity: Some("b".repeat(64)),
+    };
+    assert!(route.matches_account(&seat));
+    seat.config_dir = Some(env.0.to_string_lossy().into_owned());
+    assert!(!route.matches_account(&seat));
+    let mut spec = vapor_core::contracts::SpawnSpec {
+        program: "/usr/bin/node".into(),
+        argv: vec![],
+        env: vec![],
+        cwd: ".".into(),
+        initial_prompt_via_queue: true,
+    };
+    assert!(route.bind_spawn(&mut spec).is_err());
+    spec.env
+        .push(("VAPOR_MANAGED_CODEX_MODEL_BINDING".into(), String::new()));
+    route.bind_spawn(&mut spec).unwrap();
+    assert_eq!(spec.env[0].1, "b".repeat(64));
+    spec.program = "/usr/bin/codex".into();
+    assert!(route.bind_spawn(&mut spec).is_err());
+}
+
+#[test]
+fn forecast_ids_preserve_exact_versions_and_strip_only_native_google_effort() {
+    use ProviderKind::*;
+    for effort in ["low", "medium", "high", "xhigh", "max"] {
+        let id = format!("gemini-4-carbon-{effort}");
+        assert_eq!(forecast_model(Antigravity, &id), Some("gemini-4-carbon"));
+    }
+    assert_eq!(
+        forecast_model(Antigravity, "gemini-4-neon-xhigh"),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        forecast_model(Antigravity, "gemini-99-neon"),
+        Some("gemini-99-neon")
+    );
+    assert_eq!(
+        forecast_model(Codex, "gpt-6.2-astra"),
+        Some("gpt-6.2-astra")
+    );
+    assert_eq!(
+        forecast_model(Claude, "claude-fable-6-1"),
+        Some("claude-fable-6-1")
+    );
+    for id in [
+        "gemini-4-carbon-preview",
+        "gemini-4-carbon-ultra",
+        "gemini-4-neon-low-low",
+        "gpt-6.2-astra",
+        "gemini-4-unknown-high",
+    ] {
+        assert_eq!(forecast_model(Antigravity, id), None);
+    }
+    assert_eq!(forecast_model(Codex, "gpt-6.2-astra-high"), None);
 }

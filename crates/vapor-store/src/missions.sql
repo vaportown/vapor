@@ -81,3 +81,15 @@ CREATE TABLE IF NOT EXISTS mission_capacity_holds (
     finished_at INTEGER, PRIMARY KEY(host,account)
 );
 CREATE INDEX IF NOT EXISTS mission_hold_run ON mission_capacity_holds(run_id);
+
+-- Keep a replayable allowance history only while a price is provisional.
+CREATE TABLE IF NOT EXISTS mission_fuel_anchors (
+    mission TEXT PRIMARY KEY REFERENCES mission_records(id), snapshot TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_fuel_entries (
+    seq INTEGER PRIMARY KEY, mission TEXT NOT NULL REFERENCES mission_records(id),
+    at_secs INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT
+);
+CREATE INDEX IF NOT EXISTS mission_fuel_replay ON mission_fuel_entries(mission,seq);
+CREATE UNIQUE INDEX IF NOT EXISTS mission_fuel_run ON mission_fuel_entries(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mission_live_or_pricing_due ON mission_runs(host,settled,retry_at,id) WHERE actual IS NULL;

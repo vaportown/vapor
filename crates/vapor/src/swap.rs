@@ -1429,9 +1429,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && lease.tier == route.family.tier()
                 {
                     if self.config.spare_capacity {
-                        let permitted = self.config.mission_run_id.as_deref().ok_or("Missing Mission pass")
+                        let permitted = self
+                            .config
+                            .mission_run_id
+                            .as_deref()
+                            .ok_or("Missing Mission pass")
                             .map_err(str::to_owned)
-                            .and_then(|run|self.transport.permits_spare_capacity(run,lease.token,&route.model));
+                            .and_then(|run| {
+                                self.transport.permits_spare_capacity(
+                                    run,
+                                    lease.token,
+                                    &route.model,
+                                )
+                            });
                         if !matches!(permitted, Ok(true)) {
                             self.transport.release_lease(lease.token)?;
                             permitted?;
@@ -1518,7 +1528,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &extra,
         )?;
         if let Some(r) = route.as_ref() {
-            spec.program = r.program.to_string_lossy().into_owned();
+            r.bind_spawn(&mut spec)?;
         }
         Ok(match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),

@@ -25,6 +25,12 @@ Verifies that concurrent sessions across local and remote hosts never double-cla
   - `ActiveCountMatchesLeases`: `active_sessions` and `active_frontier_sessions` match the live lease set per account.
   - `NonNegativeCounts`: counters are never negative, and `active_frontier_sessions <= active_sessions`.
 
+### 3. Mission admission and recovery
+
+Two controllers can admit, claim, launch, lose their volatile state, and restart. The owner may pause, resume, end or wake the Mission between any two steps. TLC checks that each admitted run launches at most once, only one run holds the active slot, a cancelled reservation never launches, and the balance accounts for each reservation and measured pass exactly once. A crash immediately after a claim may leave that run waiting for external evidence. The model checks safety across that uncertainty.
+
+The SQLite tests exercise these transitions with real connections in `mission_pause_concurrent_with_claim_respects_transaction_order` and `mission_competing_connections_claim_once_reopen_and_reconcile`. The model uses fixed fuel so that reservations and corrections have an exact conservation law. The `mission_*refund*` tests additionally exercise accrual, grants and savings caps. The packaged `mission-lifecycle` journey runs the daemon and wrapper.
+
 ## Running locally
 
 ### Trace validator
@@ -53,4 +59,4 @@ bash specs/check.sh
 
 ## Running in CI
 
-When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks both `InPlaceRotation.cfg` and `PoolLease.cfg` with TLC.
+When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks `InPlaceRotation.cfg`, `PoolLease.cfg`, and `MissionPass.cfg` with TLC.

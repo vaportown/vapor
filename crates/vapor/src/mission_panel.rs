@@ -15,15 +15,24 @@ enum Update {
         notice: Option<String>,
     },
     Interview(String),
+    History {
+        id: String,
+        host: String,
+        rows: Vec<String>,
+    },
 }
 
 pub(crate) struct MissionPanel {
     pending: Option<Receiver<Result<Update, String>>>,
+    queued_history: Option<TuiAction>,
 }
 
 impl MissionPanel {
     pub(crate) fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            queued_history: None,
+        }
     }
 
     pub(crate) fn start(
@@ -34,6 +43,10 @@ impl MissionPanel {
         runtime: &Handle,
     ) {
         if self.pending.is_some() {
+            if matches!(action, TuiAction::MissionHistory { .. }) {
+                self.queued_history = Some(action);
+                return;
+            }
             if !matches!(action, TuiAction::LoadMissions) {
                 state.status_message = Some("A Mission request is still in progress.".into());
             }
@@ -61,6 +74,36 @@ impl MissionPanel {
             let result = async {
                 let mut notice = None;
                 match action {
+                    TuiAction::MissionHistory { id, host } => {
+                        let history = client.mission_passes(&host, &id, None).await?;
+                        let mut rows = Vec::new();
+                        for pass in history["passes"].as_array().into_iter().flatten().take(8) {
+                            let status = pass["state"]
+                                .as_str()
+                                .unwrap_or("reserved")
+                                .replace('_', " ");
+                            let charge = if let Some(actual) = pass["actual_microfuel"].as_i64() {
+                                format!("{:.2} used", actual as f64 / 1e6)
+                            } else {
+                                format!(
+                                    "{:.2} reserved",
+                                    pass["reserved_microfuel"].as_i64().unwrap_or(0) as f64 / 1e6
+                                )
+                            };
+                            rows.push(format!("{status} · {charge}"));
+                            for route in pass["routes"].as_array().into_iter().flatten().take(8) {
+                                let requested =
+                                    route["requested_model"].as_str().unwrap_or("unavailable");
+                                let observed =
+                                    route["observed_model"].as_str().unwrap_or("unconfirmed");
+                                rows.push(format!("  Requested {requested} · observed {observed}"));
+                            }
+                        }
+                        if rows.is_empty() {
+                            rows.push("No passes yet.".into());
+                        }
+                        return Ok(Update::History { id, host, rows });
+                    }
                     TuiAction::SetupMission => {
                         return vapor::mission::setup_session(&client, false)
                             .await
@@ -109,7 +152,7 @@ impl MissionPanel {
         });
     }
 
-    pub(crate) fn collect(&mut self, state: &mut TuiState) {
+    pub(crate) fn collect(&mut self, state: &mut TuiState, client: &VaporClient, runtime: &Handle) {
         let Some(rx) = &self.pending else {
             return;
         };
@@ -129,7 +172,7 @@ impl MissionPanel {
             }) => {
                 let same_page = cursors == state.mission_cursors;
                 let selected = state.missions.get(state.mission_selection).map(|m| &m.id);
-                state.mission_has_next = page.missions.len() > ROWS;
+                state.mission_has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
                 page.missions.truncate(ROWS);
                 let position =
                     selected.and_then(|id| page.missions.iter().position(|m| m.id == *id));
@@ -140,11 +183,26 @@ impl MissionPanel {
                 state.mission_notice = None;
                 state.status_message = notice;
             }
+            Ok(Update::History { id, host, rows }) => {
+                if state.mission_detail
+                    && state
+                        .missions
+                        .get(state.mission_selection)
+                        .is_some_and(|m| m.id == id && m.host == host)
+                {
+                    state.mission_history = rows;
+                }
+            }
             Ok(Update::Interview(message)) => state.status_message = Some(message),
             Err(error) => {
                 state.mission_notice = Some(error.clone());
                 state.status_message = Some(error);
             }
+        }
+        if let Some(action) = self.queued_history.take()
+            && state.mission_detail
+        {
+            self.start(action, state, client, runtime);
         }
     }
 }

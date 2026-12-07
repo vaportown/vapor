@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use vapor_proto::missions::WorkClass;
 
 pub(crate) fn routes() -> Router<DaemonState> {
@@ -47,23 +47,7 @@ pub(crate) async fn project_directory(
     project: &str,
     cwd: &str,
 ) -> Result<PathBuf, String> {
-    let path = Path::new(cwd);
-    if !path.is_absolute() {
-        return Err("Choose an absolute project directory.".into());
-    }
-    let path = path
-        .canonicalize()
-        .map_err(|_| "The project directory is unavailable.")?;
-    if path.is_dir()
-        && state.list_projects().await.iter().any(|p| {
-            p.host_id.as_ref() == Some(state.host_id())
-                && p.name == project
-                && Path::new(&p.path).canonicalize().ok().as_deref() == Some(path.as_path())
-        })
-    {
-        return Ok(path);
-    }
-    Err("Select a project and its matching directory on this host.".into())
+    state.mission_project_directory(project, cwd).await
 }
 
 async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>) -> Reply {

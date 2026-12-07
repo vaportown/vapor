@@ -162,6 +162,33 @@ pub fn claim_wrapper(home: &Path, run: &str, pid: u32) -> io::Result<()> {
     )
 }
 
+const FENCED: &[u8] = b"fenced-before-start";
+
+pub fn wrapper_claimed(home: &Path, run: &str) -> io::Result<bool> {
+    match fs::read(run_dir(home, run)?.join("wrapper")) {
+        Ok(receipt) => Ok(receipt != FENCED),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Win the same immutable gate as /context, or recognize an earlier recovery
+/// that won it and crashed before refunding SQLite. A recorded PID, including
+/// a dead or reused one, always belongs to the original wrapper.
+pub fn fence_unstarted_wrapper(home: &Path, run: &str) -> io::Result<bool> {
+    let path = run_dir(home, run)?.join("wrapper");
+    match fs::read(&path) {
+        Ok(receipt) => return Ok(receipt == FENCED),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    match publish(&path, FENCED) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(fs::read(path)? == FENCED),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn finish_wrapper(home: &Path, run: &str, pid: u32, success: bool) -> io::Result<()> {
     let dir = run_dir(home, run)?;
     if fs::read_to_string(dir.join("wrapper"))? != pid.to_string() {

@@ -7,7 +7,7 @@ use std::{
 };
 use vapor_proto::ProviderKind;
 
-pub const ARCHIVE: &str = "vapor-trail-0.1.2.pyz";
+pub const ARCHIVE: &str = "vapor-trail-0.1.3.pyz";
 
 pub fn archive_path() -> io::Result<PathBuf> {
     let path = std::env::current_exe()?.with_file_name(ARCHIVE);
