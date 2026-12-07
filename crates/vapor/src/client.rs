@@ -2417,13 +2417,34 @@ mod tests {
     fn standalone_unhold_checks_native_claude_without_changing_other_profiles() {
         use std::{env, os::unix::fs::PermissionsExt, process::Command};
         const FLAG: &str = "VAPOR_STANDALONE_UNHOLD_FIXTURE";
+        const TEST: &str =
+            "client::tests::standalone_unhold_checks_native_claude_without_changing_other_profiles";
         if env::var_os(FLAG).is_none() {
             let home = unique_temp_path("claude-unhold");
             fs::create_dir_all(home.join(".claude")).unwrap();
             let bin = home.join("claude");
-            fs::write(&bin,"#!/bin/sh\n[ \"$*\" = 'auth status --json' ] || exit 2\necho '{\"loggedIn\":false}'\nexit 1\n").unwrap();
+            fs::write(
+                &bin,
+                r#"#!/bin/sh
+: > "$CLAUDE_CONFIG_DIR/entered"
+[ "$*" = 'auth status --json' ] || exit 2
+: > "$CLAUDE_CONFIG_DIR/args-matched"
+printf '%s\n' '{"loggedIn":false}' || exit 3
+: > "$CLAUDE_CONFIG_DIR/output-written"
+exit 1
+"#,
+            )
+            .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-            let output = Command::new(env::current_exe().unwrap()).args(["--exact","client::tests::standalone_unhold_checks_native_claude_without_changing_other_profiles","--nocapture"]).env_clear().env(FLAG,"1").env("HOME",&home).env("PATH","/bin:/usr/bin").env("VAPOR_CLAUDE_BIN",bin).status().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(FLAG, "1")
+                .env("HOME", &home)
+                .env("PATH", "/bin:/usr/bin")
+                .env("VAPOR_CLAUDE_BIN", bin)
+                .status()
+                .unwrap();
             fs::remove_dir_all(home).unwrap();
             assert!(output.success());
             return;
@@ -2443,7 +2464,30 @@ mod tests {
                 row.host_id = Some(HostId("remote-fixture".into()));
             }
             store.upsert_account(row.clone()).unwrap();
-            assert_eq!(store.unhold_account(&row.id).unwrap().readiness, expected);
+            let actual = store.unhold_account(&row.id).unwrap().readiness;
+            if actual != expected {
+                let profile = home.join(".claude");
+                let entered = profile.join("entered").exists();
+                let matched = profile.join("args-matched").exists();
+                let wrote = profile.join("output-written").exists();
+                let cwd = env::temp_dir();
+                // Compare the same fixture using an ordinary stdout pipe. Only the
+                // numeric status and length are useful here. Never log its contents.
+                let pipe = Command::new(home.join("claude"))
+                    .args(["auth", "status", "--json"])
+                    .env("CLAUDE_CONFIG_DIR", &profile)
+                    .current_dir(&cwd)
+                    .output()
+                    .map(|out| (out.status.code(), out.stdout.len()))
+                    .map_err(|err| (err.kind(), err.raw_os_error()));
+                panic!(
+                    "expected {expected:?}, got {actual:?}; fixture entered={entered}, \
+                     args matched={matched}, stdout written={wrote}, temp directory \
+                     available={}, path absolute={}, ordinary pipe={pipe:?}",
+                    cwd.is_dir(),
+                    home.is_absolute(),
+                );
+            }
         }
     }
 
