@@ -32,6 +32,8 @@ Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, 
 
 To start from a previous session, add `--from-session TASK_ID` when creating a Mission. Vapor links the session and uses its project and directory. You still supply the standing brief.
 
+In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. To use the project and directory of an existing session, choose **Make this a Mission** from that session. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
+
 ## Decide when to return
 
 | If you want the agent to return… | Choose |
@@ -66,6 +68,8 @@ In pass history, **measured** means Trail could price the linked native sessions
 ## Choose the model
 
 Set up preferences on the execution host with `vapor routing setup`. The setup session asks which kinds of work matter to you and shows the proposed order before saving it. The preferences live in `~/.config/vapor/mission-routing.json`.
+
+On Mac, select a Mission and choose **Discuss routing** under **Routing**. The interview runs on that Mission’s host.
 
 | Work class | Default family order |
 | --- | --- |

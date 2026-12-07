@@ -18,13 +18,13 @@ The implementation followed four parallel tracks after the host command format a
 | Track | What the release verifies |
 | --- | --- |
 | Store and Forum | Reopening SQLite, competing commands, exact question wakeups, scoped claims, and out-of-order fuel receipts. |
-| Execution and Trail | A daemon restart between reservation and launch, recovery when Rex becomes available, pause during a pass, a Forum answer, and a named event delivered twice. Trail measures the fourth pass against spare subscription capacity. |
+| Execution and Trail | A daemon restart between reservation and launch, recovery when Rex becomes available, pause during a pass, a Forum answer, and a named event delivered twice. A separate run checks spare subscription capacity. |
 | Providers and routing | A qualified model and account at launch, foreground terminal custody, ranked account handoff, and deferral when a payer changes or a session releases its lease during a capacity forecast. |
 | Clients and relay | Terminal detail and recovery, repeated grant requests, per-host revisions, exact fuel amounts across the relay, and paginated Mission and pass history. The Mac and iPhone builds linked the published Apple SDK. |
 
 The core and Trail releases provide the CLI, daemon, and metering companion. The three release archives each ran the Mission lifecycle and installation tests before publication. [Vapor 0.7.0](https://github.com/vaportown/vapor/releases/tag/v0.7.0) · [Trail 0.1.3](https://github.com/vaportown/vapor-trail/releases/tag/v0.1.3) · [Release checks](https://github.com/vaportown/vapor/actions/runs/47740549891)
 
-Release-mode tests exercised starting a Mission, editing its brief, and granting fuel in the Mac client. The source-built iPhone companion could steer a paired host. After a lost reply, the client resent the original request ID and the host credited the grant once. The Apple client repository tracks integration and signed downloads. [Apple client changes](https://github.com/vaportown/vapor-mac/pull/49) · [Signed Mac releases](https://github.com/vaportown/vapor-mac/releases)
+Vapor for Mac 0.12.0 lets you start a Mission from Sessions, edit its brief, and grant fuel. Build the iPhone companion from the same tag to steer a paired host. After a lost grant reply, both clients retry with the original request ID so the host credits the grant once. [Signed Mac download](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0) · [iPhone companion source](https://github.com/vaportown/vapor-mac/tree/v0.12.0/ios)
 
 The public walkthrough lets you try a Mission that runs over its allowance. The guide covers refill timing and linking a pass to a Forum question. [Try the walkthrough](https://vapor.town/app#missions) · [Read the Mission guide](https://vapor.town/docs/missions) · [Forum documentation](https://github.com/vaportown/vapor-forum#readme)
 
@@ -40,10 +40,30 @@ python3 scripts/test-mission-lifecycle.py target/debug
 
 The repository also registers the journey as `ra walk mission-lifecycle`. Its two cases verify these outcomes.
 
-1. The restarted host retains the reservation. Account recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts one third pass.
+1. The restarted host retains the reservation. Account recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
 2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.
 
 The verified 0.1.3 zipapp had SHA-256 `07b4a1f07d38e33227c454d8a9db96a381a7484abfc738a7bfb5f9d7ceffbc79`. The release workflow reruns the journey against extracted binaries and their packaged companion. A successful fixture run establishes the package path and its behavior. Each production subscription supplies its own model and quota evidence.
+
+### Reproduce a paired host and client
+
+The relay test connects a released CLI and daemon through the Cloud Relay Worker running locally in `workerd`. It uses temporary homes and test credentials. It replays a grant, checks that paired and local clients see the same fuel shares, and waits for a slow routing preview. With a 0.7.0 host, it checks local shares and verifies that the relay returns `HOST_UPDATE_REQUIRED` for a paired read.
+
+Use the Node version in the website repository’s `.node-version`. From that checkout on x86-64 Ubuntu 24.04, run the commands below. The script checks each downloaded archive against its pinned SHA-256. [Tested website checkout](https://github.com/vaportown/vaportown/tree/1f4fcbbecf3531faec7fdedf8d553c58c8f72a7d)
+
+```sh
+npm ci --ignore-scripts
+npm run build
+VAPOR_TEST_BUILT_WORKER=1 bash scripts/check-released-mission-hosts.sh 0.7.3
+```
+
+On x86-64 Ubuntu 26.04, pass `0.7.0 0.7.2` to the same script to compare the first Mission release with the first host that supports paired fuel pools. [Archive verification script](https://github.com/vaportown/vaportown/blob/1f4fcbbecf3531faec7fdedf8d553c58c8f72a7d/scripts/check-released-mission-hosts.sh) · [Paired client and host assertions](https://github.com/vaportown/vaportown/blob/1f4fcbbecf3531faec7fdedf8d553c58c8f72a7d/scripts/test-released-mission-relay.mjs)
+
+The Mac client and an iPhone simulator also read all three shares of a 60-fuel daily pool through the authenticated Worker and a released 0.7.3 host. A CLI preview with nine simulated provider accounts returned every route in 16.437 seconds. The production website deployed the same Worker revision. [Website deployment](https://github.com/vaportown/vaportown/actions/runs/47793765151)
+
+With the Mission paused after its first pass, the iPhone simulator answered its Forum question through the relay and kept the decision. The owner resumed the Mission and retried Resume. Both requests returned the same receipt. The next pass received the answer `Favor paper white`. Sending a named event twice launched one further pass. Trail priced all three passes using fixture provider records.
+
+A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A task with `--provider claude` kept the explicit provider.
 
 ## Storage and scheduling checks
 
@@ -53,13 +73,24 @@ On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production qu
 
 A Release-mode Mac window with 100 rows scrolled 2,032 points over 241 frame intervals on a 120 Hz display. The median interval was 8.333 ms and p95 was 8.358 ms. No interval exceeded 12.5 ms in that run.
 
-Linux CI timed the warm workspace tests at 6.43 seconds on the 0.7.0 release commit, down from 7.67 seconds on 0.6.7. The suite passed its 10-second limit and exceeded its 4-second target. The timed step excludes compilation and documentation tests. [0.6.7 timing](https://github.com/vaportown/vapor/actions/runs/47737943182) · [0.7.0 timing](https://github.com/vaportown/vapor/actions/runs/47740517417)
+Linux CI runs the warm workspace tests after compilation and documentation tests. Each recorded run passed the 10-second limit and exceeded the 4-second target.
+
+| Linux CI run | Warm workspace tests |
+| --- | ---: |
+| [Vapor 0.6.7](https://github.com/vaportown/vapor/actions/runs/47737943182) | 7.67 s |
+| [Vapor 0.7.0](https://github.com/vaportown/vapor/actions/runs/47740517417) | 6.43 s |
+| [Vapor 0.7.3 release candidate](https://github.com/vaportown/vapor/actions/runs/47787404973/job/146520924746) | 8.41 s |
+| [0.7.3 runtime with the additional fuel and routing regressions](https://github.com/vaportown/vapor/actions/runs/47800281153/job/146564250151) | 8.60 s |
+
+A separate optimized benchmark measures 200 routing decisions across 100 simulated Rex sessions. Dispatch took 2.01 microseconds at p99 on the 0.7.3 candidate and 1.86 microseconds in the following run. The candidate’s terminal parser processed 180.71 MiB/s of colored terminal output.
 
 The Mission model covers admission, competing launch claims, controller restart, cancellation before a worker starts, pause, end, and late measured settlement. TLC generated 8,869 states and exhausted 1,480 distinct states at depth 17 without an invariant violation. The model holds the allowance fixed. SQLite tests exercise refill, savings caps, and explicit grants. [Formal model and reproduction instructions](../specs/README.md)
 
 ## Runtime distribution
 
 The archive contains one native runtime under the names `vapor` and `vapord`. Either file can be copied and run under its public name. Cargo builds each command independently for source installations. The package keeps the plugin host in a separate executable and process. The CLI and daemon keep their own entry points, process lifetimes, and panic handling.
+
+Vapor 0.7.3 runs on x86-64 Ubuntu 24.04 with glibc 2.39 and system SQLite 3.45. The release job built and exercised the GNU archive on 24.04, then installed and exercised those same bytes on 26.04. The earlier 0.7.0 through 0.7.2 GNU archives require glibc 2.43. [Vapor 0.7.3 downloads](https://github.com/vaportown/vapor/releases/tag/v0.7.3) · [Ubuntu package checks](https://github.com/vaportown/vapor/actions/runs/47788838005)
 
 CI measures the released files on disk. On Linux x86-64 the full runtime has a 7 MiB limit. All native executables together have a 13 MiB limit, below the 13,863,704 bytes shipped for Linux x86-64 in 0.6.6. CI also builds each role independently with the same toolchain and settings. The macOS and Linux ARM64 archives have separate caps, including the SQLite library bundled with the musl build. Each role pays its standalone size less half of the bytes saved by linking them together. The CLI share must fit 3.5 MiB and the daemon share must fit 4 MiB. Separate checks measure startup time and peak resident memory from each public name. [Footprint measurement](../scripts/runtime-sizes.py) · [Startup and health checks](../scripts/test-runtime-footprint.py)
 
