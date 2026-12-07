@@ -17,6 +17,7 @@ on:
       - "scripts/runtime-sizes.py"
       - "scripts/test-install*.py"
       - "scripts/test-runtime-footprint.py"
+      - "scripts/runtime-footprint-child.c"
   workflow_dispatch:
     inputs:
       tag:

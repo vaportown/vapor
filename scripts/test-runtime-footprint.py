@@ -11,10 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import signal
 import socket
 from statistics import median
+import subprocess
 import sys
 import tempfile
 import time
@@ -32,33 +34,80 @@ LIMITS = {
     "health": (250, 32),
 }
 DEADLINE_SECONDS = 3
+NATIVE_METER = None
+
+
+@contextmanager
+def native_channel():
+    control, peer = socket.socketpair()
+    with control, peer:
+        yield control, peer
 
 
 class Child:
     """wait4 returns the peak for this PID alone, including short-lived CLI processes."""
 
     def __init__(self, executable, args, home, log, devnull):
-        self.start = time.monotonic()
-        self.pid = os.posix_spawn(
-            executable, [str(executable), *args],
-            {"HOME": str(home), "TMPDIR": str(home), "PATH": os.defpath, "LC_ALL": "C"},
-            setpgroup=0,
-            file_actions=[
-                (os.POSIX_SPAWN_DUP2, devnull.fileno(), 0),
-                (os.POSIX_SPAWN_DUP2, log.fileno(), 1),
-                (os.POSIX_SPAWN_DUP2, log.fileno(), 2),
-            ],
-        )
+        self.report = None
+        self.pid = None
         self.exit_code = None
         self.peak_mib = None
+        env = {"HOME": str(home), "TMPDIR": str(home), "PATH": os.defpath, "LC_ALL": "C"}
+        argv = [str(executable), *args]
+        actions = [
+            (os.POSIX_SPAWN_DUP2, devnull.fileno(), 0),
+            (os.POSIX_SPAWN_DUP2, log.fileno(), 1),
+            (os.POSIX_SPAWN_DUP2, log.fileno(), 2),
+        ]
+        self.start = time.monotonic()
+        if NATIVE_METER is None:
+            self.pid = self.wait_pid = os.posix_spawn(executable, argv, env, setpgroup=0, file_actions=actions)
+            return
+        with native_channel() as (control, peer):
+            self.wait_pid = os.posix_spawn(
+                NATIVE_METER, [str(NATIVE_METER), *argv], env, setpgroup=0,
+                file_actions=[*actions, (os.POSIX_SPAWN_DUP2, peer.fileno(), 3)],
+            )
+            peer.close()
+            control.settimeout(DEADLINE_SECONDS)
+            self.report = control.makefile("rb")
+            try:
+                self.pid = int(self.report.readline(32))
+                if self.pid < 2 or os.getpgid(self.pid) != self.pid:
+                    raise RuntimeError("native sampler did not establish the target process group")
+                control.sendall(b"+")
+            except BaseException:
+                # No acknowledgement means the target is waiting on this socket.
+                try:
+                    control.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.report.close()
+                # The sampler will reap a child that saw EOF instead of an
+                # acknowledgement. A failed sampler itself must also be bounded.
+                for sig, grace in ((None, 0.3), (signal.SIGKILL, 1)):
+                    if sig:
+                        os.kill(self.wait_pid, sig)
+                    until = time.monotonic() + grace
+                    while time.monotonic() < until:
+                        if os.waitpid(self.wait_pid, os.WNOHANG)[0]:
+                            raise
+                        time.sleep(0.01)
+                raise RuntimeError("failed native RSS sampler did not exit")
 
     def poll(self):
         if self.exit_code is None:
-            child, status, usage = os.wait4(self.pid, os.WNOHANG)
+            child, status, usage = os.wait4(self.wait_pid, os.WNOHANG)
             if child:
                 self.exit_code = os.waitstatus_to_exitcode(status)
-                rss = usage.ru_maxrss * (1024 if sys.platform == "linux" else 1)
-                self.peak_mib = rss / MIB
+                rss = usage.ru_maxrss
+                if self.report is not None:
+                    with self.report as reply:
+                        if self.exit_code != 0:
+                            raise RuntimeError("native RSS sampler failed")
+                        target_status, rss = map(int, reply.readline(96).split())
+                        self.exit_code = os.waitstatus_to_exitcode(target_status)
+                self.peak_mib = rss * (1024 if sys.platform == "linux" else 1) / MIB
         return self.exit_code
 
     def wait(self, deadline):
@@ -81,12 +130,13 @@ def stop_group(child):
     """Include descendants left by a fixture that has already exited."""
     for sig, grace in ((signal.SIGTERM, 0.3), (signal.SIGKILL, 1.0)):
         if not signal_group(child.pid, sig):
-            child.poll()
+            child.wait(time.monotonic() + 1)
             return
         end = time.monotonic() + grace
         while time.monotonic() < end:
             child.poll()
             if not signal_group(child.pid, 0):
+                child.wait(time.monotonic() + 1)
                 return
             time.sleep(0.01)
     raise RuntimeError(f"fixture process group {child.pid} did not exit")
@@ -133,12 +183,12 @@ def output(log):
     return data.decode(errors="replace").strip()
 
 
-def command(binary, arg, home, expected_code=0):
-    with launch(binary, [arg], home) as (child, log):
+def command(binary, home, *args, expected_code=0):
+    with launch(binary, args, home) as (child, log):
         elapsed = child.wait(child.start + DEADLINE_SECONDS)
         message = output(log)
         if child.exit_code != expected_code:
-            raise RuntimeError(f"{binary.name} {arg} exited {child.exit_code}: {message[:300]}")
+            raise RuntimeError(f"{binary.name} exited {child.exit_code}: {message[:300]}")
         return message, elapsed, child.peak_mib
 
 
@@ -175,6 +225,43 @@ def daemon(binary, home, version):
         return elapsed, child.peak_mib
 
 
+class LimitExceeded(RuntimeError):
+    pass
+
+
+def enforce(operation, startup, rss):
+    time_cap, rss_cap = LIMITS[operation]
+    if startup > time_cap or rss > rss_cap:
+        raise LimitExceeded(f"{operation} exceeds {time_cap} ms median startup or {rss_cap} MiB peak RSS")
+
+
+def calibrate(root):
+    home = root / "calibration"
+    home.mkdir()
+    # Make launcher contamination unmistakable even in a small Python build.
+    ballast = bytearray(32 * MIB)
+    ballast[::4096] = b"x" * (len(ballast) // 4096)
+    launcher_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    launcher_peak *= (1024 if sys.platform == "linux" else 1) / MIB
+    true = Path(shutil.which("true", path=os.defpath))
+    _, _, tiny = command(true, home)
+    del ballast
+    if not 0 <= tiny < min(8, launcher_peak / 2):
+        raise RuntimeError(f"tiny process reported {tiny:.2f} MiB against a {launcher_peak:.2f} MiB launcher")
+    # Touch each page, then immediately exit. A polling sampler could miss this peak.
+    _, _, large = command(Path(sys.executable), home, "-c",
+                         "b=bytearray(48*1024*1024); b[::4096]=b'x'*(len(b)//4096)")
+    if not 47 <= large < 128:
+        raise RuntimeError(f"48 MiB allocation reported {large:.2f} MiB")
+    try:
+        enforce("health", 0, large)
+    except LimitExceeded:
+        print(f"RSS calibration: launcher={launcher_peak:.2f} MiB tiny={tiny:.2f} MiB "
+              f"48 MiB allocation={large:.2f} MiB (rejected)")
+    else:
+        raise RuntimeError("footprint gate accepted the oversized calibration process")
+
+
 def exercise(package, root, label, expected_version=None):
     root.mkdir()
     binaries = {}
@@ -192,20 +279,20 @@ def exercise(package, root, label, expected_version=None):
         home = root / f"h{index}"
         home.mkdir()
         (home / "plugins").mkdir()
-        version_text, elapsed, rss = command(binaries["vapor"], "--version", home)
+        version_text, elapsed, rss = command(binaries["vapor"], home, "--version")
         match = re.fullmatch(r"vapor (\d+\.\d+\.\d+)", version_text)
         if not match or (expected_version and expected_version != match[1]):
             raise RuntimeError(f"unexpected CLI version: {version_text!r}")
         version = match[1]
         rows["version"].append((elapsed, rss))
-        help_text, elapsed, rss = command(binaries["vapor"], "--help", home)
+        help_text, elapsed, rss = command(binaries["vapor"], home, "--help")
         if not help_text.startswith(f"vapor {version} ") or "vapor tui" not in help_text:
             raise RuntimeError("vapor --help did not open the CLI")
         rows["help"].append((elapsed, rss))
         rows["health"].append(daemon(binaries["vapord"], home, version))
         if index == 0:
-            name, _, _ = command(binaries["vapord"], "--version", home)
-            help_text, _, _ = command(binaries["vapord"], "--help", home)
+            name, _, _ = command(binaries["vapord"], home, "--version")
+            help_text, _, _ = command(binaries["vapord"], home, "--help")
             if (name != f"vapord {version}" or "--socket" not in help_text
                     or "--probe-interval-secs" not in help_text):
                 raise RuntimeError("vapord did not select the matching daemon")
@@ -217,7 +304,7 @@ def exercise(package, root, label, expected_version=None):
     if combined:
         unknown = root / "unknown-applet"
         os.link(binaries["vapor"], unknown)
-        message, _, _ = command(unknown, "--version", home, expected_code=2)
+        message, _, _ = command(unknown, home, "--version", expected_code=2)
         if ("vapor" not in message or "vapord" not in message
                 or version_text in message or f"vapord {version}" in message):
             raise RuntimeError("unknown executable name did not identify the supported roles")
@@ -227,13 +314,13 @@ def exercise(package, root, label, expected_version=None):
         rss = max(m for _, m in samples)
         summary[operation] = (startup, rss)
         print(f"{label} {operation} median={startup:.2f} ms max_rss={rss:.2f} MiB")
-        time_cap, rss_cap = LIMITS[operation]
-        if combined and (startup > time_cap or rss > rss_cap):
-            raise RuntimeError(f"{operation} exceeds {time_cap} ms median startup or {rss_cap} MiB peak RSS")
+        if combined:
+            enforce(operation, startup, rss)
     return summary
 
 
 def main():
+    global NATIVE_METER
     if sys.platform not in {"linux", "darwin"}:
         raise SystemExit("runtime footprint requires Linux or macOS wait4 accounting")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -246,6 +333,12 @@ def main():
     # Short private paths also fit Darwin's 104-byte sockaddr_un.sun_path.
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="vapor-rss-") as temporary:
         root = Path(temporary)
+        if sys.platform == "linux":
+            NATIVE_METER = root / "rss-meter"
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            str(Path(__file__).with_name("runtime-footprint-child.c").resolve()),
+                            "-o", str(NATIVE_METER)], check=True, timeout=30)
+        calibrate(root)
         candidate = exercise(args.package.resolve(), root / "candidate", "candidate", version)
         if args.baseline:
             baseline = exercise(args.baseline.resolve(), root / "baseline", "baseline")

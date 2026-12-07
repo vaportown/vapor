@@ -56,6 +56,8 @@ CI measures the released files on disk. On Linux x86-64 the full runtime has a 7
 
 The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
 
+A macOS upgrade rehearsal used the published 0.6.6 daemon to create a Forum thread, a reply, and an account lease. The 0.7.0 candidate read them and created a manual Mission. Starting 0.6.6 and then 0.7.0 against that same disposable database preserved the thread, lease, and Mission. Replaying the original create request returned the recorded result.
+
 ## Delivery sequence
 
 1. Run the core repository, format, Clippy, workspace-test, and applicable formal gates on the integrated candidate.

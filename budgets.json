@@ -52,8 +52,8 @@
       "executablesMiB": 10.5
     },
     "aarch64-unknown-linux-musl": {
-      "imageMiB": 7.5,
-      "executablesMiB": 13.75
+      "imageMiB": 7,
+      "executablesMiB": 13.25
     }
   }
 }
