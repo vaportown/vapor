@@ -214,7 +214,7 @@ fn summary(mission: &Mission) -> String {
             MissionWake::Manual => "waiting".into(),
             MissionWake::Event { key } => format!("waiting for event {key}"),
             MissionWake::Question { question_id } => {
-                format!("waiting for Forum question {question_id}")
+                format!("linked to Forum question {question_id}")
             }
             MissionWake::At { at_secs } => format!("scheduled for {at_secs}"),
             MissionWake::Interval { next_at_secs, .. } => format!("scheduled for {next_at_secs}"),

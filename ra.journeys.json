@@ -16,6 +16,7 @@
       "start": "Open the actual terminal workspace with a synthetic Mission.",
       "steps": [
         {"action":"Open Missions and inspect its brief, goals and next return.","expect":"The same project and pending Forum question appear on a compact terminal.","image":"mission-detail.svg"},
+        {"action":"Answer the question while the Mission has fuel debt and reload the detail.","expect":"The Mission shows waiting for fuel and keeps the linked Forum question visible.","image":"mission-fuel-wait.svg"},
         {"action":"Request a pause and reload the host state.","expect":"The request carries the revision that was displayed and the updated row shows paused.","image":"mission-paused.svg"},
         {"action":"Open an unavailable host and retry after reconnecting.","expect":"The connection failure is distinguishable from a connected host with no Missions.","image":"mission-recovery.svg"}
       ],
