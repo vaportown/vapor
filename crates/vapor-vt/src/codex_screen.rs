@@ -17,7 +17,10 @@ use crate::rows::{
 };
 
 const HEADING: &str = "Folder access";
-const KEYS: &str = "enter continue · esc back";
+const FOLDER_KEYS: [&str; 2] = [
+    "enter continue · esc back",
+    "enter continue · esc back · ⌃c quit",
+];
 /// The choice that grants access. It is compared with a whole label, never searched for.
 const ACCEPT_LABEL: &str = "Trust and continue";
 /// The body opens with the question. Here it only ends the folder name above it: a small
@@ -117,7 +120,7 @@ fn named_folders(rows: &[String]) -> (Option<String>, Option<String>) {
 pub(crate) fn folder_question(lines: &[String]) -> Option<FolderReading> {
     let first = lines.iter().position(|l| !is_blank(l))?;
     let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if lines[first].trim() != HEADING || lines[last].trim() != KEYS {
+    if lines[first].trim() != HEADING || !FOLDER_KEYS.contains(&lines[last].trim()) {
         return None;
     }
     let end = first + 1 + lines[first + 1..last].iter().rposition(|l| !is_blank(l))?;
@@ -572,7 +575,7 @@ mod tests {
     fn question(named: &[&str], choices: &[&str]) -> Vec<String> {
         let heading = format!("  {HEADING}");
         let body = format!("  {QUESTION_PREFIX} Codex can read, edit, and run files here.");
-        let keys = format!("  {KEYS}");
+        let keys = "  enter continue · esc back";
         let mut rows = vec!["", heading.as_str()];
         rows.extend_from_slice(named);
         rows.extend_from_slice(&[
@@ -582,7 +585,7 @@ mod tests {
             "",
         ]);
         rows.extend_from_slice(choices);
-        rows.extend_from_slice(&["", keys.as_str(), "", ""]);
+        rows.extend_from_slice(&["", keys, "", ""]);
         screen(&rows)
     }
 
@@ -741,9 +744,15 @@ mod tests {
         let mut unfinished = live.clone();
         unfinished.truncate(keys);
         assert_eq!(folder(&unfinished), None);
-        let mut reworded = live.clone();
-        reworded[keys] = "  enter continue".into();
-        assert_eq!(folder(&reworded), None);
+        for hint in [
+            "  enter continue",
+            "  enter continue · esc back · ⌃c",
+            "  enter continue · esc back · ⌃c quit · tab more",
+        ] {
+            let mut reworded = live.clone();
+            reworded[keys] = hint.into();
+            assert_eq!(folder(&reworded), None);
+        }
         let mut distant = live.clone();
         distant.splice(keys..keys, screen(&["", ""]));
         assert_eq!(folder(&distant), None);

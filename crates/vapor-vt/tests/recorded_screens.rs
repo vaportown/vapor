@@ -12,6 +12,7 @@
 //! - `codex-idle-120x40.raw`: Codex 0.174 asked nothing and reached its empty editor.
 //! - `codex-folder-question-120x40.raw`, `codex-folder-question-moved-120x40.raw`: Codex
 //!   0.169 asks about the folder, and the same after Down moved its pointer.
+//! - `codex-folder-question-0.174.0-120x40.raw`: Codex adds the Control-C quit hint.
 //! - `antigravity-command-approval-120x40.raw`: Antigravity 1.5.22 runs a turn and asks to
 //!   run a command.
 //! - `antigravity-conversation-120x40.raw`: Antigravity 1.5.22 asks about the folder, is
@@ -228,6 +229,17 @@ fn a_recording_cut_off_at_any_byte_never_reads_as_another_state() {
         ]
     );
     assert_eq!(questions, []);
+}
+
+#[test]
+fn codex_0174_launch_question_names_the_folder_and_selects_trust() {
+    let capture = include_bytes!("fixtures/codex-folder-question-0.174.0-120x40.raw");
+    let cwd = "/private/tmp/vapor-codex-folder-screen-0174/fixture/home/src/project";
+    let question = read_folder_question(ProviderKind::Codex, &replayed(capture)).unwrap();
+    assert_eq!(question.folders, [cwd]);
+    assert_eq!(question.next_step(), FolderStep::Confirm);
+    let (_, questions) = passed_through(ProviderKind::Codex, capture);
+    assert_eq!(questions, [question]);
 }
 
 #[test]
