@@ -107,9 +107,9 @@ fn parse_brief(
     let mut reserve = None;
     let mut window = None;
     let mut supplied = std::collections::BTreeSet::new();
-    let mut options = args.chunks_exact(2);
-    for pair in &mut options {
-        let (key, value) = (pair[0].as_str(), &pair[1]);
+    let (options, remaining) = args.as_chunks::<2>();
+    for [key, value] in options {
+        let key = key.as_str();
         if !supplied.insert(key) {
             return Err(format!("Repeated Mission option {key}"));
         }
@@ -167,7 +167,7 @@ fn parse_brief(
             _ => return Err(format!("Unknown Mission option {key}")),
         }
     }
-    if let Some(flag) = options.remainder().first() {
+    if let Some(flag) = remaining.first() {
         return Err(format!("Missing value for {flag}"));
     }
     match (reserve, window) {
@@ -388,10 +388,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             {
                 return Err("The source session is on a different host.".into());
             }
-            if !flags.chunks_exact(2).any(|p| p[0] == "--cwd") {
+            let (flags, _) = flags.as_chunks::<2>();
+            if !flags.iter().any(|[key, _]| key == "--cwd") {
                 brief.cwd = task.cwd;
             }
-            if !flags.chunks_exact(2).any(|p| p[0] == "--project") {
+            if !flags.iter().any(|[key, _]| key == "--project") {
                 brief.project = task.project;
             }
         }
