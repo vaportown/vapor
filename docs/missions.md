@@ -75,6 +75,8 @@ Run `vapor routing preview taste` in the project to see the models available thr
 
 Vapor checks managed CLI installations for updates before launch, up to once every six hours after a successful check. A failed update can retry after a minute. Package-manager installations follow their own update channel. Each account must advertise a model before Vapor can select it. A new goal can use a different work class, and account switches follow your family order.
 
+On supervised Claude launches, Vapor accepts the initial workflow-use notice by default. Set `skipWorkflowUsageWarning` in the Claude account or project settings to choose how that notice behaves. Claude applies your tool permissions throughout the session.
+
 Pass history records the requested model and effort for each account used. The observed model appears when the native session reports it. To preview a paired host, select it with `VAPOR_HOST_ID` and supply the project name and its absolute directory on that host.
 
 ```sh
