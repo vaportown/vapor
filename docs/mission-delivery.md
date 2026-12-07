@@ -11,17 +11,22 @@ Missions give a project a standing brief, one execution host, and a record of wh
 - **Routing.** The host stores editable family preferences for taste, complex, and routine work. It resolves the account's available model IDs, requests the highest supported effort, and records requested and observed models separately. Model selection and workspace permissions have separate authority.
 - **Forum.** Decisions, claims, and answers belong to the project. A question wake names one project question and survives beyond the recent-question display limit. Claim updates and release check the local holder and fence. Disconnected peers can make competing initial claims until their records converge.
 
-## Phase status at the December 6 integration checkpoint
+## Delivery and verification
 
-| Phase | Work owner | Evidence at integration | Remaining release gate |
-| --- | --- | --- | --- |
-| 1. Shared contract | Core integration | Typed host commands, immutable run identity, old optional-field decoding, and separate owners for policy, account enrollment, and process execution | Workspace-wide validation on the integrated candidate |
-| 2. Forum and ledger | Store and runtime | All 45 store tests passed, including duplicate commands, raced claims, exact question wakes, SQLite reopen, delayed prices in both orders, and cross-project claim rejection | Independent review and required core checks |
-| 3. Execution and receipts | Runtime and Trail | The 0.7.0 CLI and daemon completed the packaged lifecycle journey with verified Trail 0.1.3. Three passes settled after restart, pause, a Forum answer, and a named event. A fourth used calibrated spare capacity. | Release archive checks on the final build for each executable target |
-| 4. Routing | Providers | 100 provider unit tests passed. A terminal fixture exercised ranked cross-provider handoff. Managed Codex discovery and launch verified the account and authority profile in a separate fixture. | Required core checks. A production account's current model access and quota require its own observations. |
-| 5. Terminal, Mac, and iPhone | Client and integration | The terminal detail and recovery journey, the Mac `missions` journey, and the iPhone `ios-cloud-state-recovery` journey passed with synthetic data. Native wire and recovery tests covered a lost grant response, scope preservation, and pagination. | Pin the released core SDK, finish native review, publish the signed app, and verify install and update |
-| 6. Product and documentation | Editorial and integration | Core owner guide and README, site Mission and Forum pages, and standalone Forum documentation updated. Local relay integration covered authenticated Mission controls, exact questions, and paged history. | Production site deployment, link checks, and public download readback |
-| 7. Verification and delivery | Integration | Independent review produced regressions for premature dispatch, interval overflow, stale Forum edits, and late receipts. TLC checked 1,480 distinct states with two competing controllers. | Final core PR gates, remote merge, immutable release assets, and downstream publication and installation checks |
+The implementation followed four parallel tracks after the host command format and run identity were fixed. Each track joined at the same packaged user journey. [Core integration](https://github.com/vaportown/vapor/pull/76)
+
+| Track | What the release verifies |
+| --- | --- |
+| Store and Forum | Reopening SQLite, competing commands, exact question wakeups, scoped claims, and out-of-order fuel receipts. |
+| Execution and Trail | A daemon restart between reservation and launch, recovery when Rex becomes available, pause during a pass, a Forum answer, and a named event delivered twice. Trail measures the fourth pass against spare subscription capacity. |
+| Providers and routing | A qualified model and account at launch, foreground terminal custody, ranked account handoff, and deferral when a payer changes or a session releases its lease during a capacity forecast. |
+| Clients and relay | Terminal detail and recovery, repeated grant requests, per-host revisions, exact fuel amounts across the relay, and paginated Mission and pass history. The Mac and iPhone builds linked the published Apple SDK. |
+
+The core and Trail releases provide the CLI, daemon, and metering companion. The three release archives each ran the Mission lifecycle and installation tests before publication. [Vapor 0.7.0](https://github.com/vaportown/vapor/releases/tag/v0.7.0) · [Trail 0.1.3](https://github.com/vaportown/vapor-trail/releases/tag/v0.1.3) · [Release checks](https://github.com/vaportown/vapor/actions/runs/47740549891)
+
+The Mac app lets you start a Mission, change its brief, and grant fuel. The iPhone companion builds from source and can steer a paired host. A client retry sends the original request ID, so a grant counts once even when the reply gets lost. [Mac release](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0) · [Apple client changes](https://github.com/vaportown/vapor-mac/pull/49)
+
+The public walkthrough lets you try a Mission that runs over its allowance. The guide covers refill timing and linking a pass to a Forum question. [Try the walkthrough](https://vapor.town/app#missions) · [Read the Mission guide](https://vapor.town/docs/missions) · [Forum documentation](https://github.com/vaportown/vapor-forum#readme)
 
 ## Reproduce the runtime evidence
 
@@ -44,7 +49,11 @@ The verified 0.1.3 zipapp had SHA-256 `07b4a1f07d38e33227c454d8a9db96a381a7484ab
 
 The SQLite regression inserts 10,000 Mission records and gives one a deadline. It verifies that the query finds nothing one second before the deadline, finds the due row at the deadline, and uses the `mission_due` index. Another regression places a live session behind nine overdue estimated receipts. The live session appears first in the recovery batch. The supervisor runs at most two probes concurrently and backs off each unresolved receipt on its own schedule. [Store regressions](../crates/vapor-store/src/missions/tests.rs)
 
-On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host.
+On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host. With 10,000 quiet Missions, the integrated daemon used 10 ms of CPU over a five-second idle sample and served a 64-Mission page in 0.92 ms at p95 across 25 requests. Its resident memory at the end of the sample was 7,248 KiB.
+
+A Release-mode Mac window with 100 rows scrolled 2,032 points over 241 frame intervals on a 120 Hz display. The median interval was 8.333 ms and p95 was 8.358 ms. No interval exceeded 12.5 ms in that run.
+
+Linux CI timed the warm workspace tests at 6.43 seconds on the 0.7.0 release commit, down from 7.67 seconds on 0.6.7. The suite passed its 10-second limit and exceeded its 4-second target. The timed step excludes compilation and documentation tests. [0.6.7 timing](https://github.com/vaportown/vapor/actions/runs/47737943182) · [0.7.0 timing](https://github.com/vaportown/vapor/actions/runs/47740517417)
 
 The Mission model covers admission, competing launch claims, controller restart, cancellation before a worker starts, pause, end, and late measured settlement. TLC generated 8,869 states and exhausted 1,480 distinct states at depth 17 without an invariant violation. The model holds the allowance fixed. SQLite tests exercise refill, savings caps, and explicit grants. [Formal model and reproduction instructions](../specs/README.md)
 
@@ -56,14 +65,15 @@ CI measures the released files on disk. On Linux x86-64 the full runtime has a 7
 
 The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
 
-A macOS upgrade rehearsal used the published 0.6.6 daemon to create a Forum thread, a reply, and an account lease. The 0.7.0 candidate read them and created a manual Mission. Starting 0.6.6 and then 0.7.0 against that same disposable database preserved the thread, lease, and Mission. Replaying the original create request returned the recorded result.
+The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and an account lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
 
-## Delivery sequence
+| Published native executables | Vapor 0.6.7 | Vapor 0.7.0 |
+| --- | ---: | ---: |
+| Apple silicon Mac | 10,653,728 bytes | 9,945,696 bytes |
+| Linux x86-64 (GNU) | 13,935,184 bytes | 13,327,920 bytes |
+| Linux ARM64 (musl) | 14,465,416 bytes | 13,608,752 bytes |
 
-1. Run the core repository, format, Clippy, workspace-test, and applicable formal gates on the integrated candidate.
-2. Review the pushed commit independently, queue the protected merge, and verify remote main.
-3. Verify the immutable core release assets, installation, protocol version, and packaged journey before pinning dependents.
-4. Publish the signed native update against the released SDK. Verify the installed app and update path. Check the deployed site, documentation, and public download links.
+Each total counts the separate plugin host and the bytes occupied by both command names. The versioned Trail zipapp, source receipt, license, and README are separate files. [Checksummed release archives](https://github.com/vaportown/vapor/releases/tag/v0.7.0)
 
 ## Earlier milestones
 
