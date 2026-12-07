@@ -70,6 +70,31 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
 }
 
+/// Whether `screen` shows text typed into the client's editor and not yet sent: a draft
+/// that is not the client's own placeholder, with no turn in progress. Used to tell
+/// whether Enter after typed-in text started a turn or was taken as part of the text.
+///
+/// A screen between frames, or not yet redrawn after a change of width, shows no draft,
+/// and neither does one without an editor this crate recognises.
+#[must_use]
+pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
+    settled(screen) && shows_draft_lines(provider, &screen.visible_lines())
+}
+
+/// [`shows_draft`] for screen lines read directly.
+#[must_use]
+pub fn shows_draft_lines(provider: ProviderKind, lines: &[String]) -> bool {
+    match provider {
+        ProviderKind::ClaudeCode => claude_screen::composer(lines)
+            .is_some_and(|c| !c.empty && c.placeholder.is_none() && !c.working),
+        ProviderKind::Codex => codex_screen::shows_draft(lines),
+        ProviderKind::Antigravity => matches!(
+            antigravity_screen::composer(lines),
+            Some(antigravity_screen::Composer::Draft)
+        ),
+    }
+}
+
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
 /// synchronized update or an escape sequence the screen is a mix of two frames, and after a
 /// change of width its rows are cut or padded, not redrawn. A reading of either could take
@@ -557,5 +582,54 @@ mod tests {
         ];
         s.feed(format!("\x1b[2J\x1b[H{}", narrow.join("\r\n")).as_bytes());
         assert_eq!(classify_claude_code(&s), ClaudeCodeState::EmptyInputBox);
+    }
+    #[test]
+    fn a_typed_prompt_waiting_for_enter_shows_as_a_draft() {
+        use crate::samples::*;
+        // The incident of 2026-12-07: the handoff prompt was typed into the replacement
+        // and the Enter that followed it in the same burst never sent it.
+        let draft = format!(
+            "\x1b[2J\x1b[H⏺ Hi\r\n\r\n{RULE}\r\n❯ You are continuing an active coding session after an\r\n  automatic account rotation.\r\n{RULE}\r\n  ? for shortcuts"
+        );
+        assert!(shows_draft(
+            ProviderKind::ClaudeCode,
+            &feed_screen(12, 80, &draft)
+        ));
+        for idle in [CLAUDE_IDLE, CLAUDE_WORKING, CLAUDE_LIMIT_MENU] {
+            assert!(!shows_draft(
+                ProviderKind::ClaudeCode,
+                &feed_screen(12, 80, idle)
+            ));
+        }
+
+        let codex = "\x1b[2J\x1b[H• Done.\r\n\r\n› You are continuing an active session\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
+        assert!(shows_draft(
+            ProviderKind::Codex,
+            &feed_screen(12, 80, codex)
+        ));
+        for idle in [CODEX_IDLE, CODEX_WORKING, CODEX_FOLDER_QUESTION] {
+            assert!(!shows_draft(
+                ProviderKind::Codex,
+                &feed_screen(12, 80, idle)
+            ));
+        }
+
+        let agy = "\x1b[2J\x1b[H────────────────────────────────────────\r\n> You are continuing an active session\r\n────────────────────────────────────────\r\n? for shortcuts       auto · Gemini 4 Carbon · medium";
+        assert!(shows_draft(
+            ProviderKind::Antigravity,
+            &feed_screen(12, 80, agy)
+        ));
+        for idle in [ANTIGRAVITY_IDLE, ANTIGRAVITY_WORKING] {
+            assert!(!shows_draft(
+                ProviderKind::Antigravity,
+                &feed_screen(12, 80, idle)
+            ));
+        }
+
+        // A screen without an editor, such as a mock client's, shows none.
+        assert!(!shows_draft(
+            ProviderKind::ClaudeCode,
+            &feed_screen(12, 80, "RECEIVED: hi")
+        ));
     }
 }

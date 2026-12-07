@@ -13,7 +13,8 @@ pub mod screen;
 pub use classify::{
     AntigravityState, ClaudeCodeState, CodexState, ProviderKind, ScreenClassification, classify,
     classify_antigravity, classify_antigravity_lines, classify_claude_code,
-    classify_claude_code_lines, classify_codex, classify_codex_lines,
+    classify_claude_code_lines, classify_codex, classify_codex_lines, shows_draft,
+    shows_draft_lines,
 };
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,

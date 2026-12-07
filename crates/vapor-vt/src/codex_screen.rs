@@ -280,6 +280,12 @@ fn editor(lines: &[String]) -> Option<Editor> {
     })
 }
 
+/// The editor holds a draft and no turn is in progress.
+pub(crate) fn shows_draft(lines: &[String]) -> bool {
+    folder_question(lines).is_none()
+        && editor(lines).is_some_and(|editor| !editor.empty && !working_above(lines, editor.row))
+}
+
 /// `• Working (12s • esc to interrupt)`: the status row of a turn in progress, at the
 /// margin.
 fn working_marker(line: &str) -> bool {

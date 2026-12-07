@@ -260,6 +260,121 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The incident of 2026-12-07: a rotation typed the handoff prompt and its Enter into
+    /// the replacement in one burst. Claude Code reads such a burst as a paste and keeps the
+    /// Enter as part of the text, so the prompt sat unsent in the editor and the session
+    /// waited on nobody. This mock does the same: a read that holds text and Enter together
+    /// only adds to the draft; only an Enter of its own sends it.
+    #[test]
+    fn real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own() {
+        let dir = unique_temp_dir("rotation-enter");
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\ncat '{}'\nsleep 30\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU)
+            ),
+        );
+
+        let rule = "────────────────────────────────────────";
+        let idle = frame_file(
+            &dir,
+            "idle",
+            &format!("\x1b[?2004h{}", samples::CLAUDE_IDLE),
+        );
+        let draft = frame_file(
+            &dir,
+            "draft",
+            &format!(
+                "\x1b[2J\x1b[H⏺ Done.\r\n\r\n{rule}\r\n❯ You are continuing an active coding session\r\n{rule}\r\n  ? for shortcuts"
+            ),
+        );
+        let script_b = dir.join("mock_claude_b.sh");
+        // The sleep lets everything the wrapper writes at once arrive in one read.
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 cat '{idle}'\n\
+                 stty raw -echo\n\
+                 sleep 0.4\n\
+                 n=0\n\
+                 first=''\n\
+                 while :; do\n\
+                   c=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                   [ -z \"$c\" ] && exit 3\n\
+                   [ \"$c\" = 0d ] && break\n\
+                   [ -z \"$first\" ] && first=$(printf %.12s \"$c\")\n\
+                   n=$((n+1))\n\
+                   cat '{draft}'\n\
+                 done\n\
+                 stty sane\n\
+                 printf \"\\033[2J\\033[HSENT_HANDOFF reads=%s first=%s\\r\\n\" \"$n\" \"$first\"\n\
+                 exit 0\n"
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-session-enter".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec
+            });
+
+        let outcome = runner
+            .run_with_writer(host_out.clone(), None)
+            .expect("PtySessionRunner should complete cleanly");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        let sent = captured
+            .lines()
+            .find(|line| line.contains("SENT_HANDOFF"))
+            .unwrap_or_else(|| panic!("the handoff was never sent:\n{captured}"));
+        // Typed as one bracketed paste, since the client asked for those.
+        assert!(
+            sent.contains("first=1b5b3230307e"),
+            "expected a bracketed paste: {sent}"
+        );
+        // The replacement's own screen was drawn over the old client's limit menu.
+        let swap_at = captured
+            .find("── Continued on Account B ──")
+            .expect("continuation banner");
+        assert!(
+            captured[swap_at..].contains("\x1b[2J\x1b[?7l\x1b[1;1H⏺ Done.\x1b[K"),
+            "expected the replacement's screen to be repainted after the swap:\n{captured}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Mock clients redraw at once, so supervision can run at a fifth of its real waits.
     /// Not faster: on a loaded machine a mock takes tens of milliseconds to start `stty`
     /// or `cat`, and the waits have to stay well above that.
