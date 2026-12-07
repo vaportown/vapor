@@ -55,6 +55,119 @@ fn checkpoint(id: &str, wake: MissionWake) -> MissionCheckpoint {
     }
 }
 
+fn read_mission(db: &VaporStore, now: u64) -> Mission {
+    let detail = db.mission(HOST, "m", now).unwrap().unwrap();
+    assert_eq!(
+        db.missions(HOST, None, 1, now).unwrap(),
+        std::slice::from_ref(&detail)
+    );
+    detail
+}
+
+#[test]
+fn mission_reads_project_answer_before_funding_without_consuming_it() {
+    for daily_microfuel in [0, 200] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let wake = MissionWake::At { at_secs: 100 };
+        let brief = MissionBrief {
+            capacity_microfuel: 400,
+            estimate_microfuel: 200,
+            daily_microfuel,
+            ..brief(wake)
+        };
+        let create = command("m", "create", 0, MissionAction::Create { brief });
+        let receipt = db.mission_command(HOST, &create, 100).unwrap();
+        let first = db.mission_admit(HOST, 100).unwrap().unwrap();
+        db.mission_claim_launch(HOST, &first.id).unwrap();
+        let q = db
+            .mission_ask_question(HOST, &first.id, "Which color?", 100)
+            .unwrap();
+        let question = MissionWake::Question {
+            question_id: q.id.clone(),
+        };
+        db.mission_checkpoint(HOST, &checkpoint(&first.id, question.clone()), 100)
+            .unwrap();
+        db.mission_settle(HOST, &first.id, Some(500), 100).unwrap();
+        let before = read_mission(&db, 100);
+        assert_eq!(before.balance_microfuel, -100);
+        assert!(!before.pending_wake);
+        db.forum_answer_question(&q.id, "owner", "Lantern", true, 100)
+            .unwrap();
+        let after = read_mission(&db, 100);
+        assert!(
+            after.pending_wake,
+            "unconsumed answer, daily fuel {daily_microfuel}"
+        );
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.balance_microfuel, -100);
+        assert_eq!(
+            db.mission_next_due(HOST).unwrap(),
+            (daily_microfuel != 0).then_some(129700)
+        );
+        assert!(db.mission_admit(HOST, 100).unwrap().is_none());
+        assert_eq!(db.mission_command(HOST, &create, 100).unwrap(), receipt);
+
+        let paused = db
+            .mission_command(
+                HOST,
+                &command("m", "pause", after.revision, MissionAction::Pause),
+                100,
+            )
+            .unwrap();
+        assert!(!read_mission(&db, 100).pending_wake);
+        let resumed = db
+            .mission_command(
+                HOST,
+                &command("m", "resume", paused.revision, MissionAction::Resume),
+                100,
+            )
+            .unwrap();
+        assert!(read_mission(&db, 100).pending_wake);
+        let grant = command(
+            "m",
+            "grant",
+            resumed.revision,
+            MissionAction::Grant { microfuel: 300 },
+        );
+        let granted = db.mission_command(HOST, &grant, 100).unwrap();
+        assert_eq!(read_mission(&db, 100).balance_microfuel, 200);
+        let second = db.mission_admit(HOST, 100).unwrap().unwrap();
+        assert!(!read_mission(&db, 100).pending_wake);
+        db.mission_claim_launch(HOST, &second.id).unwrap();
+        db.mission_checkpoint(HOST, &checkpoint(&second.id, question), 100)
+            .unwrap();
+        db.mission_settle(HOST, &second.id, Some(0), 100).unwrap();
+        assert!(!read_mission(&db, 100).pending_wake);
+        assert!(db.mission_admit(HOST, 100).unwrap().is_none());
+        assert_eq!(db.mission_command(HOST, &grant, 100).unwrap(), granted);
+    }
+}
+
+#[test]
+fn mission_reads_project_elapsed_timers_at_the_boundary_only_while_active() {
+    for wake in [
+        MissionWake::At { at_secs: 120 },
+        MissionWake::Interval {
+            every_secs: 10,
+            next_at_secs: 120,
+        },
+    ] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let original = create(&db, wake);
+        assert!(!read_mission(&db, 119).pending_wake);
+        assert!(read_mission(&db, 120).pending_wake);
+        assert!(!read_mission(&db, 119).pending_wake);
+        let ended = db
+            .mission_command(
+                HOST,
+                &command("m", "end", original.revision, MissionAction::End),
+                120,
+            )
+            .unwrap();
+        assert_eq!(read_mission(&db, 130), ended);
+    }
+}
+
 #[test]
 fn mission_command_replay_conflicts_and_clock_rollback() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
@@ -211,6 +324,29 @@ fn mission_question_wake_is_exact_and_consumed_once() {
     assert!(db.mission_admit(HOST, 500).unwrap().is_none());
     db.forum_answer_question(&q.id, "owner", "yes", false, 1)
         .unwrap();
+    let mut different_project = brief(wait.clone());
+    different_project.project = "other".into();
+    db.mission_command(
+        HOST,
+        &command(
+            "z-other",
+            "foreign-create",
+            0,
+            MissionAction::Create {
+                brief: different_project,
+            },
+        ),
+        100,
+    )
+    .unwrap();
+    let page = db.missions(HOST, Some("m"), 1, 100).unwrap();
+    assert_eq!(page[0].id, "z-other");
+    assert!(!page[0].pending_wake);
+    assert_eq!(
+        db.mission(HOST, "z-other", 100).unwrap(),
+        Some(page[0].clone())
+    );
+    assert!(db.missions("other-host", None, 1, 100).unwrap().is_empty());
     assert_eq!(db.mission_question_answer("other", &q.id).unwrap(), None);
     assert_eq!(
         db.mission_question_answer("vapor", &q.id)

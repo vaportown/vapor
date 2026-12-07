@@ -496,6 +496,10 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     ] {
         assert!(detail.contains(label), "{label} missing from {detail}");
     }
+    state.missions[0].pending_wake = true;
+    let waiting = checkpoint(&state, 60, "mission-fuel-wait.svg");
+    assert!(waiting.contains("waiting for fuel"));
+    assert!(waiting.contains("Forum question q-release"));
     state.handle_key(KeyCode::Esc);
     assert_eq!(
         state.handle_key(KeyCode::Char('p')),

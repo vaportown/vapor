@@ -2019,9 +2019,9 @@ enabled = false
 
         // `mkdir` is atomic on POSIX: if two invocations run concurrently, the second
         // `mkdir` fails and records an overlap marker.
-        write_executable_script(
+        std::fs::write(
             &script,
-            &format!(
+            format!(
                 r#"#!/bin/sh
 cat >/dev/null
 if ! mkdir '{}' 2>/dev/null; then
@@ -2035,12 +2035,14 @@ echo '{{"status":"submitted"}}'
                 overlap_flag.display(),
                 lock_dir.display()
             ),
-        );
+        )
+        .expect("write concurrency fixture");
 
         let manifest = PluginManifest {
             sandbox: None,
             name: "serial-claimer".to_string(),
-            command: vec![script.display().to_string()],
+            // Parallel forks can briefly inherit a writer to a fresh script (Linux ETXTBSY).
+            command: vec!["/bin/sh".into(), script.display().to_string()],
             mode: "hook".to_string(),
             events: Vec::new(),
             capabilities: vec!["claim_reset:claude".to_string()],

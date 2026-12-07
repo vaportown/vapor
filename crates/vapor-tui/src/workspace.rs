@@ -643,8 +643,24 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
+fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
+    use vapor_proto::missions::MissionStatus;
+    match m.status {
+        MissionStatus::Ended => "ended",
+        MissionStatus::Paused => "paused",
+        MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
+        MissionStatus::Active
+            if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
+        {
+            "waiting for fuel"
+        }
+        MissionStatus::Active if m.pending_wake => "wake pending",
+        MissionStatus::Active => "waiting",
+    }
+}
+
 fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
-    use vapor_proto::missions::{MissionStatus, MissionWake};
+    use vapor_proto::missions::MissionWake;
     if state.mission_detail
         && let Some(m) = state.missions.get(state.mission_selection)
     {
@@ -663,6 +679,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             Line::from(m.brief.instructions.as_str()),
             Line::from(""),
             Line::from(format!("Project   {}  ·  {}", m.brief.project, m.host)),
+            Line::from(format!("Status    {}", mission_status(m))),
             Line::from(format!(
                 "Fuel      {:.2} available, {:.2} per day",
                 m.balance_microfuel as f64 / 1e6,
@@ -719,21 +736,10 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
         return;
     }
-    let rows = state.missions.iter().map(|m| {
-        let label = match m.status {
-            MissionStatus::Ended => "ended",
-            MissionStatus::Paused => "paused",
-            MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
-            MissionStatus::Active
-                if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
-            {
-                "waiting for fuel"
-            }
-            MissionStatus::Active if m.pending_wake => "wake pending",
-            MissionStatus::Active => "waiting",
-        };
-        ListItem::new(format!("{}   {label}", m.brief.title))
-    });
+    let rows = state
+        .missions
+        .iter()
+        .map(|m| ListItem::new(format!("{}   {}", m.brief.title, mission_status(m))));
     let mut selection = ListState::default().with_selected(Some(state.mission_selection));
     frame.render_stateful_widget(
         List::new(rows)

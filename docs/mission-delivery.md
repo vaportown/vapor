@@ -63,6 +63,8 @@ The Mac client and an iPhone simulator also read all three shares of a 60-fuel d
 
 With the Mission paused after its first pass, the iPhone simulator answered its Forum question through the relay and kept the decision. The owner resumed the Mission and retried Resume. Both requests returned the same receipt. The next pass received the answer `Favor paper white`. Sending a named event twice launched one further pass. Trail priced all three passes using fixture provider records.
 
+On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** after an answer arrived with the Mission still in debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
+
 A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A task with `--provider claude` kept the explicit provider.
 
 ## Storage and scheduling checks
@@ -81,6 +83,7 @@ Linux CI runs the warm workspace tests after compilation and documentation tests
 | [Vapor 0.7.0](https://github.com/vaportown/vapor/actions/runs/47740517417) | 6.43 s |
 | [Vapor 0.7.3 release candidate](https://github.com/vaportown/vapor/actions/runs/47787404973/job/146520924746) | 8.41 s |
 | [0.7.3 runtime with the additional fuel and routing regressions](https://github.com/vaportown/vapor/actions/runs/47800281153/job/146564250151) | 8.60 s |
+| [Vapor 0.7.4 release candidate](https://github.com/vaportown/vapor/actions/runs/47832232690/job/146673815658) | 8.35 s |
 
 A separate optimized benchmark measures 200 routing decisions across 100 simulated Rex sessions. Dispatch took 2.01 microseconds at p99 on the 0.7.3 candidate and 1.86 microseconds in the following run. The candidate’s terminal parser processed 180.71 MiB/s of colored terminal output.
 
