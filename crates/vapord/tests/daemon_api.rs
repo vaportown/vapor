@@ -641,26 +641,35 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = unique_temp_dir("emit-event");
-    let plugin_dir = dir.join("session-observer");
+    let dir = tempfile::tempdir().expect("create private observer directory");
+    let plugin_dir = dir.path().join("session-observer");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
-    let observed_file = dir.join("observed.json");
+    let fifo = plugin_dir.join("observed.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create observer receipt pipe")
+            .success()
+    );
+    let pipe = tokio::net::unix::pipe::OpenOptions::new();
+    let receipt = pipe.open_receiver(&fifo).unwrap();
+    // Until the hook opens its end, keep the reader from seeing a premature EOF.
+    let _initial_writer = pipe.open_sender(&fifo).unwrap();
     let script = plugin_dir.join("observe.sh");
+    // Raw JSON cannot contain NUL. Emit it only after cat has copied all of stdin.
     std::fs::write(
         &script,
-        format!("#!/bin/sh\ncat > \"{}\"\n", observed_file.display()),
+        "#!/bin/sh\nexec > observed.fifo\ncat && printf '\\000'\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let manifest = format!(
-        "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
-        script.display()
-    );
+    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"./observe.sh\"]\n";
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
 
-    let registry = PluginRegistry::load_from_dir(&dir);
+    let registry = PluginRegistry::load_from_dir(dir.path());
     let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
     let (addr, handle) = spawn_test_server(state).await;
 
@@ -723,22 +732,20 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     assert_eq!(ev2, emit_req.event);
 
     // 2. Observer plugin receives the same event JSON on stdin.
-    let mut plugin_payload = None;
-    for _ in 0..40 {
-        if let Ok(content) = std::fs::read_to_string(&observed_file)
-            && !content.is_empty()
-        {
-            plugin_payload = Some(content);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let raw = plugin_payload.expect("observer plugin wrote stdin payload");
-    let observed: PoolEvent = serde_json::from_str(&raw).expect("parse plugin stdin payload");
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(receipt).read_until(0, &mut raw),
+    )
+    .await
+    .expect("observer did not finish its receipt within 10 seconds")
+    .expect("read observer stdin");
+    assert_eq!(raw.pop(), Some(0), "missing observer completion marker");
+    let observed: PoolEvent = serde_json::from_slice(&raw).expect("parse plugin stdin payload");
     assert_eq!(observed, emit_req.event);
 
     handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Import and submitted reset claims can both start native usage probes. Give these API

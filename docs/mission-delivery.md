@@ -24,7 +24,7 @@ The implementation followed four parallel tracks after the host command format a
 
 The core and Trail releases provide the CLI, daemon, and metering companion. The three release archives each ran the Mission lifecycle and installation tests before publication. [Vapor 0.7.0](https://github.com/vaportown/vapor/releases/tag/v0.7.0) · [Trail 0.1.3](https://github.com/vaportown/vapor-trail/releases/tag/v0.1.3) · [Release checks](https://github.com/vaportown/vapor/actions/runs/47740549891)
 
-The Mac app lets you start a Mission, change its brief, and grant fuel. The iPhone companion builds from source and can steer a paired host. A client retry sends the original request ID, so a grant counts once even when the reply gets lost. [Mac release](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0) · [Apple client changes](https://github.com/vaportown/vapor-mac/pull/49)
+Release-mode tests exercised starting a Mission, editing its brief, and granting fuel in the Mac client. The source-built iPhone companion could steer a paired host. After a lost reply, the client resent the original request ID and the host credited the grant once. The Apple client repository tracks integration and signed downloads. [Apple client changes](https://github.com/vaportown/vapor-mac/pull/49) · [Signed Mac releases](https://github.com/vaportown/vapor-mac/releases)
 
 The public walkthrough lets you try a Mission that runs over its allowance. The guide covers refill timing and linking a pass to a Forum question. [Try the walkthrough](https://vapor.town/app#missions) · [Read the Mission guide](https://vapor.town/docs/missions) · [Forum documentation](https://github.com/vaportown/vapor-forum#readme)
 
