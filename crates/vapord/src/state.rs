@@ -2176,6 +2176,9 @@ impl DaemonState {
         if !applied.changed.is_empty() {
             self.persist().await?;
             for acc in &applied.changed {
+                if acc.provider == ProviderKind::Claude && acc.usage.is_none() {
+                    crate::probe::invalidate_claude_reset_cache(&acc.id.0);
+                }
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
         }
@@ -2202,22 +2205,45 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// Marks an account as `AccountReadiness::Ready` without clobbering `usage` or racing
-    /// with background probes.
+    /// Releases an operator hold after checking the current local Claude login.
     pub async fn unhold_account(
         &self,
         account_id: &AccountId,
     ) -> io::Result<Option<AccountRecord>> {
+        use vapor_providers::claude_auth;
+        let (revision, profile) = {
+            let ledger = self.inner.ledger.read().await;
+            let Some(row) = ledger.get_account(account_id) else {
+                return Ok(None);
+            };
+            let profile = crate::trail::local_enrollment(row, self.host_id())
+                .then(|| claude_auth::enrolled_profile(row, &self.effective_home_dir()))
+                .flatten()
+                .map(Path::to_path_buf);
+            (ledger.account_revision(account_id), profile)
+        };
+        let native = match profile {
+            Some(path) => Some(claude_auth::readiness(
+                crate::trail::claude_status(&claude_auth::bin(), &path)
+                    .await
+                    .as_ref(),
+            )),
+            None => None,
+        };
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_readiness(account_id, AccountReadiness::Ready)
+            if ledger.account_revision(account_id) != revision {
+                return Ok(ledger.get_account(account_id).cloned());
+            }
+            if native.is_some() {
+                crate::probe::invalidate_claude_reset_cache(&account_id.0);
+            }
+            claude_auth::finish_unhold(&mut ledger, account_id, revision, native)
         };
-
         if let Some(ref stored) = updated {
             self.persist().await?;
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
         }
-
         Ok(updated)
     }
 
@@ -2385,26 +2411,53 @@ impl DaemonState {
                             }
                             current.usage = account.usage;
                             ledger.upsert_account(current.clone());
-                            stored.push((current, identity));
+                            let fresh = current.usage.is_some();
+                            stored.push((current, identity, fresh));
                         }
                         continue;
                     }
-                    if let Some(current) = ledger.get_account(&account.id)
-                        && current.provider == account.provider
-                        && current.host_id == account.host_id
-                        && current.pinned_host == account.pinned_host
-                        && current.config_dir == account.config_dir
-                        && let Some(usage) = account.usage
-                        && let Some(rec) = ledger.update_account_usage(&account.id, usage)
+                    let Some(current) = ledger.get_account(&account.id) else {
+                        continue;
+                    };
+                    if current.provider != account.provider
+                        || current.host_id != account.host_id
+                        || current.pinned_host != account.pinned_host
+                        || current.config_dir != account.config_dir
                     {
-                        stored.push((rec, identity));
+                        continue;
+                    }
+                    let before = accounts
+                        .iter()
+                        .find(|r| r.id == account.id)
+                        .expect("probed enrollment");
+                    if account.provider == ProviderKind::Claude
+                        && current.readiness != before.readiness
+                    {
+                        continue;
+                    }
+                    let clear = account.provider == ProviderKind::Claude
+                        && account.usage.is_none()
+                        && current.usage.is_some()
+                        && current.usage == before.usage;
+                    let mut updated = (account.provider == ProviderKind::Claude
+                        && account.readiness != current.readiness)
+                        .then(|| ledger.set_account_readiness(&account.id, account.readiness))
+                        .flatten();
+                    let fresh = account.usage.is_some();
+                    if let Some(usage) = account.usage {
+                        updated = ledger.update_account_usage(&account.id, usage);
+                    } else if clear {
+                        updated = ledger.clear_account_usage(&account.id);
+                    }
+                    if let Some(row) = updated {
+                        stored.push((row, identity, fresh));
                     }
                 }
                 stored
             };
 
             self.persist().await?;
-            for (stored, identity) in stored_accounts {
+            for (stored, identity, fresh) in stored_accounts {
                 if let (Some(path), Some(identity)) = (&archive, identity)
                     && crate::trail::record(path, &stored, &identity).await
                 {
@@ -2425,6 +2478,9 @@ impl DaemonState {
                     );
                 }
                 self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+                if !fresh {
+                    continue;
+                }
                 if let Some(usage) = stored.usage.clone() {
                     self.emit_event(PoolEvent::UsageObserved {
                         account_id: stored.id.clone(),

@@ -205,27 +205,80 @@ pub(crate) async fn probe_observations(
                 .count()
                 == 1
         });
+        let local_claude =
+            vapor_providers::claude_auth::enrolled_profile(&account, home_dir).is_some();
         jobs.spawn(async move {
+            let mut account = account;
+            let mut readiness_changed = false;
             let profile = account.config_dir.as_deref().map(Path::new);
             let observed = match account.provider {
                 ProviderKind::Claude => {
-                    let bound = profile.filter(|p| {
-                        collect_identity && unique_profile && p.is_absolute() && p.is_dir()
+                    use vapor_proto::AccountReadiness;
+                    use vapor_providers::claude_auth;
+                    let scope = profile.filter(|p| {
+                        local_claude
+                            || (collect_identity && unique_profile && p.is_absolute() && p.is_dir())
                     });
-                    let before = match bound {
-                        Some(dir) => crate::trail::claude_identity(&bin, dir).await,
+                    let before = match scope {
+                        Some(path) => crate::trail::claude_status(&bin, path).await,
                         None => None,
                     };
-                    let usage =
-                        probe_claude_usage_native(&bin, account.config_dir.as_deref(), now_secs)
-                            .await;
-                    let after = match (bound, before.as_ref(), usage.as_ref()) {
-                        (Some(dir), Some(_), Some(_)) => {
-                            crate::trail::claude_identity(&bin, dir).await
+                    let mut observed = claude_auth::readiness(before.as_ref());
+                    let mut usage = None;
+                    let mut identity = None;
+                    let mut discard = local_claude && observed == AccountReadiness::SignedOut;
+                    if local_claude
+                        && observed == claude_auth::unverified()
+                        && (account.readiness == AccountReadiness::SignedOut
+                            || account.readiness == claude_auth::unverified())
+                    {
+                        return None;
+                    }
+                    if !discard {
+                        usage = probe_claude_usage_native(
+                            &bin,
+                            account.config_dir.as_deref(),
+                            now_secs,
+                        )
+                        .await;
+                        if let Some(path) = scope
+                            && usage.is_some()
+                            && before.is_some()
+                        {
+                            let after = crate::trail::claude_status(&bin, path).await;
+                            observed = claude_auth::readiness(after.as_ref());
+                            let (Some(a), Some(b)) = (before.as_ref(), after.as_ref()) else {
+                                // An interrupted bracket cannot establish the payer of this meter.
+                                return None;
+                            };
+                            discard = observed == AccountReadiness::SignedOut
+                                || ["accountId", "orgId", "email", "authMethod", "apiProvider"]
+                                    .iter()
+                                    .any(|key| a[key] != b[key]);
+                            if !discard && collect_identity && unique_profile {
+                                identity = crate::trail::claude_identity(a, path).filter(|first| {
+                                    Some(first) == crate::trail::claude_identity(b, path).as_ref()
+                                });
+                            }
                         }
-                        _ => None,
-                    };
-                    usage.map(|u| (u, before.filter(|b| Some(b) == after.as_ref())))
+                    }
+                    if local_claude
+                        && let Some(next) = claude_auth::updated(&account.readiness, &observed)
+                    {
+                        account.readiness = next;
+                        readiness_changed = true;
+                    }
+                    // A cached historical meter cannot justify a restored login.
+                    if discard && !local_claude {
+                        // An independently managed row keeps its previous operator-owned state.
+                        return None;
+                    }
+                    if discard || (readiness_changed && usage.is_none()) {
+                        let had_usage = account.usage.take().is_some();
+                        invalidate_claude_reset_cache(&account.id.0);
+                        return (readiness_changed || had_usage).then_some((idx, account, None));
+                    }
+                    usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
                     probe_codex_usage_native(&bin, account.config_dir.as_deref(), now_secs)
@@ -245,15 +298,28 @@ pub(crate) async fn probe_observations(
                 ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs).await,
             };
             let result = observed.or_else(|| {
-                extract_capacity_usage(fallback.as_ref().as_ref()?, &account, now_secs)
-                    .map(|u| (u, None))
+                let cached = extract_capacity_usage(
+                    fallback.as_ref().as_ref()?,
+                    &account,
+                    (!local_claude).then_some(now_secs),
+                )?;
+                // A local cache has no payer proof. It cannot refill a cleared slot or
+                // replace a meter with one that predates the new login's first reading.
+                (!local_claude
+                    || account.usage.as_ref().is_some_and(|last| {
+                        cached.observed_at_secs > last.observed_at_secs
+                            && cached.observed_at_secs <= now_secs
+                    }))
+                .then_some((cached, None))
             });
-            let (mut usage, identity) = result?;
+            let Some((mut usage, identity)) = result else {
+                account.usage = None;
+                return readiness_changed.then_some((idx, account, None));
+            };
             if account.provider == ProviderKind::Claude {
                 usage.earned_reset_available =
                     verify_claude_reset_offer(&account, &usage, now_secs).await;
             }
-            let mut account = account;
             account.usage = Some(usage);
             Some((idx, account, identity))
         });
@@ -280,15 +346,7 @@ pub(crate) fn resolve_agy_bin() -> String {
     "agy".to_string()
 }
 
-pub(crate) fn resolve_claude_bin() -> String {
-    if let Ok(val) = std::env::var("VAPOR_CLAUDE_BIN") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "claude".to_string()
-}
+pub(crate) use vapor_providers::claude_auth::bin as resolve_claude_bin;
 
 pub(crate) fn resolve_codex_bin() -> String {
     if let Ok(val) = std::env::var("VAPOR_CODEX_BIN") {
@@ -440,7 +498,7 @@ fn load_vapor_usage_json(home_dir: &Path) -> Option<Value> {
 fn extract_capacity_usage(
     root: &Value,
     account: &AccountRecord,
-    now_secs: u64,
+    undated_fallback: Option<u64>,
 ) -> Option<UsageSnapshot> {
     let provider_key = account.provider.as_str();
     let observed_at = root
@@ -448,7 +506,7 @@ fn extract_capacity_usage(
         .or_else(|| root.get("checked_at"))
         .or_else(|| root.get("observed_at_secs"))
         .and_then(parse_timestamp_secs)
-        .unwrap_or(now_secs);
+        .or(undated_fallback)?;
 
     let mut entries: Vec<(Option<&str>, &Value)> = Vec::new();
 
@@ -1100,6 +1158,292 @@ exit 1
         assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_respects_native_claude_signout_and_profile_scope() {
+        use crate::state::DaemonState;
+        use std::{env, os::unix::fs::PermissionsExt};
+        use vapor_proto::{AccountReadiness, HostId};
+
+        const NAME: &str = "probe::tests::refresh_respects_native_claude_signout_and_profile_scope";
+        if env::var_os("VAPOR_CLAUDE_PROBE_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("VAPOR_CLAUDE_PROBE_FIXTURE", "1")
+                .env("VAPOR_CLAUDE_BIN", home.path().join("claude"))
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let profile = home.join(".claude");
+        fs::create_dir_all(&profile).unwrap();
+        let bin = home.join("claude");
+        fs::write(&bin, r#"#!/bin/sh
+if [ "$*" = 'auth status --json' ]; then
+    if [ -p "$CLAUDE_CONFIG_DIR/release" ]; then : > "$CLAUDE_CONFIG_DIR/entered"; read -r _ < "$CLAUDE_CONFIG_DIR/release"; fi
+    cat "$CLAUDE_CONFIG_DIR/status"
+elif [ -f "$CLAUDE_CONFIG_DIR/next" ]; then
+    cp "$CLAUDE_CONFIG_DIR/next" "$CLAUDE_CONFIG_DIR/status"
+    echo '{"type":"result","num_turns":0,"total_cost_usd":0,"result":"Current session: 25% used · resets 3pm (UTC)"}'
+else
+    exit 2
+fi
+"#).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = DaemonState::new(Default::default(), Some(home.join("pool.json")), None);
+        let mut native = sample_account("claude:default", "Personal", ProviderKind::Claude);
+        native.config_dir = Some(profile.to_str().unwrap().into());
+        let mut elsewhere = sample_account("claude:elsewhere", "Remote", ProviderKind::Claude);
+        elsewhere.config_dir = native.config_dir.clone();
+        elsewhere.host_id = Some(HostId("fixture-remote".into()));
+        let mut custom = sample_account("claude:manual", "Manual", ProviderKind::Claude);
+        custom.config_dir = Some(home.join("custom").to_string_lossy().into_owned());
+        fs::create_dir_all(custom.config_dir.as_ref().unwrap()).unwrap();
+        fs::write(home.join("custom/status"), r#"{"loggedIn":false}"#).unwrap();
+        for row in [&native, &elsewhere, &custom] {
+            state.upsert_account(row.clone()).await.unwrap();
+        }
+        for (body, expected) in [
+            (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut),
+            ("not a status", AccountReadiness::SignedOut),
+            (r#"{"loggedIn":true}"#, AccountReadiness::Ready),
+        ] {
+            fs::write(profile.join("status"), body).unwrap();
+            let snap = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing-agy",
+                    bin.to_str().unwrap(),
+                    "missing-codex",
+                )
+                .await
+                .unwrap();
+            for row in [&native, &elsewhere, &custom] {
+                let actual = snap.accounts.iter().find(|a| a.id == row.id).unwrap();
+                assert_eq!(
+                    actual.readiness,
+                    if row.id == native.id {
+                        expected.clone()
+                    } else {
+                        AccountReadiness::Ready
+                    }
+                );
+                assert_eq!(actual.label, row.label);
+            }
+        }
+        let held = AccountReadiness::Held {
+            reason: "maintenance".into(),
+        };
+        for (body, expected) in [
+            (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut),
+            ("broken", vapor_providers::claude_auth::unverified()),
+            (r#"{"loggedIn":true}"#, AccountReadiness::Ready),
+        ] {
+            fs::write(profile.join("status"), body).unwrap();
+            state
+                .hold_account(&native.id, "maintenance".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                state
+                    .unhold_account(&native.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .readiness,
+                expected
+            );
+        }
+
+        let original =
+            r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"one"}"#;
+        let replacement =
+            r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"two"}"#;
+        for (prior, later, expected) in [
+            (
+                AccountReadiness::Ready,
+                r#"{"loggedIn":false}"#,
+                AccountReadiness::SignedOut,
+            ),
+            (
+                AccountReadiness::SignedOut,
+                replacement,
+                AccountReadiness::Ready,
+            ),
+            (held.clone(), r#"{"loggedIn":false}"#, held.clone()),
+        ] {
+            let mut enrolled = native.clone();
+            enrolled.readiness = prior;
+            enrolled.usage = Some(UsageSnapshot {
+                observed_at_secs: 1,
+                five_hour: None,
+                weekly: None,
+                groups: Vec::new(),
+                earned_reset_available: true,
+            });
+            state.upsert_account(enrolled).await.unwrap();
+            fs::write(profile.join("status"), original).unwrap();
+            fs::write(profile.join("next"), later).unwrap();
+            let mut events = state.subscribe();
+            let snap = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing",
+                    bin.to_str().unwrap(),
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let row = snap.accounts.iter().find(|r| r.id == native.id).unwrap();
+            assert_eq!(row.readiness, expected);
+            assert!(
+                row.usage.is_none(),
+                "the previous payer's meter/offer cannot survive sign-out or a payer change"
+            );
+            while let Ok(event) = events.try_recv() {
+                assert!(
+                    !matches!(event, vapor_proto::PoolEvent::UsageObserved {account_id,..} if account_id == native.id)
+                );
+            }
+        }
+        fs::remove_file(profile.join("next")).unwrap();
+        let cache = home.join(".config/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("usage.json"), r#"{"providers":{"claude":{"accounts":[{"id":"default","usedPercent":91,"resetAt":1700010000}]}}}"#).unwrap();
+        fs::write(profile.join("status"), original).unwrap();
+        state
+            .hold_account(&native.id, "maintenance".into())
+            .await
+            .unwrap();
+        state.unhold_account(&native.id).await.unwrap();
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing",
+                bin.to_str().unwrap(),
+                "missing",
+            )
+            .await
+            .unwrap();
+        assert!(
+            snap.accounts
+                .iter()
+                .find(|a| a.id == native.id)
+                .unwrap()
+                .usage
+                .is_none()
+        );
+        let persisted = crate::state::load_snapshot(&home.join("pool.json")).unwrap();
+        assert!(
+            persisted
+                .accounts
+                .iter()
+                .find(|a| a.id == native.id)
+                .unwrap()
+                .usage
+                .is_none()
+        );
+        let mut restored = native.clone();
+        let fresh = UsageSnapshot {
+            observed_at_secs: 7,
+            five_hour: None,
+            weekly: None,
+            groups: vec![],
+            earned_reset_available: false,
+        };
+        restored.usage = Some(fresh.clone());
+        state.upsert_account(restored).await.unwrap();
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing",
+                bin.to_str().unwrap(),
+                "missing",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.accounts
+                .iter()
+                .find(|r| r.id == native.id)
+                .unwrap()
+                .usage
+                .as_ref(),
+            Some(&fresh),
+            "an undated cache must not override the new payer's first meter"
+        );
+        // Even a repeated hold with the same reason supersedes an earlier unhold.
+        state
+            .hold_account(&native.id, "maintenance".into())
+            .await
+            .unwrap();
+        fs::write(profile.join("status"), original).unwrap();
+        let release = profile.join("release");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut signal = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(release)
+            .unwrap();
+        for replace_profile in [false, true] {
+            let unholder = state.clone();
+            let id = native.id.clone();
+            let mut pending =
+                tokio::spawn(async move { unholder.unhold_account(&id).await.unwrap() });
+            let entered = profile.join("entered");
+            tokio::select! {
+                _ = &mut pending => panic!("unhold finished before checking native auth"),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("native check never started"),
+                _ = async { while !entered.exists() { tokio::task::yield_now().await; } } => {}
+            }
+            assert_eq!(
+                state
+                    .snapshot()
+                    .await
+                    .accounts
+                    .iter()
+                    .find(|r| r.id == native.id)
+                    .unwrap()
+                    .readiness,
+                held
+            );
+            if replace_profile {
+                let mut replacement = native.clone();
+                replacement.config_dir = custom.config_dir.clone();
+                replacement.readiness = AccountReadiness::SignedOut;
+                state.upsert_account(replacement).await.unwrap();
+            } else {
+                state
+                    .hold_account(&native.id, "maintenance".into())
+                    .await
+                    .unwrap();
+            }
+            std::io::Write::write_all(&mut signal, b"ok\n").unwrap();
+            let row = pending.await.unwrap().unwrap();
+            assert_eq!(
+                row.readiness,
+                if replace_profile {
+                    AccountReadiness::SignedOut
+                } else {
+                    held.clone()
+                }
+            );
+            fs::remove_file(entered).unwrap();
+        }
     }
 
     #[tokio::test]

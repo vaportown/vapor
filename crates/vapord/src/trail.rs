@@ -41,27 +41,20 @@ pub(crate) fn codex_identity(
     Identity::new(ProviderKind::Codex, &subject, reading.plan.as_deref())
 }
 
-pub(crate) async fn claude_identity(bin: &str, profile: &Path) -> Option<Identity> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new(bin)
-            .args(["auth", "status", "--json"])
-            .env("CLAUDE_CONFIG_DIR", profile)
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
+pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
+    let bin = bin.to_owned();
+    let path = profile.to_owned();
+    crate::blocking::run(move || {
+        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(3))
+    })
     .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() || out.stdout.len() > 65536 {
-        return None;
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let seat = vapor_providers::trail::claude_subject(&v, profile)?;
-    Identity::new(ProviderKind::Claude, &seat, claude_plan(&v))
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {
+    let seat = vapor_providers::trail::claude_subject(status, profile)?;
+    Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
 }
 
 fn claude_plan(status: &Value) -> Option<&str> {

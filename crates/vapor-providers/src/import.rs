@@ -362,7 +362,8 @@ fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
     None
 }
 
-fn local_hostname() -> String {
+/// Hostname used for legacy local profile pins.
+pub fn local_hostname() -> String {
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();

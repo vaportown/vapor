@@ -1,0 +1,103 @@
+//! Capture a bounded native CLI response without logging its contents.
+use std::{
+    io::{self, Read},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(crate) fn read(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let (output, writer) = UnixStream::pair()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .spawn()?;
+    drop(command); // The child owns the only remaining writer.
+    let result = collect(output, &mut child, deadline, limit);
+    if result.is_err() && child.try_wait()?.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    result
+}
+
+fn collect(
+    mut output: UnixStream,
+    child: &mut Child,
+    deadline: Instant,
+    limit: usize,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Native status timed out");
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(timed_out)?;
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        output.set_read_timeout(Some(remaining))?;
+        match output.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) if n <= limit - bytes.len() => bytes.extend_from_slice(&buffer[..n]),
+            Ok(_) => return Err(io::Error::other("Native response too large")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, bytes));
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(timed_out)?;
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn deadline_closes_stdout_even_if_a_helper_inherited_it() {
+        let directory =
+            std::env::temp_dir().join(format!("vapor-inherited-{:x}", rand::random::<u128>()));
+        fs::create_dir(&directory).unwrap();
+        // Keep stdout open until read returns, then record whether the receiver closed it.
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&directory).args([
+            "-c",
+            r#"
+            trap '' PIPE
+            (while [ ! -f release ]; do sleep 0.01; done
+             if echo x | /bin/cat; then echo open > result; else echo closed > result; fi) &
+        "#,
+        ]);
+        let result = read(command, Duration::from_millis(150), 1024);
+        fs::write(directory.join("release"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let marker = loop {
+            if let Ok(value) = fs::read_to_string(directory.join("result"))
+                && !value.is_empty()
+            {
+                break value;
+            }
+            assert!(Instant::now() < deadline, "fixture did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        fs::remove_dir_all(directory).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(marker.trim(), "closed");
+    }
+}

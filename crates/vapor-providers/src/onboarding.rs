@@ -12,6 +12,7 @@ pub use crate::managed_codex::ManagedCodexSeat as ManagedCandidate;
 #[derive(Default)]
 pub struct LocalAccountInventory {
     candidates: Vec<Candidate>,
+    claude_baseline: Vec<AccountRecord>,
     notices: Vec<ImportInventoryRow>,
     native_displays: Vec<NativeCodexDisplay>,
     managed_displays: Vec<ManagedCodexDisplay>,
@@ -78,25 +79,44 @@ pub fn discover_local_inventory(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "codex".into());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let claude = crate::claude_auth::bin();
+    out.claude_baseline = existing
+        .iter()
+        .filter(|row| row.provider == ProviderKind::Claude)
+        .cloned()
+        .collect();
+    let claude_deadline = Instant::now() + Duration::from_secs(6);
+    let mut codex_deadline = None;
+    let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
     let root = home.join(".config/vapor/profiles");
     for mut record in accounts {
         let path = record.config_dir.as_deref().map(Path::new);
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut key = None;
         let mut login_hint = None;
+        if record.provider == ProviderKind::Claude
+            && let Some(path) = path
+        {
+            let timeout = claude_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(3));
+            let status = same_user
+                .then(|| crate::claude_auth::status(&claude, path, timeout))
+                .flatten();
+            record.readiness = crate::claude_auth::readiness(status.as_ref());
+        }
         if record.provider == ProviderKind::Codex
             && let Some(path) = path
         {
             if managed_codex::owns_profile(home, path) {
                 continue;
             }
-            let remaining = deadline
+            let remaining = codex_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(10))
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(5));
             // Native helpers consult the OS user's keychain. When inspecting another home,
             // report the candidate without attributing the current user's login to it.
-            let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
             let stamp = ProfileStamp::read(path);
             let login = if same_user && !remaining.is_zero() {
                 codex_rpc::onboarding_login(&bin, path, compare, remaining)
@@ -205,7 +225,18 @@ impl LocalAccountInventory {
         vapor_profile: bool,
         login: Option<String>,
     ) {
-        let reason = matches!(&record.readiness, AccountReadiness::Limited{reason,..} if reason=="Local login unavailable").then(||"unavailable".to_owned());
+        let reason = match &record.readiness {
+            AccountReadiness::SignedOut if record.provider == ProviderKind::Claude => {
+                Some("signed_out".into())
+            }
+            AccountReadiness::Limited { reason, .. }
+                if reason == "Local login unavailable"
+                    || reason == crate::claude_auth::UNVERIFIED =>
+            {
+                Some("unavailable".into())
+            }
+            _ => None,
+        };
         self.candidates.push(Candidate {
             record,
             source: if vapor_profile {
@@ -430,7 +461,7 @@ impl LocalAccountInventory {
                 && (!local(prior)
                     || prior.provider != provider
                     || (source == ImportSource::Managed && prior.config_dir.is_some())
-                    || (provider == ProviderKind::Codex
+                    || (matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
                         && prior.config_dir.as_deref().map(clean_path)
                             != record.config_dir.as_deref().map(clean_path)))
             {
@@ -492,6 +523,43 @@ impl LocalAccountInventory {
                 let was_known = known.is_some();
                 if was_known {
                     skipped.push(record.id.clone());
+                    if provider == ProviderKind::Claude
+                        && let Some(current) = ledger.get_account(&id)
+                    {
+                        // The provider command ran outside the ledger lock. Reconcile only
+                        // the enrollment and authentication state it was collected against.
+                        let unchanged = self.claude_baseline.iter().any(|old| {
+                            old.id == id
+                                && old.config_dir == current.config_dir
+                                && old.host_id == current.host_id
+                                && old.pinned_host == current.pinned_host
+                                && old.readiness == current.readiness
+                        });
+                        if unchanged {
+                            let next =
+                                crate::claude_auth::updated(&current.readiness, &record.readiness);
+                            let clear = current.usage.is_some()
+                                && (next.is_some()
+                                    || record.readiness == AccountReadiness::SignedOut);
+                            let mut updated =
+                                next.and_then(|next| ledger.set_account_readiness(&id, next));
+                            if clear {
+                                updated = ledger.clear_account_usage(&id);
+                            }
+                            if let Some(row) = updated {
+                                changed.push(row);
+                            }
+                        }
+                        // Report the state that was actually left in the pool.
+                        if let Some(row) = ledger.get_account(&id) {
+                            reason = match &row.readiness {
+                                AccountReadiness::SignedOut => Some("signed_out".into()),
+                                AccountReadiness::Held { .. } => Some("held".into()),
+                                AccountReadiness::Limited { .. } => Some("unavailable".into()),
+                                AccountReadiness::Ready => None,
+                            };
+                        }
+                    }
                     if let Some(prior) = ledger.get_account(&id)
                         && prior.provider == ProviderKind::Codex
                         && record.provider == ProviderKind::Codex
