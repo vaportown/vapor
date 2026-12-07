@@ -23,7 +23,8 @@ pub enum RemoveAccountError {
 /// Pure in-memory ledger of pooled accounts and active leases with monotonic `LeaseToken` fencing.
 #[derive(Debug, Clone)]
 pub struct PoolLedger {
-    accounts: BTreeMap<AccountId, AccountRecord>,
+    accounts: BTreeMap<AccountId, (u64, AccountRecord)>,
+    last_account_edit: u64,
     leases: BTreeMap<LeaseToken, Lease>,
     next_token: u64,
 }
@@ -39,6 +40,7 @@ impl PoolLedger {
     pub fn new() -> Self {
         Self {
             accounts: BTreeMap::new(),
+            last_account_edit: 0,
             leases: BTreeMap::new(),
             next_token: 1,
         }
@@ -49,7 +51,9 @@ impl PoolLedger {
         let (active, frontier) = self.count_leases_for_account(&account.id);
         account.active_sessions = active;
         account.active_frontier_sessions = frontier;
-        self.accounts.insert(account.id.clone(), account);
+        self.last_account_edit += 1;
+        self.accounts
+            .insert(account.id.clone(), (self.last_account_edit, account));
     }
 
     /// Restores unexpired leases (e.g. from persisted `pool.json`), advances `next_token`
@@ -64,8 +68,7 @@ impl PoolLedger {
             if lease.token.0 == 0
                 || lease.token.0 == u64::MAX
                 || !self
-                    .accounts
-                    .get(&lease.account_id)
+                    .get_account(&lease.account_id)
                     .is_some_and(|account| account.provider == lease.provider)
             {
                 continue;
@@ -76,7 +79,7 @@ impl PoolLedger {
         let account_ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
         for id in account_ids {
             let (active, frontier) = self.count_leases_for_account(&id);
-            if let Some(acc) = self.accounts.get_mut(&id) {
+            if let Some((_, acc)) = self.accounts.get_mut(&id) {
                 acc.active_sessions = active;
                 acc.active_frontier_sessions = frontier;
             }
@@ -97,8 +100,7 @@ impl PoolLedger {
         discovered: Vec<AccountRecord>,
     ) -> (Vec<AccountRecord>, Vec<AccountId>) {
         let mut existing_dirs: BTreeSet<String> = self
-            .accounts
-            .values()
+            .accounts()
             .filter_map(|acc| acc.config_dir.as_deref().map(normalize_config_dir))
             .collect();
 
@@ -119,7 +121,7 @@ impl PoolLedger {
             }
             let id = acc.id.clone();
             self.upsert_account(acc);
-            if let Some(stored) = self.accounts.get(&id).cloned() {
+            if let Some(stored) = self.get_account(&id).cloned() {
                 imported.push(stored);
             }
         }
@@ -134,7 +136,9 @@ impl PoolLedger {
         id: &AccountId,
         readiness: AccountReadiness,
     ) -> Option<AccountRecord> {
-        let acc = self.accounts.get_mut(id)?;
+        let (revision, acc) = self.accounts.get_mut(id)?;
+        self.last_account_edit += 1;
+        *revision = self.last_account_edit;
         acc.readiness = readiness;
         Some(acc.clone())
     }
@@ -146,9 +150,16 @@ impl PoolLedger {
         id: &AccountId,
         usage: UsageSnapshot,
     ) -> Option<AccountRecord> {
-        let acc = self.accounts.get_mut(id)?;
+        let (_, acc) = self.accounts.get_mut(id)?;
         acc.usage = Some(usage);
         Some(acc.clone())
+    }
+
+    /// Clears an enrollment's last meter and any active reset offer after an identity change.
+    pub fn clear_account_usage(&mut self, id: &AccountId) -> Option<AccountRecord> {
+        let (_, row) = self.accounts.get_mut(id)?;
+        row.usage = None;
+        Some(row.clone())
     }
 
     /// Removes an account from the ledger.
@@ -187,7 +198,21 @@ impl PoolLedger {
 
     /// Returns a reference to an account by ID.
     pub fn get_account(&self, id: &AccountId) -> Option<&AccountRecord> {
-        self.accounts.get(id)
+        self.accounts.get(id).map(|(_, row)| row)
+    }
+
+    /// Fences observations across edits, repeated holds, and removal/re-enrollment.
+    /// Usage samples and lease counts do not invalidate an enrollment.
+    pub fn account_revision(&self, id: &AccountId) -> Option<u64> {
+        self.accounts.get(id).map(|(revision, _)| *revision)
+    }
+
+    /// Revisions for committing provider observations collected outside the ledger lock.
+    pub fn account_revisions(&self) -> BTreeMap<AccountId, u64> {
+        self.accounts
+            .iter()
+            .map(|(id, (revision, _))| (id.clone(), *revision))
+            .collect()
     }
 
     /// Returns a reference to a live lease by fencing token.
@@ -197,7 +222,7 @@ impl PoolLedger {
 
     /// Returns an iterator over all enrolled accounts in deterministic `AccountId` order.
     pub fn accounts(&self) -> impl Iterator<Item = &AccountRecord> {
-        self.accounts.values()
+        self.accounts.values().map(|(_, row)| row)
     }
 
     /// Returns an iterator over all live leases in deterministic `LeaseToken` order.
@@ -231,7 +256,7 @@ impl PoolLedger {
             preferred_host: policy.preferred_host.clone(),
         };
 
-        let all_accounts: Vec<AccountRecord> = self.accounts.values().cloned().collect();
+        let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
         let mut ranked = rank_accounts(&all_accounts, now_secs);
         // Stable preference among otherwise eligible candidates. Keep the existing
         // provider/tier fallback ordering and the same admission checks below.
@@ -315,7 +340,7 @@ impl PoolLedger {
         };
 
         self.leases.insert(token, lease.clone());
-        if let Some(acc) = self.accounts.get_mut(&account_id) {
+        if let Some((_, acc)) = self.accounts.get_mut(&account_id) {
             acc.active_sessions = acc.active_sessions.saturating_add(1);
             if tier == ModelTier::Frontier {
                 acc.active_frontier_sessions = acc.active_frontier_sessions.saturating_add(1);
@@ -342,7 +367,7 @@ impl PoolLedger {
     /// Releases a live lease by fencing token, decrementing the account's active counts.
     pub fn release(&mut self, token: LeaseToken) -> Option<Lease> {
         let lease = self.leases.remove(&token)?;
-        if let Some(acc) = self.accounts.get_mut(&lease.account_id) {
+        if let Some((_, acc)) = self.accounts.get_mut(&lease.account_id) {
             acc.active_sessions = acc.active_sessions.saturating_sub(1);
             if lease.tier == ModelTier::Frontier {
                 acc.active_frontier_sessions = acc.active_frontier_sessions.saturating_sub(1);
@@ -372,7 +397,7 @@ impl PoolLedger {
     pub fn snapshot(&self, now_secs: u64) -> PoolSnapshot {
         PoolSnapshot {
             generated_at_secs: now_secs,
-            accounts: self.accounts.values().cloned().collect(),
+            accounts: self.accounts().cloned().collect(),
             leases: self.leases.values().cloned().collect(),
             metadata: BTreeMap::from([(
                 "lease_token_watermark".to_string(),
@@ -405,7 +430,7 @@ impl PoolLedger {
             }
         }
 
-        for (id, acc) in &self.accounts {
+        for (id, (_, acc)) in &self.accounts {
             let (active, frontier) = self.count_leases_for_account(id);
             if acc.active_sessions != active {
                 return Err(format!(

@@ -95,6 +95,9 @@ pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
         .output()
         .await
         .ok()?;
+    if output.status.code() == Some(3) {
+        eprintln!("vapord: Antigravity status process exceeded its shutdown deadline");
+    }
     if !output.status.success() || output.stdout.len() > 2048 {
         return None;
     }

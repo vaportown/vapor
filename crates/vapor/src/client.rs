@@ -20,7 +20,7 @@ use vapor_proto::{
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
     RemoveAccountResponse, TaskRecord,
 };
-use vapor_providers::onboarding::{LocalAccountInventory, discover_local_inventory};
+use vapor_providers::onboarding::{EnrollmentScan, LocalAccountInventory};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -400,15 +400,44 @@ impl LocalPoolStore {
         Ok(updated)
     }
 
-    /// Marks an account as `Ready` in the local pool without clobbering `usage`.
+    /// Releases a hold after verifying the local enrollment's Claude sign-in when applicable.
     pub fn unhold_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
+        use vapor_providers::claude_auth;
+        let (revision, profile) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| "pool mutex poisoned".to_owned())?;
+            let row = guard
+                .ledger
+                .get_account(id)
+                .ok_or_else(|| format!("account `{}` not found", id.0))?;
+            let profile = std::env::var_os("HOME").and_then(|home| {
+                let home = Path::new(&home);
+                let path = claude_auth::enrolled_profile(row, home)?;
+                let host = vapor_providers::host_identity::load_host_id(home);
+                let matches = |h: &vapor_proto::HostId| {
+                    Some(h) == host.as_ref() || h.0 == vapor_providers::import::local_hostname()
+                };
+                (row.host_id.as_ref().is_none_or(matches)
+                    && row
+                        .pinned_host
+                        .as_ref()
+                        .is_none_or(|h| h.0 == "local" || matches(h)))
+                .then(|| path.to_owned())
+            });
+            (guard.ledger.account_revision(id), profile)
+        };
+        let native = profile.map(|p| {
+            claude_auth::readiness(
+                claude_auth::status(&claude_auth::bin(), &p, Duration::from_secs(3)).as_ref(),
+            )
+        });
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
-        let updated = guard
-            .ledger
-            .set_account_readiness(id, AccountReadiness::Ready)
+            .map_err(|_| "pool mutex poisoned".to_owned())?;
+        let updated = claude_auth::finish_unhold(&mut guard.ledger, id, revision, native)
             .ok_or_else(|| format!("account `{}` not found", id.0))?;
         self.persist_locked(&guard)?;
         Ok(updated)
@@ -862,11 +891,16 @@ impl VaporClient {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
-        let existing = fb.snapshot()?.accounts;
-        let discovered =
-            tokio::task::spawn_blocking(move || discover_local_inventory(&home, &existing))
-                .await
-                .map_err(|e| e.to_string())?;
+        let scan = {
+            let pool = fb
+                .state
+                .lock()
+                .map_err(|_| "pool mutex poisoned".to_owned())?;
+            EnrollmentScan::new(&pool.ledger)
+        };
+        let discovered = tokio::task::spawn_blocking(move || scan.discover(&home))
+            .await
+            .map_err(|e| e.to_string())?;
         fb.import_accounts(discovered)
     }
 
@@ -944,7 +978,7 @@ impl VaporClient {
             .hold_account(account_id, resolved_reason)
     }
 
-    /// Restores an account to `Ready` state (`POST /v1/accounts/{id}/unhold`), falling back locally.
+    /// Releases an operator hold (`POST /v1/accounts/{id}/unhold`), falling back locally.
     pub async fn unhold_account(&self, account_id: &AccountId) -> Result<AccountRecord, String> {
         if let Some(ep) = &self.endpoint {
             let path = format!("/v1/accounts/{}/unhold", encode_path_segment(&account_id.0));
@@ -959,18 +993,18 @@ impl VaporClient {
                 Ok(resp) => {
                     return Err(format!("vapord {path} returned HTTP {}", resp.status));
                 }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.unhold_account(account_id);
-                    }
-                    return Err(err);
-                }
+                Err(err) if self.fallback.is_none() => return Err(err),
+                Err(_) => {}
             }
         }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .unhold_account(account_id)
+        let store = self
+            .fallback
+            .clone()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_owned())?;
+        let id = account_id.clone();
+        tokio::task::spawn_blocking(move || store.unhold_account(&id))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// Removes an account from the pool (`DELETE /v1/accounts/{id}[?force=true]`), falling back locally.
@@ -2382,6 +2416,85 @@ mod tests {
     use vapor_proto::{
         AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_unhold_checks_native_claude_without_changing_other_profiles() {
+        use std::{env, os::unix::fs::PermissionsExt, process::Command};
+        const FLAG: &str = "VAPOR_STANDALONE_UNHOLD_FIXTURE";
+        const TEST: &str =
+            "client::tests::standalone_unhold_checks_native_claude_without_changing_other_profiles";
+        if env::var_os(FLAG).is_none() {
+            let home = unique_temp_path("claude-unhold");
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            let bin = home.join("claude");
+            fs::write(
+                &bin,
+                r#"#!/bin/sh
+: > "$CLAUDE_CONFIG_DIR/entered"
+[ "$*" = 'auth status --json' ] || exit 2
+: > "$CLAUDE_CONFIG_DIR/args-matched"
+printf '%s\n' '{"loggedIn":false}' || exit 3
+: > "$CLAUDE_CONFIG_DIR/output-written"
+exit 1
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(FLAG, "1")
+                .env("HOME", &home)
+                .env("PATH", "/bin:/usr/bin")
+                .env("VAPOR_CLAUDE_BIN", bin)
+                .status()
+                .unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(output.success());
+            return;
+        }
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let store = LocalPoolStore::in_memory();
+        let mut local = sample_account("claude:default");
+        local.config_dir = Some(home.join(".claude").to_string_lossy().into_owned());
+        local.readiness = AccountReadiness::Held {
+            reason: "maintenance".into(),
+        };
+        for (mut row, expected) in [
+            (local.clone(), AccountReadiness::SignedOut),
+            (local, AccountReadiness::Ready),
+        ] {
+            if expected == AccountReadiness::Ready {
+                row.host_id = Some(HostId("remote-fixture".into()));
+            }
+            store.upsert_account(row.clone()).unwrap();
+            let actual = store.unhold_account(&row.id).unwrap().readiness;
+            if actual != expected {
+                let profile = home.join(".claude");
+                let entered = profile.join("entered").exists();
+                let matched = profile.join("args-matched").exists();
+                let wrote = profile.join("output-written").exists();
+                let cwd = env::temp_dir();
+                // Compare the same fixture using an ordinary stdout pipe. Only the
+                // numeric status and length are useful here. Never log its contents.
+                let pipe = Command::new(home.join("claude"))
+                    .args(["auth", "status", "--json"])
+                    .env("CLAUDE_CONFIG_DIR", &profile)
+                    .current_dir(&cwd)
+                    .output()
+                    .map(|out| (out.status.code(), out.stdout.len()))
+                    .map_err(|err| (err.kind(), err.raw_os_error()));
+                panic!(
+                    "expected {expected:?}, got {actual:?}; fixture entered={entered}, \
+                     args matched={matched}, stdout written={wrote}, temp directory \
+                     available={}, path absolute={}, ordinary pipe={pipe:?}",
+                    cwd.is_dir(),
+                    home.is_absolute(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn standalone_projection_only_admitted_for_direct_local_daemons() {

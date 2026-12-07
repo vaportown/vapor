@@ -2,6 +2,7 @@
 
 pub mod antigravity;
 pub mod claude;
+pub mod claude_auth;
 pub mod claude_reset;
 pub mod claude_usage;
 pub mod codex;
@@ -12,6 +13,7 @@ pub mod import;
 pub mod interrupted;
 pub mod managed_codex;
 pub mod native_codex_display;
+mod native_output;
 pub mod onboarding;
 pub mod stage;
 pub mod trail;

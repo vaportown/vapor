@@ -17,6 +17,13 @@ impl Identity {
         if subject.is_empty() || subject.len() > 1024 {
             return None;
         }
+        Self::from_key(account_key(kind, subject), plan)
+    }
+
+    pub(crate) fn from_key(key: String, plan: Option<&str>) -> Option<Self> {
+        if !vapor_providers::managed_codex::valid_key(&key) {
+            return None;
+        }
         let plan = plan
             .filter(|x| {
                 !x.is_empty()
@@ -27,10 +34,7 @@ impl Identity {
                     })
             })
             .map(str::to_owned);
-        Some(Self {
-            key: account_key(kind, subject),
-            plan,
-        })
+        Some(Self { key, plan })
     }
 }
 
@@ -41,27 +45,20 @@ pub(crate) fn codex_identity(
     Identity::new(ProviderKind::Codex, &subject, reading.plan.as_deref())
 }
 
-pub(crate) async fn claude_identity(bin: &str, profile: &Path) -> Option<Identity> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new(bin)
-            .args(["auth", "status", "--json"])
-            .env("CLAUDE_CONFIG_DIR", profile)
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
+pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
+    let bin = bin.to_owned();
+    let path = profile.to_owned();
+    crate::blocking::run(move || {
+        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(3))
+    })
     .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() || out.stdout.len() > 65536 {
-        return None;
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let seat = vapor_providers::trail::claude_subject(&v, profile)?;
-    Identity::new(ProviderKind::Claude, &seat, claude_plan(&v))
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {
+    let seat = vapor_providers::trail::claude_subject(status, profile)?;
+    Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
 }
 
 fn claude_plan(status: &Value) -> Option<&str> {
@@ -186,6 +183,7 @@ pub(crate) fn archive() -> Option<std::path::PathBuf> {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
+    pub revision: u64,
     pub runway: Option<Value>,
     pub profile_key: Option<String>,
     pub key: String,
@@ -197,6 +195,23 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub fn from_meter(account: &AccountRecord, key: String, revision: u64) -> Option<Self> {
+        Some(Self {
+            key,
+            at: account.usage.as_ref()?.observed_at_secs,
+            revision,
+            runway: None,
+            profile_key: account
+                .config_dir
+                .as_deref()
+                .and_then(|dir| vapor_providers::trail::profile_key(Path::new(dir))),
+            profile: account.config_dir.clone(),
+            provider: account.provider,
+            originating_host: account.host_id.clone(),
+            pinned_host: account.pinned_host.clone(),
+        })
+    }
+
     pub fn current(&self, account: &AccountRecord, now: u64) -> Option<&Self> {
         (self.provider == account.provider
             && account.config_dir == self.profile
