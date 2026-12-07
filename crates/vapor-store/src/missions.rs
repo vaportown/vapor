@@ -11,6 +11,10 @@ const DAY: i128 = 86_400;
 const MAX_CLOCK: u64 = i64::MAX as u64;
 const MAX_PAGE: usize = 256;
 const DUE: &str = "SELECT data FROM mission_records WHERE host=?1 AND due IS NOT NULL AND due<=?2 ORDER BY due,id LIMIT 1";
+// save() sets waiting_question only for an eligible, unconsumed question.
+// Join its exact project even when zero refill leaves the scheduling deadline NULL.
+const MISSION_READ: &str = "SELECT m.data, q.answer IS NOT NULL FROM mission_records AS m
+    LEFT JOIN plugin_forum__questions AS q ON q.id=m.waiting_question AND q.project=m.project";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredMissionRun {
@@ -236,6 +240,22 @@ fn get(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Option<Ledger>
     state.accrue(now);
     Ok(Some(state))
 }
+
+fn project_mission(row: &SqlRow, now: u64) -> Result<Mission, String> {
+    let mut state: Ledger = decode(&row.get_string(0))?;
+    state.accrue(now);
+    let mut mission = state.mission;
+    if mission.status == MissionStatus::Active && mission.active_run_id.is_none() {
+        mission.pending_wake |= match mission.brief.wake {
+            MissionWake::At { at_secs } => at_secs <= now,
+            MissionWake::Interval { next_at_secs, .. } => next_at_secs <= now,
+            MissionWake::Question { .. } => row.get_i64(1) != 0,
+            MissionWake::Manual | MissionWake::Event { .. } => false,
+        };
+    }
+    Ok(mission)
+}
+
 fn require(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Ledger, String> {
     get(db, host, id, now)?.ok_or_else(|| "Mission not found on this host".into())
 }
@@ -641,8 +661,15 @@ impl VaporStore {
     }
 
     pub fn mission(&self, host: &str, id: &str, now: u64) -> Result<Option<Mission>, String> {
+        validate_time(now)?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(get(&guard.conn, host, id, now)?.map(|s| s.mission))
+        let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id=?2");
+        guard
+            .conn
+            .query(&sql, &[host.into(), id.into()])?
+            .first()
+            .map(|row| project_mission(row, now))
+            .transpose()
     }
     pub fn missions(
         &self,
@@ -656,18 +683,15 @@ impl VaporStore {
         }
         validate_time(now)?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id>?2 ORDER BY m.id LIMIT ?3");
         guard
             .conn
             .query(
-                "SELECT data FROM mission_records WHERE host=?1 AND id>?2 ORDER BY id LIMIT ?3",
+                &sql,
                 &[host.into(), after.unwrap_or("").into(), page_limit(limit)?],
             )?
             .iter()
-            .map(|r| {
-                let mut s: Ledger = decode(&r.get_string(0))?;
-                s.accrue(now);
-                Ok(s.mission)
-            })
+            .map(|row| project_mission(row, now))
             .collect()
     }
     pub fn mission_next_due(&self, host: &str) -> Result<Option<u64>, String> {
