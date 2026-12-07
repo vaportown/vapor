@@ -6,6 +6,8 @@ use tokio::process::Command;
 use vapor_proto::{AccountRecord, HostId, ProviderKind};
 
 const MAX_AGE_SECS: u64 = 900;
+// Leave time for a normal three-minute probe tick and for that native read to finish.
+const REFRESH_AFTER_SECS: u64 = 11 * 60;
 const FACET: &str = "vapor-native-login";
 
 #[derive(Deserialize, Serialize)]
@@ -46,23 +48,27 @@ impl CachedLogin {
         }
     }
 
-    pub fn current(&self, row: &AccountRecord) -> bool {
-        let ttl = if self.login.is_some() {
-            MAX_AGE_SECS
-        } else {
-            60
-        };
+    fn recent_for(&self, row: &AccountRecord, seconds: u64) -> bool {
         row.provider == ProviderKind::Antigravity
             && row.id.0 == "antigravity:local"
             && row.config_dir == self.directory
             && row.host_id == self.host
             && row.pinned_host == self.pin
-            && crate::DaemonState::now_secs().saturating_sub(self.observed_at) < ttl
+            && crate::DaemonState::now_secs().saturating_sub(self.observed_at) < seconds
+    }
+
+    pub fn fresh_for_probe(&self, row: &AccountRecord) -> bool {
+        let retry_after = if self.login.is_some() {
+            REFRESH_AFTER_SECS
+        } else {
+            60
+        };
+        self.recent_for(row, retry_after)
     }
 
     pub fn present(&self, row: &mut AccountRecord) {
         if let Some(login) = &self.login
-            && self.current(row)
+            && self.recent_for(row, MAX_AGE_SECS)
         {
             if row.label == "Antigravity (local)" {
                 row.label = format!("{} (local)", login.email);
@@ -150,5 +156,41 @@ mod tests {
         moved.config_dir = Some("/another/native".into());
         observation.present(&mut moved);
         assert!(!moved.facets.contains_key("vapor-native-login"));
+    }
+
+    #[test]
+    fn periodic_probe_refreshes_while_verified_login_is_still_visible() {
+        let row = native();
+        let mut reading = CachedLogin::new(
+            &row,
+            Some(NativeLogin {
+                email: "builder@example.org".into(),
+                plan: None,
+            }),
+        );
+        assert!(reading.fresh_for_probe(&row));
+        reading.observed_at -= 12 * 60;
+        let mut shown = row.clone();
+        reading.present(&mut shown);
+        assert_eq!(
+            shown.facets[FACET]["observed_at_secs"].as_u64(),
+            Some(reading.observed_at)
+        );
+        assert!(
+            !reading.fresh_for_probe(&row),
+            "refresh before the hard display expiry"
+        );
+
+        reading.observed_at -= 3 * 60;
+        let mut expired = row.clone();
+        reading.present(&mut expired);
+        assert!(!expired.facets.contains_key(FACET));
+
+        let mut missing = CachedLogin::new(&row, None);
+        assert!(missing.fresh_for_probe(&row));
+        missing.observed_at -= 60;
+        assert!(!missing.fresh_for_probe(&row));
+        missing.present(&mut expired);
+        assert!(!expired.facets.contains_key(FACET));
     }
 }
