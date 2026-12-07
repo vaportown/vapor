@@ -142,7 +142,7 @@ pub async fn probe_local_usage_with_bins(
     )
     .await
     .into_iter()
-    .map(|(account, _)| account)
+    .map(|(account, ..)| account)
     .collect()
 }
 
@@ -156,7 +156,7 @@ pub(crate) async fn probe_observations(
     claude_bin: &str,
     codex_bin: &str,
     collect_identity: bool,
-) -> Vec<(AccountRecord, Option<Identity>)> {
+) -> Vec<(AccountRecord, Option<Identity>, bool)> {
     if accounts.is_empty() {
         return Vec::new();
     }
@@ -200,7 +200,7 @@ pub(crate) async fn probe_observations(
                             .and_then(|key| Identity::from_key(key, o.plan.as_deref()))
                     });
                     account.usage = observed.and_then(|o| o.usage);
-                    Some((idx, account, identity))
+                    Some((idx, account, identity, false))
                 });
                 continue;
             }
@@ -309,7 +309,8 @@ pub(crate) async fn probe_observations(
                     if discard || (readiness_changed && usage.is_none()) {
                         let had_usage = account.usage.take().is_some();
                         invalidate_claude_reset_cache(&account.id.0);
-                        return (readiness_changed || had_usage).then_some((idx, account, None));
+                        return (readiness_changed || had_usage)
+                            .then_some((idx, account, None, false));
                     }
                     usage.map(|u| (u, identity))
                 }
@@ -330,6 +331,8 @@ pub(crate) async fn probe_observations(
                 }
                 ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs).await,
             };
+            // A cached meter is never evidence for spending a reset credit.
+            let native = observed.is_some();
             let result = observed.or_else(|| {
                 let cached = extract_capacity_usage(
                     fallback.as_ref().as_ref()?,
@@ -347,7 +350,7 @@ pub(crate) async fn probe_observations(
             });
             let Some((mut usage, identity)) = result else {
                 account.usage = None;
-                return readiness_changed.then_some((idx, account, None));
+                return readiness_changed.then_some((idx, account, None, false));
             };
             if account.provider == ProviderKind::Claude {
                 usage.earned_reset_available = verify_claude_reset_offer(
@@ -360,7 +363,7 @@ pub(crate) async fn probe_observations(
                 .await;
             }
             account.usage = Some(usage);
-            Some((idx, account, identity))
+            Some((idx, account, identity, native))
         });
     }
     let mut observations = Vec::new();
@@ -369,8 +372,11 @@ pub(crate) async fn probe_observations(
             observations.push(item);
         }
     }
-    observations.sort_by_key(|(idx, _, _)| *idx);
-    observations.into_iter().map(|(_, a, i)| (a, i)).collect()
+    observations.sort_by_key(|(idx, ..)| *idx);
+    observations
+        .into_iter()
+        .map(|(_, a, i, n)| (a, i, n))
+        .collect()
 }
 
 pub(crate) fn resolve_agy_bin() -> String {

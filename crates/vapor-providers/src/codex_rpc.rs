@@ -494,6 +494,28 @@ fn onboarding_key(account_id: &str, email: &str, workspace: Option<&str>) -> Str
     format!("{:x}", Sha256::digest(wire.as_bytes()))
 }
 
+/// The least time between a journaled claim and an automatic one.
+pub const AUTO_CLAIM_COOLDOWN_SECS: u64 = 6 * 3_600;
+
+/// Whether the journal forbids an unattended claim: after any recent claim, for a week
+/// after one that may have spent a credit without restoring usage, and whenever the
+/// journal cannot be read.
+pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: u64) -> bool {
+    let Ok(journal) = ResetJournal::load(journal_path) else {
+        return true;
+    };
+    journal
+        .entries
+        .iter()
+        .filter(|entry| entry.account_id == account_id)
+        .any(|entry| {
+            let age = now_secs.saturating_sub(entry.updated_at_secs);
+            let settled = matches!(entry.status.as_str(), "restored" | "not_offered")
+                || entry.outcome.as_deref() == Some("nothingToReset");
+            age < AUTO_CLAIM_COOLDOWN_SECS || (!settled && age < DEFAULT_WEEKLY_SECS)
+        })
+}
+
 /// Claims an earned reset credit for a rate-limited Codex account using an
 /// exclusive lock file and durable pre-consume idempotency journal.
 pub fn claim_codex_reset_sync(
