@@ -44,5 +44,16 @@
       "goal": 12.0,
       "note": "All installed native executables, including the separate plugin host. The published 0.6.6 Linux executables occupied 13,863,704 bytes."
     }
+  },
+  "releaseTargets": {
+    "x86_64-unknown-linux-gnu": {},
+    "aarch64-apple-darwin": {
+      "imageMiB": 6,
+      "executablesMiB": 10.5
+    },
+    "aarch64-unknown-linux-musl": {
+      "imageMiB": 7.5,
+      "executablesMiB": 13.75
+    }
   }
 }

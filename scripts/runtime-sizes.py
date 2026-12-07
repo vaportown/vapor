@@ -1,17 +1,38 @@
 #!/usr/bin/env python3
 """Measure installed bytes and allocate the net release link savings to the two roles."""
+import argparse
 import filecmp
+import json
 from pathlib import Path
-import sys
 
 
-def measure(build, stage):
+def programs(stage):
     cli, daemon, helper = (stage / name for name in ("vapor", "vapord", "vapor-plugin-host"))
     for path in (cli, daemon, helper):
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"expected a regular release file at {path}")
     if not cli.samefile(daemon) or cli.samefile(helper):
         raise ValueError("the two command names must share one inode and the plugin host must be separate")
+    return cli, helper
+
+
+def archive(target, stage):
+    cli, helper = programs(stage)
+    config = json.loads((Path(__file__).resolve().parents[1] / "budgets.json").read_text())
+    limits = {
+        "imageMiB": config["budgets"]["runtime_image_mb"]["max"],
+        "executablesMiB": config["budgets"]["installed_executables_mb"]["max"],
+        **config["releaseTargets"][target],
+    }
+    image = cli.stat().st_size
+    total = image + helper.stat().st_size
+    print(f"{target}: runtime {image:,} bytes, all native executables {total:,} bytes")
+    if image > limits["imageMiB"] * 1024**2 or total > limits["executablesMiB"] * 1024**2:
+        raise ValueError(f"release exceeds {limits['imageMiB']} MiB image or {limits['executablesMiB']} MiB native installation limit")
+
+
+def measure(build, stage):
+    cli, helper = programs(stage)
     image = cli.stat().st_size
     shell = (build / "vapor").stat().st_size
     host = (build / "vapord").stat().st_size
@@ -34,4 +55,12 @@ def measure(build, stage):
 
 
 if __name__ == "__main__":
-    measure(*(Path(arg) for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", action="store_true", help="check a platform's extracted release")
+    parser.add_argument("source", help="target triple for an archive, otherwise the standalone build directory")
+    parser.add_argument("stage", type=Path)
+    args = parser.parse_args()
+    if args.archive:
+        archive(args.source, args.stage)
+    else:
+        measure(Path(args.source), args.stage)
