@@ -1,0 +1,79 @@
+"""Exercise the exact distribution archive from this checkout."""
+import json
+from pathlib import Path
+import queue
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import tomllib
+
+tag = "v" + tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+target = sys.argv[1]
+archive = Path("dist") / f"vapor-{tag}-{target}.tar.gz"
+source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
+with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
+    root = Path(temporary)
+    extracted = root / f"vapor-{tag}-{target}"
+    with tarfile.open(archive) as package:
+        members = package.getmembers()
+        expected = {
+            f"{extracted.name}/{name}" for name in
+            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.1.3.pyz", "LICENSE", "README.md", "SOURCE_COMMIT")
+        }
+        assert {item.name.rstrip("/") for item in members} == expected
+        assert len(members) == len(expected)
+        for index, item in enumerate(members):
+            if item.name == f"{extracted.name}/vapord":
+                assert item.islnk() and item.linkname == f"{extracted.name}/vapor"
+                assert any(prior.name == item.linkname and prior.isfile() for prior in members[:index])
+            else:
+                assert item.isfile(), item.name
+        package.extractall(root, filter="data")
+    assert (extracted / "vapor").samefile(extracted / "vapord")
+    assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
+    if target == "x86_64-unknown-linux-gnu":
+        subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py",
+                        str(extracted / "vapor"), str(extracted / "vapor-plugin-host")], check=True)
+    subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
+    subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
+    subprocess.run(["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], check=True, timeout=120)
+    assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
+    for name in ("vapor", "vapord"):
+        version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
+        assert version == f"{name} {tag[1:]}", version
+    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.1.3"
+    subprocess.run(["python3", "scripts/test-trail.py", str(extracted)], check=True, timeout=50)
+    subprocess.run(["python3", "scripts/test-mission-lifecycle.py", str(extracted)], check=True, timeout=180)
+    plugins = root / "plugins"
+    plugins.mkdir()
+    sock = root / "smoke.sock"
+    daemon = subprocess.Popen([
+        str(extracted / "vapord"), "--socket", str(sock),
+        "--state", str(root / "pool.json"), "--plugins-dir", str(plugins),
+        "--probe-interval-secs", "0",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        ready = queue.Queue()
+        threading.Thread(target=lambda: ready.put(daemon.stderr.readline()), daemon=True).start()
+        line = ready.get(timeout=10)
+        assert "listening on unix://" in line, line
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(sock))
+            client.sendall(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            response = b""
+            while chunk := client.recv(65536):
+                response += chunk
+        headers, body = response.split(b"\r\n\r\n", 1)
+        assert headers.startswith(b"HTTP/1.1 200"), headers
+        assert json.loads(body)["version"] == tag[1:]
+        print(f"Verified {target}: archive provenance, both versions, isolated daemon health")
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+        daemon.wait(timeout=10)
+        daemon.stderr.close()
+    assert daemon.returncode == 0, daemon.returncode
