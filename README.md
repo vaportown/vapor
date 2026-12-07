@@ -55,6 +55,8 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/in
 curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
 ```
 
+On x86_64 Linux, Vapor 0.7.3 supports Ubuntu 22.04 and 24.04 LTS with system SQLite (`libsqlite3.so.0`). The GNU archive targets glibc 2.35. Linux ARM64 has a separate musl archive.
+
 The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 
 ## Quickstart
