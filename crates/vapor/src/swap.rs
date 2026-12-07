@@ -30,6 +30,7 @@ use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
     AntigravityState, CAPABILITY_REPLY, ClaudeCodeState, CodexState, FolderQuestion, ProgramStatus,
     ScreenClassification, StatusFrame, VtScreen, classify, encode_osc_7501, read_folder_question,
+    shows_draft,
 };
 
 use crate::autopilot::{
@@ -39,6 +40,27 @@ use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
 
 const SCREEN_SCROLLBACK: usize = 256;
+/// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
+/// to be drawn,
+const PROMPT_DRAWN_STEPS: u32 = 20;
+/// this long when the client draws nothing at all in answer,
+const PROMPT_NO_ECHO_STEPS: u32 = 7;
+/// and this long after each Enter for the editor to empty.
+const PROMPT_SENT_STEPS: u32 = 14;
+/// Enter is pressed at most this often for one prompt.
+const PROMPT_ENTER_ATTEMPTS: u32 = 3;
+
+/// How a prompt typed into a client fared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptDelivery {
+    /// The editor emptied after this many presses of Enter.
+    Sent { enters: u32 },
+    /// The text is still in the editor after every press of Enter.
+    LeftInEditor,
+    /// The person typed into the client while the prompt was going in; Enter was left to
+    /// them.
+    PersonTook,
+}
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -451,11 +473,129 @@ impl LivePty {
         writer.flush()
     }
 
-    fn write_line(&mut self, line: &str) -> Result<(), String> {
+    /// Types `line` into the client and sends it.
+    ///
+    /// The text goes in first, as the client expects typed-in text (one bracketed paste when
+    /// it asked for those), and Enter only once the client has drawn it. Text and Enter in
+    /// one burst read as a paste to Claude Code, which keeps the Enter as part of the text:
+    /// the prompt then sits in the editor, unsent, and the session waits on nobody. If the
+    /// editor still holds the text after Enter, Enter is pressed again, a few times at most.
+    ///
+    /// Everything the client draws meanwhile goes to `host_out`.
+    fn deliver_prompt<W: Write>(
+        &mut self,
+        line: &str,
+        host_out: &mut W,
+        pace: &Pace,
+        answer_query: bool,
+        person_typed: impl Fn() -> Option<Duration>,
+    ) -> Result<PromptDelivery, String> {
         let collapsed = collapse_prompt_line(line);
-        self.write_bytes(collapsed.as_bytes())
-            .and_then(|()| self.write_bytes(b"\r"))
-            .map_err(|e| format!("failed to write prompt to PTY: {e}"))
+        let typed = self.modes.typed_text(&collapsed);
+        let typed_at = Instant::now();
+        let output_before = self.last_output;
+        // Whether the person has typed since this prompt went in: from then on the editor,
+        // and anything Enter would send, is theirs.
+        let typed_by_person = || person_typed().is_some_and(|ago| ago < typed_at.elapsed());
+        self.write_bytes(&typed)
+            .map_err(|e| format!("failed to write prompt to PTY: {e}"))?;
+
+        // Wait for the text to be drawn: some output since typing, then a quiet moment.
+        let step = pace.enter_delay.max(Duration::from_millis(1));
+        self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
+            let now = Instant::now();
+            let quiet = now.duration_since(pty.last_output) >= step;
+            let echoed = pty.last_output > output_before;
+            quiet
+                && now.duration_since(typed_at) >= step
+                && (echoed || now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS)
+        })?;
+
+        let provider = to_vt_provider(self.provider);
+        for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
+            if typed_by_person() {
+                return Ok(PromptDelivery::PersonTook);
+            }
+            self.write_bytes(b"\r")
+                .map_err(|e| format!("failed to send prompt to PTY: {e}"))?;
+            // Only a finished frame without a draft counts: a frame part-way drawn, or not
+            // yet redrawn at a new width, shows no draft either.
+            let sent = self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
+                pty.screen.frame_complete()
+                    && pty.screen.drawn_since_resize()
+                    && !shows_draft(provider, &pty.screen)
+            })?;
+            if sent {
+                return Ok(PromptDelivery::Sent { enters: attempt });
+            }
+        }
+        if typed_by_person() {
+            return Ok(PromptDelivery::PersonTook);
+        }
+        Ok(PromptDelivery::LeftInEditor)
+    }
+
+    /// Passes the client's output to `host_out` until `done` holds or `limit` passes.
+    /// Returns whether `done` held.
+    fn pump<W: Write>(
+        &mut self,
+        host_out: &mut W,
+        answer_query: bool,
+        limit: Duration,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> Result<bool, String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if done(self) {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            match self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(now).min(POLL_INTERVAL))
+            {
+                Ok(PtyEvent::Output(chunk)) => {
+                    host_out
+                        .write_all(&chunk)
+                        .and_then(|()| host_out.flush())
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
+                    self.absorb(&chunk, answer_query);
+                }
+                Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Ok(done(self));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Draws the client's screen, as the session has read it (characters only, without
+    /// colours, until the client redraws them), over whatever the host
+    /// terminal shows. A replacement is started detached and draws its first frames before
+    /// it is attached; without this the host keeps the old client's screen, and the
+    /// replacement's later updates, drawn as changes to a screen the host never showed,
+    /// land among the old client's rows.
+    fn paint_screen<W: Write>(&self, host_out: &mut W) -> io::Result<()> {
+        let lines = self.screen.visible_lines();
+        // Scroll the old client's rows up into the host's scrollback first: not every
+        // terminal keeps what an erase of the screen removes.
+        let mut frame = format!(
+            "\x1b[0m\x1b[{rows};1H{scroll}\x1b[2J\x1b[?7l",
+            rows = lines.len().max(1),
+            scroll = "\n".repeat(lines.len()),
+        );
+        // Each row at its own position with wrapping off, so a row wider on the host than
+        // in the screen model (a wide character) cannot push the rows under it down.
+        for (row, line) in lines.iter().enumerate() {
+            frame.push_str(&format!("\x1b[{};1H{line}\x1b[K", row + 1));
+        }
+        let (row, col) = self.screen.cursor();
+        frame.push_str(&format!("\x1b[?7h\x1b[{};{}H", row + 1, col + 1));
+        host_out.write_all(frame.as_bytes())?;
+        host_out.flush()
     }
 
     /// Resizes the child's PTY (delivering `SIGWINCH`) and the mirrored screen model.
@@ -1310,12 +1450,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     *active = replacement;
                     router.retarget(Arc::clone(&active.writer));
 
+                    // The banner goes under the old client's rows; the repaint scrolls both
+                    // into the host's scrollback.
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
                     host_out
                         .write_all(banner_line.as_bytes())
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write swap banner: {e}"))?;
+                    active
+                        .paint_screen(host_out)
+                        .map_err(|e| format!("failed to draw replacement screen: {e}"))?;
 
                     emit_osc_force(
                         host_out,
@@ -1325,7 +1470,31 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
 
                     for prompt in &deliver_prompts {
-                        active.write_line(&prompt.text)?;
+                        let delivery = active.deliver_prompt(
+                            &prompt.text,
+                            host_out,
+                            &self.config.pace,
+                            self.config.answer_status_query,
+                            || router.since_last_typed(),
+                        )?;
+                        if delivery == PromptDelivery::PersonTook {
+                            break;
+                        }
+                        if delivery == PromptDelivery::LeftInEditor {
+                            // Say so where it shows instead of leaving a session that looks
+                            // busy and waits on nobody.
+                            emit_osc_force(
+                                host_out,
+                                ProgramStatus::Blocked,
+                                &format!(
+                                    "Continued on {}: press Enter to send the handoff",
+                                    active.account.label
+                                ),
+                                last_osc_status,
+                            )?;
+                            // A further prompt would be pasted onto the unsent one.
+                            break;
+                        }
                     }
 
                     let receipt = HandoffReceipt {
