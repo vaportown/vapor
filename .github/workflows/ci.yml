@@ -5,9 +5,8 @@ on:
     branches: [main]
     paths-ignore:
       - "docs/**"
+  # Pull requests always report Required; a docs-only change skips the builds.
   pull_request:
-    paths-ignore:
-      - "docs/**"
 
 permissions:
   contents: read
@@ -25,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      code: ${{ steps.filter.outputs.code }}
       tla: ${{ steps.filter.outputs.tla }}
       lean: ${{ steps.filter.outputs.lean }}
       kani: ${{ steps.filter.outputs.kani }}
@@ -37,6 +37,7 @@ jobs:
       - id: filter
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
             echo "tla=true" >> "$GITHUB_OUTPUT"
             echo "lean=true" >> "$GITHUB_OUTPUT"
             echo "kani=true" >> "$GITHUB_OUTPUT"
@@ -46,6 +47,7 @@ jobs:
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
           DIFF="$(git diff --name-only "$BASE" "$HEAD")"
+          echo "$DIFF" | grep -Evq '^docs/' && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
@@ -53,6 +55,8 @@ jobs:
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -185,3 +189,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --workspace
+
+  required:
+    name: Required
+    if: always()
+    needs: [changes, fast, formal-tla, formal-lean, formal-kani, macos-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check every result
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          FAST: ${{ needs.fast.result }}
+          SCOPED: ${{ needs.formal-tla.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"
+          [[ "$CHANGES" == success ]]
+          if [[ "$CODE" == false ]]; then [[ "$FAST" == skipped ]]; else [[ "$FAST" == success ]]; fi
+          for result in $SCOPED; do
+            [[ "$result" == success || "$result" == skipped ]]
+          done
