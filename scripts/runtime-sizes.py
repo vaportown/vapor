@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Measure installed bytes and allocate the net release link savings to the two roles."""
+import filecmp
+from pathlib import Path
+import sys
+
+
+def measure(build, stage):
+    cli, daemon, helper = (stage / name for name in ("vapor", "vapord", "vapor-plugin-host"))
+    for path in (cli, daemon, helper):
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"expected a regular release file at {path}")
+    if not cli.samefile(daemon) or cli.samefile(helper):
+        raise ValueError("the two command names must share one inode and the plugin host must be separate")
+    image = cli.stat().st_size
+    shell = (build / "vapor").stat().st_size
+    host = (build / "vapord").stat().st_size
+    for artifact, output in ((cli, "vapor-runtime"), (helper, "vapor-plugin-host")):
+        if not filecmp.cmp(artifact, build / output, shallow=False):
+            raise ValueError(f"staged {artifact.name} differs from the build")
+    # These same-toolchain standalone builds measure each role in isolation.
+    # Split only net link savings. Both roles conservatively round up an odd byte.
+    saved = shell + host - image
+    if not 0 <= saved <= min(shell, host):
+        raise ValueError("standalone and release image sizes give inconsistent link savings")
+    print(f"Release image {image} bytes, separate CLI {shell}, separate daemon {host}, net savings {saved}.")
+    for metric, size in {
+        "vapor_bin_mb": shell - saved // 2,
+        "vapord_bin_mb": host - saved // 2,
+        "runtime_image_mb": image,
+        "installed_executables_mb": image + helper.stat().st_size,
+    }.items():
+        print(f"PERF_METRIC {metric}={size / (1024 * 1024):.9f}")
+
+
+if __name__ == "__main__":
+    measure(*(Path(arg) for arg in sys.argv[1:]))

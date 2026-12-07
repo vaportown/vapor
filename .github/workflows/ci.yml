@@ -80,8 +80,9 @@ jobs:
         run: bash scripts/check-budgets.sh
       - name: Verify Mission recovery and spare-capacity admission
         run: |
-          bash scripts/stage-trail.sh target/release
-          python3 scripts/test-mission-lifecycle.py target/release
+          sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
+          bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
+          python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)

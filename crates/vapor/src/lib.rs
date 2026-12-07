@@ -1,5 +1,9 @@
 //! CLI and in-place PTY swap wrapper for `vapor`.
 
+mod command;
+mod mission_panel;
+pub use command::run_from_env;
+
 pub mod autopilot;
 pub mod client;
 pub mod cloud;

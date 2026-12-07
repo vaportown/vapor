@@ -22,15 +22,27 @@
     },
     "vapor_bin_mb": {
       "max": 3.5,
-      "unit": "MB",
+      "unit": "MiB",
       "goal": 2.5,
-      "note": "Stripped thin-LTO release binary size for vapor CLI (ratcheted 5.0 -> 3.5 MB; measured 2.64 MB Linux, 2.31 MB macOS)."
+      "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
       "max": 4.0,
-      "unit": "MB",
+      "unit": "MiB",
       "goal": 3.0,
-      "note": "Stripped thin-LTO release binary size for vapord daemon (ratcheted 6.0 -> 4.0 MB; measured 3.16 MB Linux, 2.82 MB macOS)."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
+    },
+    "runtime_image_mb": {
+      "max": 7.0,
+      "unit": "MiB",
+      "goal": 6.0,
+      "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB."
+    },
+    "installed_executables_mb": {
+      "max": 13.0,
+      "unit": "MiB",
+      "goal": 12.0,
+      "note": "All installed native executables, including the separate plugin host. The published 0.6.6 Linux executables occupied 13,863,704 bytes."
     }
   }
 }

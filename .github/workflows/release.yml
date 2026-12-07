@@ -73,7 +73,7 @@ jobs:
       - name: Build vapor and vapord
         shell: bash
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" -p vapor -p vapord
+          cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
 
       - name: Package release archive
         env:
@@ -83,15 +83,14 @@ jobs:
         run: |
           ARCHIVE="vapor-${TAG}-${TARGET}.tar.gz"
           STAGE="dist/vapor-${TAG}-${TARGET}"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/vapor" "$STAGE/vapor"
-          cp "target/${TARGET}/release/vapord" "$STAGE/vapord"
-          cp "target/${TARGET}/release/vapor-plugin-host" "$STAGE/vapor-plugin-host"
+          mkdir -p dist
+          sh scripts/stage-runtime.sh "target/${TARGET}/release" "$STAGE"
           bash scripts/stage-trail.sh "$STAGE"
           cp LICENSE README.md "$STAGE/"
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
-          chmod +x "$STAGE/vapor" "$STAGE/vapord"
-          tar -C dist -czf "dist/${ARCHIVE}" "vapor-${TAG}-${TARGET}"
+          # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
+          prefix="vapor-${TAG}-${TARGET}"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.1.3.pyz" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries
@@ -120,16 +119,23 @@ jobs:
               extracted = root / f"vapor-{tag}-{target}"
               with tarfile.open(archive) as package:
                   members = package.getmembers()
-                  expected = {extracted.name} | {
+                  expected = {
                       f"{extracted.name}/{name}" for name in
                       ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.1.3.pyz", "LICENSE", "README.md", "SOURCE_COMMIT")
                   }
                   assert {item.name.rstrip("/") for item in members} == expected
                   assert len(members) == len(expected)
-                  assert all(item.isdir() if item.name.rstrip("/") == extracted.name
-                             else item.isfile() for item in members)
-                  # An exact allowlist excludes links and paths outside the temp root.
-                  package.extractall(root)
+                  for index, item in enumerate(members):
+                      if item.name == f"{extracted.name}/vapord":
+                          assert item.islnk() and item.linkname == f"{extracted.name}/vapor"
+                          assert any(prior.name == item.linkname and prior.isfile() for prior in members[:index])
+                      else:
+                          assert item.isfile(), item.name
+                  package.extractall(root, filter="data")
+              assert (extracted / "vapor").samefile(extracted / "vapord")
+              assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
+              subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
+              subprocess.run(["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], check=True, timeout=120)
               assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
               for name in ("vapor", "vapord"):
                   version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()

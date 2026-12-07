@@ -1,5 +1,8 @@
 //! Pool coordinator library for `vapord`.
 
+mod command;
+pub use command::run_from_env;
+
 mod agy_login;
 mod blocking;
 pub mod http;

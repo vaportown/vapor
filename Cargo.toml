@@ -11,6 +11,7 @@ members = [
     "crates/vapord",
     "crates/vapor",
     "crates/vapor-sim",
+    "crates/vapor-runtime",
 ]
 
 [workspace.package]

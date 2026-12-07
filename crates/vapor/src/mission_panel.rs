@@ -1,8 +1,8 @@
 //! Run host requests outside the terminal paint loop. One pending operation keeps
 //! repeated keypresses from submitting overlapping commands for a stale revision.
+use crate::VaporClient;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use tokio::runtime::Handle;
-use vapor::VaporClient;
 use vapor_proto::missions::{MissionCommand, MissionList};
 use vapor_tui::{TuiAction, TuiState};
 
@@ -105,7 +105,7 @@ impl MissionPanel {
                         return Ok(Update::History { id, host, rows });
                     }
                     TuiAction::SetupMission => {
-                        return vapor::mission::setup_session(&client, false)
+                        return crate::mission::setup_session(&client, false)
                             .await
                             .map(Update::Interview);
                     }
@@ -119,7 +119,7 @@ impl MissionPanel {
                             return Err("The selected Mission is on a different host.".into());
                         }
                         let command = MissionCommand {
-                            request_id: vapor::mission::request_id()?,
+                            request_id: crate::mission::request_id()?,
                             mission_id: id,
                             host: owner.clone(),
                             expected_revision: revision,

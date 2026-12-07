@@ -3027,6 +3027,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-runtime"
+version = "0.7.0"
+dependencies = [
+ "vapor",
+ "vapord",
+]
+
+[[package]]
 name = "vapor-sim"
 version = "0.7.0"
 dependencies = [
