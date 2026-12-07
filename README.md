@@ -55,18 +55,27 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/in
 curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
 ```
 
-On x86_64 Linux, Vapor 0.7.3 targets Ubuntu 24.04 LTS (glibc 2.39 and system SQLite 3.45). The same GNU archive runs on Ubuntu 26.04 LTS. Linux ARM64 has a separate musl archive.
+The Vapor 0.7.4 GNU archive for x86_64 Linux runs on Ubuntu 24.04 LTS and 26.04 LTS. It targets glibc 2.39 and uses the system SQLite library. Linux ARM64 has a separate musl archive. [Download Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4)
 
 The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 
 ## Quickstart
 
-1. Start the local `vapord` service.
-2. Import your local CLI sign-ins.
-3. Launch Claude Code on the subscription with the most headroom.
+Start Vapor on the machine where you run your coding agents. On **macOS**, install the background service once.
 
 ```bash
 vapor daemon install
+```
+
+On **Linux**, start the daemon in a terminal. Leave it running and use a second terminal for the commands below.
+
+```bash
+vapord --state ~/.config/vapor/pool.json
+```
+
+On either platform, import your existing sign-ins, then start Claude Code on the account with the most headroom.
+
+```bash
 vapor pool import
 vapor claude
 ```
@@ -81,17 +90,19 @@ Work · codex · Verify with `vapor pool qualify <managed-codex-id>`
 
 Codex sessions on managed accounts use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local account view shows the Google email and plan reported by the native status line. The daemon checks again on the first usage probe after 11 minutes. The displayed identity expires after 15 minutes or when a new check cannot verify it. Sync Accounts clears it and requests a fresh check.
 
-Run `vapor pool status` at any time to inspect enrolled accounts, readiness, and active session counts. On Linux, start the daemon with `vapord --state ~/.config/vapor/pool.json &` in place of `vapor daemon install`.
+Run `vapor pool status` to see enrolled accounts, readiness, and active session counts.
 
 `vapord` polls 5-hour and weekly usage, coordinates active account assignments, claims Codex resets, and runs plugins. Without `vapord`, `vapor claude` launches and switches accounts at a limit using enrollment order instead of live usage headroom.
 
 ## Missions
 
-Give an agent a project to look after. A Mission holds a standing brief and can work through many goals, one pass at a time. After each pass, the agent records its result and what would make another visit worthwhile. A Mission can wait for a particular Forum answer, keep a schedule, or stay quiet until you call it back.
+Give an agent a project to look after. You write the standing brief and decide when to pause or end the Mission. The project’s host keeps the brief while the agent works through its goals, one pass at a time. At each checkpoint, the agent records its progress and when to return. It can wait for a particular Forum answer, a named event, a time, or your next request.
 
 For example, ask an agent to keep the first exercise in a synthesizer guide playable as presets change. Let it fix the steps it can verify and ask the musician about sound choices. When the musician answers, the next pass can pick up that decision in the same project.
 
-Check the installed CLI with `vapor mission --help`. In a Mission-enabled build, run these commands from the project directory:
+Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible provider account. In Vapor for Mac 0.12.0, open **Missions** in the Sessions toolbar and choose **New Mission**. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
+
+To start from the CLI, run these commands from the project directory.
 
 ```sh
 vapor mission setup
@@ -99,7 +110,7 @@ vapor mission list
 vapor routing preview taste
 ```
 
-Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. Pause or end the Mission when you decide the work should stop. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
+Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
 
 Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine tasks. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
