@@ -343,6 +343,10 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .map(str::to_string);
         let host = before_box.first().map(|row| row.trim().to_string());
         (ApprovalKind::Fetch, url.or(host.clone())?, host)
+    } else if title.starts_with("Read") {
+        // Reading changes nothing; the floor still keeps secret files to the person.
+        let path = before_box.first()?.trim();
+        (ApprovalKind::Tool, format!("{title}: {path}"), None)
     } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
         let path = before_box.first()?.trim();
         (ApprovalKind::Edit, format!("{title}: {path}"), None)
@@ -448,7 +452,13 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             field("Reason").or_else(|| field("Description")),
         )
     } else {
-        let detail = field("$")
+        // A question Vapor does not know: read, but for the person.
+        unclear = Some("Vapor does not know this kind of request.");
+        let command = fields
+            .iter()
+            .find(|(label, _)| label == "$")
+            .map(|(_, rows)| command_lines(rows, cols).unwrap_or_else(|| joined(rows, cols)));
+        let detail = command
             .or_else(|| field("Destination"))
             .or_else(|| field("Tool"))
             .unwrap_or_else(|| question.to_string());
@@ -500,8 +510,19 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let asking = rows[..question_row].iter().rposition(is_asking)?;
     let mut unclear = rows[..asking].iter().any(is_asking).then_some(AMBIGUOUS);
     let command = &rows[asking + 1..question_row];
-    if command.is_empty() || command.iter().any(|row| indent(row) == 0) {
+    // The command starts indented; Antigravity wraps a long one at word breaks onto rows
+    // that start at the left edge.
+    if command.first().is_none_or(|row| indent(row) == 0) {
         return None;
+    }
+    // A wrapped row and a line of the command look the same, so a command on more than one
+    // row cannot be read exactly. Nor can one the client shortened.
+    if command.len() > 1
+        || command
+            .iter()
+            .any(|row| row.trim_end().ends_with('…') || row.trim_end().ends_with("..."))
+    {
+        unclear = Some(AMBIGUOUS);
     }
     let reason_start = rows[..asking]
         .iter()
@@ -511,10 +532,15 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         parts[0] = parts[0].trim_start_matches("Reason: ");
         joined(&parts, cols)
     });
-    let summary = command_lines(command, cols).unwrap_or_else(|| {
-        unclear = Some(CUT_SHORT);
-        joined(command, cols)
-    });
+    let summary = if command.len() > 1 {
+        let words: Vec<&str> = command.iter().map(|row| row.trim()).collect();
+        words.join(" ").chars().take(MAX_TEXT).collect()
+    } else {
+        command_lines(command, cols).unwrap_or_else(|| {
+            unclear = Some(CUT_SHORT);
+            joined(command, cols)
+        })
+    };
     if summary.is_empty() {
         return None;
     }
@@ -665,6 +691,45 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(asked_twice.unclear, Some(AMBIGUOUS));
+    }
+
+    // Regression: any "Would you like to …?" was read, and its command flattened.
+    #[test]
+    fn an_unknown_codex_question_is_unclear_and_keeps_its_lines() {
+        let rows: Vec<String> = [
+            "  Would you like to run the following script?",
+            "  $ echo safe",
+            "    rm -rf ~",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ]
+        .map(String::from)
+        .to_vec();
+        let request = read_approval_request_lines(ProviderKind::Codex, &rows, 120).unwrap();
+        assert!(request.unclear.is_some());
+        assert_eq!(request.summary, "echo safe\nrm -rf ~");
+    }
+
+    // Regression: Claude's "Read file" dialog read as an edit.
+    #[test]
+    fn a_claude_read_is_a_tool_request_with_its_path() {
+        let rows: Vec<String> = [
+            "─".repeat(40).as_str(),
+            " Read file",
+            " /Users/me/.ssh/id_ed25519",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            " Esc to cancel"
+                .replace(" Esc", " Enter to confirm · Esc")
+                .as_str(),
+        ]
+        .map(String::from)
+        .to_vec();
+        let request = read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120).unwrap();
+        assert_eq!(request.kind, ApprovalKind::Tool);
+        assert_eq!(request.summary, "Read file: /Users/me/.ssh/id_ed25519");
     }
 
     #[test]

@@ -65,11 +65,17 @@ pub fn default_judges() -> Vec<JudgeChoice> {
 /// Most bytes of a judge's output read.
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Credentials and switches in the environment that would make a client bill an API
-/// account instead of the harness's subscription. A judge never inherits them.
-pub const API_KEY_VARS: [&str; 10] = [
+/// Credentials and switches in Vapor's own environment that would make a client sign in
+/// as someone other than the chosen harness, or bill an API account instead of its
+/// subscription. A judge never inherits them; only the harness's own settings apply.
+pub const API_KEY_VARS: [&str; 15] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "GEMINI_API_KEY",
@@ -174,10 +180,9 @@ fn run_one(
     for key in API_KEY_VARS {
         command.env_remove(key);
     }
+    // The harness's own settings, such as its `CLAUDE_CONFIG_DIR`, apply on top.
     for (key, value) in &spec.env {
-        if !API_KEY_VARS.contains(&key.as_str()) {
-            command.env(key, value);
-        }
+        command.env(key, value);
     }
     let stdout =
         run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
@@ -396,6 +401,21 @@ mod tests {
         let err = run_process(command, "prompt", Duration::from_millis(300)).unwrap_err();
         assert!(err.starts_with("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    // Regression: a judge inherited Vapor's own sign-in token instead of using the chosen
+    // harness's.
+    #[test]
+    fn a_judge_never_inherits_vapors_credentials() {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+        ] {
+            assert!(API_KEY_VARS.contains(&key), "{key}");
+        }
     }
 
     #[test]

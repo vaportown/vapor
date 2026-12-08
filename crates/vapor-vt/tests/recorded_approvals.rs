@@ -13,6 +13,10 @@
 //! - `antigravity-reasoned-approval-120x40.raw`: Antigravity 1.5.25 asks to run a command
 //!   and says why it asks.
 //! - `antigravity-command-approval-120x40.raw`: Antigravity 1.5.22, without a reason.
+//! - `antigravity-long-command-approval-120x40.raw`: Antigravity 1.5.26 asks to run a
+//!   command too long for one row. It shows the whole command, wrapped at word breaks onto
+//!   rows that start at the left edge. The signed-in address was also changed, to one of
+//!   the same length.
 
 use vapor_vt::{
     ApprovalKind, ApprovalRequest, FolderStep, ProviderKind, VtScreen, read_approval_request,
@@ -117,6 +121,23 @@ fn antigravity_command_with_reason() {
             "The command sends an HTTP POST request to a remote third-party server (https://httpbin.org/post), which cannot be undone or rolled back once transmitted."
         )
     );
+    assert_eq!((request.selected, request.choice_count), (0, 4));
+}
+
+// Antigravity wraps a long command at word breaks, which looks the same as a command of
+// several lines, so the reading is for the person.
+#[test]
+fn antigravity_long_command_is_read_whole_but_unclear() {
+    let request = read(
+        ProviderKind::Antigravity,
+        include_bytes!("fixtures/antigravity-long-command-approval-120x40.raw"),
+    );
+    let words: Vec<String> = (0..45).map(|i| format!("word{i:03}")).collect();
+    assert_eq!(
+        request.summary,
+        format!("echo {} > long-agy.txt", words.join(" "))
+    );
+    assert!(request.unclear.is_some());
     assert_eq!((request.selected, request.choice_count), (0, 4));
 }
 

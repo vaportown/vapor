@@ -276,19 +276,20 @@ impl Approver {
         })
     }
 
-    /// The message to show while the request on screen waits on the person.
+    /// The message to show while the request on screen waits on the person. It names the
+    /// kind of request only: it becomes the session's attention message, which leaves this
+    /// host, and a command can hold paths and secrets.
     #[must_use]
     pub fn waiting_on_person(&self) -> Option<String> {
         let pending = self.current.as_ref()?;
         (pending.phase == Phase::Escalated).then(|| {
-            let what = match pending.request.kind {
-                ApprovalKind::Command => "Approve command",
-                ApprovalKind::Edit => "Approve edit",
-                ApprovalKind::Fetch => "Approve fetch",
-                ApprovalKind::Tool => "Approve tool",
-            };
-            let summary: String = pending.request.summary.chars().take(120).collect();
-            format!("{what}: {summary}")
+            match pending.request.kind {
+                ApprovalKind::Command => "Waiting for you to approve a command",
+                ApprovalKind::Edit => "Waiting for you to approve an edit",
+                ApprovalKind::Fetch => "Waiting for you to approve a fetch",
+                ApprovalKind::Tool => "Waiting for you to approve a tool",
+            }
+            .to_string()
         })
     }
 
@@ -664,9 +665,9 @@ mod tests {
 
     fn judge() -> ApprovalJudge {
         ApprovalJudge {
-            provider: ProviderKind::Codex,
-            model: "gpt-6.2-sol".into(),
-            account_id: AccountId("codex:team".into()),
+            provider: ProviderKind::Claude,
+            model: "opus".into(),
+            account_id: AccountId("claude:home".into()),
         }
     }
 
@@ -695,6 +696,17 @@ mod tests {
         let (_, prompt) = step.judge.expect("judged");
         assert!(!prompt.contains("hunter2"), "{prompt}");
         assert!(!step.records[0].summary.contains("hunter2"));
+    }
+
+    // Regression: the hold message carried the raw command into the session's attention
+    // message, which the cloud relay carries.
+    #[test]
+    fn the_hold_message_carries_no_command_text() {
+        let mut rig = Rig::new(ApprovalMode::Off);
+        let r = request("deploy --password=hunter2hunter2 /secret/path", 0);
+        rig.at(0, Some(&r), None);
+        let message = rig.approver.waiting_on_person().unwrap();
+        assert_eq!(message, "Waiting for you to approve a command");
     }
 
     // Regression: once a person typed into a request, nothing ever said it still waited.
@@ -836,7 +848,7 @@ mod tests {
         assert!(!rig.approver.engaged());
         assert_eq!(
             rig.approver.waiting_on_person().as_deref(),
-            Some("Approve command: deploy")
+            Some("Waiting for you to approve a command")
         );
         assert_eq!(rig.at(2_000, Some(&r), None).keys, None);
         let done = rig.at(3_000, None, Some(100));
@@ -930,8 +942,7 @@ mod tests {
         let (s, problems) = ApprovalSettings::resolve(None, None);
         assert_eq!(s.mode, DEFAULT_MODE);
         assert!(problems.is_empty());
-        let file =
-            r#"{"mode":"review","judges":[{"provider":"codex","model":"sol"}],"timeout_secs":20}"#;
+        let file = r#"{"mode":"review","judges":[{"provider":"claude","model":"sonnet"}],"timeout_secs":20}"#;
         let (s, _) = ApprovalSettings::resolve(Some(Ok(file)), None);
         assert_eq!(s.mode, ApprovalMode::Review);
         assert_eq!(s.judges.judges.len(), 1);
@@ -950,7 +961,7 @@ mod tests {
         for file in [
             Ok("{"),
             Ok(r#"{"mode":"auto","judge":[]}"#),
-            Ok(r#"{"mode":"review","judges":[{"provider":"codex","model":"sol","x":1}]}"#),
+            Ok(r#"{"mode":"review","judges":[{"provider":"claude","model":"opus","x":1}]}"#),
             Err("permission denied".to_string()),
         ] {
             let (s, problems) =

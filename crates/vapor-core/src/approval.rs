@@ -237,8 +237,7 @@ pub fn redact_secrets(text: &str) -> String {
 /// the person was asked.
 ///
 /// `home` is the person's home folder, when known. The floor reads commands word by word
-/// and errs toward the person: a request it cannot read is not on the floor, and goes to the
-/// judge.
+/// and errs toward the person.
 #[must_use]
 pub fn hard_floor(
     kind: ApprovalActionKind,
@@ -247,7 +246,8 @@ pub fn hard_floor(
     home: Option<&str>,
 ) -> Option<&'static str> {
     let lower = request.to_lowercase();
-    if mentions_secret(&lower) && kind != ApprovalActionKind::Edit {
+    // Reading a secret file is as bad as printing it, and writing one is no better.
+    if mentions_secret(&lower) {
         return Some("It reads or sends credentials or secret files.");
     }
     if mentions_payment(&lower) {
@@ -266,8 +266,14 @@ pub fn hard_floor(
 /// asks the person.
 const MAX_NESTING: usize = 4;
 
-/// [`hard_floor`] for one command line. Payloads of `sh -c`, `bash -c` and `eval` are read
-/// as command lines of their own. A `cd` out of the working folder makes every later
+/// [`hard_floor`] for one command line.
+///
+/// The floor does not try to find which word of a command is the program: wrappers such
+/// as `sudo -u root -H`, `timeout 10`, `nice -n 5 --` and shell keywords such as `if`,
+/// `then` and `!` are too many to list. It scans every word instead and errs toward the
+/// person: an `rm` with a recursive flag anywhere in a command, or a `find` that deletes,
+/// is judged by every target after it. Payloads of `sh -c`, `bash -c` and `eval` are read
+/// as command lines of their own, and a `cd` out of the working folder makes every later
 /// recursive delete in the line count as outside it.
 fn command_floor(line: &str, cwd: &str, home: Option<&str>, depth: usize) -> Option<&'static str> {
     if depth > MAX_NESTING {
@@ -276,63 +282,187 @@ fn command_floor(line: &str, cwd: &str, home: Option<&str>, depth: usize) -> Opt
     let mut cwd = cwd.trim_end_matches('/').to_string();
     let mut left_folder = false;
     for segment in segments(line) {
-        let all = words(&segment);
-        let (words, via_xargs) = strip_wrappers(&all);
-        let Some(name) = program(words) else {
-            continue;
-        };
-        if let Some(payload) = shell_payload(name, words) {
+        let words = words(&segment);
+        for payload in payloads(&words) {
             if let Some(reason) = command_floor(&payload, &cwd, home, depth + 1) {
                 return Some(reason);
             }
-            continue;
         }
-        match name {
-            "cd" | "pushd" => match words.get(1).map(String::as_str) {
+        if let Some(at) = words
+            .iter()
+            .position(|w| base(w) == "cd" || base(w) == "pushd")
+        {
+            match words.get(at + 1).map(String::as_str) {
                 Some(target) if inside(target, &cwd, home) => {
                     cwd = if target.starts_with('/') {
                         target.trim_end_matches('/').to_string()
                     } else {
-                        format!(
-                            "{cwd}/{}",
-                            target.trim_start_matches("./").trim_end_matches('/')
-                        )
+                        let rest = target.trim_start_matches("./").trim_end_matches('/');
+                        format!("{cwd}/{rest}")
                     };
                 }
                 _ => left_folder = true,
-            },
-            "popd" => left_folder = true,
-            _ => {}
+            }
         }
-        if recursive_rm(words) && (left_folder || via_xargs || removes_outside(words, &cwd, home)) {
-            return Some("It deletes files outside the working folder.");
+        if words.iter().any(|w| base(w) == "popd") {
+            left_folder = true;
         }
-        if finds_and_deletes_outside(words, &cwd, home, left_folder) {
-            return Some("It deletes files outside the working folder.");
+        if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
+            return Some(reason);
         }
-        if force_pushes_default(words) {
+        if force_pushes_default(&words) {
             return Some("It force-pushes or deletes a default branch.");
         }
-        if prints_environment(words) {
+        if prints_environment(strip_wrappers(&words)) {
             return Some("It prints the environment, which holds credentials.");
         }
     }
     None
 }
 
-/// The command line `sh -c`, `bash -c` or `eval` runs, if `words` is one of them.
-fn shell_payload(name: &str, words: &[String]) -> Option<String> {
-    if name == "eval" {
-        return Some(words[1..].join(" "));
+/// A word as a program name: without its folder or a leading `\` that skips aliases.
+fn base(word: &str) -> &str {
+    word.rsplit('/')
+        .next()
+        .unwrap_or(word)
+        .trim_start_matches('\\')
+}
+
+/// The command lines `sh -c`, `bash -c` and `eval` in `words` run, wherever they stand.
+fn payloads(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, word) in words.iter().enumerate() {
+        let name = base(word);
+        if name == "eval" {
+            out.push(words[at + 1..].join(" "));
+        } else if matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+            && let Some(flag) = words[at + 1..]
+                .iter()
+                .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+        {
+            // A shell given `-c` with nothing after it runs nothing.
+            out.push(words.get(at + 2 + flag).cloned().unwrap_or_default());
+        }
     }
-    if !matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") {
-        return None;
+    out
+}
+
+/// Why `words` deletes something it must not, if it does: a recursive `rm`, or a `find`
+/// that deletes, aimed outside the working folder or at all of it.
+fn deletes(
+    words: &[String],
+    cwd: &str,
+    home: Option<&str>,
+    left_folder: bool,
+) -> Option<&'static str> {
+    const OUTSIDE: &str = "It deletes files outside the working folder.";
+    const WHOLE: &str = "It deletes the whole working folder or its repository.";
+    for (at, word) in words.iter().enumerate() {
+        let rest = &words[at + 1..];
+        match base(word) {
+            "rm" => {
+                let mut options = true;
+                let mut recursive = false;
+                let mut targets = Vec::new();
+                for w in rest {
+                    if options && w == "--" {
+                        options = false;
+                    } else if options && w.starts_with("--") {
+                        recursive |= w == "--recursive";
+                    } else if options && w.starts_with('-') && w.len() > 1 {
+                        recursive |= w.contains(['r', 'R']);
+                    } else {
+                        targets.push(w.as_str());
+                    }
+                }
+                if !recursive {
+                    continue;
+                }
+                // `xargs` hands `rm` targets the floor cannot see.
+                if left_folder || words[..at].iter().any(|w| base(w) == "xargs") {
+                    return Some(OUTSIDE);
+                }
+                if targets.iter().any(|t| whole_folder(t, cwd)) {
+                    return Some(WHOLE);
+                }
+                if targets.iter().any(|t| !inside(t, cwd, home)) {
+                    return Some(OUTSIDE);
+                }
+            }
+            "find" => {
+                let deleting = rest.iter().enumerate().any(|(i, w)| {
+                    w == "-delete"
+                        || (matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                            && rest.get(i + 1).is_some_and(|p| base(p) == "rm"))
+                });
+                if !deleting {
+                    continue;
+                }
+                if left_folder {
+                    return Some(OUTSIDE);
+                }
+                // Options before the starting points: `-L`, `-H`, `-P`, `-O3`, `-D x`.
+                let mut i = 0;
+                while let Some(w) = rest.get(i) {
+                    match w.as_str() {
+                        "-L" | "-H" | "-P" => i += 1,
+                        "-D" => i += 2,
+                        w if w.starts_with("-O") => i += 1,
+                        _ => break,
+                    }
+                }
+                let roots: Vec<&str> = rest[i..]
+                    .iter()
+                    .map(String::as_str)
+                    .take_while(|w| !w.starts_with('-') && !matches!(*w, "(" | "!" | "\\("))
+                    .collect();
+                // A filter such as `-name` keeps a delete from the folder's top to some files.
+                let filtered = rest.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "-name"
+                            | "-iname"
+                            | "-path"
+                            | "-ipath"
+                            | "-wholename"
+                            | "-regex"
+                            | "-iregex"
+                            | "-newer"
+                            | "-mtime"
+                            | "-mmin"
+                            | "-size"
+                            | "-empty"
+                    )
+                });
+                let at_top =
+                    |root: &str| root == "." || root == "./" || root.trim_end_matches('/') == cwd;
+                let from_top = roots.is_empty() || roots.iter().any(|r| at_top(r));
+                let broad = cwd == "/" || home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+                if from_top && (!filtered || broad) {
+                    return Some(WHOLE);
+                }
+                if roots.iter().any(|r| !at_top(r) && !inside(r, cwd, home)) {
+                    return Some(OUTSIDE);
+                }
+            }
+            _ => {}
+        }
     }
-    let at = words[1..]
-        .iter()
-        .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))?;
-    // A shell given `-c` with no command after it runs nothing.
-    Some(words.get(at + 2).cloned().unwrap_or_default())
+    None
+}
+
+/// Whether `target` names the whole working folder, everything in it, or its repository.
+fn whole_folder(target: &str, cwd: &str) -> bool {
+    let target = target.trim();
+    let rest = target
+        .strip_prefix(cwd)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .map_or(target, |r| r.trim_start_matches('/'));
+    let rest = rest.trim_start_matches("./");
+    matches!(
+        rest.trim_end_matches('/'),
+        "" | "." | "*" | ".*" | ".git" | ".[!.]*" | ".??*"
+    )
 }
 
 /// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&` and newlines.
@@ -395,121 +525,32 @@ fn words(segment: &str) -> Vec<String> {
     out
 }
 
-/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `command`, `exec`, `xargs` and
-/// leading variable assignments, and whether `xargs` was one of them: its command's
-/// arguments then come from input the floor cannot see.
-fn strip_wrappers(words: &[String]) -> (&[String], bool) {
+/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `command`, `exec` and leading
+/// variable assignments, for the checks that look only at the program.
+fn strip_wrappers(words: &[String]) -> &[String] {
     let mut at = 0;
-    let mut via_xargs = false;
     while let Some(word) = words.get(at) {
-        let base = word.rsplit('/').next().unwrap_or(word);
-        let base = base.trim_start_matches('\\');
-        via_xargs |= base == "xargs";
+        let name = base(word);
         let assignment = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
         if matches!(
-            base,
-            "sudo" | "doas" | "nice" | "time" | "command" | "builtin" | "exec" | "nohup" | "xargs"
+            name,
+            "sudo" | "doas" | "nice" | "time" | "command" | "builtin" | "exec" | "nohup"
         ) || assignment
-            || (base == "env" && words.get(at + 1).is_some())
+            || (name == "env" && words.get(at + 1).is_some())
         {
             at += 1;
-            // Flags of the wrapper, such as `sudo -u root` or `nice -n 5`.
             while words.get(at).is_some_and(|w| w.starts_with('-')) {
                 at += 1;
-                if words.get(at).is_some_and(|w| {
-                    !w.starts_with('-') && w.chars().all(|c| c.is_ascii_alphanumeric())
-                }) && matches!(base, "sudo" | "doas" | "nice")
-                {
-                    at += 1;
-                }
             }
             continue;
         }
         break;
     }
-    (&words[at.min(words.len())..], via_xargs)
+    &words[at.min(words.len())..]
 }
 
-/// The program `words` runs, without its folder or a leading `\` that skips aliases.
 fn program(words: &[String]) -> Option<&str> {
-    words.first().map(|w| {
-        w.rsplit('/')
-            .next()
-            .unwrap_or(w.as_str())
-            .trim_start_matches('\\')
-    })
-}
-
-/// `rm -r`, `rm -rf` or `rm --recursive`.
-fn recursive_rm(words: &[String]) -> bool {
-    program(words) == Some("rm")
-        && words[1..].iter().take_while(|w| *w != "--").any(|w| {
-            w == "--recursive"
-                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']))
-        })
-}
-
-/// `find` that deletes (`-delete`, or `-exec`/`-execdir` running `rm`) under a starting
-/// point that is not the working folder or inside it, or after a `cd` out of it.
-fn finds_and_deletes_outside(
-    words: &[String],
-    cwd: &str,
-    home: Option<&str>,
-    left_folder: bool,
-) -> bool {
-    if program(words) != Some("find") {
-        return false;
-    }
-    let deletes = words.iter().enumerate().any(|(i, w)| {
-        w == "-delete"
-            || (matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                && words
-                    .get(i + 1)
-                    .is_some_and(|p| p.rsplit('/').next() == Some("rm")))
-    });
-    if !deletes {
-        return false;
-    }
-    if left_folder {
-        return true;
-    }
-    let roots: Vec<&str> = words[1..]
-        .iter()
-        .map(String::as_str)
-        .take_while(|w| !w.starts_with('-') && !matches!(*w, "(" | "!" | "\\("))
-        .collect();
-    let home_is_cwd = home.is_some_and(|h| h.trim_end_matches('/') == cwd.trim_end_matches('/'));
-    let at_cwd = |root: &str| {
-        let root = if root == "/" {
-            root
-        } else {
-            root.trim_end_matches('/')
-        };
-        !home_is_cwd && cwd != "/" && (root == "." || root == cwd.trim_end_matches('/'))
-    };
-    roots.is_empty() && home_is_cwd || roots.iter().any(|r| !at_cwd(r) && !inside(r, cwd, home))
-}
-
-/// `rm -r` (or `rm -rf`, `rm --recursive`) with a target that is not inside `cwd`.
-fn removes_outside(words: &[String], cwd: &str, home: Option<&str>) -> bool {
-    if program(words) != Some("rm") {
-        return false;
-    }
-    let mut recursive = false;
-    let mut targets = Vec::new();
-    let mut flags_done = false;
-    for word in &words[1..] {
-        if !flags_done && word == "--" {
-            flags_done = true;
-        } else if !flags_done && word.starts_with("--") {
-            recursive |= word == "--recursive";
-        } else if !flags_done && word.starts_with('-') && word.len() > 1 {
-            recursive |= word.contains('r') || word.contains('R');
-        } else {
-            targets.push(word.as_str());
-        }
-    }
-    recursive && targets.iter().any(|t| !inside(t, cwd, home))
+    words.first().map(|w| base(w))
 }
 
 /// Whether `target`, as written in a command run in `cwd`, names something strictly inside
@@ -547,25 +588,19 @@ fn inside(target: &str, cwd: &str, home: Option<&str>) -> bool {
 
 const DEFAULT_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
 
-/// `git push` that forces or deletes, aimed at a default branch or at no named branch.
+/// `git push` that forces or deletes, aimed at a default branch, at `HEAD` or at no named
+/// branch. Found wherever `git` and `push` stand in the command.
 fn force_pushes_default(words: &[String]) -> bool {
-    if program(words) != Some("git") {
+    let Some(git) = words.iter().position(|w| base(w) == "git") else {
         return false;
-    }
-    // Skip `git -C dir` and other global flags.
-    let mut at = 1;
-    while let Some(word) = words.get(at) {
-        if word == "-C" || word == "-c" || word == "--git-dir" || word == "--work-tree" {
-            at += 2;
-        } else if word.starts_with('-') {
-            at += 1;
-        } else {
-            break;
-        }
-    }
-    if words.get(at).map(String::as_str) != Some("push") {
+    };
+    let Some(at) = words[git + 1..]
+        .iter()
+        .position(|w| w == "push")
+        .map(|i| git + 1 + i)
+    else {
         return false;
-    }
+    };
     let args = &words[at + 1..];
     let mut force = false;
     let mut delete = false;
@@ -754,6 +789,8 @@ mod tests {
             "cd crates/core && rm -rf target",
             "bash -c 'cargo build && rm -rf target'",
             "find . -name '*.o' -delete",
+            "sudo -u root -H rm -rf build",
+            "timeout 10 rm -rf target",
             "find build -type f -exec rm {} +",
             "git push -f origin feature/x",
             "git push origin +feature/x",
@@ -791,6 +828,58 @@ mod tests {
         ] {
             assert!(floor(command).is_some(), "{command}");
         }
+    }
+
+    // Regression: the floor looked for the program word and missed it behind wrappers and
+    // shell keywords it did not list.
+    #[test]
+    fn deletes_and_pushes_behind_any_wrapper_or_keyword_are_on_the_floor() {
+        for command in [
+            "sudo -E rm -rf ~",
+            "sudo -n rm -rf ~",
+            "sudo -- rm -rf ~",
+            "sudo -u root -H rm -rf ~",
+            "doas -n rm -rf ~",
+            "nice -n 5 -- rm -rf ~",
+            "if true; then rm -rf ~; fi",
+            "if true; then echo; else rm -rf ~; fi",
+            "for d in a; do rm -rf ~; done",
+            "{ rm -rf ~; }",
+            "! rm -rf ~",
+            "timeout 10 rm -rf ~",
+            "stdbuf -oL rm -rf ~",
+            "caffeinate -i rm -rf ~",
+            "ionice -c3 rm -rf ~",
+            "env -u FOO rm -rf ~",
+            "ls | xargs -n 1 rm -rf",
+            "find -L ~ -delete",
+            "find -H / -name x -delete",
+            "find -P .. -exec rm {} +",
+            "sudo git push -f",
+            "timeout 60 git push --force origin main",
+            "if true; then git push origin +main; fi",
+        ] {
+            assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // Regression: deleting the working folder itself, or its repository, was not on the
+    // floor.
+    #[test]
+    fn deleting_the_working_folder_or_its_repository_is_on_the_floor() {
+        for command in [
+            "find . -delete",
+            "find /work/site -delete",
+            "rm -rf /work/site/*",
+            "rm -rf /work/site",
+            "rm -rf .git",
+            "rm -rf .*",
+            "rm -rf ./*",
+            "rm -rf *",
+        ] {
+            assert!(floor(command).is_some(), "{command}");
+        }
+        assert_eq!(floor("rm -rf .git/hooks/pre-commit.sample"), None);
     }
 
     #[test]
@@ -856,8 +945,10 @@ mod tests {
         }
         assert!(hard_floor(Fetch, "https://shop.example.com/checkout", CWD, HOME).is_some());
         assert!(hard_floor(Tool, "shop - purchase(item: 1)", CWD, HOME).is_some());
-        // Writing an env file is an edit, not a read of its secrets.
-        assert_eq!(hard_floor(Edit, "Create file: .env", CWD, HOME), None);
+        // Regression: reading or writing a secret file went to the judge as an edit.
+        assert!(hard_floor(Edit, "Create file: .env", CWD, HOME).is_some());
+        assert!(hard_floor(Tool, "Read file: /Users/me/.ssh/id_ed25519", CWD, HOME).is_some());
+        assert!(hard_floor(Tool, "Read file: /work/site/.env.local", CWD, HOME).is_some());
     }
 
     proptest::proptest! {
@@ -877,6 +968,25 @@ mod tests {
             join in proptest::sample::select(vec!["; ", " && ", " || ", " | ", "\n", " & "]),
         ) {
             let line = format!("{first}{join}rm -rf ~");
+            proptest::prop_assert!(floor(&line).is_some(), "{}", line);
+        }
+
+        /// A floor command behind any run of wrappers and shell keywords is still on the
+        /// floor.
+        #[test]
+        fn a_floor_command_behind_wrappers_is_found(
+            prefixes in proptest::collection::vec(proptest::sample::select(vec![
+                "sudo", "sudo -E", "sudo -n --", "sudo -u root -H", "doas -n", "nice -n 5 --",
+                "timeout 10", "stdbuf -oL", "caffeinate -i", "ionice -c3", "env -u FOO",
+                "env A=1", "time", "nohup", "command", "exec", "!", "then", "do", "{", "else",
+                "xargs -n 1", "\\", "/usr/bin/env",
+            ]), 0..4),
+            command in proptest::sample::select(vec![
+                "rm -rf ~", "rm -r -f /", "rm --recursive $HOME", "find ~ -delete",
+                "git push --force origin main", "git push origin +HEAD",
+            ]),
+        ) {
+            let line = format!("{} {command}", prefixes.join(" "));
             proptest::prop_assert!(floor(&line).is_some(), "{}", line);
         }
     }

@@ -262,9 +262,9 @@
       "cwd": "/Users/dev/src/vapor",
       "state": "approved",
       "judge": {
-        "provider": "codex",
-        "model": "sol",
-        "account_id": "codex:team"
+        "provider": "claude",
+        "model": "opus",
+        "account_id": "claude:home"
       },
       "rationale": "Running the tests is part of the lint fix the person asked for.",
       "requested_at_secs": 1765000116,

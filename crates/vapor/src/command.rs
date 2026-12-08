@@ -871,6 +871,10 @@ fn extract_autopilot_flags(
     if want_mode {
         return Err("flag `--approvals` requires auto, review or off".into());
     }
+    // Whoever turned off answering the client's questions turned off this one too.
+    if !autopilot.approve_folder {
+        autopilot.approvals = Some(crate::approvals::ApprovalMode::Off);
+    }
     *args = kept;
     Ok(autopilot)
 }
@@ -2916,7 +2920,7 @@ mod tests {
             Autopilot {
                 approve_folder: false,
                 continue_turns: false,
-                approvals: None
+                approvals: Some(crate::approvals::ApprovalMode::Off)
             }
         );
         assert_eq!(args, vec_s(&["--resume"]));
@@ -2930,7 +2934,7 @@ mod tests {
                 Autopilot {
                     approve_folder: false,
                     continue_turns: true,
-                    approvals: None
+                    approvals: Some(crate::approvals::ApprovalMode::Off)
                 },
                 "{off}"
             );
@@ -2954,6 +2958,19 @@ mod tests {
             Some(crate::approvals::ApprovalMode::Off)
         );
         assert_eq!(args, vec_s(&["--resume"]));
+        // Regression: the folder question's opt-outs left approvals on.
+        let mut args = vec_s(&["--approvals=auto", "--no-auto-approve"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none).unwrap().approvals,
+            Some(crate::approvals::ApprovalMode::Off)
+        );
+        let off = |name: &str| (name == "VAPOR_AUTO_APPROVE").then(|| "0".to_string());
+        assert_eq!(
+            extract_autopilot_flags(&mut Vec::new(), off)
+                .unwrap()
+                .approvals,
+            Some(crate::approvals::ApprovalMode::Off)
+        );
         for missing in [&["--approvals"][..], &["--approvals", "--resume"]] {
             let mut args = vec_s(missing);
             assert!(
@@ -2990,7 +3007,7 @@ mod tests {
             Autopilot {
                 approve_folder: false,
                 continue_turns: true,
-                approvals: None
+                approvals: Some(crate::approvals::ApprovalMode::Off)
             }
         );
     }

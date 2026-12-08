@@ -178,9 +178,9 @@
         "cwd": "",
         "state": "approved",
         "judge": {
-          "provider": "codex",
-          "model": "sol",
-          "account_id": "codex:team"
+          "provider": "claude",
+          "model": "opus",
+          "account_id": "claude:home"
         },
         "requested_at_secs": 1765000116,
         "decided_at_secs": 1765000119

@@ -1494,9 +1494,9 @@ mod tests {
             cwd: "/work/site".into(),
             state: ApprovalState::Approved,
             judge: Some(ApprovalJudge {
-                provider: ProviderKind::Codex,
-                model: "sol".into(),
-                account_id: AccountId("codex-1".into()),
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+                account_id: AccountId("claude-1".into()),
             }),
             rationale: Some("Part of the SEO task the person asked for.".into()),
             requested_at_secs: 100,
@@ -1517,7 +1517,7 @@ mod tests {
                 "client_reason": "Notifies search engines",
                 "cwd": "/work/site",
                 "state": "approved",
-                "judge": {"provider": "codex", "model": "sol", "account_id": "codex-1"},
+                "judge": {"provider": "claude", "model": "opus", "account_id": "claude-1"},
                 "rationale": "Part of the SEO task the person asked for.",
                 "requested_at_secs": 100,
                 "decided_at_secs": 104
@@ -1829,9 +1829,9 @@ mod tests {
                 cwd: "/Users/dev/src/vapor".to_string(),
                 state: ApprovalState::Approved,
                 judge: Some(ApprovalJudge {
-                    provider: ProviderKind::Codex,
-                    model: "sol".to_string(),
-                    account_id: AccountId("codex:team".to_string()),
+                    provider: ProviderKind::Claude,
+                    model: "opus".to_string(),
+                    account_id: AccountId("claude:home".to_string()),
                 }),
                 rationale: Some(
                     "Running the tests is part of the lint fix the person asked for.".to_string(),

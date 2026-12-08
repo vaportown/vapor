@@ -3,9 +3,11 @@
 //!
 //! The daemon keeps the newest copy of each request in memory, a bounded number per
 //! session and a bounded number of sessions, and serves them at
-//! `GET /v1/tasks/{id}/approvals`. The durable copy is the trail's: each change is handed
-//! to the bundled `trail` binary's `record-approvals`, which keeps one row per request and
-//! state, and a failure there never holds up the session.
+//! `GET /v1/tasks/{id}/approvals`, to local callers only: the cloud relay does not serve the
+//! route. Each change is also handed to the bundled `trail` binary's `record-approvals`,
+//! which keeps one row per request and state. The Trail release Vapor pins (0.2.0) predates
+//! that command, so the daemon asks the binary once whether it has it, says so once if it
+//! does not, and keeps the history in memory only. A failure there never holds up a session.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
@@ -71,12 +73,46 @@ impl ApprovalHistory {
     }
 }
 
-/// Hands `record` to Trail. Best effort: a missing binary, a refusal or a timeout is logged
-/// and otherwise ignored.
+/// Whether the `trail` binary at `path` has `record-approvals`, asked once per daemon.
+async fn records_approvals(path: &std::path::Path) -> bool {
+    static ANSWER: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *ANSWER
+        .get_or_init(|| async {
+            let has = has_record_approvals(path).await;
+            if !has {
+                eprintln!(
+                    "vapord: the bundled Trail has no record-approvals; approvals are kept in memory only"
+                );
+            }
+            has
+        })
+        .await
+}
+
+/// Whether `trail record-approvals --help` succeeds at `path`.
+async fn has_record_approvals(path: &std::path::Path) -> bool {
+    let probe = Command::new(path)
+        .args(["record-approvals", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), probe).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+/// Hands `record` to Trail. Best effort: a missing binary or command, a refusal or a
+/// timeout is logged and otherwise ignored.
 pub(crate) async fn append_to_trail(record: ApprovalRecord) {
     let Some(path) = crate::trail::executable() else {
         return;
     };
+    if !records_approvals(&path).await {
+        return;
+    }
     let write = async {
         use tokio::io::AsyncWriteExt;
         let mut child = Command::new(path)
@@ -135,6 +171,30 @@ mod tests {
         assert_eq!(list[0].state, ApprovalState::Approved);
         assert_eq!(list[1].approval_id, "s/2");
         assert!(history.for_session("other").is_empty());
+    }
+
+    // Regression: every approval was handed to a Trail without the command, which refused
+    // each one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trail_without_record_approvals_is_detected() {
+        let dir = std::env::temp_dir().join(format!("vapord-trail-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old-trail");
+        let new = dir.join("new-trail");
+        std::fs::write(&old, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::write(
+            &new,
+            "#!/bin/sh\n[ \"$1\" = record-approvals ] && exit 0\nexit 2\n",
+        )
+        .unwrap();
+        for path in [&old, &new] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!has_record_approvals(&old).await);
+        assert!(has_record_approvals(&new).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

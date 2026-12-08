@@ -1680,9 +1680,9 @@ mod unix_e2e {
                         rationale: "Writes a marker file.".into(),
                     },
                     ApprovalJudge {
-                        provider: ProviderKind::Codex,
-                        model: "sol".into(),
-                        account_id: AccountId("codex:judge".into()),
+                        provider: ProviderKind::Claude,
+                        model: "opus".into(),
+                        account_id: AccountId("claude:judge".into()),
                     },
                 ))
             })
@@ -1720,7 +1720,7 @@ mod unix_e2e {
             "{records:?}"
         );
         assert_eq!(records[1].summary, samples::APPROVAL_COMMAND);
-        assert_eq!(records[1].judge.as_ref().unwrap().model, "sol");
+        assert_eq!(records[1].judge.as_ref().unwrap().model, "opus");
         // Nor does it ask for the person while the judge reviews it.
         assert_eq!(needs_you, Vec::new());
         // A request Vapor answers itself never tells the terminal the session is blocked.
