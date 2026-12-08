@@ -158,6 +158,7 @@ mod unix_e2e {
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-1".to_string());
+        config.pace = fast_pace();
         config.handoff_dir = handoff_dir.clone();
         config.admission_timeout = Duration::from_secs(10);
 
@@ -298,27 +299,27 @@ mod unix_e2e {
             ),
         );
         let script_b = dir.join("mock_claude_b.sh");
-        // The sleep lets everything the wrapper writes at once arrive in one read.
+        // Consume the first Enter before painting the draft. Only a later Enter on its
+        // own submits the late-painted draft.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
-                 cat '{idle}'\n\
                  stty raw -echo\n\
-                 sleep 0.4\n\
-                 n=0\n\
+                 cat '{idle}'\n\
                  first=''\n\
                  while :; do\n\
                    c=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                    [ -z \"$c\" ] && exit 3\n\
-                   [ \"$c\" = 0d ] && break\n\
                    [ -z \"$first\" ] && first=$(printf %.12s \"$c\")\n\
-                   n=$((n+1))\n\
-                   cat '{draft}'\n\
+                   case $c in *0d) break;; esac\n\
                  done\n\
+                 cat '{draft}'\n\
+                 retry=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 [ \"$retry\" = 0d ] || exit 4\n\
                  stty sane\n\
-                 printf \"\\033[2J\\033[HSENT_HANDOFF reads=%s first=%s\\r\\n\" \"$n\" \"$first\"\n\
+                 printf \"\\033[2J\\033[HSENT_HANDOFF first=%s\\r\\n\" \"$first\"\n\
                  cat '{working}'\n\
                  exit 0\n"
             ),
@@ -400,26 +401,20 @@ mod unix_e2e {
         let dir = unique_temp_dir("rotation-credits");
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
-        let enter = if after_enter {
-            "dd bs=1 count=1 >/dev/null 2>&1"
-        } else {
-            ""
-        };
+        let enter = if after_enter { READ_ENTER } else { "" };
         let script_b = dir.join("mock_claude_b.sh");
-        // After the first read (the typed handoff) the menu comes up; whatever arrives in
-        // the next second is reported.
+        // Inspect all queued keys after Vapor reports the paid menu to the person.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
-                 cat '{idle}'\n\
                  stty raw -echo\n\
-                 dd bs=65536 count=1 >/dev/null 2>&1\n\
+                 cat '{idle}'\n\
+                 {READ_HANDOFF}\n\
                  {enter}\n\
                  cat '{limit}'\n\
-                 stty raw -echo min 0 time 10\n\
-                 more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 {KEYS_AFTER_HOLD}\n\
                  stty sane\n\
                  printf \"\\r\\nAFTER_MENU=[%s]\\r\\n\" \"$more\"\n\
                  exit 0\n"
@@ -503,15 +498,15 @@ mod unix_e2e {
              {WATCHDOG}\n\
              stty raw -echo\n\
              cat '{idle}'\n\
-             dd bs=65536 count=1 >/dev/null 2>&1\n\
+             {READ_HANDOFF}\n\
              cat '{draft}'\n\
-             stty raw -echo min 0 time 15\n\
              editing=0\n\
+             enters=0\n\
              while :; do\n\
                c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                case $c in\n\
-                 0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; cat '{draft}';;\n\
-                 72) editing=1;;\n\
+                 0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; enters=$((enters+1)); cat '{draft}';;\n\
+                 72) [ $enters = 3 ] || exit 3; editing=1;;\n\
                  *) exit 2;;\n\
                esac\n\
              done\n\
@@ -557,10 +552,9 @@ mod unix_e2e {
              {WATCHDOG}\n\
              stty raw -echo\n\
              cat '{idle}'\n\
-             dd bs=65536 count=1 >/dev/null 2>&1\n\
+             {READ_HANDOFF}\n\
              printf '\\033[?2026h'\n\
-             stty raw -echo min 0 time 15\n\
-             more=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             {KEYS_AFTER_HOLD}\n\
              printf '\\033[?2026lAFTER_REDRAW=[%s]\\r\\n' \"$more\"\n"
             ),
         );
@@ -635,7 +629,7 @@ mod unix_e2e {
         let enter = if response == samples::CLAUDE_FOLDER_QUESTION {
             ""
         } else {
-            "dd bs=1 count=1 >/dev/null 2>&1"
+            READ_ENTER
         };
         let response = frame_file(&dir, "response", response);
         write_executable_script(
@@ -645,14 +639,17 @@ mod unix_e2e {
              {WATCHDOG}\n\
              stty raw -echo\n\
              cat '{idle}'\n\
-             dd bs=65536 count=1 >/dev/null 2>&1\n\
+             {READ_HANDOFF}\n\
              {enter}\n\
              cat '{response}'\n\
-             stty raw -echo min 0 time 7\n\
-             more=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-             printf '\\033]0;waiting\\007'\n\
-             dd bs=1 count=1 >/dev/null 2>&1\n\
-             printf '\\033[2J\\033[HAFTER_RESPONSE=[%s]\\r\\n' \"$more\"\n"
+             {KEYS_AFTER_HOLD}\n\
+             stty raw -echo min 1 time 0\n\
+             printf '\\033]0;waiting\\007\\033]7501;?\\007'\n\
+             reply=$(dd bs=1 count={reply_len} 2>/dev/null)\n\
+             [ \"$reply\" = '{expected_reply}' ] || exit 5\n\
+             printf '\\033[2J\\033[HAFTER_RESPONSE=[%s]\\r\\n' \"$more\"\n",
+                reply_len = vapor_vt::CAPABILITY_REPLY.len(),
+                expected_reply = vapor_vt::CAPABILITY_REPLY,
             ),
         );
         let (events, sink) = event_log();
@@ -702,8 +699,7 @@ mod unix_e2e {
              cat '{idle}'\n\
              dd bs=65536 count=1 >/dev/null 2>&1\n\
              cat '{other}'\n\
-             stty raw -echo min 0 time 8\n\
-             more=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             {KEYS_AFTER_HOLD}\n\
              printf '\\033[2J\\033[HBEFORE_TYPING=[%s]\\r\\n' \"$more\"\n"
             ),
         );
@@ -775,6 +771,9 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-credits".to_string());
         config.pace = fast_pace();
+        config.pace.enter_delay = Duration::from_millis(12);
+        config.pace.needs_you_hold = Duration::from_millis(20);
+        config.answer_status_query = true;
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
         let script_a_str = script_a.to_string_lossy().into_owned();
@@ -789,10 +788,44 @@ mod unix_e2e {
                 };
                 spec
             });
-        runner
-            .with_event_callback(sink)
+        // An acknowledgement outside the PTY lets the client inspect queued keys
+        // without simulating a person taking over the keyboard.
+        let fifo = dir.join("hold.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        let committed = std::sync::atomic::AtomicBool::new(false);
+        let outcome = runner
+            .with_event_callback(move |event| {
+                match &event {
+                    PoolEvent::HandoffCommitted(_) => committed.store(true, Ordering::Relaxed),
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    } if committed.swap(false, Ordering::Relaxed) => {
+                        (&ack).write_all(b"blocked\n").unwrap();
+                    }
+                    _ => {}
+                }
+                sink(event);
+            })
             .run_with_writer(host_out.clone(), input)
             .expect("PtySessionRunner should complete cleanly");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "fixture output: {}",
+            host_out.as_string()
+        );
         host_out.as_string()
     }
 
@@ -802,6 +835,16 @@ mod unix_e2e {
     fn fast_pace() -> Pace {
         Pace::default().faster(5)
     }
+
+    const READ_HANDOFF: &str = "handoff=$(dd bs=65536 count=1 2>/dev/null)\n\
+        case \"$handoff\" in *\"$(printf '\\r')\"*) exit 3;; 'You are continuing '*) ;; *) exit 4;; esac";
+
+    const READ_ENTER: &str = "key=$(dd bs=1 count=1 2>/dev/null)\n\
+        [ \"$key\" = \"$(printf '\\r')\" ] || exit 4";
+
+    const KEYS_AFTER_HOLD: &str = "IFS= read -r ack < hold.fifo || exit 2\n\
+        stty raw -echo min 0 time 0\n\
+        more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')";
 
     /// Shell that ends a mock client stuck on a read, so a test that goes wrong fails on
     /// its assertions instead of hanging.
