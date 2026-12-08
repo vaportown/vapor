@@ -298,6 +298,7 @@ async fn full_http_api_lifecycle() {
         to_account: AccountId("codex-a".into()),
         to_provider: ProviderKind::Codex,
         committed_at_secs: DaemonState::now_secs(),
+        reason: None,
     };
     let (status, body) = http_request(
         addr,

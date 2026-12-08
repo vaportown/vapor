@@ -315,12 +315,14 @@ mod unix_e2e {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use vapor::approvals::ApprovalMode;
     use vapor::autopilot::Pace;
     use vapor::client::LocalPoolStore;
     use vapor::swap::{PtySessionRunner, RunnerConfig};
+    use vapor_core::approval::Verdict;
     use vapor_proto::{
-        AccountId, AccountReadiness, AccountRecord, AttentionKind, PoolEvent, ProviderKind,
-        SessionActivity, SessionId, SwapEpoch,
+        AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ApprovalRecord, ApprovalState,
+        AttentionKind, PoolEvent, ProviderKind, SessionActivity, SessionId, SwapEpoch,
     };
     use vapor_providers::claude::slug_for_cwd;
     use vapor_providers::interrupted::CONTINUE_PROMPT;
@@ -1619,11 +1621,140 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
+    /// second for one key, and reports the key it got.
+    fn approval_script(dir: &Path, frame: &str, tenths: u32) -> PathBuf {
+        let script = dir.join("mock_claude_approval.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo min 0 time {tenths}\n\
+                 cat '{question}'\n\
+                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 cat '{idle}'\n\
+                 printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
+                 exit 0\n",
+                question = frame_file(dir, "approval", frame),
+                idle = frame_file(dir, "idle", samples::CLAUDE_IDLE),
+            ),
+        );
+        script
+    }
+
+    /// Runs one approval question through a session whose judge approves everything, and
+    /// returns what the client printed and the approval records the session reported.
+    fn run_approval(
+        label: &str,
+        frame: &str,
+        tenths: u32,
+    ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
+        let dir = unique_temp_dir(label);
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let script = approval_script(&dir, frame, tenths);
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId(format!("e2e-{label}"));
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.approvals.mode = ApprovalMode::Auto;
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_judge(|_| {
+                Ok((
+                    Verdict::Approve {
+                        rationale: "Writes a marker file.".into(),
+                    },
+                    ApprovalJudge {
+                        provider: ProviderKind::Codex,
+                        model: "sol".into(),
+                        account_id: AccountId("codex:judge".into()),
+                    },
+                ))
+            })
+            .with_event_callback(sink)
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        let records = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::ApprovalUpdated(record) => Some(record.clone()),
+                _ => None,
+            })
+            .collect();
+        let needs_you = needs_you_kinds(&events.lock().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        (captured, records, needs_you)
+    }
+
+    fn approval_states(records: &[ApprovalRecord]) -> Vec<ApprovalState> {
+        records.iter().map(|r| r.state).collect()
+    }
+
+    fn real_pty_approves_a_harmless_command_with_one_enter() {
+        let (captured, records, needs_you) =
+            run_approval("approval-yes", samples::CLAUDE_COMMAND_APPROVAL, 40);
+        // Enter, which the terminal delivers as a newline, and nothing else.
+        assert!(captured.contains("DONE keys=[0a]"), "captured:\n{captured}");
+        assert_eq!(
+            approval_states(&records),
+            [ApprovalState::Reviewing, ApprovalState::Approved],
+            "{records:?}"
+        );
+        assert_eq!(records[1].summary, samples::APPROVAL_COMMAND);
+        assert_eq!(records[1].judge.as_ref().unwrap().model, "sol");
+        // Nor does it ask for the person while the judge reviews it.
+        assert_eq!(needs_you, Vec::new());
+        // A request Vapor answers itself never tells the terminal the session is blocked.
+        assert!(
+            !captured.contains("\x1b]7501;state=blocked"),
+            "captured:\n{captured}"
+        );
+    }
+
+    fn real_pty_escalates_a_hard_floor_command_without_a_key() {
+        let frame =
+            samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
+        let (captured, records, needs_you) = run_approval("approval-floor", &frame, 15);
+        assert!(captured.contains("DONE keys=[]"), "captured:\n{captured}");
+        let states = approval_states(&records);
+        assert_eq!(
+            &states[..2],
+            [ApprovalState::Reviewing, ApprovalState::Escalated],
+            "{records:?}"
+        );
+        assert!(records[1].judge.is_none(), "the floor never asks a judge");
+        assert!(
+            needs_you.contains(&AttentionKind::Permission),
+            "{needs_you:?}"
+        );
+    }
+
     /// Every test in this file. The harness at the top refuses to run while a
     /// `real_pty_` function here is missing from this list. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,

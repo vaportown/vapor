@@ -216,6 +216,9 @@ pub struct HandoffReceipt {
     pub to_account: AccountId,
     pub to_provider: ProviderKind,
     pub committed_at_secs: u64,
+    /// Why the session switched, such as the usage limit the client reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Pool snapshot returned by `vapord` over HTTP/UDS or pushed over WebSocket.
@@ -1775,6 +1778,7 @@ mod tests {
                 to_account: AccountId("claude:work".to_string()),
                 to_provider: ProviderKind::Claude,
                 committed_at_secs: 1_765_000_115,
+                reason: None,
             }),
             PoolEvent::ResetEligible {
                 account_id: AccountId("claude:work".to_string()),

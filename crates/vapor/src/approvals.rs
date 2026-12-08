@@ -18,6 +18,7 @@
 //! - While a request is being judged or answered, the session does not need a person. Once
 //!   Vapor leaves it to the person, it does.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vapor_core::approval::{ApprovalContext, Verdict, hard_floor, judge_prompt};
@@ -25,6 +26,7 @@ use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
     SessionId,
 };
+use vapor_providers::judge::{JudgeChoice, JudgeConfig};
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
@@ -60,6 +62,87 @@ impl ApprovalMode {
             Self::Review => "review",
             Self::Off => "off",
         }
+    }
+}
+
+/// The mode Vapor runs in when nothing chooses another.
+pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
+
+/// How a session handles requests for permission, and who judges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    pub mode: ApprovalMode,
+    pub judges: JudgeConfig,
+}
+
+impl Default for ApprovalSettings {
+    fn default() -> Self {
+        Self {
+            mode: DEFAULT_MODE,
+            judges: JudgeConfig::default(),
+        }
+    }
+}
+
+/// `~/.config/vapor/approvals.json`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    mode: Option<String>,
+    judges: Option<Vec<JudgeChoice>>,
+    timeout_secs: Option<u64>,
+}
+
+impl ApprovalSettings {
+    /// Where the settings file lives under `home`.
+    #[must_use]
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(".config/vapor/approvals.json")
+    }
+
+    /// The settings from `file_text` (the settings file, when there is one), then
+    /// `VAPOR_APPROVALS`, each overriding the one before. A file that cannot be read is
+    /// reported and otherwise ignored; a mode word nobody knows turns approvals off.
+    pub fn resolve(file_text: Option<&str>, env_mode: Option<&str>) -> (Self, Vec<String>) {
+        let mut settings = Self::default();
+        let mut problems = Vec::new();
+        if let Some(text) = file_text {
+            match serde_json::from_str::<SettingsFile>(text) {
+                Ok(file) => {
+                    if let Some(mode) = file.mode {
+                        settings.mode = ApprovalMode::parse(&mode).unwrap_or_else(|| {
+                            problems.push(format!("unknown approvals mode {mode:?}; using off"));
+                            ApprovalMode::Off
+                        });
+                    }
+                    if let Some(judges) = file.judges {
+                        settings.judges.judges = judges;
+                    }
+                    if let Some(secs) = file.timeout_secs {
+                        settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
+                    }
+                }
+                Err(e) => problems.push(format!("approvals.json is not valid: {e}")),
+            }
+        }
+        if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
+            settings.mode = ApprovalMode::parse(mode).unwrap_or_else(|| {
+                problems.push(format!("unknown VAPOR_APPROVALS {mode:?}; using off"));
+                ApprovalMode::Off
+            });
+        }
+        (settings, problems)
+    }
+
+    /// The settings for this machine: `~/.config/vapor/approvals.json`, then
+    /// `VAPOR_APPROVALS`.
+    #[must_use]
+    pub fn load() -> (Self, Vec<String>) {
+        let file = std::env::var_os("HOME")
+            .map(|home| Self::path(Path::new(&home)))
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let env = std::env::var("VAPOR_APPROVALS").ok();
+        Self::resolve(file.as_deref(), env.as_deref())
     }
 }
 
@@ -138,6 +221,13 @@ impl Approver {
     #[must_use]
     pub const fn mode(&self) -> ApprovalMode {
         self.mode
+    }
+
+    /// Whether Vapor judges requests at all. When it does, a request on screen is not
+    /// reported as waiting on the person until Vapor has left it to them.
+    #[must_use]
+    pub const fn handles_requests(&self) -> bool {
+        !matches!(self.mode, ApprovalMode::Off)
     }
 
     /// Whether Vapor is still dealing with the request on screen itself. While it is, the
@@ -708,6 +798,24 @@ mod tests {
                 .unwrap()
                 .starts_with("No judge could decide")
         );
+    }
+
+    #[test]
+    fn settings_come_from_the_file_then_the_environment() {
+        let (s, problems) = ApprovalSettings::resolve(None, None);
+        assert_eq!(s.mode, DEFAULT_MODE);
+        assert!(problems.is_empty());
+        let file =
+            r#"{"mode":"review","judges":[{"provider":"codex","model":"sol"}],"timeout_secs":20}"#;
+        let (s, _) = ApprovalSettings::resolve(Some(file), None);
+        assert_eq!(s.mode, ApprovalMode::Review);
+        assert_eq!(s.judges.judges.len(), 1);
+        assert_eq!(s.judges.timeout, Duration::from_secs(20));
+        let (s, _) = ApprovalSettings::resolve(Some(file), Some("auto"));
+        assert_eq!(s.mode, ApprovalMode::Auto);
+        let (s, problems) = ApprovalSettings::resolve(Some("{"), Some("maybe"));
+        assert_eq!(s.mode, ApprovalMode::Off);
+        assert_eq!(problems.len(), 2);
     }
 
     #[test]

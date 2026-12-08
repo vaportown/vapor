@@ -806,6 +806,8 @@ struct Autopilot {
     approve_folder: bool,
     /// Retype a turn that ended in a transient API failure.
     continue_turns: bool,
+    /// `--approvals <auto|review|off>`, when given.
+    approvals: Option<crate::approvals::ApprovalMode>,
 }
 
 /// Strips `--no-auto-approve` / `--no-auto-continue` from provider args (anything after a
@@ -830,11 +832,30 @@ fn extract_autopilot_flags(
     let mut autopilot = Autopilot {
         approve_folder: on("VAPOR_AUTO_APPROVE"),
         continue_turns: on("VAPOR_AUTO_CONTINUE"),
+        approvals: None,
     };
     let mut kept = Vec::with_capacity(args.len());
     let mut passthrough = false;
+    let mut want_mode = false;
     for arg in std::mem::take(args) {
+        if want_mode {
+            want_mode = false;
+            // An unknown word turns approvals off rather than being ignored.
+            autopilot.approvals = Some(
+                crate::approvals::ApprovalMode::parse(&arg)
+                    .unwrap_or(crate::approvals::ApprovalMode::Off),
+            );
+            continue;
+        }
+        if !passthrough && let Some(mode) = arg.strip_prefix("--approvals=") {
+            autopilot.approvals = Some(
+                crate::approvals::ApprovalMode::parse(mode)
+                    .unwrap_or(crate::approvals::ApprovalMode::Off),
+            );
+            continue;
+        }
         match arg.as_str() {
+            "--approvals" if !passthrough => want_mode = true,
             "--" if !passthrough => {
                 passthrough = true;
                 kept.push(arg);
@@ -886,13 +907,20 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch the interactive TUI
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
-  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
+  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
+  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      When the client asks permission to run a command, edit a file or fetch a page,
+      --approvals auto has a judge on one of your other harnesses decide, and allows it
+      once when the judge does; review asks you, with what the judge would do; off
+      asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
@@ -1750,6 +1778,14 @@ async fn run_provider(
     config.answer_status_query = !rex_env.is_inside_rex();
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
+    let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
+    for problem in problems {
+        eprintln!("vapor: {problem}");
+    }
+    if let Some(mode) = autopilot.approvals {
+        approvals.mode = mode;
+    }
+    config.approvals = approvals;
 
     // Everything the daemon is told goes out from one task, in the order it
     // happened, so a slow or absent daemon never holds up terminal output and a
@@ -2862,7 +2898,8 @@ mod tests {
             extract_autopilot_flags(&mut args, none),
             Autopilot {
                 approve_folder: true,
-                continue_turns: true
+                continue_turns: true,
+                approvals: None
             }
         );
         assert_eq!(args, vec_s(&["--model", "opus"]));
@@ -2872,7 +2909,8 @@ mod tests {
             extract_autopilot_flags(&mut args, none),
             Autopilot {
                 approve_folder: false,
-                continue_turns: false
+                continue_turns: false,
+                approvals: None
             }
         );
         assert_eq!(args, vec_s(&["--resume"]));
@@ -2885,7 +2923,8 @@ mod tests {
                 extract_autopilot_flags(&mut Vec::new(), env),
                 Autopilot {
                     approve_folder: false,
-                    continue_turns: true
+                    continue_turns: true,
+                    approvals: None
                 },
                 "{off}"
             );
@@ -2896,11 +2935,24 @@ mod tests {
                 extract_autopilot_flags(&mut Vec::new(), env),
                 Autopilot {
                     approve_folder: true,
-                    continue_turns: true
+                    continue_turns: true,
+                    approvals: None
                 },
                 "{on:?}"
             );
         }
+
+        let mut args = vec_s(&["--approvals", "review", "--approvals=nope", "--resume"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none).approvals,
+            Some(crate::approvals::ApprovalMode::Off)
+        );
+        assert_eq!(args, vec_s(&["--resume"]));
+        let mut args = vec_s(&["--approvals=review"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none).approvals,
+            Some(crate::approvals::ApprovalMode::Review)
+        );
 
         // After `--` everything is the provider's, including a look-alike flag.
         let mut args = vec_s(&["--", "--no-auto-approve"]);
@@ -2908,7 +2960,8 @@ mod tests {
             extract_autopilot_flags(&mut args, none),
             Autopilot {
                 approve_folder: true,
-                continue_turns: true
+                continue_turns: true,
+                approvals: None
             }
         );
         assert_eq!(args, vec_s(&["--", "--no-auto-approve"]));
@@ -2923,7 +2976,8 @@ mod tests {
             extract_autopilot_flags(&mut args, env),
             Autopilot {
                 approve_folder: false,
-                continue_turns: true
+                continue_turns: true,
+                approvals: None
             }
         );
     }

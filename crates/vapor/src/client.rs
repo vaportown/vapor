@@ -3149,6 +3149,7 @@ exit 1
                 to_account: AccountId("claude:local-2".into()),
                 to_provider: ProviderKind::Claude,
                 committed_at_secs: 200,
+                reason: None,
             })
             .await
             .unwrap();
@@ -3377,6 +3378,7 @@ exit 1
                 to_account: AccountId("claude:b".into()),
                 to_provider: ProviderKind::Claude,
                 committed_at_secs: 120,
+                reason: None,
             })
             .await
             .unwrap();
