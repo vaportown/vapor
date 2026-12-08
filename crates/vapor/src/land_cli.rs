@@ -20,11 +20,13 @@ vapord watches the checks of the head commit. When one fails, it types one line
 into this session naming the check and a file with the end of its log. When the
 required checks pass, it queues the squash merge for that commit, and it types one
 line when the pull request merged. A draft and a pull request labelled `hold` are
-watched and not merged, and --no-merge watches without merging.
+watched and not merged. --no-merge watches without merging, and a landing
+registered that way stays watch only until it is cancelled.
 
 Without a number or URL, the pull request is the one `gh pr view` finds for the
-branch in this folder. --list prints this host's landings, and --cancel stops
-watching one. If this command fails, watch the checks with `gh pr checks --watch`.
+branch in this folder. --list prints this host's landings. --cancel stops
+watching the landing this session registered, or the pull request it names.
+If this command fails, watch the checks with `gh pr checks --watch`.
 See docs/landing.md.";
 
 const USE: &str = "Run `vapor land --help` for the forms.";
@@ -65,7 +67,7 @@ fn parse_url(url: &str) -> Option<(String, u64)> {
     if parts.next()? != "pull" || !valid_repo(&repo) {
         return None;
     }
-    Some((repo, number(parts.next()?)?))
+    Some((repo.to_ascii_lowercase(), number(parts.next()?)?))
 }
 
 /// A pull request number: digits only, above zero.
@@ -96,7 +98,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
                         "--repo takes owner/name, as GitHub writes it. {USE}"
                     ));
                 }
-                repo = Some(value.clone());
+                repo = Some(value.to_ascii_lowercase());
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("{flag} does not go with `vapor land`. {USE}"));
@@ -149,6 +151,41 @@ fn identity(
         (None, None) => Err(OUTSIDE.into()),
         found => Ok(found),
     }
+}
+
+fn identity_from_env() -> Result<(Option<String>, Option<String>), String> {
+    identity(
+        std::env::var("VAPOR_SESSION_ID").ok(),
+        std::env::var("VAPOR_TASK_ID").ok(),
+    )
+}
+
+/// The list request for the landings the calling session registered. An id that
+/// would not pass through a query as written is refused, never sent.
+fn own_landings(who: Result<(Option<String>, Option<String>), String>) -> Result<String, String> {
+    let name = "Name the pull request to cancel by number or URL.";
+    let (session, record) = who.map_err(|_| {
+        format!("Outside a Vapor session, `vapor land --cancel` needs a pull request. {name}")
+    })?;
+    let plain = |id: &String| {
+        id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    };
+    let mut query = Vec::new();
+    for (key, id) in [("session_id", session), ("task_id", record)] {
+        match id {
+            Some(id) if plain(&id) => query.push(format!("{key}={id}")),
+            Some(_) => {
+                return Err(format!(
+                    "This session's id cannot be sent as written. {name}"
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(format!("/v1/landings?{}", query.join("&")))
 }
 
 /// Reads what `gh pr view --json number,url` printed.
@@ -218,18 +255,33 @@ fn terminal_safe(text: &str) -> String {
         .collect()
 }
 
-/// Sends one request to the daemon on this host and returns its JSON answer.
+/// Why the daemon refused: the `error` of a JSON answer, else the answer's text.
+fn reason(reply: &str) -> String {
+    let error = serde_json::from_str::<Value>(reply)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_owned));
+    terminal_safe(error.as_deref().unwrap_or(reply).trim())
+}
+
+/// Sends one request to the daemon on this host and returns its status and JSON
+/// answer. A request that changes something carries the token `vapor trigger`
+/// writes carry: the session's own when there is one, else `VAPOR_AUTH_TOKEN`,
+/// else the local token the daemon wrote at its start.
 async fn exchange(
     client: &VaporClient,
     method: &str,
     path: &str,
     body: Option<&Value>,
-) -> Result<Value, String> {
+) -> Result<(u16, Value), String> {
     if !client.endpoint().is_some_and(|e| e.is_local()) {
         return Err(
             "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
         );
     }
+    let token = match method {
+        "GET" => client.bearer_token().map(str::to_owned),
+        _ => Some(crate::trigger_cli::token(client)?),
+    };
     let body = body.map(Value::to_string);
     // A registration waits for the daemon's own read of the pull request.
     let wait = Duration::from_secs(30);
@@ -238,16 +290,17 @@ async fn exchange(
             method,
             path,
             body.as_deref().map(str::as_bytes),
-            client.bearer_token(),
+            token.as_deref(),
             wait,
         )
         .await?;
     let reply = String::from_utf8_lossy(&reply);
     if (200..300).contains(&status) {
         return serde_json::from_str(&reply)
+            .map(|value| (status, value))
             .map_err(|_| "The daemon's answer was not JSON.".to_owned());
     }
-    let reason = terminal_safe(reply.trim());
+    let reason = reason(&reply);
     Err(match (status, reason.is_empty()) {
         (404 | 405, true) => {
             "The running daemon predates `vapor land`. Install this version of Vapor and run `vapor daemon restart`.".into()
@@ -302,14 +355,31 @@ fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| "The daemon listed a landing without an id.".to_owned()),
-        [] => Err(
-            "No landing is running for that pull request. `vapor land --list` shows them.".into(),
-        ),
+        [] => Err(match target {
+            Some(_) => {
+                "No landing is running for that pull request. `vapor land --list` shows them."
+            }
+            None => "This session has no running landing. Name the pull request by number or URL.",
+        }
+        .into()),
         many => Err(format!(
             "{} landings are running. Name one by number or URL:\n{}",
             many.len(),
             many.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n")
         )),
+    }
+}
+
+/// What a cancel prints: the landing as it is left, or, for a 202, that the
+/// read in flight ends it.
+fn cancelled(status: u16, left: &Value) -> String {
+    if status == 202 || running(left) {
+        format!(
+            "vapord stops watching when the read in progress ends, and queues no merge from it: {}",
+            line(left)
+        )
+    } else {
+        format!("Stopped watching: {}", line(left))
     }
 }
 
@@ -333,32 +403,34 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         Plan::Help => println!("{HELP}"),
         Plan::List => {
             let client = VaporClient::from_env()?;
-            let list = exchange(&client, "GET", "/v1/landings", None).await?;
+            let (_, list) = exchange(&client, "GET", "/v1/landings", None).await?;
             match list.as_array().map(Vec::as_slice) {
                 Some([]) | None => println!("No landings."),
                 Some(list) => list.iter().for_each(|l| println!("{}", line(l))),
             }
         }
         Plan::Cancel { target, repo } => {
-            let target = match (&target, &repo) {
-                (None, None) => None,
-                _ => Some(resolve(target, repo).await?),
+            // With no pull request named, only a landing this session registered.
+            let (target, list) = match (&target, &repo) {
+                (None, None) => (None, own_landings(identity_from_env())?),
+                _ => (
+                    Some(resolve(target, repo).await?),
+                    "/v1/landings".to_owned(),
+                ),
             };
             let client = VaporClient::from_env()?;
-            let list = exchange(&client, "GET", "/v1/landings", None).await?;
+            let (_, list) = exchange(&client, "GET", &list, None).await?;
             let id = pick(list.as_array().map_or(&[], Vec::as_slice), target.as_ref())?;
-            let left = exchange(&client, "DELETE", &format!("/v1/landings/{id}"), None).await?;
-            println!("Stopped watching: {}", line(&left));
+            let path = format!("/v1/landings/{id}");
+            let (status, left) = exchange(&client, "DELETE", &path, None).await?;
+            println!("{}", cancelled(status, &left));
         }
         Plan::Land {
             target,
             repo,
             merge,
         } => {
-            let (session, record) = identity(
-                std::env::var("VAPOR_SESSION_ID").ok(),
-                std::env::var("VAPOR_TASK_ID").ok(),
-            )?;
+            let (session, record) = identity_from_env()?;
             let failed = |reason: String| format!("{reason} {FALLBACK}");
             let (repo, pr) = resolve(target, repo).await.map_err(failed)?;
             let mut body = json!({
@@ -374,7 +446,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 body["task_id"] = record.into();
             }
             let client = VaporClient::from_env().map_err(failed)?;
-            let reply = exchange(&client, "POST", "/v1/landings", Some(&body))
+            let (_, reply) = exchange(&client, "POST", "/v1/landings", Some(&body))
                 .await
                 .map_err(failed)?;
             println!("{}", registered(&reply));
@@ -502,6 +574,59 @@ mod tests {
         let host = r#"{"number":84,"url":"https://ghe.example.com/a/b/pull/84"}"#;
         assert_eq!(parse_view(host), None);
         assert_eq!(parse_view(""), None);
+    }
+
+    #[test]
+    fn a_repository_is_sent_in_lowercase_however_it_was_typed() {
+        assert_eq!(
+            plan("84 --repo VaporTown/Vapor").unwrap(),
+            land(Some(Target::Number(84)), Some("vaportown/vapor"), true)
+        );
+        assert_eq!(
+            parse_url("https://github.com/VaporTown/Vapor/pull/84"),
+            Some(("vaportown/vapor".into(), 84))
+        );
+        // The same repository in two spellings is one repository.
+        assert!(plan("https://github.com/A/B/pull/1 --repo a/b").is_ok());
+        let view = r#"{"number":84,"url":"https://github.com/VaporTown/Vapor/pull/84"}"#;
+        assert_eq!(parse_view(view), Some(("vaportown/vapor".into(), 84)));
+    }
+
+    #[test]
+    fn cancel_without_a_pull_request_asks_only_for_this_sessions_landings() {
+        let who = |session: Option<&str>, record: Option<&str>| {
+            own_landings(identity(
+                session.map(str::to_owned),
+                record.map(str::to_owned),
+            ))
+        };
+        assert_eq!(
+            who(Some("w-1"), None).unwrap(),
+            "/v1/landings?session_id=w-1"
+        );
+        assert_eq!(
+            who(Some("w-1"), Some("rec:2")).unwrap(),
+            "/v1/landings?session_id=w-1&task_id=rec:2"
+        );
+        let outside = who(None, None).unwrap_err();
+        assert!(outside.contains("needs a pull request"), "{outside}");
+        for odd in ["a&task_id=other", "a b", "a%26", "a#x", "é"] {
+            assert!(who(Some(odd), None).is_err(), "{odd}");
+        }
+
+        let left = json!({"repo": "a/b", "pr": 1, "phase": "abandoned", "detail": "cancelled"});
+        assert_eq!(
+            cancelled(200, &left),
+            "Stopped watching: a/b#1  abandoned  0/0 checks  cancelled"
+        );
+        let busy = json!({"repo": "a/b", "pr": 1, "phase": "checking"});
+        assert!(cancelled(202, &busy).starts_with("vapord stops watching when the read"));
+        // The guard's refusals are JSON; older answers are text.
+        assert_eq!(
+            reason(r#"{"error":"send the local\u001b token"}"#),
+            "send the local token"
+        );
+        assert_eq!(reason(" plain text\n"), "plain text");
     }
 
     #[test]
