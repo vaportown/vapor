@@ -114,7 +114,21 @@ pub fn read_approval_request_lines(
         .collect();
     let mut request = match provider {
         ProviderKind::ClaudeCode => claude(&rows, cols),
-        ProviderKind::Codex => codex(&rows, cols),
+        ProviderKind::Codex => {
+            // Codex keeps a blank row between a request's fields, so which rows follow a
+            // blank one tells a field from the wrapped rest of the row above.
+            let mut after_blank = Vec::with_capacity(rows.len());
+            let mut blank = true;
+            for line in lines {
+                if line.trim().is_empty() {
+                    blank = true;
+                } else {
+                    after_blank.push(blank);
+                    blank = false;
+                }
+            }
+            codex(&rows, &after_blank, cols)
+        }
         ProviderKind::Antigravity => antigravity(&rows, cols),
     }?;
     // Text that hides or reorders what follows it can make a request read as something
@@ -915,7 +929,7 @@ const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's argumen
 /// `Permission rule:`, a `$ command`), numbered choices that allow it once first and a
 /// refusal last, and a key row that starts "Press enter to confirm or esc to cancel". An
 /// MCP tool call has a layout of its own, read by [`codex_tool`].
-fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
     let hint = hint.trim();
     if hint == CODEX_TOOL_KEY_ROW {
@@ -980,11 +994,22 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     // hid the rest.
     let mut fields: Vec<(String, Vec<&str>)> = Vec::new();
     let mut in_command = false;
-    for row in details {
+    let mut previous: Option<&str> = None;
+    for (at, row) in details.iter().enumerate() {
         let text = row.trim();
         if codex_clip_row(text) {
             break;
         }
+        // A `$` or label row right after a row that may have wrapped may be the rest of
+        // that row's value, drawn to look like a field of its own.
+        if !in_command
+            && !after_blank[question_row + 1 + at]
+            && previous.is_some_and(|above| may_wrap_into(above, text, cols))
+            && (text.starts_with("$ ") || field_label(text).is_some())
+        {
+            unclear = Some(AMBIGUOUS);
+        }
+        previous = Some(row);
         if in_command {
             if text.starts_with("$ ") {
                 unclear = Some(AMBIGUOUS);
@@ -995,12 +1020,7 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         } else if let Some(command) = text.strip_prefix("$ ") {
             in_command = true;
             fields.push(("$".into(), vec![command]));
-        } else if let Some((label, value)) = text.split_once(": ")
-            && !label.is_empty()
-            && label.len() <= 20
-            && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
-            && label.starts_with(|c: char| c.is_ascii_uppercase())
-        {
+        } else if let Some((label, value)) = field_label(text) {
             // A label drawn twice may be a reason that wrapped onto a row shaped like a
             // label, which would hide the real one. Only a patch names several files.
             if label != "Destination" && fields.iter().any(|(seen, _)| seen == label) {
@@ -1072,7 +1092,9 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
                 .strip_suffix('\n')
                 .or_else(|| input.strip_suffix('\r'))
                 .unwrap_or(input);
-            if line.trim().is_empty() || line.chars().any(char::is_control) {
+            // Printable ASCII only: Unicode adds invisible format characters, bidi
+            // controls and line separators the floor would not read as a reader sees them.
+            if line.trim().is_empty() || !line.chars().all(|c| matches!(c, ' '..='~')) {
                 unclear = unclear.or(Some(CONTROL_KEYS));
             }
         }
@@ -1091,7 +1113,14 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         (ApprovalKind::Fetch, host.to_string(), field("Reason"))
     } else if question == "Would you like to grant these permissions?" {
         once = "Yes, grant these permissions for this turn";
+        // A grant draws no command: a `$` row is a reason drawn to look like one.
+        if fields.iter().any(|(label, _)| label == "$") {
+            unclear = Some(AMBIGUOUS);
+        }
         let rule = field("Permission rule").unwrap_or_default();
+        if rule.trim().is_empty() {
+            unclear = unclear.or(Some(UNKNOWN));
+        }
         (
             ApprovalKind::Tool,
             format!("Grant permissions: {rule}"),
@@ -1116,12 +1145,12 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     // A grant of file access, with a command or alone, names paths the floor cannot place
     // against the working folder from here. Every row but the command's is checked: a
     // rule that wrapped, or a second rule, is still a rule.
-    let command_rows = fields
-        .iter()
-        .find(|(label, _)| label == "$")
-        .map_or(0, |(_, rows)| rows.len());
-    if fields.iter().any(|(label, _)| label == "Permission rule")
-        && details[..details.len() - command_rows]
+    // Every row is checked, whatever field it was read into: a rule row swallowed by a
+    // command or a reason is still a rule.
+    let grant = question == "Would you like to grant these permissions?"
+        || details.iter().any(|row| row.contains("Permission rule:"));
+    if grant
+        && details
             .iter()
             .any(|row| row.contains('`') || row.contains("glob"))
     {
@@ -1150,6 +1179,23 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         unclear,
         readings,
     })
+}
+
+/// A detail row's `Label: value`, when the row is shaped like one.
+fn field_label(text: &str) -> Option<(&str, &str)> {
+    let (label, value) = text.split_once(": ")?;
+    (!label.is_empty()
+        && label.len() <= 20
+        && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        && label.starts_with(|c: char| c.is_ascii_uppercase()))
+    .then_some((label, value))
+}
+
+/// Whether `above` ends near enough to the edge that `below` may be the rest of it,
+/// wrapped: its first word would not have fit after `above`.
+fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
+    let next = reach(below.split_whitespace().next().unwrap_or_default());
+    reach(above.trim_end()) + 1 + next + WRAP_SLACK > cols
 }
 
 /// A Rust debug-quoted string, as Codex shows the input it would send to a terminal:
@@ -1220,11 +1266,17 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if arguments.len() >= CODEX_SHOWN_ARGUMENTS {
         unclear = unclear.or(Some(HIDDEN_ARGUMENTS));
     }
-    // Each argument is one `name: value` row; anything else is a value that wrapped.
-    if arguments.iter().any(|row| {
-        row.split_once(": ")
-            .is_none_or(|(name, _)| name.is_empty() || name.starts_with(char::is_whitespace))
-    }) {
+    // Each argument is one `name: value` row; anything else is a value that wrapped. A
+    // row after one that may have wrapped may be the rest of its value, even when it is
+    // shaped like an argument.
+    let argument_rows = &body[question_end + 1..];
+    if arguments
+        .iter()
+        .any(|row| row.split_once(": ").is_none_or(|(name, _)| name.is_empty()))
+        || argument_rows
+            .windows(2)
+            .any(|pair| may_wrap_into(pair[0], pair[1], cols))
+    {
         unclear = unclear.or(Some(UNKNOWN));
     }
     let call = question
@@ -2866,6 +2918,81 @@ mod tests {
         ])
         .unwrap();
         assert!(unavailable.unclear.is_some());
+    }
+
+    // Review: in a permission grant, a reason that wrapped onto a row starting `$ ` made
+    // every later row, the real rule included, read as a command.
+    #[test]
+    fn a_codex_grant_with_a_command_row_or_no_rule_is_unclear() {
+        let full = format!("  Reason: {}", "y".repeat(110));
+        let swallowed = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            &full,
+            "  $ looks like a command",
+            "  Permission rule: write `/Users/me/.ssh`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(swallowed.unclear.is_some());
+        let no_rule = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            "  Reason: tests",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(no_rule.unclear.is_some());
+        // A rule row swallowed by a command is still found.
+        let in_command = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  $ echo hi",
+            "  Permission rule: write `/Users/me/.ssh`",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(in_command.unclear, Some(GRANTS_FILES));
+    }
+
+    #[test]
+    fn codex_input_with_invisible_or_separator_characters_is_unclear() {
+        for input in [
+            "\"ls\u{2028}rm -rf ~\\n\"",
+            "\"ls\u{2029}\\n\"",
+            "\"ls\u{202e}x\\n\"",
+            "\"ls\u{2066}x\\n\"",
+            "\"ls\u{200b}x\\n\"",
+            "\"ls\u{feff}x\\n\"",
+            "\"ls\u{ad}x\\n\"",
+        ] {
+            assert!(codex_input(input).unclear.is_some(), "{input:?}");
+        }
+    }
+
+    // A row shaped like a label right after a row that reached the edge may be the rest
+    // of that row's value.
+    #[test]
+    fn a_label_shaped_row_after_a_full_row_is_unclear() {
+        let long = format!("  Destination: /work/{}", "d".repeat(97));
+        let edit = codex_rows(&[
+            "  Would you like to make the following edits?",
+            &long,
+            "  Destination: /work/notes.txt",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(edit.unclear, Some(AMBIGUOUS));
+        let mut tool = CODEX_TOOL.to_vec();
+        let long_arg = format!("  text: {}", "t".repeat(110));
+        tool[2] = &long_arg;
+        tool.insert(3, "  other: value");
+        assert!(codex_rows(&tool).unwrap().unclear.is_some());
     }
 
     #[test]
