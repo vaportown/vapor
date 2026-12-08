@@ -7,6 +7,7 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
+pub mod events;
 pub mod facets;
 mod forum_claims;
 mod forum_merge;
@@ -16,6 +17,7 @@ pub mod missions;
 mod offers;
 mod registry_store;
 pub mod replication;
+pub use events::EventFilter;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
@@ -561,6 +563,7 @@ impl VaporStore {
         conn.exec_batch(SCHEMA_SQL)?;
         conn.exec_batch(include_str!("forum_clocks.sql"))?;
         conn.exec_batch(include_str!("missions.sql"))?;
+        conn.exec_batch(include_str!("events.sql"))?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {

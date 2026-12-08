@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/vapor-proto",
+    "crates/vapor-events",
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
@@ -21,6 +22,7 @@ license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
 vapor-proto = { version = "0.7.7", path = "crates/vapor-proto" }
+vapor-events = { version = "0.7.7", path = "crates/vapor-events" }
 vapor-core = { version = "0.7.7", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.7", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.7", path = "crates/vapor-providers" }

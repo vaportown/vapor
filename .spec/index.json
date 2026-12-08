@@ -110,7 +110,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ac49275c27eb1f073384230fc453ad825f33639dddbfcd3cd684bb06106b6d4b",
-      "line": 54,
+      "line": 105,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0209-released-readers-keep-todays-broadcast.md",
@@ -131,12 +131,34 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:3e3ac94bd0ca2fe6ac474b817011a326dde3c9d259c936eaa3e451d25e719cf7",
-      "line": 46,
+      "line": 90,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
       "status": "proposed",
       "text": "An event of a built-in type MUST NOT contain prompt text or model output.",
+      "version": 1,
+      "was": []
+    },
+    "event.cursor.resume": {
+      "applies": [
+        "core",
+        "tui",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:bced65134186e1bdb4fb0537858f0339e9dc3c44c83fb3861f3f87f1b105f411",
+      "line": 45,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
+      "status": "proposed",
+      "text": "When a reader presents a position, Vapor MUST deliver every retained event after that position, in order, and then continue with new events.",
       "version": 1,
       "was": []
     },
@@ -152,7 +174,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:de375fff8a8d359264b99f1569aa1adffdf6ea0b8e08e5cd7d19e62ba51d5dc2",
-      "line": 31,
+      "line": 52,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
@@ -173,7 +195,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:d29153c633e49beeb6bf97770af2733d248ac3b8a44aa80bbd7dc4e76a847d40",
-      "line": 38,
+      "line": 67,
       "note": [
         "Forum references and internal links in rendered sessions use the same form."
       ],
@@ -227,6 +249,46 @@
       "version": 1,
       "was": []
     },
+    "event.log.order": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:bfe940d58e7051e8a5a12b8a9046e65bb90e3083bf52db3e3050d0e1f2fc9646",
+      "line": 38,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
+      "status": "proposed",
+      "text": "Vapor MUST give each event a position in the log, and a reader MUST receive events in position order.",
+      "version": 1,
+      "was": []
+    },
+    "event.log.reconcile": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:d6e908a7c724f2224cfabfba844c5711d89a9a020be800c952e854ee5b00f3f2",
+      "line": 31,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0201-append-guarantee-by-family.md",
+      "status": "proposed",
+      "text": "When Vapor starts, it MUST record a correcting event for each harness and each session whose loaded state differs from the last event recorded for it.",
+      "version": 1,
+      "was": []
+    },
     "event.log.single": {
       "applies": [
         "core"
@@ -246,6 +308,88 @@
       "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
       "status": "proposed",
       "text": "Vapor MUST record everything that happens on a host as events in one durable log, each in the same envelope.",
+      "version": 1,
+      "was": []
+    },
+    "event.retention.keeps-open-work": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:dec5a0debfb2802880794a24f87779e0a4af4fe29222fa066ce632a12ef35ca7",
+      "line": 98,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
+      "status": "proposed",
+      "text": "Vapor MUST NOT remove an event that an unfinished firing or an open notification refers to.",
+      "version": 1,
+      "was": []
+    },
+    "event.trust.legacy": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:ee039120cb2c30a69079b005248418d209186c67b76361021b281a9fdb9ced6f",
+      "line": 59,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
+      "status": "proposed",
+      "text": "Vapor MUST mark an event that arrives through the released event route of version 1 as legacy.",
+      "version": 1,
+      "was": []
+    },
+    "event.type.registered": {
+      "applies": [
+        "core",
+        "plugins"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:ee94daa661a0f26570b40178912981a8c676b28b092b19ea040e9585ca159053",
+      "line": 75,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0200-one-event-log-in-the-daemon-store.md",
+      "status": "proposed",
+      "text": "Vapor MUST refuse an event whose type is not built in or declared by an installed plugin.",
+      "version": 1,
+      "was": []
+    },
+    "event.type.reserved": {
+      "applies": [
+        "core",
+        "plugins"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:317204d758487f7ac96dbd295879cbbfd29b820c53040f49e13621c28d9f55f7",
+      "line": 82,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
+      "status": "proposed",
+      "text": "Outside a family granted to it, a plugin or a local program MUST NOT be able to record an event of a built-in type with any trust mark other than legacy.",
       "version": 1,
       "was": []
     },
@@ -4718,7 +4862,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ad6bcf756e7bb6966d9ae2d6e757c341f5b0aeb14e143e56762415a4fe57b587",
-      "line": 340,
+      "line": 391,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4738,7 +4882,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:cd06e9b67415e945d487223757925bc9b56b5ada70d5d1360dab5ea464431324",
-      "line": 363,
+      "line": 414,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
@@ -4760,7 +4904,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ed57e012fd1acd2cd62b682d335719b8ca77e06fc6fca3c81c452901d5c6eaa5",
-      "line": 356,
+      "line": 407,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4786,7 +4930,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:8e2bff45da84f807ad86742f1563066602290b27d768fd0aa4e8a8c5607d74f7",
-      "line": 333,
+      "line": 384,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4809,7 +4953,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:12759d8525f2b192a5f9fd655f908c336004598d61da32b52a7593d63305de33",
-      "line": 348,
+      "line": 399,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4830,7 +4974,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:a4a47d38d66b2c914f3a537b0af1afba7c07b96986e7196f1ac353afece580ca",
-      "line": 323,
+      "line": 374,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4856,7 +5000,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:1852cf7e8194279ba4e7fef78c0c6acb97d53dd3209a8a56235d0a41f35ecae2",
-      "line": 254,
+      "line": 305,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4882,7 +5026,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:da11937809c2a755155675c16b6079f5fa78f799f448520d47da6618e0fe9c15",
-      "line": 307,
+      "line": 358,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4904,7 +5048,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:dd44a9c932311435f049a4594869784120cbeb7ba85a2fb176b82c8e4c1fd078",
-      "line": 300,
+      "line": 351,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4924,7 +5068,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:844e484d40401b794beba1d48abbeb662a8ee65b466eb205e4a3564e82aa0ea2",
-      "line": 315,
+      "line": 366,
       "note": [
         "A mission converted from the earlier version meets this only after a person gives it a manager."
       ],
@@ -4949,7 +5093,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:5cc7c11dda59b0b02dbfa0016134480db4a29ac91b6c96ecff144fcd14ff6b55",
-      "line": 278,
+      "line": 329,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -4970,7 +5114,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:bb3abe13eefec577bbc0a9827cbf30a68ed2999528723a75b41dbc1149f6167a",
-      "line": 271,
+      "line": 322,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -4990,7 +5134,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:8eca05fb5a8e058bef4815652448ee550987c6ea7ef073eb83cf1afb41054fde",
-      "line": 285,
+      "line": 336,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5010,7 +5154,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:923382fec78d7483f9bb738c2640824b9d26ae4f92ca5a5de7f1d5810744942f",
-      "line": 292,
+      "line": 343,
       "note": [
         "Owner: \"triggers should also be how we model 'needs you'\". Decision 0206 makes the notification the record and models every interruption as a built-in trigger: `notification.interrupt.built-in-trigger`. Whether that meets the owner's intent waits on the owner."
       ],
@@ -5034,7 +5178,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:e4913acfa0d969490c63697aa85bc1ffc05fe9d59eacab54b1c22c0759a1971a",
-      "line": 261,
+      "line": 312,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5060,7 +5204,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ba98fedc1c06194bfa0da3a8f88519b74e9e6d43801810a223210f6d49b1be34",
-      "line": 240,
+      "line": 291,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -5080,7 +5224,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:0a204d691480fd8528179ee11f58b22f89d0a97b72d3b793cfa226901978e0a0",
-      "line": 247,
+      "line": 298,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5104,7 +5248,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:f503c2d9dcddbeb11a218529cb25adfd45ed05ec4df76854c20f9ee007aaafd0",
-      "line": 233,
+      "line": 284,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -7809,7 +7953,7 @@
       "line": 104,
       "note": [],
       "replaced-by": null,
-      "source": "decisions/0108-two-meters-retire-in-stages.md",
+      "source": "decisions/0109-vapor-trail-stays-one-settling-meter.md",
       "status": "proposed",
       "text": "A component that is neither an adapter nor the current fuel meter MUST NOT read a client's native session format.",
       "version": 1,
@@ -7821,21 +7965,19 @@
         "trail"
       ],
       "critical": false,
-      "editorial": [
-        "sha256:f93ca0f3624ea96f1c4a5871943fdf796e55f5e434c5f94f639dd5fff286745f"
-      ],
+      "editorial": [],
       "evidence": [
         "test"
       ],
       "file": "behaviour/trail.md",
-      "hash": "sha256:93d6e2c094e1e096972c733ff9c178e9bd546ac7024db42144e26e7bd38ca1d1",
+      "hash": "sha256:cda170d349763d3b762c5f5042189cadb3e6ad6c749183c1e66619ee9a1eb82b",
       "line": 332,
       "note": [],
       "replaced-by": null,
-      "source": "decisions/0108-two-meters-retire-in-stages.md",
+      "source": "decisions/0109-vapor-trail-stays-one-settling-meter.md",
       "status": "proposed",
-      "text": "Until the earlier fuel meter is retired, every Vapor Trail command form that its documents describe MUST keep its meaning.",
-      "version": 1,
+      "text": "Every command form that Vapor Trail's documents describe MUST keep its meaning when the CLI passes it to Vapor Trail.",
+      "version": 2,
       "was": []
     },
     "trail.content.default": {
@@ -8401,7 +8543,7 @@
       "line": 325,
       "note": [],
       "replaced-by": null,
-      "source": "decisions/0108-two-meters-retire-in-stages.md",
+      "source": "decisions/0109-vapor-trail-stays-one-settling-meter.md",
       "status": "proposed",
       "text": "When the CLI meets a daemon without trail routes, every trail command that worked with that daemon before MUST still work.",
       "version": 1,
@@ -8503,7 +8645,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:45fbe2aa4840230a6b08d077836c5fc7d984355ce6d66c755df3f18ccbb923fc",
-      "line": 151,
+      "line": 202,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8526,7 +8668,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ff60da9033c665e599577f4172fd85883c7c3e6ed2a899fb4a72d4c25825b58b",
-      "line": 94,
+      "line": 145,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0203-loose-schedules-in-the-daemon.md",
@@ -8549,7 +8691,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:804c6b8fab9897f06f86435c2b9d59066f5da1db54fa43b5cfba426cb0a88a91",
-      "line": 101,
+      "line": 152,
       "note": [
         "The manager still makes the decision that `manager.wake.decides-run` gives it, later. The owner states that a paused session continues when fuel replenishes, which is `mission.session.continues`. Holding the wake is a design choice."
       ],
@@ -8574,7 +8716,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:277b58e8cfaab097867ccee5a1425f5e10693aa8c62c728527af03275cd7320d",
-      "line": 199,
+      "line": 250,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8596,7 +8738,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:338ae44238e0e2c6c0fc905eaac994656ef8aafcfffe67de0264feee57de2211",
-      "line": 207,
+      "line": 258,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8617,7 +8759,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:9ce39797741d67672eb62de5784c339e28f1e7732b4e54641bae6f0f5979a998",
-      "line": 166,
+      "line": 217,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8638,7 +8780,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:335acab312089c2378ad0d123a90ace72767e7b0c94569ad11b7fe8a0efb509b",
-      "line": 158,
+      "line": 209,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8661,7 +8803,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:17c5e036b3c80d75f2edc671da66d0e91bb16b9c7ade95670f59a01cd846120d",
-      "line": 174,
+      "line": 225,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8684,7 +8826,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:4adbc94632abee580f701529bff0af91eeaaa001417ceba644d97df92a104cf4",
-      "line": 64,
+      "line": 115,
       "note": [
         "Owner: \"built-in triggers for vapor/trail lifecycle events.\""
       ],
@@ -8706,7 +8848,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ffec5d17a4adf9465f97a93bff1dde0c1d761e9aa18c3a9e1e022438126a5dcc",
-      "line": 111,
+      "line": 162,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8727,7 +8869,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:15c23526be36a89dae73637184c31f7dcbba049e2e526b59434814f78b99f390",
-      "line": 133,
+      "line": 184,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8748,7 +8890,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:5cc47deea7919fdeed5530032261840c127bd3bcc3cd81e3cd7f2b561ec08127",
-      "line": 141,
+      "line": 192,
       "note": [
         "A mission converted from the earlier version meets this only after a person gives it a manager."
       ],
@@ -8771,7 +8913,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:52a0482a836b52ef58ab4c232e8250cec235dd3ece25c24d855da99c22cc1a8f",
-      "line": 118,
+      "line": 169,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8792,7 +8934,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:05d1cc0050eebe6c4cc42ba618de60c81e9431357d95f4a7f178cd7dac94bb95",
-      "line": 126,
+      "line": 177,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8812,7 +8954,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:3492490c46b7858139183a585c7971eab29ccdb05c60f5de7c7ac1f277001cb5",
-      "line": 183,
+      "line": 234,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
@@ -8833,7 +8975,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:d5986850463c4d8c3221ea07a507d514a313ac3c5510ed33b762cb0060f6ed77",
-      "line": 87,
+      "line": 138,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8853,7 +8995,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:c5f82ff557661fc5237414923f137b74c329f8479f43ecf60f703b30d373942b",
-      "line": 80,
+      "line": 131,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8876,7 +9018,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:1a4d711904c2e3a597fa9637302ecd9ede7de2ddc19ed92159ea0befe7531ac8",
-      "line": 72,
+      "line": 123,
       "note": [
         "Owner: \"ideally we can enable local webhook listeners\". The owner hedged, so the MUST waits on the owner."
       ],
@@ -8898,7 +9040,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:00fc6019aba7a2fe9f94de19f6aa20f5127e4c3678ab062d9b979082a09290b6",
-      "line": 215,
+      "line": 266,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8918,7 +9060,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:18ab23ef99a13ba018a813042158ae6edbb4013d611fbc1985ce41df5caa4e17",
-      "line": 223,
+      "line": 274,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8938,7 +9080,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:d972a9dd832737f9bb46387ae8f6161315d7f00e7f0663426d4a0f27922e2617",
-      "line": 191,
+      "line": 242,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
@@ -10009,9 +10151,9 @@
         "A provider login's quota counters are its \"usage meters\", a different thing."
       ],
       "since": "2026-12-07",
-      "source": "decisions/0108-two-meters-retire-in-stages.md",
+      "source": "decisions/0109-vapor-trail-stays-one-settling-meter.md",
       "status": "proposed",
-      "text": "The component that computes a session's fuel from native records. One fuel meter is named at a time, and the earlier one retires in stages.",
+      "text": "The component that computes a session's fuel from native records. One fuel meter settles fuel at a time, and a setting names it.",
       "was": []
     },
     "grade": {

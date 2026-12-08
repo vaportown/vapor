@@ -26,6 +26,7 @@ use vapor_proto::{
     RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
 };
 
+use crate::events_v2::HostRule;
 pub use crate::state::RoutingStatus;
 use crate::state::{DaemonState, DispatchError, RemoveAccountStateError};
 
@@ -77,17 +78,32 @@ pub fn router(state: DaemonState) -> Router {
 }
 
 pub(crate) fn relay_router(state: DaemonState) -> Router {
-    scoped_router(state, None, false)
+    scoped_router(state, None, false, HostRule::Relay)
 }
 
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
 /// optionally requiring `Authorization: Bearer <token>` on all `/v1/*` routes except
 /// `/v1/health` and `/healthz`.
 pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Router {
-    scoped_router(state, auth_token, true)
+    scoped_router(state, auth_token, true, HostRule::Socket)
 }
 
-fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) -> Router {
+/// The `Host` rule for a TCP listener: a loopback listener's port, or none for a
+/// listener on another interface, which always requires `--auth-token`.
+fn tcp_rule(addr: std::net::SocketAddr) -> HostRule {
+    if addr.ip().is_loopback() {
+        HostRule::Loopback(addr.port())
+    } else {
+        HostRule::Remote
+    }
+}
+
+fn scoped_router(
+    state: DaemonState,
+    auth_token: Option<String>,
+    local: bool,
+    rule: HostRule,
+) -> Router {
     let public = Router::new()
         .route("/v1/health", get(health))
         .route("/healthz", get(health));
@@ -138,7 +154,11 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
-        .route("/v1/events", get(events_ws));
+        .route("/v1/events", get(events_ws))
+        .nest(
+            "/v2",
+            crate::events_v2::routes(state.clone(), rule, auth_token.clone()),
+        );
 
     if local {
         protected = protected
@@ -227,20 +247,31 @@ use std::convert::identity as tcp_listener;
 
 // One HTTP/1 and WebSocket server serves both transports. The signal is boxed only
 // at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
+// When the signal fires, open `/v2` page waits and streams end too, so graceful
+// shutdown never waits on a reader.
 async fn serve_listener(
     listener: ApiListener,
     router: Router,
+    state: DaemonState,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> io::Result<()> {
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            state.event_log().close();
+        })
         .await
 }
 
 /// Serves `vapord` over a bound TCP listener.
 pub async fn serve_tcp(listener: tokio::net::TcpListener, state: DaemonState) -> io::Result<()> {
-    let local = listener.local_addr()?.ip().is_loopback();
-    axum::serve(tcp_listener(listener), scoped_router(state, None, local)).await
+    let addr = listener.local_addr()?;
+    let local = addr.ip().is_loopback();
+    axum::serve(
+        tcp_listener(listener),
+        scoped_router(state, None, local, tcp_rule(addr)),
+    )
+    .await
 }
 
 /// Serves `vapord` over a bound TCP listener with graceful shutdown.
@@ -265,10 +296,12 @@ pub async fn serve_tcp_with_auth_and_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let local = listener.local_addr()?.ip().is_loopback();
+    let addr = listener.local_addr()?;
+    let local = addr.ip().is_loopback();
     serve_listener(
         tcp_listener(listener),
-        scoped_router(state, auth_token, local),
+        scoped_router(state.clone(), auth_token, local, tcp_rule(addr)),
+        state,
         Box::pin(shutdown),
     )
     .await
@@ -306,7 +339,8 @@ where
 {
     serve_listener(
         ApiListener::Unix(listener),
-        router_with_auth(state, auth_token),
+        router_with_auth(state.clone(), auth_token),
+        state,
         Box::pin(shutdown),
     )
     .await
@@ -563,7 +597,17 @@ async fn emit_event(
     State(state): State<DaemonState>,
     Json(req): Json<EmitEventRequest>,
 ) -> StatusCode {
-    state.emit_event(req.event);
+    // Any local program can call this released route, so the log marks what arrives
+    // here as legacy, and the session record change it causes directly keeps that mark.
+    // spec[impl event.trust.legacy]
+    state.emit_event_as(
+        req.event,
+        vapor_events::Origin {
+            trust: vapor_events::Trust::Legacy,
+            cause: None,
+            depth: 0,
+        },
+    );
     StatusCode::NO_CONTENT
 }
 

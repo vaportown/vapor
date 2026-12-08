@@ -364,6 +364,16 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }
 
+    // The local token for /v2 writes is replaced at each start.
+    if let Err(err) = state.issue_local_token() {
+        eprintln!("vapord: failed to write the local token: {err}");
+    }
+    // Pool and session state live outside the store's transactions, so a crash can
+    // leave the event log and the loaded state apart. Record what differs.
+    if let Err(err) = state.reconcile_event_log().await {
+        eprintln!("vapord: failed to reconcile the event log: {err}");
+    }
+    let retention = crate::events_v2::spawn_retention(state.clone());
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -452,6 +462,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     embedding_index.abort();
     mission_supervisor.abort();
+    retention.abort();
     reaper.abort();
     if let Some(prober) = prober {
         prober.abort();

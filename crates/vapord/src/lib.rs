@@ -6,10 +6,12 @@ pub use command::run_from_env;
 mod agy_login;
 mod auto_claim;
 mod blocking;
+pub mod events_v2;
 pub mod http;
 mod missions;
 mod routing_preview;
 
+mod local_auth;
 pub mod plugin_host;
 pub mod plugins;
 pub mod probe;

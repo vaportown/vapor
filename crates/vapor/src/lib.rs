@@ -10,6 +10,7 @@ pub mod client;
 pub mod cloud;
 pub mod daemon;
 pub mod doctor;
+pub mod event_cli;
 pub mod host_tty;
 mod media;
 pub mod mission;

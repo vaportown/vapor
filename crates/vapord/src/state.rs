@@ -377,6 +377,7 @@ struct RuntimeNotes {
     auto_claim_reset: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
+    event_log: crate::events_v2::EventLogNotes,
 }
 
 impl Default for RuntimeNotes {
@@ -400,6 +401,7 @@ impl Default for RuntimeNotes {
             )
             .into(),
             auto_claims: Mutex::default(),
+            event_log: crate::events_v2::EventLogNotes::default(),
         }
     }
 }
@@ -794,9 +796,21 @@ impl DaemonState {
         self.inner.events.subscribe()
     }
 
+    /// The event log's in-memory notes: the latest position and the local token.
+    pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
+        &self.inner.runtime.event_log
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
+        self.emit_event_as(event, vapor_events::Origin::INTERNAL);
+    }
+
+    /// [`Self::emit_event`] for an event that arrived by `origin`. The log records it
+    /// with that origin's trust mark, and the session record change it causes directly
+    /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
+    pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -818,9 +832,25 @@ impl DaemonState {
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
         }
-        if !event.is_host_local() {
-            self.publish(event);
-        }
+        // The log names a session by its record; a wrapper report names the wrapper's
+        // session, so resolve it while the record is still in the table.
+        let record = updated_task
+            .as_ref()
+            .map(|task| task.id.clone())
+            .or_else(|| {
+                // Never wait on the table's lock here: persisting the table holds it
+                // while it waits on another process.
+                let wrapper = vapor_events::map::wrapper_session(&event)?;
+                self.event_log()
+                    .session_record(wrapper)
+                    .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
+            });
+        let seq = if event.is_host_local() {
+            crate::events_v2::record(self, &event, origin, record.as_deref())
+        } else {
+            self.publish_as(event, origin, record.as_deref())
+        };
+        let origin = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -833,17 +863,17 @@ impl DaemonState {
             {
                 self.mission_wake().notify_one();
             }
-            let task_event = if ended && task.origin == TaskOrigin::Terminal {
+            self.before_session_publish(&task.id);
+            if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
                 }
                 // The row goes away, but plugins still hear that the session ended.
                 self.note_lifecycle(&task);
-                PoolEvent::TaskRemoved { task_id: task.id }
+                self.publish_removal(&task.id, origin);
             } else {
-                PoolEvent::TaskUpdated(task)
-            };
-            self.publish(task_event);
+                self.publish_session(&task.id, origin);
+            }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
                 spawn_background(async move {
@@ -858,6 +888,54 @@ impl DaemonState {
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
     /// what changed about a task.
     fn publish(&self, event: PoolEvent) {
+        self.publish_as(event, vapor_events::Origin::INTERNAL, None);
+    }
+
+    /// [`Self::publish`], recording the event in the log first, so the log holds it
+    /// before any reader is told. Returns its position in the log, if it has one.
+    /// The broadcast itself is unchanged: v1 subscribers and plugins receive the same
+    /// `PoolEvent` they always have. Never call it holding the session table's lock.
+    ///
+    /// A session update or removal is published under the publish order lock (see
+    /// [`crate::events_v2::EventLogNotes`]). The daemon's own session changes go through
+    /// [`Self::publish_session`] or [`Self::publish_removal`]; a session event that
+    /// reaches here as it is, from the v1 emit route, is only ordered.
+    // spec[impl event.compat.released-readers]
+    fn publish_as(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+    ) -> Option<u64> {
+        let _order = matches!(
+            event,
+            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+        )
+        .then(|| self.publish_order());
+        self.broadcast(event, origin, session)
+    }
+
+    fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.event_log()
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The session record as the table holds it now, read under the publish order lock.
+    fn current_task(&self, id: &str) -> Option<TaskRecord> {
+        self.inner.tasks.read().ok()?.get(id)
+    }
+
+    /// Records and sends one event. Callers hold the publish order lock for session
+    /// updates and removals.
+    fn broadcast(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+    ) -> Option<u64> {
+        let seq = crate::events_v2::record(self, &event, origin, session);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -872,6 +950,56 @@ impl DaemonState {
         }
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
+        seq
+    }
+
+    /// Publishes that session record `id` changed: the record as the table holds it
+    /// now, or nothing when it is gone (its removal was, or will be, published).
+    /// Returns whether an update went out, and its position in the log.
+    fn publish_session(&self, id: &str, origin: vapor_events::Origin) -> (bool, Option<u64>) {
+        let _order = self.publish_order();
+        match self.current_task(id) {
+            Some(task) => (
+                true,
+                self.broadcast(PoolEvent::TaskUpdated(task), origin, None),
+            ),
+            None => (false, None),
+        }
+    }
+
+    /// Publishes that session record `id` was removed, or, when the table holds a
+    /// record with that id again, that record as it is now.
+    fn publish_removal(&self, id: &str, origin: vapor_events::Origin) -> Option<u64> {
+        let _order = self.publish_order();
+        let event = match self.current_task(id) {
+            Some(task) => PoolEvent::TaskUpdated(task),
+            None => PoolEvent::TaskRemoved {
+                task_id: id.to_owned(),
+            },
+        };
+        self.broadcast(event, origin, None)
+    }
+
+    /// Runs a test's hook between a session change and its publish; nothing otherwise.
+    fn before_session_publish(&self, _id: &str) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .event_log()
+                .before_publish
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                (hook.0)(self, _id);
+            }
+        }
+    }
+
+    /// [`Self::publish_session`] for the daemon's own work; whether an update went out.
+    fn publish_if_present(&self, task: TaskRecord) -> bool {
+        self.publish_session(&task.id, vapor_events::Origin::INTERNAL)
+            .0
     }
 
     /// Works out what changed about `task` since plugins last saw it and sends each change
@@ -1132,7 +1260,7 @@ impl DaemonState {
             (note.rename_epoch, note.auto_generation)
         };
         let answer = self.propose_task_name(&task, reason).await;
-        let (renamed, generate_art, title_changed) = {
+        let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;
             };
@@ -1173,16 +1301,21 @@ impl DaemonState {
             current.updated_at_secs = Self::now_secs();
             note.last_auto_rename = Some(Instant::now());
             drop(notes);
-            if changed_title || changed_facets {
+            let changed = changed_title || changed_facets;
+            if changed {
                 store.upsert(current.clone());
-                self.publish(PoolEvent::TaskUpdated(current.clone()));
             }
             (
                 current,
                 generate_art.then_some(answer.use_local_icon),
                 changed_title,
+                changed,
             )
         };
+        let (renamed, generate_art, title_changed, changed) = renamed;
+        if changed && !self.publish_if_present(renamed.clone()) {
+            return;
+        }
         self.after_rename(renamed, generate_art, title_changed)
             .await;
     }
@@ -1262,7 +1395,7 @@ impl DaemonState {
             tasks.upsert(current.clone());
             drop(notes);
             drop(tasks);
-            state.publish(PoolEvent::TaskUpdated(current));
+            state.publish_if_present(current);
             Some(())
         })
         .await;
@@ -1385,10 +1518,14 @@ impl DaemonState {
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
             store.upsert(current.clone());
-            self.publish(PoolEvent::TaskUpdated(current.clone()));
             current
         };
-        self.after_rename(renamed.clone(), generate_art, true).await;
+        self.before_session_publish(&renamed.id);
+        // The rename was written. If the record was removed since, only the publish and
+        // the follow-up work are skipped; the caller still gets the record as written.
+        if self.publish_if_present(renamed.clone()) {
+            self.after_rename(renamed.clone(), generate_art, true).await;
+        }
         Ok(Some(renamed))
     }
 
@@ -1899,7 +2036,7 @@ impl DaemonState {
                 if let Err(err) = self.persist_tasks().await {
                     eprintln!("vapord: failed to persist vapor.db after dispatch: {err}");
                 }
-                self.emit_event(PoolEvent::TaskUpdated(updated.clone()));
+                self.publish_if_present(updated.clone());
                 Ok(DispatchResponse { task: updated })
             }
             Err(err) if mission.is_some() => Err(DispatchError::Failed(format!(
@@ -1918,7 +2055,7 @@ impl DaemonState {
                     rec
                 };
                 let _ = self.persist_tasks().await;
-                self.emit_event(PoolEvent::TaskUpdated(failed));
+                self.publish_if_present(failed);
                 Err(DispatchError::Failed(err))
             }
         }
@@ -1965,7 +2102,8 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
-            state.publish(PoolEvent::TaskUpdated(task));
+            drop(tasks);
+            state.publish_if_present(task);
             Ok(())
         })
         .await
@@ -1999,7 +2137,7 @@ impl DaemonState {
 
         if let Some(ref task) = updated {
             self.persist_tasks().await?;
-            self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+            self.publish_if_present(task.clone());
         }
 
         Ok(updated)
@@ -2026,7 +2164,7 @@ impl DaemonState {
             store.adopt(&req, Some(self.inner.host_id.clone()), active_tier, now)
         };
         self.persist_tasks().await?;
-        self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        self.publish_if_present(task.clone());
         Ok(task)
     }
 
@@ -2131,7 +2269,7 @@ impl DaemonState {
         let Some(closed) = closed else {
             return Ok(self.get_task(id));
         };
-        self.publish(PoolEvent::TaskUpdated(closed.clone()));
+        self.publish_if_present(closed.clone());
         self.persist_tasks()
             .await
             .map_err(TaskControlError::Store)?;
@@ -2187,9 +2325,7 @@ impl DaemonState {
 
         if removed {
             self.persist_tasks().await?;
-            self.emit_event(PoolEvent::TaskRemoved {
-                task_id: id.to_string(),
-            });
+            self.publish_removal(id, vapor_events::Origin::INTERNAL);
         }
 
         Ok(removed)
@@ -2244,7 +2380,25 @@ impl DaemonState {
             });
         }
         drop(tasks);
+        // Records synced from another host belong to its log, so these are only sent,
+        // but under the same rule as every session publish: the table's current record,
+        // or the removal while it is gone, in order.
+        let _order = self.publish_order();
         for event in events {
+            let event = match event {
+                PoolEvent::TaskUpdated(task) => match self.current_task(&task.id) {
+                    Some(task) => PoolEvent::TaskUpdated(task),
+                    None => continue,
+                },
+                PoolEvent::TaskRemoved { task_id } => match self.current_task(&task_id) {
+                    Some(task) => PoolEvent::TaskUpdated(task),
+                    None => {
+                        self.event_log().note_session(&task_id, None);
+                        PoolEvent::TaskRemoved { task_id }
+                    }
+                },
+                other => other,
+            };
             let _ = self.inner.events.send(event);
         }
         Ok(())
@@ -2587,6 +2741,7 @@ impl DaemonState {
 
         crate::probe::invalidate_claude_reset_cache(&account_id.0);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
+        crate::events_v2::record_harness_removed(self, account_id);
         let snapshot = self.snapshot().await;
         self.emit_event(PoolEvent::Snapshot(snapshot));
 
@@ -3623,7 +3778,15 @@ impl DaemonState {
         }
         let count = settled.len();
         for event in settled {
-            self.publish(event);
+            match event {
+                PoolEvent::TaskRemoved { task_id } => {
+                    self.publish_removal(&task_id, vapor_events::Origin::INTERNAL);
+                }
+                PoolEvent::TaskUpdated(task) => {
+                    self.publish_if_present(task);
+                }
+                other => self.publish(other),
+            }
         }
         self.persist_tasks().await?;
         Ok(count)
@@ -4051,6 +4214,115 @@ mod tests {
             acquired_at_secs: now,
             expires_at_secs: now + 60,
         }
+    }
+
+    /// A daemon with one harness and one session adopted from wrapper `wrapper`.
+    async fn adopted(wrapper: &str) -> (DaemonState, String) {
+        let state = DaemonState::new(Default::default(), None, None);
+        state
+            .upsert_account(AccountRecord {
+                facets: Default::default(),
+                id: AccountId("claude:work".into()),
+                label: "work".into(),
+                provider: ProviderKind::Claude,
+                host_id: None,
+                pinned_host: None,
+                config_dir: None,
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: Default::default(),
+            })
+            .await
+            .unwrap();
+        let record = state
+            .adopt_session(AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: vapor_proto::SessionId(wrapper.into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        (state, record)
+    }
+
+    /// Removes the record, as a dismissal does, the first time a session change reaches
+    /// the window between the table and its publish.
+    fn remove_in_the_window(state: &DaemonState) {
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *state.event_log().before_publish.lock().unwrap() = Some(crate::events_v2::PublishHook(
+            Arc::new(move |state: &DaemonState, id: &str| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    state.inner.tasks.write().unwrap().remove(id);
+                    state.publish_removal(id, vapor_events::Origin::INTERNAL);
+                }
+            }),
+        ));
+    }
+
+    // A wrapper report changes its record under the table's lock and publishes after
+    // releasing it; the record is removed in between. No update follows the removal,
+    // in the broadcasts or the log, and the wrapper map forgets the record.
+    #[tokio::test]
+    async fn a_report_whose_record_is_removed_before_its_publish_sends_no_update() {
+        let (state, record) = adopted("window-1").await;
+        let mut rx = state.subscribe();
+        remove_in_the_window(&state);
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: vapor_proto::SessionId("window-1".into()),
+            activity: vapor_proto::SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        });
+        let mut heard = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                PoolEvent::TaskUpdated(task) => heard.push(format!("updated {}", task.id)),
+                PoolEvent::TaskRemoved { task_id } => heard.push(format!("removed {task_id}")),
+                _ => {}
+            }
+        }
+        assert_eq!(heard, vec![format!("removed {record}")]);
+        let logged = state
+            .vapor_store()
+            .unwrap()
+            .latest_events_by_subject(&["session.updated", "session.removed"])
+            .unwrap();
+        assert_eq!(
+            logged[&format!("session/{record}")].event_type,
+            "session.removed"
+        );
+        assert_eq!(state.event_log().session_record("window-1"), None);
+        assert_eq!(state.event_log().session_count(), 0);
+    }
+
+    // A rename is written, then the record is removed before the publish. The caller
+    // still gets the record as written; only the publish is skipped.
+    #[tokio::test]
+    async fn a_rename_whose_record_is_removed_before_its_publish_still_answers() {
+        let (state, record) = adopted("window-2").await;
+        let mut rx = state.subscribe();
+        remove_in_the_window(&state);
+        let renamed = state
+            .rename_task(&record, Some("a new name"))
+            .await
+            .unwrap()
+            .expect("the rename was written");
+        assert_eq!(renamed.title, "a new name");
+        let mut heard = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let PoolEvent::TaskUpdated(task) = event {
+                heard.push(task.id);
+            }
+        }
+        assert!(heard.is_empty(), "{heard:?}");
     }
 
     #[tokio::test]

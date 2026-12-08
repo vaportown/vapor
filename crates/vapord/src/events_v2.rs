@@ -1,0 +1,906 @@
+//! The event log on the daemon: recording each broadcast, reconciliation at start,
+//! retention, and the `/v2` routes that serve the log, behind the page guard.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{RawQuery, Request, State};
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use tokio::sync::watch;
+use vapor_events::map::{harness_state, harness_target, session_state, session_target};
+use vapor_events::{
+    Append, Draft, Loaded, LogStatus, Meta, Origin, Page, PageQuery, Reconciled, Retention,
+    StreamFrame, Timestamp, reconcile,
+};
+use vapor_proto::{AccountId, PoolEvent};
+use vapor_store::EventFilter;
+
+use crate::state::DaemonState;
+
+/// How often retention runs while the daemon is up.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How many events the stream sends per read of the log.
+const STREAM_BATCH: usize = 256;
+
+/// How long recording a broadcast waits when another process holds `vapor.db`'s
+/// write lock. The broadcast goes out either way; past this the event is counted
+/// as lost instead of holding up the caller.
+pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
+
+/// What the daemon keeps in memory for the log: the latest position, which wakes
+/// waiting readers, the person's local token, the count of broadcasts the log
+/// failed to record, whether the daemon is shutting down, which session record each
+/// wrapper session belongs to, and the lock that orders session record publishes.
+#[derive(Debug)]
+pub(crate) struct EventLogNotes {
+    head: watch::Sender<u64>,
+    local_token: StdMutex<Option<String>>,
+    lost: AtomicU64,
+    last_lost_ms: AtomicU64,
+    closing: watch::Sender<bool>,
+    /// Wrapper session id to session record id, as the log last heard of them, so a
+    /// wrapper report finds its subject without waiting on the session table's lock.
+    sessions: StdMutex<HashMap<String, String>>,
+    /// The publish order lock. The rule: every publish of a session record update or
+    /// removal holds it from reading the record's current state in the table through
+    /// the broadcast, and sends that state: the record as the table holds it now,
+    /// nothing when it is gone, a removal only while it is gone. So readers hear
+    /// session changes in the table's order, and no update follows a removal. Lock
+    /// order: this lock, then the table's; never take it holding the table's lock.
+    pub(crate) order: StdMutex<()>,
+    /// Tests run this between a session change and its publish, to act in that window.
+    #[cfg(test)]
+    pub(crate) before_publish: StdMutex<Option<PublishHook>>,
+}
+
+/// What a test runs between a session record change and its publish.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PublishHook(pub(crate) Arc<HookFn>);
+
+#[cfg(test)]
+type HookFn = dyn Fn(&DaemonState, &str) + Send + Sync;
+
+#[cfg(test)]
+impl std::fmt::Debug for PublishHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublishHook")
+    }
+}
+
+impl Default for EventLogNotes {
+    fn default() -> Self {
+        Self {
+            head: watch::Sender::new(0),
+            local_token: StdMutex::new(None),
+            lost: AtomicU64::new(0),
+            last_lost_ms: AtomicU64::new(0),
+            closing: watch::Sender::new(false),
+            sessions: StdMutex::new(HashMap::new()),
+            order: StdMutex::new(()),
+            #[cfg(test)]
+            before_publish: StdMutex::new(None),
+        }
+    }
+}
+
+impl EventLogNotes {
+    fn local_token(&self) -> Option<String> {
+        self.local_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Ends every page wait and stream, so the server's graceful shutdown never
+    /// waits on a reader.
+    pub(crate) fn close(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// How many broadcasts the log failed to record, and when the latest was lost.
+    pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
+        let lost = self.lost.load(Ordering::Relaxed);
+        let at = self.last_lost_ms.load(Ordering::Relaxed);
+        (lost, (lost > 0).then(|| Timestamp::from_millis(at)))
+    }
+
+    /// The session record a wrapper session belongs to, as the log last heard.
+    pub(crate) fn session_record(&self, wrapper: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(wrapper)
+            .cloned()
+    }
+
+    /// Forgets wrapper sessions whose record is no longer in `records`.
+    pub(crate) fn keep_sessions(&self, records: &std::collections::HashSet<String>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, id| records.contains(id));
+    }
+
+    /// How many wrapper sessions the map holds.
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Notes which wrapper session a record has, or that the record is gone.
+    pub(crate) fn note_session(&self, record: &str, wrapper: Option<&str>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, id| id != record);
+        if let Some(wrapper) = wrapper {
+            sessions.insert(wrapper.to_owned(), record.to_owned());
+        }
+    }
+
+    fn note_lost(&self, count: u64, at: Timestamp) {
+        self.lost.fetch_add(count, Ordering::Relaxed);
+        self.last_lost_ms.store(at.millis(), Ordering::Relaxed);
+    }
+}
+
+/// Resolves when the daemon starts shutting down.
+async fn closing(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|closing| *closing).await;
+}
+
+fn now() -> Timestamp {
+    Timestamp::from_millis(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+    )
+}
+
+/// Appends built-in drafts in one transaction and returns the position of the last
+/// one recorded. `busy` bounds the wait for another process's write lock.
+///
+/// A failure to record never holds up the broadcast: it is logged and counted, and
+/// `GET /v2/meta` reports the count.
+pub(crate) fn append_drafts(
+    state: &DaemonState,
+    drafts: Vec<Draft>,
+    origin: Origin,
+    busy: Option<Duration>,
+) -> Option<u64> {
+    if drafts.is_empty() {
+        return None;
+    }
+    let received = now();
+    let count = drafts.len() as u64;
+    let types: Vec<&str> = drafts.iter().map(|draft| draft.event_type).collect();
+    let appended = state
+        .vapor_store()
+        .map_err(|e| e.to_string())
+        .and_then(|db| {
+            let appends = drafts
+                .into_iter()
+                .map(|draft| Append::built_in(draft, &state.host_id().0, origin, received))
+                .collect::<Result<Vec<_>, _>>()?;
+            db.append_events(&appends, busy)
+        });
+    match appended {
+        Ok(events) => {
+            let last = events.into_iter().flatten().map(|event| event.seq).max();
+            if let Some(seq) = last {
+                state.event_log().head.send_replace(seq);
+            }
+            last
+        }
+        Err(err) => {
+            state.event_log().note_lost(count, received);
+            eprintln!(
+                "vapord: the event log did not record {}: {err}",
+                types.join(", ")
+            );
+            None
+        }
+    }
+}
+
+/// Records the log events a broadcast stands for, before any reader hears of it.
+/// `session` is the session record a wrapper report belongs to, when the daemon
+/// knows it. Session records that a paired host synced here belong to that host's
+/// log.
+///
+/// Callers must not hold the session table's lock: the append can wait up to
+/// [`APPEND_BUSY`] for the store.
+// spec[impl event.log.single]
+pub(crate) fn record(
+    state: &DaemonState,
+    event: &PoolEvent,
+    origin: Origin,
+    session: Option<&str>,
+) -> Option<u64> {
+    match event {
+        PoolEvent::TaskUpdated(task) => state
+            .event_log()
+            .note_session(&task.id, task.session_id.as_ref().map(|s| s.0.as_str())),
+        PoolEvent::TaskRemoved { task_id } => state.event_log().note_session(task_id, None),
+        _ => {}
+    }
+    if let PoolEvent::TaskUpdated(task) = event
+        && task
+            .host_id
+            .as_ref()
+            .is_some_and(|host| host != state.host_id())
+    {
+        return None;
+    }
+    append_drafts(
+        state,
+        vapor_events::map::from_pool_event(event, session),
+        origin,
+        Some(APPEND_BUSY),
+    )
+}
+
+/// Records that a harness was removed from the pool.
+pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
+    if let Some((subject, refs)) = harness_target(&id.0) {
+        let draft = Draft {
+            event_type: "harness.removed",
+            subject,
+            refs,
+            time: None,
+            data: serde_json::json!({}),
+        };
+        append_drafts(state, vec![draft], Origin::INTERNAL, Some(APPEND_BUSY));
+    }
+}
+
+/// Compares the harnesses and sessions the daemon loaded with the last state the
+/// log recorded for each, and records a correcting event for every difference, all
+/// in one transaction. Returns how many it recorded.
+///
+/// The session and harness families are appended after their in-memory change, so
+/// a crash between the two can leave them apart; this is what puts them back.
+// spec[impl event.log.reconcile]
+pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
+    let db = state.vapor_store().map_err(|e| e.to_string())?;
+    let accounts = state.snapshot().await.accounts;
+    let harnesses: Vec<Loaded> = accounts
+        .iter()
+        .filter_map(|account| {
+            let (subject, refs) = harness_target(&account.id.0)?;
+            Some(Loaded {
+                subject,
+                refs,
+                data: harness_state(account),
+            })
+        })
+        .collect();
+    let tasks = state.list_tasks();
+    for task in &tasks {
+        state
+            .event_log()
+            .note_session(&task.id, task.session_id.as_ref().map(|s| s.0.as_str()));
+    }
+    let sessions: Vec<Loaded> = tasks
+        .iter()
+        .filter(|task| {
+            task.host_id
+                .as_ref()
+                .is_none_or(|host| host == state.host_id())
+        })
+        .filter_map(|task| {
+            let (subject, refs) = session_target(task)?;
+            Some(Loaded {
+                subject,
+                refs,
+                data: session_state(task),
+            })
+        })
+        .collect();
+    let mut drafts = Vec::new();
+    for (family, loaded) in [
+        (Reconciled::Harness, &harnesses),
+        (Reconciled::Session, &sessions),
+    ] {
+        let recorded = db.latest_events_by_subject(&[family.updated(), family.removed()])?;
+        drafts.extend(reconcile(family, loaded, &recorded));
+    }
+    let count = drafts.len();
+    if count > 0 && append_drafts(state, drafts, Origin::INTERNAL, None).is_none() {
+        return Err("the correcting events were not recorded".into());
+    }
+    Ok(count)
+}
+
+/// Runs retention at start and then every hour, on a blocking thread and in
+/// bounded batches, so no async worker and no publisher waits on a large delete.
+pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
+    crate::spawn_background(async move {
+        let mut tick = tokio::time::interval(RETENTION_INTERVAL);
+        loop {
+            tick.tick().await;
+            let Ok(db) = state.vapor_store() else {
+                continue;
+            };
+            // Records the table dropped without a removal leave the wrapper map here,
+            // under the publish order lock, so an adoption cannot fall between the
+            // look at the table and the pruning of the map.
+            {
+                let _order = state
+                    .event_log()
+                    .order
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let records: std::collections::HashSet<String> =
+                    state.list_tasks().into_iter().map(|task| task.id).collect();
+                state.event_log().keep_sessions(&records);
+            }
+            let closing = state.event_log().closing.subscribe();
+            let pruned = crate::blocking::run(move || {
+                // Shutdown does not wait for a long run: it stops between batches.
+                db.prune_events_until(Retention::DEFAULT, now().millis(), &|| *closing.borrow())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|pruned| pruned);
+            if let Err(err) = pruned {
+                eprintln!("vapord: event retention failed: {err}");
+            }
+        }
+    })
+}
+
+/// Where requests to a router come from, which decides the `Host` a request may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostRule {
+    /// A loopback TCP listener on this port: `Host` names a loopback address and it.
+    Loopback(u16),
+    /// A TCP listener on another interface. Those always require the bearer token
+    /// set with `--auth-token`, and the machine's names are not known here.
+    Remote,
+    /// A Unix socket: `Host` is absent or names a loopback address.
+    Socket,
+    /// Requests the relay agent builds in this process: they carry no `Host`.
+    Relay,
+}
+
+#[derive(Clone)]
+pub(crate) struct Guard {
+    rule: HostRule,
+    state: DaemonState,
+    /// The `--auth-token`, which also acts as the person.
+    auth_token: Option<Arc<String>>,
+}
+
+fn loopback_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
+}
+
+/// Splits `Host` into a name and an optional port.
+fn split_host(host: &str) -> Option<(&str, Option<u16>)> {
+    let (name, port) = if host.starts_with('[') {
+        let end = host.find(']')?;
+        let (name, rest) = host.split_at(end + 1);
+        (name, rest.strip_prefix(':'))
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        }
+    };
+    let port = match port {
+        Some(port) => Some(port.parse().ok()?),
+        None => None,
+    };
+    Some((name, port))
+}
+
+fn host_allowed(rule: HostRule, host: Option<&str>) -> bool {
+    match (rule, host) {
+        (HostRule::Remote, _) | (HostRule::Relay, None) | (HostRule::Socket, None) => true,
+        (HostRule::Relay, Some(_)) | (HostRule::Loopback(_), None) => false,
+        (HostRule::Socket, Some(host)) => {
+            split_host(host).is_some_and(|(name, _)| loopback_name(name))
+        }
+        (HostRule::Loopback(port), Some(host)) => {
+            split_host(host).is_some_and(|(name, given)| loopback_name(name) && given == Some(port))
+        }
+    }
+}
+
+/// Why a request was refused, if it was: a page's request, or a write without a token.
+pub(crate) fn refusal(
+    rule: HostRule,
+    method: &Method,
+    headers: &HeaderMap,
+    token: Option<&str>,
+    auth_token: Option<&str>,
+) -> Option<(StatusCode, &'static str)> {
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
+    let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach /v2 routes");
+    if headers.contains_key(ORIGIN) {
+        return Some(forbidden);
+    }
+    if header("sec-fetch-site").is_some_and(|site| site != "none") {
+        return Some(forbidden);
+    }
+    let hosts: Vec<_> = headers.get_all(HOST).iter().collect();
+    let host = match hosts.as_slice() {
+        [] => None,
+        [one] => match one.to_str() {
+            Ok(host) => Some(host),
+            Err(_) => return Some(forbidden),
+        },
+        _ => return Some(forbidden),
+    };
+    if !host_allowed(rule, host) {
+        return Some(forbidden);
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return None;
+    }
+    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        let json = header("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return Some((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
+        }
+    }
+    if rule == HostRule::Relay {
+        return Some((
+            StatusCode::FORBIDDEN,
+            "this route does not accept changes through Cloud Relay",
+        ));
+    }
+    let presented = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
+    let matches = |expected: Option<&str>| {
+        expected
+            .filter(|expected| !expected.trim().is_empty())
+            .zip(presented)
+            .is_some_and(|(e, p)| crate::http::constant_time_eq(e.as_bytes(), p.as_bytes()))
+    };
+    if matches(token) || matches(auth_token) {
+        None
+    } else {
+        Some((
+            StatusCode::UNAUTHORIZED,
+            "send the local token from the daemon's local-token file",
+        ))
+    }
+}
+
+async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
+    let token = guard.state.event_log().local_token();
+    match refusal(
+        guard.rule,
+        req.method(),
+        req.headers(),
+        token.as_deref(),
+        guard.auth_token.as_deref().map(String::as_str),
+    ) {
+        Some((status, message)) => {
+            (status, Json(serde_json::json!({ "error": message }))).into_response()
+        }
+        None => next.run(req).await,
+    }
+}
+
+/// The `/v2` routes, to nest under `/v2`. Every path below it, known or not, passes
+/// the page guard first.
+pub(crate) fn routes(
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let guard = Arc::new(Guard {
+        rule,
+        state,
+        auth_token: auth_token
+            .filter(|token| !token.trim().is_empty())
+            .map(Arc::new),
+    });
+    Router::new()
+        .route("/meta", get(meta))
+        .route("/events", get(events_page))
+        .route("/events/stream", get(events_stream))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(guard, page_guard))
+}
+
+async fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "no such /v2 route" })),
+    )
+        .into_response()
+}
+
+fn bad_request(message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+fn unavailable(message: String) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+/// The log's identity and latest position. Like every `/v2` read of the store it runs
+/// on the blocking pool: the store's lock can be held for seconds by a write waiting
+/// on another process, and that must not hold an async worker.
+async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        Ok((db.event_log_id()?, db.event_head()?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
+    let (lost, last_lost) = state.event_log().lost();
+    let (id, head) = log_position(&state).await.unwrap_or_default();
+    Json(Meta::for_host(
+        &state.host_id().0,
+        LogStatus {
+            id,
+            head,
+            lost,
+            last_lost,
+        },
+    ))
+}
+
+fn filter(query: &PageQuery) -> EventFilter {
+    EventFilter {
+        event_type: query.event_type.clone(),
+        subject: query.subject.clone(),
+    }
+}
+
+/// One page of the log, read on the blocking pool (see [`log_position`]).
+async fn read_page(
+    state: &DaemonState,
+    after: u64,
+    limit: usize,
+    filter: &EventFilter,
+) -> Result<Page, String> {
+    let (state, filter) = (state.clone(), filter.clone());
+    crate::blocking::run(move || {
+        state
+            .vapor_store()
+            .map_err(|e| e.to_string())?
+            .events_after(&state.host_id().0, after, limit, &filter)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// spec[impl event.log.single]
+// spec[impl event.cursor.resume]
+async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
+    let query = match PageQuery::parse(raw.as_deref()) {
+        Ok(query) => query,
+        Err(err) => return bad_request(err),
+    };
+    let filter = filter(&query);
+    // Watch before reading, so an append between the read and the wait wakes us.
+    let mut head = state.event_log().head.subscribe();
+    let closed = state.event_log().closing.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(query.wait_secs);
+    loop {
+        head.mark_unchanged();
+        let page = match read_page(&state, query.after, query.limit, &filter).await {
+            Ok(page) => page,
+            Err(err) => return unavailable(err),
+        };
+        let empty = page.events.is_empty() && page.gap.is_none();
+        if !empty || query.wait_secs == 0 || *closed.borrow() {
+            return Json(page).into_response();
+        }
+        tokio::select! {
+            changed = tokio::time::timeout_at(deadline, head.changed()) => match changed {
+                Ok(Ok(())) => continue,
+                _ => return Json(page).into_response(),
+            },
+            () = closing(closed.clone()) => return Json(page).into_response(),
+        }
+    }
+}
+
+async fn events_stream(
+    ws: WebSocketUpgrade,
+    State(state): State<DaemonState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = match PageQuery::parse(raw.as_deref()) {
+        Ok(query) if query.wait_secs == 0 && query.limit == vapor_events::query::DEFAULT_LIMIT => {
+            query
+        }
+        Ok(_) => return bad_request("the stream takes after, type, and subject only".into()),
+        Err(err) => return bad_request(err),
+    };
+    ws.on_upgrade(move |socket| stream(socket, state, query))
+}
+
+async fn send(socket: &mut WebSocket, frame: &StreamFrame) -> Result<(), ()> {
+    let text = serde_json::to_string(frame).map_err(|_| ())?;
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
+}
+
+/// Replays the log after the reader's position, then sends each new event as it is
+/// recorded. The stream reads the log itself, so a slow reader only waits; it never
+/// skips an event or receives a substitute.
+// spec[impl event.cursor.resume]
+async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
+    let filter = filter(&query);
+    let mut after = query.after;
+    let mut head = state.event_log().head.subscribe();
+    let closed = state.event_log().closing.subscribe();
+    let Ok((log, at)) = log_position(&state).await else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let hello = StreamFrame::Hello {
+        host: state.host_id().0.clone(),
+        log,
+        head: at,
+    };
+    if send(&mut socket, &hello).await.is_err() {
+        return;
+    }
+    loop {
+        if *closed.borrow() {
+            break;
+        }
+        head.mark_unchanged();
+        let page = match read_page(&state, after, STREAM_BATCH, &filter).await {
+            Ok(page) => page,
+            Err(_) => break,
+        };
+        if let Some(gap) = page.gap
+            && send(
+                &mut socket,
+                &StreamFrame::Gap {
+                    from: gap.from,
+                    to: gap.to,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let caught_up = page.events.len() < STREAM_BATCH;
+        for event in page.events {
+            if send(
+                &mut socket,
+                &StreamFrame::Event {
+                    event: Box::new(event),
+                },
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+        after = page.next;
+        if !caught_up {
+            continue;
+        }
+        loop {
+            tokio::select! {
+                changed = head.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                () = closing(closed.clone()) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+impl DaemonState {
+    /// How many page waits and streams are following the log now. For tests.
+    #[doc(hidden)]
+    pub fn event_followers(&self) -> usize {
+        self.event_log().head.receiver_count()
+    }
+
+    /// Sets the person's local token that `/v2` writes must present.
+    pub fn set_local_token(&self, token: String) {
+        *self
+            .event_log()
+            .local_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    /// Writes a new local token beside the daemon's database and uses it. A daemon
+    /// with no database folder keeps no token, and `/v2` writes stay closed.
+    pub fn issue_local_token(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        let Some(dir) = self
+            .database_path()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        else {
+            return Ok(None);
+        };
+        let token = crate::local_auth::issue(&dir)?;
+        self.set_local_token(token);
+        Ok(Some(dir.join(crate::local_auth::TOKEN_FILE)))
+    }
+
+    /// Reconciles the event log with the state this daemon loaded.
+    pub async fn reconcile_event_log(&self) -> Result<usize, String> {
+        reconcile_at_start(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn the_page_guard_refuses_pages_foreign_hosts_and_untokened_writes() {
+        let get = Method::GET;
+        let post = Method::POST;
+        let rule = HostRule::Loopback(7845);
+        let ok =
+            |m: &Method, h: &[(&'static str, &str)]| refusal(rule, m, &headers(h), Some("t"), None);
+        assert_eq!(ok(&get, &[("host", "127.0.0.1:7845")]), None);
+        assert_eq!(ok(&get, &[("host", "localhost:7845")]), None);
+        assert_eq!(ok(&get, &[("host", "[::1]:7845")]), None);
+        assert_eq!(
+            ok(
+                &get,
+                &[("host", "127.0.0.1:7845"), ("sec-fetch-site", "none")]
+            ),
+            None
+        );
+        for refused in [
+            vec![
+                ("host", "127.0.0.1:7845"),
+                ("origin", "https://evil.example"),
+            ],
+            vec![("host", "127.0.0.1:7845"), ("origin", "null")],
+            vec![("host", "127.0.0.1:7845"), ("sec-fetch-site", "cross-site")],
+            vec![
+                ("host", "127.0.0.1:7845"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            // DNS rebinding: a page's name resolved to 127.0.0.1.
+            vec![("host", "evil.example:7845")],
+            vec![("host", "127.0.0.1:7846")],
+            vec![("host", "127.0.0.1")],
+            vec![("host", "127.0.0.1:7845"), ("host", "127.0.0.1:7845")],
+            vec![],
+        ] {
+            assert_eq!(
+                ok(&get, &refused).map(|r| r.0),
+                Some(StatusCode::FORBIDDEN),
+                "{refused:?}"
+            );
+        }
+        let json = ("content-type", "application/json; charset=utf-8");
+        let host = ("host", "127.0.0.1:7845");
+        assert_eq!(
+            ok(&post, &[host, json]).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            ok(&post, &[host, json, ("authorization", "Bearer wrong")]).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            ok(&post, &[host, json, ("authorization", "Bearer t")]),
+            None
+        );
+        assert_eq!(
+            ok(
+                &post,
+                &[
+                    host,
+                    ("content-type", "text/plain"),
+                    ("authorization", "Bearer t")
+                ]
+            )
+            .map(|r| r.0),
+            Some(StatusCode::FORBIDDEN),
+            "a form or text post is what a page can send without a preflight"
+        );
+        assert_eq!(
+            ok(&Method::DELETE, &[host]).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // An empty token never matches, even against an empty `Bearer `.
+        assert_eq!(
+            refusal(
+                rule,
+                &post,
+                &headers(&[host, json, ("authorization", "Bearer ")]),
+                Some(""),
+                Some(" "),
+            )
+            .map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // With no local token issued, writes stay closed.
+        assert_eq!(
+            refusal(
+                rule,
+                &post,
+                &headers(&[host, json, ("authorization", "Bearer t")]),
+                None,
+                None
+            )
+            .map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // The socket accepts no Host or a loopback one; the relay accepts no Host.
+        let socket =
+            |h: &[(&'static str, &str)]| refusal(HostRule::Socket, &get, &headers(h), None, None);
+        assert_eq!(socket(&[]), None);
+        assert_eq!(socket(&[("host", "localhost")]), None);
+        assert!(socket(&[("host", "evil.example")]).is_some());
+        let relay = |m: &Method, h: &[(&'static str, &str)]| {
+            refusal(HostRule::Relay, m, &headers(h), Some("t"), None)
+        };
+        assert_eq!(relay(&get, &[]), None);
+        assert!(relay(&get, &[("host", "127.0.0.1:7845")]).is_some());
+        assert_eq!(
+            relay(&post, &[json, ("authorization", "Bearer t")]).map(|r| r.0),
+            Some(StatusCode::FORBIDDEN)
+        );
+    }
+}

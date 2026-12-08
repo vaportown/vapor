@@ -16,6 +16,12 @@
       "goal": 4,
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
+    "event_append_us_p95": {
+      "max": 180,
+      "unit": "us",
+      "goal": 150,
+      "note": "p95 time a publish caller waits to record one broadcast: mapping a session record update to session.updated, the envelope check, and the append under the store lock with the daemon's 50 ms busy limit, on a file-backed log (release), best of three runs of 2,000 appends. Single runs on Linux CI measured 72, 136, 139, and 144 us by runner class, and 120-125 us on idle Apple silicon; the limit is 1.25 times the highest CI reading. p99 is printed as event_append_us_p99 (1.7 ms on Apple silicon, 3 to 5.4 ms on Linux CI) and tracks WAL checkpoint syncs, not the code."
+    },
     "vt_parse_mb_per_sec": {
       "min": 130,
       "unit": "MB/s",
@@ -29,22 +35,22 @@
       "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
-      "max": 4.0,
+      "max": 4.19,
       "unit": "MiB",
       "goal": 3.0,
-      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB)."
     },
     "runtime_image_mb": {
-      "max": 7.0,
+      "max": 7.26,
       "unit": "MiB",
       "goal": 6.0,
-      "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB."
+      "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB. Raised 7.0 -> 7.26 MiB for the event log, by its measured growth on x86_64 glibc (7,197,984 -> 7,466,448 bytes)."
     },
     "installed_executables_mb": {
-      "max": 13.0,
+      "max": 13.26,
       "unit": "MiB",
       "goal": 12.0,
-      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes."
+      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes. Raised 13.0 -> 13.26 MiB for the event log, by its measured growth on x86_64 glibc (13,437,496 -> 13,708,680 bytes)."
     }
   },
   "releaseTargets": {
@@ -54,8 +60,8 @@
       "executablesMiB": 10.5
     },
     "aarch64-unknown-linux-musl": {
-      "imageMiB": 7,
-      "executablesMiB": 13.25
+      "imageMiB": 7.25,
+      "executablesMiB": 13.5
     }
   }
 }

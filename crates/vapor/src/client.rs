@@ -1632,6 +1632,38 @@ impl VaporClient {
         Ok(mission)
     }
 
+    /// Reads a `/v2` resource from a daemon on this host and returns its status and
+    /// body. The `/v2` event routes are not served through Cloud Relay.
+    pub(crate) async fn v2_get(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("Connect to vapord to read the event log.")?;
+        if matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if !base_path.is_empty()) {
+            return Err(
+                "The event log is readable only on its own host. Run this command there.".into(),
+            );
+        }
+        let response = http_request_async_with_auth(
+            ep,
+            "GET",
+            path,
+            None,
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            timeout,
+        )
+        .await
+        .map_err(|err| {
+            format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
+        })?;
+        Ok((response.status, response.body))
+    }
+
     pub(crate) async fn mission_request<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
