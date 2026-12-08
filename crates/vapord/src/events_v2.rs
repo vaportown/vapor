@@ -22,8 +22,10 @@ use vapor_events::{
 };
 use vapor_proto::{AccountId, PoolEvent};
 use vapor_store::EventFilter;
+use vapor_store::triggers::TriggerRetention;
 
 use crate::state::DaemonState;
+use crate::tokens::Writer;
 
 /// How often retention runs while the daemon is up.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -35,6 +37,9 @@ const STREAM_BATCH: usize = 256;
 /// write lock. The broadcast goes out either way; past this the event is counted
 /// as lost instead of holding up the caller.
 pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
+
+/// The start of every producer id the daemon gives a wrapper report's event.
+pub(crate) const REPORT_ID_PREFIX: &str = "report/";
 
 /// What the daemon keeps in memory for the log: the latest position, which wakes
 /// waiting readers, the person's local token, the count of broadcasts the log
@@ -201,6 +206,7 @@ pub(crate) fn append_drafts(
     drafts: Vec<Draft>,
     origin: Origin,
     busy: Option<Duration>,
+    id: Option<&str>,
 ) -> Option<u64> {
     if drafts.is_empty() {
         return None;
@@ -214,8 +220,18 @@ pub(crate) fn append_drafts(
         .and_then(|db| {
             let appends = drafts
                 .into_iter()
-                .map(|draft| Append::built_in(draft, &state.host_id().0, origin, received))
-                .collect::<Result<Vec<_>, _>>()?;
+                .enumerate()
+                .map(|(index, draft)| {
+                    let mut append = Append::built_in(draft, &state.host_id().0, origin, received)?;
+                    // A producer id names each event the change stands for.
+                    append.id = id.map(|id| match index {
+                        0 => id.to_owned(),
+                        n => format!("{id}/{n}"),
+                    });
+                    append.check()?;
+                    Ok(append)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             db.append_events(&appends, busy)
         });
     match appended {
@@ -242,6 +258,9 @@ pub(crate) fn append_drafts(
 /// knows it. Session records that a paired host synced here belong to that host's
 /// log.
 ///
+/// `id` is the producer id a wrapper report gives the event, so a repeated report
+/// records nothing.
+///
 /// Callers must not hold the session table's lock: the append can wait up to
 /// [`APPEND_BUSY`] for the store.
 // spec[impl event.log.single]
@@ -250,6 +269,7 @@ pub(crate) fn record(
     event: &PoolEvent,
     origin: Origin,
     session: Option<&str>,
+    id: Option<&str>,
 ) -> Option<u64> {
     match event {
         PoolEvent::TaskUpdated(task) => state
@@ -271,6 +291,7 @@ pub(crate) fn record(
         vapor_events::map::from_pool_event(event, session),
         origin,
         Some(APPEND_BUSY),
+        id,
     )
 }
 
@@ -284,7 +305,13 @@ pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
             time: None,
             data: serde_json::json!({}),
         };
-        append_drafts(state, vec![draft], Origin::INTERNAL, Some(APPEND_BUSY));
+        append_drafts(
+            state,
+            vec![draft],
+            Origin::INTERNAL,
+            Some(APPEND_BUSY),
+            None,
+        );
     }
 }
 
@@ -340,14 +367,15 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
         drafts.extend(reconcile(family, loaded, &recorded));
     }
     let count = drafts.len();
-    if count > 0 && append_drafts(state, drafts, Origin::INTERNAL, None).is_none() {
+    if count > 0 && append_drafts(state, drafts, Origin::INTERNAL, None, None).is_none() {
         return Err("the correcting events were not recorded".into());
     }
     Ok(count)
 }
 
 /// Runs retention at start and then every hour, on a blocking thread and in
-/// bounded batches, so no async worker and no publisher waits on a large delete.
+/// bounded batches, so no async worker and no publisher waits on a large delete:
+/// the event log's, then finished trigger firings and stored trigger commands.
 pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
         let mut tick = tokio::time::interval(RETENTION_INTERVAL);
@@ -372,13 +400,33 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
             let closing = state.event_log().closing.subscribe();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
-                db.prune_events_until(Retention::DEFAULT, now().millis(), &|| *closing.borrow())
+                let stop = || *closing.borrow();
+                let at = now().millis();
+                // Each table goes on its own: a failure in one never stops the other.
+                [
+                    db.prune_events_until(Retention::DEFAULT, at, &stop)
+                        .map_err(|e| format!("event retention failed: {e}")),
+                    db.prune_triggers_until(TriggerRetention::DEFAULT, at, &stop)
+                        .map_err(|e| format!("trigger retention failed: {e}")),
+                    // A wrapper repeats a report within seconds; its id is kept as long
+                    // as the log keeps events, and never while the log holds its event.
+                    db.prune_event_ids_until(
+                        vapor_events::DAEMON_SOURCE,
+                        REPORT_ID_PREFIX,
+                        at.saturating_sub(Retention::DEFAULT.max_age_ms),
+                        &stop,
+                    )
+                    .map_err(|e| format!("report id retention failed: {e}")),
+                ]
             })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|pruned| pruned);
-            if let Err(err) = pruned {
-                eprintln!("vapord: event retention failed: {err}");
+            .await;
+            match pruned {
+                Ok(results) => {
+                    for err in results.into_iter().filter_map(Result::err) {
+                        eprintln!("vapord: {err}");
+                    }
+                }
+                Err(err) => eprintln!("vapord: retention stopped: {err}"),
             }
         }
     })
@@ -442,36 +490,42 @@ fn host_allowed(rule: HostRule, host: Option<&str>) -> bool {
     }
 }
 
+/// A refused request's status and message.
+pub(crate) type Refused = (StatusCode, &'static str);
+
 /// Why a request was refused, if it was: a page's request, or a write without a token.
+/// A write that passes is answered with its writer: the person for the local token
+/// or `--auth-token`, or what `issued` finds for a token this daemon issued.
 pub(crate) fn refusal(
     rule: HostRule,
     method: &Method,
     headers: &HeaderMap,
     token: Option<&str>,
     auth_token: Option<&str>,
-) -> Option<(StatusCode, &'static str)> {
+    issued: &dyn Fn(&str) -> Option<Writer>,
+) -> Result<Option<Writer>, Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach /v2 routes");
     if headers.contains_key(ORIGIN) {
-        return Some(forbidden);
+        return Err(forbidden);
     }
     if header("sec-fetch-site").is_some_and(|site| site != "none") {
-        return Some(forbidden);
+        return Err(forbidden);
     }
     let hosts: Vec<_> = headers.get_all(HOST).iter().collect();
     let host = match hosts.as_slice() {
         [] => None,
         [one] => match one.to_str() {
             Ok(host) => Some(host),
-            Err(_) => return Some(forbidden),
+            Err(_) => return Err(forbidden),
         },
-        _ => return Some(forbidden),
+        _ => return Err(forbidden),
     };
     if !host_allowed(rule, host) {
-        return Some(forbidden);
+        return Err(forbidden);
     }
     if matches!(*method, Method::GET | Method::HEAD) {
-        return None;
+        return Ok(None);
     }
     if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
         let json = header("content-type").is_some_and(|value| {
@@ -481,11 +535,11 @@ pub(crate) fn refusal(
                 .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
         });
         if !json {
-            return Some((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
+            return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
         }
     }
     if rule == HostRule::Relay {
-        return Some((
+        return Err((
             StatusCode::FORBIDDEN,
             "this route does not accept changes through Cloud Relay",
         ));
@@ -498,34 +552,34 @@ pub(crate) fn refusal(
             .is_some_and(|(e, p)| crate::http::constant_time_eq(e.as_bytes(), p.as_bytes()))
     };
     if matches(token) || matches(auth_token) {
-        None
-    } else {
-        Some((
-            StatusCode::UNAUTHORIZED,
-            "send the local token from the daemon's local-token file",
-        ))
+        return Ok(Some(Writer::Person));
     }
+    presented.and_then(issued).map(Some).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "send the local token from the daemon's local-token file",
+    ))
 }
 
 async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
     let token = guard.state.event_log().local_token();
+    let tokens = guard.state.tokens();
     match refusal(
         guard.rule,
         req.method(),
         req.headers(),
         token.as_deref(),
         guard.auth_token.as_deref().map(String::as_str),
+        &|presented| tokens.resolve(presented),
     ) {
-        Some((status, message)) => {
+        Err((status, message)) => {
             (status, Json(serde_json::json!({ "error": message }))).into_response()
         }
-        None => {
+        Ok(writer) => {
             let mut req = req;
-            // A write passed the token check; every token this daemon issues today
-            // is the person's. Routes take the writer from here, never from the body.
-            if !matches!(*req.method(), Method::GET | Method::HEAD) {
-                req.extensions_mut()
-                    .insert(crate::triggers_v2::Writer::PERSON);
+            // A write passed the token check. Routes take the writer from here,
+            // never from the body.
+            if let Some(writer) = writer {
+                req.extensions_mut().insert(writer);
             }
             next.run(req).await
         }
@@ -550,6 +604,8 @@ pub(crate) fn routes(
         .route("/meta", get(meta))
         .route("/events", get(events_page))
         .route("/events/stream", get(events_stream))
+        // The wrapper's reports sit behind the same guard, and take its token.
+        .merge(crate::reports_v2::routes())
         // The trigger routes sit behind the same guard as the log.
         // spec[impl trigger.write.page-guard]
         .merge(crate::triggers_v2::routes())
@@ -606,10 +662,15 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             last_lost,
         },
     );
-    meta.features.push(vapor_events::Feature {
-        name: vapor_triggers::TRIGGERS_FEATURE.to_owned(),
-        levels: Vec::new(),
-    });
+    for name in [
+        vapor_triggers::TRIGGERS_FEATURE,
+        vapor_events::REPORTS_FEATURE,
+    ] {
+        meta.features.push(vapor_events::Feature {
+            name: name.to_owned(),
+            levels: Vec::new(),
+        });
+    }
     Json(meta)
 }
 
@@ -835,8 +896,10 @@ mod tests {
         let get = Method::GET;
         let post = Method::POST;
         let rule = HostRule::Loopback(7845);
-        let ok =
-            |m: &Method, h: &[(&'static str, &str)]| refusal(rule, m, &headers(h), Some("t"), None);
+        let none = |_: &str| None;
+        let ok = |m: &Method, h: &[(&'static str, &str)]| {
+            refusal(rule, m, &headers(h), Some("t"), None, &none).err()
+        };
         assert_eq!(ok(&get, &[("host", "127.0.0.1:7845")]), None);
         assert_eq!(ok(&get, &[("host", "localhost:7845")]), None);
         assert_eq!(ok(&get, &[("host", "[::1]:7845")]), None);
@@ -910,7 +973,9 @@ mod tests {
                 &headers(&[host, json, ("authorization", "Bearer ")]),
                 Some(""),
                 Some(" "),
+                &none,
             )
+            .err()
             .map(|r| r.0),
             Some(StatusCode::UNAUTHORIZED)
         );
@@ -921,25 +986,72 @@ mod tests {
                 &post,
                 &headers(&[host, json, ("authorization", "Bearer t")]),
                 None,
-                None
+                None,
+                &none,
             )
+            .err()
             .map(|r| r.0),
             Some(StatusCode::UNAUTHORIZED)
         );
         // The socket accepts no Host or a loopback one; the relay accepts no Host.
-        let socket =
-            |h: &[(&'static str, &str)]| refusal(HostRule::Socket, &get, &headers(h), None, None);
+        let socket = |h: &[(&'static str, &str)]| {
+            refusal(HostRule::Socket, &get, &headers(h), None, None, &none).err()
+        };
         assert_eq!(socket(&[]), None);
         assert_eq!(socket(&[("host", "localhost")]), None);
         assert!(socket(&[("host", "evil.example")]).is_some());
         let relay = |m: &Method, h: &[(&'static str, &str)]| {
-            refusal(HostRule::Relay, m, &headers(h), Some("t"), None)
+            refusal(HostRule::Relay, m, &headers(h), Some("t"), None, &none).err()
         };
         assert_eq!(relay(&get, &[]), None);
         assert!(relay(&get, &[("host", "127.0.0.1:7845")]).is_some());
         assert_eq!(
             relay(&post, &[json, ("authorization", "Bearer t")]).map(|r| r.0),
             Some(StatusCode::FORBIDDEN)
+        );
+        // A write names its writer: the person for the local token, or whatever an
+        // issued token stands for, and a token the daemon did not issue is refused.
+        let issued = |presented: &str| {
+            (presented == "w").then(|| Writer::Wrapper {
+                session: "s1".into(),
+            })
+        };
+        let writer = |bearer: &str| {
+            let auth = format!("Bearer {bearer}");
+            refusal(
+                rule,
+                &post,
+                &headers(&[host, json, ("authorization", &auth)]),
+                Some("t"),
+                None,
+                &issued,
+            )
+        };
+        assert_eq!(writer("t"), Ok(Some(Writer::Person)));
+        assert_eq!(
+            writer("w"),
+            Ok(Some(Writer::Wrapper {
+                session: "s1".into()
+            }))
+        );
+        assert_eq!(writer("x").map_err(|r| r.0), Err(StatusCode::UNAUTHORIZED));
+        // A web page holding an issued token is still refused.
+        assert_eq!(
+            refusal(
+                rule,
+                &post,
+                &headers(&[
+                    host,
+                    json,
+                    ("authorization", "Bearer w"),
+                    ("origin", "https://evil.example")
+                ]),
+                Some("t"),
+                None,
+                &issued,
+            )
+            .map_err(|r| r.0),
+            Err(StatusCode::FORBIDDEN)
         );
     }
 }

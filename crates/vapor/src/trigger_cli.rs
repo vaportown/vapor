@@ -185,21 +185,28 @@ fn request_id() -> String {
 
 /// The token for a trigger write. Writes go only to a daemon on this machine: the
 /// person's local token never leaves it, and a cloud token is never sent to it.
-/// The token is `VAPOR_AUTH_TOKEN` when set (the daemon's `--auth-token`), else
-/// the local token the daemon writes beside its database at each start.
-fn write_token(local: bool, auth: Option<String>, home: Option<&Path>) -> Result<String, String> {
+/// Inside a session, the token is the session's own (`VAPOR_SESSION_TOKEN`), and the
+/// local token is never read or sent. Otherwise it is `VAPOR_AUTH_TOKEN` when set
+/// (the daemon's `--auth-token`), else the local token the daemon writes beside its
+/// database at each start.
+fn write_token(
+    local: bool,
+    session: Option<String>,
+    auth: Option<String>,
+    home: Option<&Path>,
+) -> Result<String, String> {
     if !local {
         return Err("Triggers are written only on their own host, and the local token never leaves it. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
+    }
+    if let Some(token) = session {
+        return Ok(token);
     }
     if let Some(token) = auth.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
         return Ok(token);
     }
     let home = home.ok_or("Set HOME so the CLI can find the daemon's local token.")?;
-    let path = home.join(".local/share/vapor/local-token");
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
+    let path = crate::client::local_token_path(home);
+    crate::client::read_token(&path)
         .ok_or_else(|| {
             format!(
                 "Could not read the daemon's local token at {}. Start the daemon with `vapor daemon start`.",
@@ -213,6 +220,7 @@ fn token(client: &VaporClient) -> Result<String, String> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     write_token(
         local,
+        crate::client::session_token_from_env(),
         std::env::var("VAPOR_AUTH_TOKEN").ok(),
         home.as_deref(),
     )
@@ -340,16 +348,33 @@ mod tests {
             "local-secret\n",
         )
         .unwrap();
-        let refused = write_token(false, None, Some(&home)).unwrap_err();
+        let refused = write_token(false, None, None, Some(&home)).unwrap_err();
         assert!(refused.contains("never leaves"), "{refused}");
-        assert!(write_token(false, Some("chosen".into()), Some(&home)).is_err());
+        assert!(write_token(false, None, Some("chosen".into()), Some(&home)).is_err());
+        assert!(write_token(false, Some("session".into()), None, Some(&home)).is_err());
         assert_eq!(
-            write_token(true, None, Some(&home)).unwrap(),
+            write_token(true, None, None, Some(&home)).unwrap(),
             "local-secret"
         );
         assert_eq!(
-            write_token(true, Some("chosen".into()), Some(&home)).unwrap(),
+            write_token(true, None, Some("chosen".into()), Some(&home)).unwrap(),
             "chosen"
+        );
+        // Inside a session the session token goes, never the local one, even with no
+        // home folder to read it from.
+        assert_eq!(
+            write_token(
+                true,
+                Some("session".into()),
+                Some("chosen".into()),
+                Some(&home)
+            )
+            .unwrap(),
+            "session"
+        );
+        assert_eq!(
+            write_token(true, Some("session".into()), None, None).unwrap(),
+            "session"
         );
         let _ = std::fs::remove_dir_all(home);
     }

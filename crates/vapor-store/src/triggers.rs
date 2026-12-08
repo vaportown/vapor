@@ -14,6 +14,10 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// The cursor name the trigger evaluator keeps in `event_cursors`.
 pub const EVALUATOR: &str = "triggers";
+/// The owner of a trigger the person wrote, with the local token.
+pub const PERSON: &str = "user";
+/// The owner of a built-in trigger.
+pub const CORE: &str = "core";
 const GENERATION_KEY: &str = "triggers_generation";
 const TRIGGER_COLUMNS: &str = "id, name, owner, spec, enabled, revision, since, created, updated";
 const FIRING_COLUMNS: &str = "id, trigger_id, firing_key, source, revision, state, reason, count, \
@@ -105,6 +109,9 @@ pub struct TriggerCommand {
 pub enum TriggerError {
     NotFound(String),
     Conflict(String),
+    /// The writer may not change this trigger: it belongs to someone else, or it is
+    /// built in and cannot be removed.
+    Forbidden(String),
     Store(String),
 }
 
@@ -321,10 +328,17 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = tx_or_refuse(&guard.conn, |conn| {
             let previous = conn.query(
-                "SELECT command, response FROM trigger_commands WHERE request_id = ?1",
+                "SELECT command, response, owner FROM trigger_commands WHERE request_id = ?1",
                 &[cmd.request_id.as_str().into()],
             )?;
             if let Some(row) = previous.first() {
+                // A replay answers only the writer that sent the command first: another
+                // writer never receives its answer, and never has it applied again.
+                if row.get_string(2) != cmd.owner {
+                    return Ok(Err(TriggerError::Conflict(
+                        "this request id was used by another writer; send a new one".into(),
+                    )));
+                }
                 if row.get_string(0) != cmd.body {
                     return Ok(Err(TriggerError::Conflict(
                         "this request id was used for another command; send a new one".into(),
@@ -579,6 +593,194 @@ impl VaporStore {
             Ok(row.first().map(decode_firing).transpose()?.map(|row| (row, last)))
         })
     }
+
+    /// Removes finished firings and stored commands beyond `policy`, in transactions
+    /// of at most [`PRUNE_BATCH`] rows with a gap between them, and returns how many
+    /// rows went. `stop` ends the run between batches, as at shutdown. A failure in one
+    /// trigger's batch skips the rest of that trigger, never the other triggers or the
+    /// commands; the run then answers with every failure and the count it removed.
+    ///
+    /// A firing is never removed while its key could be recorded again: a firing of
+    /// an event is removed only once the evaluator's cursor has passed that event, and
+    /// the cursor never moves back, so the event is never decided again. A firing by
+    /// hand is keyed by its caller's request id and goes only by age, as commands do,
+    /// so a request id is answered from its record for the whole replay window.
+    // spec[impl trigger.fire.once]
+    pub fn prune_triggers_until(
+        &self,
+        policy: TriggerRetention,
+        now_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        let aged = now_ms.saturating_sub(policy.max_age_ms);
+        let settled = now_ms.saturating_sub(policy.min_age_ms);
+        let mut failures = Vec::new();
+        let triggers: Vec<String> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match guard
+                .conn
+                .query("SELECT id FROM trigger_records ORDER BY id", &[])
+            {
+                Ok(rows) => rows.iter().map(|row| row.get_string(0)).collect(),
+                Err(err) => {
+                    failures.push(format!("listing triggers: {err}"));
+                    Vec::new()
+                }
+            }
+        };
+        let mut removed = 0;
+        let mut first = true;
+        let pause = |first: &mut bool| {
+            if !std::mem::take(first) {
+                // The store's lock is not fair: leave a gap a waiting append can use.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let answer = |removed: u64, failures: Vec<String>| {
+            if failures.is_empty() {
+                Ok(removed)
+            } else {
+                Err(format!("removed {removed} rows; {}", failures.join("; ")))
+            }
+        };
+        for trigger in &triggers {
+            loop {
+                if stop() {
+                    return answer(removed, failures);
+                }
+                pause(&mut first);
+                let batch = {
+                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.conn.with_tx(|conn| {
+                        #[cfg(test)]
+                        if FAIL_PRUNE
+                            .with(|fail| fail.borrow().as_deref() == Some(trigger.as_str()))
+                        {
+                            return Err("failed for the test".to_string());
+                        }
+                        prune_firings(conn, trigger, policy, aged, settled)
+                    })
+                };
+                match batch {
+                    Ok(gone) => {
+                        removed += gone;
+                        if gone < PRUNE_BATCH {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        failures.push(format!("firings of {trigger}: {err}"));
+                        break;
+                    }
+                }
+            }
+        }
+        loop {
+            if stop() {
+                return answer(removed, failures);
+            }
+            pause(&mut first);
+            let batch = {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.conn.execute(
+                    "DELETE FROM trigger_commands WHERE request_id IN \
+                     (SELECT request_id FROM trigger_commands WHERE created < ?1 \
+                      ORDER BY created LIMIT ?2)",
+                    &[int(aged), int(PRUNE_BATCH)],
+                )
+            };
+            match batch {
+                Ok(gone) => {
+                    removed += gone as u64;
+                    if (gone as u64) < PRUNE_BATCH {
+                        return answer(removed, failures);
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("commands: {err}"));
+                    return answer(removed, failures);
+                }
+            }
+        }
+    }
+}
+
+/// How long finished firings and stored commands are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerRetention {
+    /// Firings and commands older than this go. It is also how long a request id
+    /// answers from its record: a request repeated after it is a new request.
+    pub max_age_ms: u64,
+    /// Past this many firings of one trigger, older ones go sooner than the age.
+    pub kept_per_trigger: u64,
+    /// No firing goes by count before it is this old.
+    pub min_age_ms: u64,
+}
+
+impl TriggerRetention {
+    /// Thirty days, as the event log keeps events, and 1,000 firings per trigger
+    /// once they are an hour old.
+    pub const DEFAULT: Self = Self {
+        max_age_ms: 30 * 24 * 60 * 60 * 1000,
+        kept_per_trigger: 1000,
+        min_age_ms: 60 * 60 * 1000,
+    };
+}
+
+/// How many rows one retention transaction removes from the trigger tables.
+pub const PRUNE_BATCH: u64 = 200;
+
+#[cfg(test)]
+thread_local! {
+    /// A trigger whose retention batch fails, for tests.
+    static FAIL_PRUNE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One retention batch for one trigger's firings: finished ones only, of an event the
+/// evaluator has passed, past the age or the count; or by hand, past the age.
+fn prune_firings(
+    conn: &SqliteConn,
+    trigger: &str,
+    policy: TriggerRetention,
+    aged: u64,
+    settled: u64,
+) -> Result<u64, String> {
+    // Without a cursor the evaluator has decided nothing, so no event firing goes.
+    let cursor = conn
+        .query(
+            "SELECT seq FROM event_cursors WHERE consumer = ?1",
+            &[EVALUATOR.into()],
+        )?
+        .first()
+        .map_or(0, |row| row.get_u64(0));
+    // The newest firing past the count, by the order `firings` lists them.
+    let cut = conn.query(
+        "SELECT created, rowid FROM trigger_firings WHERE trigger_id = ?1 \
+         ORDER BY created DESC, rowid DESC LIMIT 1 OFFSET ?2",
+        &[trigger.into(), int(policy.kept_per_trigger)],
+    )?;
+    let (cut_at, cut_row) = cut.first().map_or((SqlVal::Null, SqlVal::Null), |row| {
+        (int(row.get_u64(0)), SqlVal::Int(row.get_i64(1)))
+    });
+    let gone = conn.execute(
+        "DELETE FROM trigger_firings WHERE rowid IN (SELECT rowid FROM trigger_firings \
+         WHERE trigger_id = ?1 AND state IN ('done', 'suppressed', 'failed') AND ( \
+           (first_event IS NOT NULL AND COALESCE(last_event, first_event) <= ?2 AND \
+            (created < ?3 OR (created < ?4 AND \
+             (created < ?5 OR (created = ?5 AND rowid <= ?6))))) \
+           OR (first_event IS NULL AND created < ?3)) \
+         LIMIT ?7)",
+        &[
+            trigger.into(),
+            int(cursor),
+            int(aged),
+            int(settled),
+            cut_at,
+            cut_row,
+            int(PRUNE_BATCH),
+        ],
+    )?;
+    Ok(gone as u64)
 }
 
 /// Inserts one firing and its event, and returns whether it was new and the event's
@@ -722,6 +924,23 @@ fn apply(
         },
         None => None,
     };
+    // spec[impl trigger.owner.person-controls]
+    // The person changes any trigger; any other writer only its own. A built-in
+    // trigger can be disabled and never removed.
+    if let Some(row) = &current {
+        if cmd.owner != PERSON && row.owner != cmd.owner {
+            return Ok(Err(TriggerError::Forbidden(format!(
+                "trigger {} belongs to {}; only it or the person can change it",
+                row.name, row.owner
+            ))));
+        }
+        if row.owner == CORE && cmd.change == TriggerChange::Remove {
+            return Ok(Err(TriggerError::Forbidden(format!(
+                "trigger {} is built in; disable it instead",
+                row.name
+            ))));
+        }
+    }
     if let (Some(row), Some(expected)) = (&current, cmd.expected_revision)
         && row.revision != expected
     {
@@ -1164,6 +1383,292 @@ mod tests {
             .unwrap();
         assert_eq!(emitted.events.len(), 1);
         assert_eq!(emitted.events[0].data["n"], json!(1));
+    }
+
+    fn command(
+        request: &str,
+        owner: &str,
+        target: Option<&str>,
+        change: TriggerChange,
+    ) -> TriggerCommand {
+        TriggerCommand {
+            request_id: request.into(),
+            owner: owner.into(),
+            target: target.map(str::to_owned),
+            expected_revision: None,
+            change,
+            body: format!("{request} {owner}"),
+        }
+    }
+
+    fn create_as(store: &VaporStore, owner: &str, name: &str) {
+        let cmd = TriggerCommand {
+            body: format!("create {name}"),
+            ..command(
+                &format!("create-{name}"),
+                owner,
+                None,
+                TriggerChange::Create {
+                    name: name.into(),
+                    spec: json!({"name": name}),
+                    enabled: true,
+                },
+            )
+        };
+        store.trigger_command(HOST, &cmd, now(10)).unwrap();
+    }
+
+    // A request id answers only the writer that used it first, and a writer other
+    // than the person changes only its own triggers; a built-in one is never removed.
+    // spec[verify trigger.owner.person-controls]
+    #[test]
+    fn replays_and_changes_are_scoped_to_the_writer() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        create_as(&store, "mission/m", "theirs");
+        create_as(&store, CORE, "built-in");
+        // The same request id and body from another writer is refused, not replayed.
+        let mine = command("d1", "mission/m", Some("theirs"), TriggerChange::Disable);
+        store.trigger_command(HOST, &mine, now(11)).unwrap();
+        let stolen = TriggerCommand {
+            owner: "session/s1".into(),
+            ..mine.clone()
+        };
+        assert!(matches!(
+            store.trigger_command(HOST, &stolen, now(12)),
+            Err(TriggerError::Conflict(m)) if m.contains("another writer")
+        ));
+        assert_eq!(
+            store.trigger_command(HOST, &mine, now(12)).unwrap().head,
+            None,
+            "a replay"
+        );
+        for change in [
+            TriggerChange::Enable,
+            TriggerChange::Disable,
+            TriggerChange::Remove,
+        ] {
+            let other = command("x", "session/s1", Some("theirs"), change);
+            assert!(matches!(
+                store.trigger_command(HOST, &other, now(13)),
+                Err(TriggerError::Forbidden(_))
+            ));
+        }
+        let update = command(
+            "u1",
+            "plugin/p",
+            Some("theirs"),
+            TriggerChange::Update {
+                name: "theirs".into(),
+                spec: json!({"name": "theirs"}),
+            },
+        );
+        assert!(matches!(
+            store.trigger_command(HOST, &update, now(13)),
+            Err(TriggerError::Forbidden(_))
+        ));
+        let person = command("e1", PERSON, Some("theirs"), TriggerChange::Enable);
+        store.trigger_command(HOST, &person, now(14)).unwrap();
+        assert!(store.trigger("theirs").unwrap().unwrap().enabled);
+        let remove = command("r1", PERSON, Some("built-in"), TriggerChange::Remove);
+        assert!(matches!(
+            store.trigger_command(HOST, &remove, now(15)),
+            Err(TriggerError::Forbidden(m)) if m.contains("disable it instead")
+        ));
+        let disable = command("r2", PERSON, Some("built-in"), TriggerChange::Disable);
+        store.trigger_command(HOST, &disable, now(15)).unwrap();
+        assert!(!store.trigger("built-in").unwrap().unwrap().enabled);
+    }
+
+    fn states(store: &VaporStore, trigger: &TriggerRow) -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .firings(&trigger.id, 500)
+            .unwrap()
+            .into_iter()
+            .map(|f| format!("{}:{}", f.key, f.state))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn finish(store: &VaporStore, id: &str) {
+        store
+            .finish_firing(id, &[], None, &json!([]), now(3))
+            .unwrap()
+            .unwrap();
+    }
+
+    // Retention removes finished firings of events the evaluator has passed, and
+    // firings by hand, once they are past the age; past the count it removes older
+    // ones sooner. A firing still starting, or of an event after the cursor, stays,
+    // and the cursor refuses any pass that would decide a passed event again.
+    // spec[verify trigger.fire.once]
+    #[test]
+    fn retention_keeps_every_firing_whose_key_could_be_recorded_again() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let cursor = store.event_cursor(EVALUATOR, now(1)).unwrap();
+        let fresh = |key: &str, event: Option<u64>| firing(&row, key, event);
+        let all = [
+            fresh("event/2", Some(2)),
+            fresh("event/3", Some(3)),
+            fresh("event/9", Some(9)),
+            fresh("manual/a", None),
+        ];
+        store
+            .record_firings(HOST, None, None, &all, now(2))
+            .unwrap();
+        for f in &all[..3] {
+            finish(&store, &f.id);
+        }
+        store
+            .record_firings(HOST, None, Some((cursor, 5)), &[], now(2))
+            .unwrap();
+        let starting = fresh("event/4", Some(4));
+        store
+            .record_firings(HOST, None, None, std::slice::from_ref(&starting), now(2))
+            .unwrap();
+        let policy = TriggerRetention {
+            max_age_ms: 100,
+            kept_per_trigger: 1000,
+            min_age_ms: 50,
+        };
+        let removed = store
+            .prune_triggers_until(policy, 1_000, &|| false)
+            .unwrap();
+        // The two passed events go, and the old command; the firing by hand stays
+        // because it is still starting, as is event 4, and event 9 is after the cursor.
+        assert_eq!(removed, 3);
+        assert_eq!(
+            states(&store, &row),
+            vec!["event/4:starting", "event/9:done", "manual/a:starting"]
+        );
+        // A pass that read the cursor before it moved cannot record event 2 again.
+        assert_eq!(
+            store.record_firings(
+                HOST,
+                None,
+                Some((cursor, 5)),
+                &[fresh("event/2", Some(2))],
+                now(3)
+            ),
+            Err(RecordError::CursorMoved)
+        );
+        finish(&store, &all[3].id);
+        finish(&store, &starting.id);
+        store
+            .record_firings(HOST, None, Some((5, 10)), &[], now(3))
+            .unwrap();
+        // By count: one kept per trigger, and only firings past the minimum age.
+        let by_count = TriggerRetention {
+            max_age_ms: u64::MAX,
+            kept_per_trigger: 1,
+            min_age_ms: 50,
+        };
+        assert_eq!(
+            store.prune_triggers_until(by_count, 40, &|| false).unwrap(),
+            0
+        );
+        store
+            .prune_triggers_until(by_count, 1_000, &|| false)
+            .unwrap();
+        // The newest firing stays, and the firing by hand goes only by age, so a
+        // request id answers from its record for the whole window.
+        assert_eq!(states(&store, &row), vec!["event/4:done", "manual/a:done"]);
+    }
+
+    // Retention works in batches and stops between them when asked.
+    #[test]
+    fn retention_removes_in_batches_and_stops_between_them() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let many: Vec<NewFiring> = (0..PRUNE_BATCH + 5)
+            .map(|n| firing(&row, &format!("manual/{n}"), None))
+            .collect();
+        store
+            .record_firings(HOST, None, None, &many, now(2))
+            .unwrap();
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE trigger_firings SET state = 'done'", &[])
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let policy = TriggerRetention {
+            max_age_ms: 100,
+            ..TriggerRetention::DEFAULT
+        };
+        assert_eq!(
+            store.prune_triggers_until(policy, 1_000, &stop).unwrap(),
+            PRUNE_BATCH
+        );
+        assert_eq!(
+            store
+                .prune_triggers_until(policy, 1_000, &|| false)
+                .unwrap(),
+            6
+        );
+        assert!(store.firings(&row.id, 10).unwrap().is_empty());
+    }
+
+    // A failure in one trigger's batch is reported, and the other triggers' firings
+    // and the stored commands are pruned all the same.
+    #[test]
+    fn a_failed_batch_of_one_trigger_does_not_stop_the_others() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let first = create(&store, "r1", "a-first");
+        let second = create(&store, "r2", "b-second");
+        for row in [&first, &second] {
+            store
+                .record_firings(HOST, None, None, &[firing(row, "manual/x", None)], now(2))
+                .unwrap();
+        }
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE trigger_firings SET state = 'done'", &[])
+            .unwrap();
+        let policy = TriggerRetention {
+            max_age_ms: 100,
+            ..TriggerRetention::DEFAULT
+        };
+        let failing = if first.id < second.id {
+            &first
+        } else {
+            &second
+        };
+        let other = if failing.id == first.id {
+            &second
+        } else {
+            &first
+        };
+        FAIL_PRUNE.with(|fail| *fail.borrow_mut() = Some(failing.id.clone()));
+        let err = store
+            .prune_triggers_until(policy, 1_000, &|| false)
+            .unwrap_err();
+        FAIL_PRUNE.with(|fail| *fail.borrow_mut() = None);
+        assert!(
+            err.contains("failed for the test") && err.contains(&failing.id),
+            "{err}"
+        );
+        assert_eq!(store.firings(&failing.id, 10).unwrap().len(), 1);
+        assert!(store.firings(&other.id, 10).unwrap().is_empty());
+        let commands = store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query("SELECT count(*) FROM trigger_commands", &[])
+            .unwrap()[0]
+            .get_u64(0);
+        assert_eq!(commands, 0, "the commands were pruned too");
     }
 
     #[test]

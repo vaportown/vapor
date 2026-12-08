@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS trigger_commands (
     response TEXT NOT NULL,
     created INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- Retention removes commands by age, oldest first.
+CREATE INDEX IF NOT EXISTS trigger_commands_created ON trigger_commands(created);
 -- One row per firing. The key is unique within its trigger: an event's position
 -- for an event source, the caller's id for a firing by hand.
 CREATE TABLE IF NOT EXISTS trigger_firings (

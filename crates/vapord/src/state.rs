@@ -379,6 +379,9 @@ struct RuntimeNotes {
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     event_log: crate::events_v2::EventLogNotes,
     triggers: crate::triggers_v2::TriggerNotes,
+    tokens: crate::tokens::TokenNotes,
+    /// Held while one wrapper report is checked and applied.
+    reports: StdMutex<()>,
 }
 
 impl Default for RuntimeNotes {
@@ -404,6 +407,8 @@ impl Default for RuntimeNotes {
             auto_claims: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
+            tokens: crate::tokens::TokenNotes::default(),
+            reports: StdMutex::default(),
         }
     }
 }
@@ -808,6 +813,20 @@ impl DaemonState {
         &self.inner.runtime.triggers
     }
 
+    /// The wrapper and session tokens this daemon issued.
+    pub(crate) fn tokens(&self) -> &crate::tokens::TokenNotes {
+        &self.inner.runtime.tokens
+    }
+
+    /// The lock one wrapper report holds while it is checked and applied.
+    pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
+            .runtime
+            .reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
@@ -818,6 +837,44 @@ impl DaemonState {
     /// with that origin's trust mark, and the session record change it causes directly
     /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
     pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
+        self.emit_event_with(event, origin, None);
+    }
+
+    /// [`Self::emit_event`] for a lifecycle report from Vapor's own wrapper, which
+    /// arrived with a wrapper token or the person's local token. Its log event is
+    /// `internal` and carries `id`, so the log records it at most once however often
+    /// the wrapper repeats it.
+    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) -> (Option<u64>, Option<String>) {
+        self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id))
+    }
+
+    /// Records the log event of a report already applied to the session table and
+    /// broadcast, whose append the store did not take, under the session record it was
+    /// filed under then. Changes nothing else. Returns its position when recorded.
+    pub(crate) fn record_report(
+        &self,
+        event: &PoolEvent,
+        record: Option<&str>,
+        id: &str,
+    ) -> Option<u64> {
+        crate::events_v2::record(
+            self,
+            event,
+            vapor_events::Origin::INTERNAL,
+            record,
+            Some(id),
+        )
+    }
+
+    /// [`Self::emit_event_as`], giving the event the broadcast stands for the
+    /// producer id `id` when there is one. Returns the event's position in the log,
+    /// when the log took it, and the session record it was filed under.
+    fn emit_event_with(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        id: Option<&str>,
+    ) -> (Option<u64>, Option<String>) {
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -853,11 +910,11 @@ impl DaemonState {
                     .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
         let seq = if event.is_host_local() {
-            crate::events_v2::record(self, &event, origin, record.as_deref())
+            crate::events_v2::record(self, &event, origin, record.as_deref(), id)
         } else {
-            self.publish_as(event, origin, record.as_deref())
+            self.publish_as(event, origin, record.as_deref(), id)
         };
-        let origin = seq.map_or(origin, |seq| origin.caused_by(seq));
+        let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -877,9 +934,9 @@ impl DaemonState {
                 }
                 // The row goes away, but plugins still hear that the session ended.
                 self.note_lifecycle(&task);
-                self.publish_removal(&task.id, origin);
+                self.publish_removal(&task.id, caused);
             } else {
-                self.publish_session(&task.id, origin);
+                self.publish_session(&task.id, caused);
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
@@ -890,12 +947,13 @@ impl DaemonState {
                 });
             }
         }
+        (seq, record)
     }
 
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
     /// what changed about a task.
     fn publish(&self, event: PoolEvent) {
-        self.publish_as(event, vapor_events::Origin::INTERNAL, None);
+        self.publish_as(event, vapor_events::Origin::INTERNAL, None, None);
     }
 
     /// [`Self::publish`], recording the event in the log first, so the log holds it
@@ -913,13 +971,14 @@ impl DaemonState {
         event: PoolEvent,
         origin: vapor_events::Origin,
         session: Option<&str>,
+        id: Option<&str>,
     ) -> Option<u64> {
         let _order = matches!(
             event,
             PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
         )
         .then(|| self.publish_order());
-        self.broadcast(event, origin, session)
+        self.broadcast(event, origin, session, id)
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -941,8 +1000,9 @@ impl DaemonState {
         event: PoolEvent,
         origin: vapor_events::Origin,
         session: Option<&str>,
+        id: Option<&str>,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record(self, &event, origin, session);
+        let seq = crate::events_v2::record(self, &event, origin, session, id);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -968,7 +1028,7 @@ impl DaemonState {
         match self.current_task(id) {
             Some(task) => (
                 true,
-                self.broadcast(PoolEvent::TaskUpdated(task), origin, None),
+                self.broadcast(PoolEvent::TaskUpdated(task), origin, None, None),
             ),
             None => (false, None),
         }
@@ -984,7 +1044,7 @@ impl DaemonState {
                 task_id: id.to_owned(),
             },
         };
-        self.broadcast(event, origin, None)
+        self.broadcast(event, origin, None, None)
     }
 
     /// Runs a test's hook between a session change and its publish; nothing otherwise.

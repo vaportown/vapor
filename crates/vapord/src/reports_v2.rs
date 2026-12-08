@@ -1,0 +1,570 @@
+//! `POST /v2/events/reports`: the lifecycle reports of Vapor's own wrapper.
+//!
+//! A report carries the same `PoolEvent` the wrapper sends to `POST /v1/events/emit`,
+//! so it changes the session table and goes out on the v1 broadcast exactly as that
+//! route does. What differs is who may send it and how the log marks it: a report
+//! comes with the person's local token or the session's wrapper token, and its log
+//! event is `internal`, which triggers match by default. The v1 route stays open to
+//! any local program, and its events stay `legacy`.
+//!
+//! Each report has an id. The daemon applies a report once: a repeat, as a wrapper
+//! sends after a lost answer or after the daemon restarted, is answered as the
+//! first was and changes nothing.
+//!
+//! A report is answered 200 only once the log holds its event. When the store did not
+//! take the append (it waits [`crate::events_v2::APPEND_BUSY`] at most), the report
+//! is answered 503 and the wrapper sends it again; the session table change and the
+//! broadcast happened once already, so the repeat records the log event and does
+//! nothing else, for every kind of report alike. When the store cannot say whether
+//! it holds a report, the report is answered 503 and nothing is applied.
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
+use serde_json::{Value, json};
+use vapor_proto::PoolEvent;
+
+use crate::state::DaemonState;
+use crate::tokens::Writer;
+
+/// The largest report body the route reads. A report holds one event with a few
+/// paths in it.
+const MAX_BODY: usize = 64 * 1024;
+/// The longest report id and wrapper session id a report may name.
+const MAX_REPORT_ID: usize = 64;
+const MAX_SESSION_ID: usize = 128;
+
+/// The event types a wrapper reports, in the order a session produces them.
+pub(crate) const REPORTED: [&str; 6] = [
+    "session.started",
+    "session.activity.changed",
+    "session.titled",
+    "harness.limit.reached",
+    "session.switch.committed",
+    "session.ended",
+];
+
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/events/reports", post(report))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+}
+
+struct Refusal(StatusCode, String);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn bad(message: impl Into<String>) -> Refusal {
+    Refusal(StatusCode::BAD_REQUEST, message.into())
+}
+
+async fn report(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    body: Bytes,
+) -> Response {
+    // Applying a report appends to the log and may wait on the store, so it runs on
+    // the blocking pool, never on an async worker.
+    let done = crate::blocking::run(move || accept(&state, &writer, &body))
+        .await
+        .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+        .and_then(|answer| answer);
+    match done {
+        Ok(value) => Json(value).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// A report as the route reads it.
+struct Report {
+    id: String,
+    session: String,
+    event: PoolEvent,
+}
+
+fn visible(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Reads and checks a report body: an object with `id`, `type`, and `event`, where
+/// the event is one a wrapper reports and `type` names the log event it maps to.
+fn parse(body: &[u8]) -> Result<Report, Refusal> {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+        return Err(bad("send a JSON object with id, type, and event"));
+    };
+    if let Some(extra) = map
+        .keys()
+        .find(|k| !["id", "type", "event"].contains(&k.as_str()))
+    {
+        return Err(bad(format!("a report does not take {extra:?}")));
+    }
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            id.len() <= MAX_REPORT_ID
+                && !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        })
+        .ok_or_else(|| {
+            bad(format!(
+                "id is 1 to {MAX_REPORT_ID} letters, digits, or - _ . :"
+            ))
+        })?
+        .to_owned();
+    let event: PoolEvent = map
+        .get("event")
+        .cloned()
+        .ok_or_else(|| bad("send the event"))
+        .and_then(|event| serde_json::from_value(event).map_err(|e| bad(format!("event: {e}"))))?;
+    let reported = matches!(
+        event,
+        PoolEvent::SessionStarted { .. }
+            | PoolEvent::SessionEnded { .. }
+            | PoolEvent::LimitHit { .. }
+            | PoolEvent::SessionStatus { .. }
+            | PoolEvent::SessionTitle { .. }
+            | PoolEvent::HandoffCommitted(_)
+    );
+    let mapped = vapor_events::map::from_pool_event(&event, None)
+        .first()
+        .map(|draft| draft.event_type);
+    let (true, Some(event_type)) = (reported, mapped) else {
+        return Err(bad(format!("a report is one of {}", REPORTED.join(", "))));
+    };
+    if map.get("type").and_then(Value::as_str) != Some(event_type) {
+        return Err(bad(format!("type is {event_type} for this event")));
+    }
+    let session = vapor_events::map::wrapper_session(&event)
+        .filter(|session| visible(session, MAX_SESSION_ID))
+        .ok_or_else(|| {
+            bad(format!(
+                "the event's session id is 1 to {MAX_SESSION_ID} visible characters"
+            ))
+        })?
+        .to_owned();
+    Ok(Report { id, session, event })
+}
+
+/// Applies a report once and answers. A report sent with the person's token is
+/// answered with the session's wrapper and session tokens.
+// spec[impl event.envelope.identity]
+fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Refusal> {
+    let report = parse(body)?;
+    match writer {
+        Writer::Person => {}
+        Writer::Wrapper { session } if *session == report.session => {}
+        Writer::Wrapper { .. } => {
+            return Err(Refusal(
+                StatusCode::FORBIDDEN,
+                "a wrapper token reports only its own session".into(),
+            ));
+        }
+        Writer::Session { .. } => {
+            return Err(Refusal(
+                StatusCode::FORBIDDEN,
+                "a session token cannot send lifecycle reports; Vapor's wrapper sends them".into(),
+            ));
+        }
+    }
+    let tokens = state.tokens();
+    // The person's report receives the pair before anything is applied, so the
+    // repeat of a report the daemon applied is answered with the same pair. Only the
+    // first report of a session, or its repeat, receives one.
+    let pair = match writer {
+        Writer::Person => tokens.issue(&report.session, &report.id).map_err(|e| {
+            Refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("could not make a token: {e}"),
+            )
+        })?,
+        _ => None,
+    };
+    // One report at a time, so two copies of one report cannot both be applied.
+    {
+        let _one = state.report_lock();
+        let id = format!(
+            "{}{}/{}",
+            crate::events_v2::REPORT_ID_PREFIX,
+            report.session,
+            report.id
+        );
+        let known = tokens.applied(&report.session, &report.id)
+            || state
+                .vapor_store()
+                .map_err(|e| e.to_string())
+                .and_then(|db| db.event_id_known(vapor_events::DAEMON_SOURCE, &id))
+                .map_err(|e| {
+                    eprintln!("vapord: could not look up report {id}: {e}");
+                    Refusal(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the event log could not be read; send the report again".into(),
+                    )
+                })?;
+        if !known {
+            let recorded = match tokens.take_unlogged(&report.session, &report.id) {
+                // Applied and broadcast before: record the log event, nothing else.
+                Some(held) => state
+                    .record_report(&held.event, held.record.as_deref(), &id)
+                    .ok_or(held),
+                None => {
+                    let event = report.event.clone();
+                    match state.emit_report(report.event, &id) {
+                        (Some(_), _) => Ok(0),
+                        (None, record) => Err(crate::tokens::Unlogged { event, record }),
+                    }
+                }
+            };
+            if let Err(held) = recorded {
+                tokens.hold_unlogged(&report.session, &report.id, held);
+                return Err(Refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the event log did not record the report; send it again".into(),
+                ));
+            }
+            tokens.note_applied(&report.session, &report.id);
+        }
+    }
+    let mut answer = json!({ "report": report.id, "session": report.session });
+    if let Some((wrapper, session)) = pair {
+        answer["wrapper_token"] = json!(wrapper);
+        answer["session_token"] = json!(session);
+    }
+    Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use vapor_core::RoutingPolicy;
+    use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+
+    fn body(id: &str, event_type: &str, event: &PoolEvent) -> Vec<u8> {
+        json!({"id": id, "type": event_type, "event": event})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn started() -> PoolEvent {
+        PoolEvent::SessionStarted {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            started_at_secs: 1,
+        }
+    }
+
+    async fn adopted() -> DaemonState {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: None,
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap();
+        state
+    }
+
+    fn broadcasts(rx: &mut tokio::sync::broadcast::Receiver<PoolEvent>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).count()
+    }
+
+    // A copy of a report that arrives while the first is being applied waits for it,
+    // and then finds it applied: one broadcast, not two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_arriving_mid_apply_waits_and_is_not_applied_again() {
+        let state = adopted().await;
+        let mut rx = state.subscribe();
+        let report = Arc::new(body("r1", "session.started", &started()));
+        let once = Arc::new(AtomicBool::new(false));
+        let (copy, copied) = std::sync::mpsc::channel();
+        let hook = {
+            let (report, once) = (Arc::clone(&report), Arc::clone(&once));
+            move |state: &DaemonState, _: &str| {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (state, report, copy) = (state.clone(), Arc::clone(&report), copy.clone());
+                let (done_tx, done) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let answer = accept(&state, &Writer::Person, &report).is_ok();
+                    let _ = done_tx.send(());
+                    copy.send(answer).unwrap();
+                });
+                assert!(
+                    done.recv_timeout(Duration::from_millis(50)).is_err(),
+                    "the copy did not wait for the report being applied"
+                );
+            }
+        };
+        *state.event_log().before_publish.lock().unwrap() =
+            Some(crate::events_v2::PublishHook(Arc::new(hook)));
+        assert!(accept(&state, &Writer::Person, &report).is_ok());
+        assert!(copied.recv().unwrap());
+        assert_eq!(
+            broadcasts(&mut rx),
+            2,
+            "the event and the record, once each"
+        );
+    }
+
+    fn file_state(label: &str) -> (DaemonState, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("vapord-report-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap();
+        (state, dir)
+    }
+
+    /// The log rows a report id names: type, trust, and subject.
+    fn logged(dir: &std::path::Path, id: &str) -> Vec<(String, String, String)> {
+        let db = rusqlite::Connection::open(dir.join("vapor.db")).unwrap();
+        let mut query = db
+            .prepare("SELECT type, trust, subject FROM events WHERE source = 'daemon' AND id = ?1")
+            .unwrap();
+        query
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn tokens_of(answer: &Value) -> Option<(String, String)> {
+        Some((
+            answer.get("wrapper_token")?.as_str()?.to_owned(),
+            answer.get("session_token")?.as_str()?.to_owned(),
+        ))
+    }
+
+    fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {
+        match accept(state, writer, report) {
+            Ok(answer) => answer,
+            Err(Refusal(status, message)) => panic!("{status}: {message}"),
+        }
+    }
+
+    // Each of the six kinds: when the store does not take the log append, the report
+    // is answered 503 and not marked applied; its repeat records the log event once,
+    // under the session record it was applied to, and changes and broadcasts nothing
+    // again. A third copy changes nothing at all.
+    #[tokio::test]
+    async fn a_report_the_log_did_not_take_is_refused_and_its_repeat_only_records_it() {
+        let (state, dir) = file_state("unlogged");
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: None,
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap();
+        let session = SessionId("s1".into());
+        let account = AccountId("claude:a".into());
+        let kinds = [
+            started(),
+            PoolEvent::SessionStatus {
+                session_id: session.clone(),
+                activity: vapor_proto::SessionActivity::Working,
+                attention: None,
+                detail: None,
+            },
+            PoolEvent::SessionTitle {
+                session_id: session.clone(),
+                title: "t".into(),
+            },
+            PoolEvent::LimitHit {
+                session_id: session.clone(),
+                account_id: account.clone(),
+                provider: ProviderKind::Claude,
+                reason: "limit".into(),
+            },
+            PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: vapor_proto::SwapEpoch(1),
+                from_account: account.clone(),
+                to_account: AccountId("claude:b".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: 2,
+            }),
+            PoolEvent::SessionEnded {
+                session_id: session,
+                account_id: account,
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                exit_code: 1,
+                transcript_path: None,
+                duration_secs: 3,
+            },
+        ];
+        let mut rx = state.subscribe();
+        for (n, event) in kinds.iter().enumerate() {
+            let event_type = vapor_events::map::from_pool_event(event, None)[0].event_type;
+            let id = format!("k{n}");
+            let report = body(&id, event_type, event);
+            let subject = format!("session/{}", state.list_tasks()[0].id);
+            let other = rusqlite::Connection::open(dir.join("vapor.db")).unwrap();
+            // The store refuses every append at once while the table is away, as it
+            // refuses one it could not make within its wait.
+            other
+                .execute_batch("ALTER TABLE events RENAME TO events_away")
+                .unwrap();
+            let refused = accept(&state, &Writer::Person, &report);
+            assert!(
+                matches!(refused, Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))),
+                "{event_type}"
+            );
+            let applied = broadcasts(&mut rx);
+            other
+                .execute_batch("ALTER TABLE events_away RENAME TO events")
+                .unwrap();
+            drop(other);
+            accepted(&state, &Writer::Person, &report);
+            assert_eq!(broadcasts(&mut rx), 0, "{event_type}: applied again");
+            accepted(&state, &Writer::Person, &report);
+            let rows = logged(&dir, &format!("report/s1/{id}"));
+            assert_eq!(rows.len(), 1, "{event_type}: {rows:?}");
+            assert_eq!(rows[0].0, event_type);
+            assert_eq!(rows[0].1, "internal");
+            // Filed under the record it was applied to, also once a session's ending
+            // removed that record.
+            if event_type.starts_with("session.") {
+                assert_eq!(rows[0].2, subject, "{event_type}");
+            }
+            assert_eq!(broadcasts(&mut rx), 0, "{event_type}");
+            let _ = applied;
+        }
+        // The session ended: its record went once, when the report was first applied.
+        assert!(state.list_tasks().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // When the store cannot say whether it holds a report, the report is refused with
+    // 503 and nothing is applied or broadcast.
+    #[tokio::test]
+    async fn a_report_is_refused_when_the_store_cannot_be_asked() {
+        let (state, dir) = file_state("unasked");
+        let mut rx = state.subscribe();
+        accepted(
+            &state,
+            &Writer::Person,
+            &body("r1", "session.started", &started()),
+        );
+        let first = broadcasts(&mut rx);
+        rusqlite::Connection::open(dir.join("vapor.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE event_ids;")
+            .unwrap();
+        let ended = PoolEvent::SessionEnded {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            exit_code: 1,
+            transcript_path: None,
+            duration_secs: 3,
+        };
+        assert!(matches!(
+            accept(
+                &state,
+                &Writer::Person,
+                &body("r2", "session.ended", &ended)
+            ),
+            Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
+        assert_eq!((first > 0, broadcasts(&mut rx)), (true, 0));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A report sent with the local token is the person's, for any kind and any
+    // session, and is recorded `internal`. It is answered with the session's tokens
+    // only when the session has none, or when it repeats the report they were issued
+    // to; any other report of the person's for that session is applied without them.
+    #[tokio::test]
+    async fn the_person_gets_a_sessions_tokens_only_once_and_reports_any_kind() {
+        let (state, dir) = file_state("person");
+        let first = accepted(
+            &state,
+            &Writer::Person,
+            &body("r1", "session.started", &started()),
+        );
+        let pair = tokens_of(&first).expect("the first report gets the pair");
+        let again = accepted(
+            &state,
+            &Writer::Person,
+            &body("r1", "session.started", &started()),
+        );
+        assert_eq!(
+            tokens_of(&again),
+            Some(pair.clone()),
+            "a repeat gets it again"
+        );
+        let ended = |session: &str| PoolEvent::SessionEnded {
+            session_id: SessionId(session.into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            exit_code: 1,
+            transcript_path: None,
+            duration_secs: 3,
+        };
+        let other = accepted(
+            &state,
+            &Writer::Person,
+            &body("r2", "session.ended", &ended("s1")),
+        );
+        assert_eq!(
+            tokens_of(&other),
+            None,
+            "another report of the session gets none"
+        );
+        let rows = logged(&dir, "report/s1/r2");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str()),
+            ("session.ended", "internal")
+        );
+        // A session with no pair yet: the person's first report of it, whatever its
+        // kind, gets one and is recorded `internal`.
+        let fresh = accepted(
+            &state,
+            &Writer::Person,
+            &body("r1", "session.ended", &ended("s2")),
+        );
+        assert!(tokens_of(&fresh).is_some());
+        assert_eq!(logged(&dir, "report/s2/r1")[0].1, "internal");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

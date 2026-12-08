@@ -2,20 +2,21 @@
 
 A trigger runs actions when an event it listens for is recorded in [the event log](events.md). `vapord` follows the log from a stored position, decides each new event against every trigger, and records each firing before its actions run, so a firing happens once even when the daemon stops and starts again.
 
-Triggers on `session.*` do not fire for real sessions yet: the wrapper's reports arrive as `legacy` events until the report route ships, and a trigger ignores `legacy` events unless it asks for them. The example below chains two triggers through a `user.` event, which works today.
+A trigger on a session ending fires when the session that `vapor claude`, `vapor codex`, or `vapor agy` wraps ends. This one records a `user.session-failed` event, which other triggers can match, each time a session exits with an error:
 
 ```console
-$ vapor trigger add build --on user.build-requested --emit build-finished
-{"id":"t-5f1c0a2b9e3d4471","name":"build","owner":"user","enabled":true,"revision":1,...}
-$ vapor trigger add announce --on user.build-finished --notify "Build finished"
-{"id":"t-0b7e2d91c4a85f36","name":"announce","owner":"user","enabled":true,"revision":1,...}
-$ vapor trigger fire build --id b1
-{"id":"t-5f1c0a2b9e3d4471:manual/b1","key":"manual/b1","state":"done","count":1,...}
+$ vapor trigger add on-failure --on session.ended --match '{"exit_code": [{"anything-but": 0}]}' --emit session-failed
+{"id":"t-5f1c0a2b9e3d4471","name":"on-failure","owner":"user","enabled":true,"revision":1,...}
+$ vapor claude
+$ vapor event ls --type session.ended
+     431  2026-12-08T10:14:40.209Z  session.ended               session/7f2c9a               internal
+$ vapor trigger firings on-failure
+{"firings":[{"id":"t-5f1c0a2b9e3d4471:event/431","key":"event/431","state":"done","count":1,...}]}
 $ vapor event ls --type user.
-     423  2026-12-08T10:14:40.209Z  user.build-finished         trigger/t-5f1c0a2b9e3d4471   internal
-$ vapor trigger firings announce
-{"firings":[{"id":"t-0b7e2d91c4a85f36:event/423","key":"event/423","state":"done","count":1,...}]}
+     433  2026-12-08T10:14:40.236Z  user.session-failed         trigger/t-5f1c0a2b9e3d4471   internal
 ```
+
+The wrapper reports the session's start, activity, title, harness switches, limits, and end to `vapord` with a token the daemon gave it for that session, so those events are `internal`. When the store cannot record a session's ending after the wrapper's tries, that ending is not in the log, no trigger fires on it, and `/v2/meta` counts it in `log.lost`. A wrapper from a release before this one, or one that cannot read the local token, reports through `POST /v1/events/emit`, and a trigger ignores those `legacy` events unless it asks for them (see [the event log](events.md#tokens)).
 
 ## What a trigger holds
 
@@ -42,17 +43,18 @@ $ vapor trigger firings announce
 - `do` lists actions, run in order. `emit` records a `user.<name>` event (`"emit": "deploy-done"` and `"emit": "user.deploy-done"` both record `user.deploy-done`) with the optional `data` as its data, which other triggers can match with `"event": "user.deploy-done"`. The event's source is `trigger/<id>`, and its cause is the firing's `trigger.fired` event. `notify` records the title on the firing.
 - `reentrant: true` lets a trigger fire on events its own actions caused.
 
-The owner of a trigger comes from the token that wrote it, never from the definition. Every trigger written through the local token belongs to `user`.
+The owner of a trigger comes from the token that wrote it, never from the definition. Every trigger written through the local token belongs to `user`. At this version only the local token, or the daemon's `--auth-token`, writes, fires, or tests a trigger: a wrapper token or a session token is refused with 403 and the reason. The person changes and removes any trigger; a trigger another writer owns changes only through that writer or the person, and a built-in trigger is disabled, never removed.
 
 These parts are refused with a message saying they are not built yet: the `run`, `start`, `wake`, `call`, `deliver`, `send`, and `answer` actions, schedule, check, and webhook sources, and the `mission`, `when`, `flow`, `catch_up`, `expires`, `fires_left`, and `include_payload` keys.
 
 ## When a trigger fires
 
 - A trigger matches only events recorded after it was created or last enabled. A disabled trigger matches nothing.
-- Events that reached the log through `POST /v1/events/emit` carry the trust mark `legacy`, because any local program can send one. No trigger fires on a `legacy` event unless its source names `legacy` in `match.trust`. What a firing records carries the trust of the event that caused it.
+- Events that reached the log through `POST /v1/events/emit` carry the trust mark `legacy`, because any local program can send one. No trigger fires on a `legacy` event unless its source names `legacy` in `match.trust`. What a firing records carries the trust of the event that caused it. A session ending that the wrapper reported and then, after a lost answer, also sent through v1 is in the log twice, once `internal` and once `legacy`; only a trigger that names `legacy` fires on the second.
 - A trigger does not fire on an event that one of its own firings caused, directly or through other triggers, unless it is `reentrant`. A chain of firings deeper than 16 is suppressed.
-- One event causes at most 256 firings, counting every firing it caused through other triggers' `emit` actions. The next one is recorded as suppressed with the reason, and later ones are not recorded. The count goes by the earliest event of the chain the log still holds: when retention removes that event mid-chain, each remaining branch counts afresh from a later event, and removing a trigger removes its firings from the count. Fan-out stays bounded by the depth limit either way.
+- One event causes at most 256 firings, counting every firing it caused through other triggers' `emit` actions. The next one is recorded as suppressed with the reason, and later ones are not recorded. The count goes by the earliest event of the chain the log still holds: when retention removes that event mid-chain, each remaining branch counts afresh from a later event, and removing a trigger, or retention removing old firings, takes those firings out of the count. Fan-out stays bounded by the depth limit either way.
 - Each firing has a key: `event/<seq>` for the event that fired it, or `manual/<id>` for a firing by hand. A trigger records at most one firing per key, and each action's event carries the firing's id and the action's position, so it is recorded at most once.
+- Finished firings (`done`, `suppressed`, or `failed`) are kept for 30 days, and past 1,000 for one trigger the older ones go once they are an hour old. A firing of an event goes only after the daemon has decided every event up to it, so no event fires twice. A firing by hand goes only by age: its `--id` answers with the firing for 30 days, and after that the same id fires again. Stored trigger commands are kept 30 days on the same terms. Retention runs with the event log's, every hour, in transactions of at most 200 rows, and stops between them when the daemon shuts down.
 
 The daemon records a firing, its `trigger.fired` or `trigger.suppressed` event, and its stored position in the log in one transaction, then runs the actions and marks the firing `done`. If the daemon stops between the two, it runs the actions of every firing still `starting` when it next starts. A firing whose trigger changed in between is marked `failed` and runs nothing.
 
@@ -71,7 +73,7 @@ Events that retention removed before the daemon decided them are not evaluated. 
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger as if it were enabled and created before the event, with no firing in progress. Records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 
-Each command prints the daemon's answer as JSON. The CLI sends writes only to a daemon on this machine. It uses `VAPOR_AUTH_TOKEN` when set, for a daemon started with `--auth-token`, and otherwise the local token the daemon writes to `~/.local/share/vapor/local-token` at each start. It never sends a cloud token, and refuses a write when `VAPOR_DAEMON_URL` names another host. A daemon run with a non-default state path keeps its token elsewhere, so the CLI's writes to it are refused with 401 unless `VAPOR_AUTH_TOKEN` is set. `--match` and `--file` must hold one JSON object each.
+Each command prints the daemon's answer as JSON. The CLI sends writes only to the configured local address, a loopback port or a Unix socket (see [tokens](events.md#tokens) for what that does and does not protect). When `VAPOR_SESSION_TOKEN` is set it sends that token and never reads the local token, which the daemon refuses for trigger writes at this version. Otherwise it uses `VAPOR_AUTH_TOKEN` when set, for a daemon started with `--auth-token`, and else the local token the daemon writes to `~/.local/share/vapor/local-token` at each start. It never sends a cloud token, and refuses a write when `VAPOR_DAEMON_URL` names another host. A daemon run with a non-default state path keeps its token elsewhere, so the CLI's writes to it are refused with 401 unless `VAPOR_AUTH_TOKEN` is set. `--match` and `--file` must hold one JSON object each.
 
 When a trigger listens for a registered type this daemon does not record yet, the write succeeds and its answer lists a warning in `warnings`. Such a trigger does not fire until a later version records the type.
 
@@ -80,7 +82,7 @@ When a trigger listens for a registered type this daemon does not record yet, th
 | Route | Purpose |
 | --- | --- |
 | `GET /v2/triggers` | Every trigger |
-| `POST /v2/triggers/commands` | `{"request_id", "command", "trigger", "expected_revision", "definition", "enabled"}`, where `command` is `create`, `update`, `enable`, `disable`, or `remove`. `create` takes `definition` and `enabled`, `update` takes `trigger`, `definition`, and `expected_revision`, and the others take `trigger` and `expected_revision`; any other key is refused. A repeated `request_id` returns the first answer. A stale `expected_revision` is refused with 409 |
+| `POST /v2/triggers/commands` | `{"request_id", "command", "trigger", "expected_revision", "definition", "enabled"}`, where `command` is `create`, `update`, `enable`, `disable`, or `remove`. `create` takes `definition` and `enabled`, `update` takes `trigger`, `definition`, and `expected_revision`, and the others take `trigger` and `expected_revision`; any other key is refused. A repeated `request_id` returns the first answer to the writer that sent it first and is refused with 409 for any other. A stale `expected_revision` is refused with 409 |
 | `GET /v2/triggers/{trigger}` | One trigger |
 | `POST /v2/triggers/{trigger}/fire` | `{"request_id"}`: fires by hand and returns the firing |
 | `POST /v2/triggers/{trigger}/test` | `{"event": seq}`: the outcome, with nothing recorded |
@@ -103,6 +105,6 @@ The routes follow the rules for [requests from web pages](events.md#requests-fro
 | Chain depth | 16 |
 | Firings caused by one event | 256 |
 
-A write past a limit is refused with a message naming it. At this version the daemon keeps every firing and command it records until the trigger is removed, and `GET /v2/triggers` returns every trigger in one answer.
+A write past a limit is refused with a message naming it. `GET /v2/triggers` returns every trigger, at most 1,000, in one answer, and the firings route returns the newest 500 at most; neither is paged at this version.
 
 Firings and the events triggers record hold ids, counts, names, and the data written in the trigger. They never hold prompt text or anything a session said.
