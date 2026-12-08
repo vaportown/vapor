@@ -95,6 +95,17 @@ pub trait RexClient: Send + Sync {
     fn close_block(&self, _session_id: &str, _block_id: &str) -> Result<(), String> {
         Ok(())
     }
+
+    /// Whether Rex still has this block. `Ok(None)` when Rex cannot say (not running, or a
+    /// client that cannot ask), so a caller never takes silence for a closed pane.
+    fn block_exists(&self, _block_id: &str) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+
+    /// Presses `key` (Rex key syntax, such as `escape`) in a block.
+    fn send_key(&self, _session_id: &str, _block_id: &str, _key: &str) -> Result<(), String> {
+        Err("this Rex client cannot send keys".into())
+    }
 }
 
 /// Whether the program a block was started with is still running.
@@ -156,8 +167,13 @@ impl CliRexClient {
 
     fn run_rex(&self, args: &[String]) -> Result<String, String> {
         let bin = self.resolve_binary()?;
+        // A daemon started from inside a Rex pane inherits that pane's identity, which
+        // scopes lookups to it: Rex would then answer "not found" for blocks elsewhere.
         let output = Command::new(&bin)
             .args(args)
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_WINDOW")
             .output()
             .map_err(|e| format!("failed to run `{}`: {e}", bin.display()))?;
         if !output.status.success() {
@@ -251,8 +267,29 @@ impl RexClient for CliRexClient {
     }
 
     fn close_block(&self, session_id: &str, block_id: &str) -> Result<(), String> {
-        self.query_rex(&["block", "close", "-s", session_id, block_id])
-            .map(|_| ())
+        let mut args = vec!["block", "close"];
+        if !session_id.trim().is_empty() {
+            args.extend(["-s", session_id]);
+        }
+        args.push(block_id);
+        self.query_rex(&args).map(|_| ())
+    }
+
+    fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
+        match self.query_rex(&["block", "inspect", block_id, "--json"]) {
+            Ok(_) => Ok(Some(true)),
+            Err(err) if block_missing_error(&err) => Ok(Some(false)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn send_key(&self, session_id: &str, block_id: &str, key: &str) -> Result<(), String> {
+        let mut args = vec!["send-key"];
+        if !session_id.trim().is_empty() {
+            args.extend(["-s", session_id]);
+        }
+        args.extend(["-b", block_id, key]);
+        self.query_rex(&args).map(|_| ())
     }
 
     fn create_session(
@@ -457,6 +494,12 @@ pub fn locate_focus_target(
         window_id: win.map(|w| w.id.clone()),
         block_id: None,
     }
+}
+
+/// Rex answers `block target "..." not found` for a block that is gone. Any other failure
+/// (no server, a timeout) says nothing about the block.
+pub fn block_missing_error(err: &str) -> bool {
+    err.contains("block target") && err.contains("not found")
 }
 
 /// Reads `rex block call ... process`: a block whose program ended has a `last_exit` and no
@@ -1226,6 +1269,19 @@ mod tests {
             locate_focus_target(&sessions, "session:closed", None, Some("block:gone")),
             FocusTarget::default()
         );
+    }
+
+    #[test]
+    fn only_a_not_found_answer_means_the_block_is_gone() {
+        assert!(block_missing_error(
+            r#"rex "block" failed (exit status: 3): Error: block target "block:01a" not found"#
+        ));
+        assert!(!block_missing_error(
+            r#"rex "block" failed (exit status: 1): Error: dial unix server.sock: connect: no such file or directory"#
+        ));
+        assert!(!block_missing_error(
+            "rex \"block\" failed: context deadline exceeded"
+        ));
     }
 
     #[test]
