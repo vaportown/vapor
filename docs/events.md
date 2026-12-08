@@ -55,7 +55,7 @@ Every event has the same envelope:
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 
-When another program holds `vapor.db` locked, `vapord` waits at most 50 ms to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost.
+When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost.
 
 ## Reading the log over HTTP
 

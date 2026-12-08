@@ -71,7 +71,6 @@ impl TaskStore {
         out
     }
 
-    /// Looks up a task by ID.
     /// The id of the session record a wrapper session belongs to.
     pub fn id_for_session(&self, session_id: &str) -> Option<String> {
         self.tasks
@@ -80,6 +79,7 @@ impl TaskStore {
             .map(|t| t.id.clone())
     }
 
+    /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         self.tasks.get(id).cloned()
     }

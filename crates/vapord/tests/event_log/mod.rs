@@ -19,7 +19,7 @@ use vapor_core::RoutingPolicy;
 use vapor_events::{Event, Meta, Page, Retention, StreamFrame, Trust};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    EmitEventRequest, ModelTier, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    EmitEventRequest, ModelTier, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskRecord,
 };
 use vapord::http::{serve_tcp, serve_tcp_with_shutdown};
 use vapord::state::DaemonState;
@@ -570,9 +570,10 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-// Another process holds `vapor.db`'s write lock. The broadcast still goes out within
-// a bound far under the store's five-second wait, and `/v2/meta` counts the event the
-// log could not record.
+// Another process holds `vapor.db`'s write lock, and the daemon's own store write
+// waits on it holding the store's lock. Each broadcast still goes out within a bound
+// far under the store's five-second wait, and `/v2/meta` counts the events the log
+// could not record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
     let dir = temp_dir("locked");
@@ -583,38 +584,53 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
     let mut rx = state.subscribe();
     let other = rusqlite::Connection::open(find_db(&dir)).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = {
+        let db = state.vapor_store().unwrap();
+        let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
+        let task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
+        std::thread::spawn(move || db.upsert_task(&task))
+    };
 
-    let started = Instant::now();
-    state.emit_event(PoolEvent::TaskRemoved {
-        task_id: "t-locked".into(),
-    });
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(500), "emit waited {took:?}");
-    assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
+    for n in 0..3 {
+        let started = Instant::now();
+        state.emit_event(PoolEvent::LeaseReleased {
+            token: vapor_proto::LeaseToken(n),
+            session_id: SessionId(format!("locked-{n}")),
+        });
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "emit waited {took:?}");
+        assert!(matches!(rx.try_recv(), Ok(PoolEvent::LeaseReleased { .. })));
+    }
     other.execute_batch("ROLLBACK").unwrap();
     drop(other);
+    writer.join().unwrap().unwrap();
 
     assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
     let (addr, server) = serve(state).await;
     let (_, body) = get(addr, "/v2/meta").await;
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.log.lost, 1);
+    assert_eq!(meta.log.lost, 3);
     assert!(meta.log.last_lost.is_some());
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
 
-// A page wait and a stream are open when the daemon shuts down; both end, and the
-// server finishes well before a service manager would kill it.
+// A page wait and a stream are open when the daemon shuts down. The page wait answers,
+// the stream is sent a Close frame, and the server finishes well before a service
+// manager would kill it.
 #[tokio::test]
 async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_tcp_with_shutdown(listener, state, async move {
-        let _ = stopped.await;
-    }));
+    let server = tokio::spawn(serve_tcp_with_shutdown(
+        listener,
+        state.clone(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
     let mut waiter = TcpStream::connect(addr).await.unwrap();
     waiter
         .write_all(
@@ -626,7 +642,14 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
     let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
     let hello: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     assert!(matches!(hello, StreamFrame::Hello { .. }));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Both readers are following the log before the stop.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.event_followers() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the page wait and the stream follow the log");
 
     let started = Instant::now();
     stop.send(()).unwrap();
@@ -643,6 +666,14 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
     let mut reply = Vec::new();
     waiter.read_to_end(&mut reply).await.unwrap();
     assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+    // An upgraded socket does not hold up graceful shutdown, so only this frame shows
+    // the stream itself was ended.
+    let mut hdr = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), ws.read_exact(&mut hdr))
+        .await
+        .expect("a frame after the stop")
+        .unwrap();
+    assert_eq!(hdr[0] & 0x0f, 0x8, "expected a Close frame");
 }
 
 // A reader behind retention meets one gap, on a page and on the stream, then reads on.

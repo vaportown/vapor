@@ -838,8 +838,12 @@ impl DaemonState {
             .as_ref()
             .map(|task| task.id.clone())
             .or_else(|| {
+                // Never wait on the table's lock here: persisting the table holds it
+                // while it waits on another process.
                 let wrapper = vapor_events::map::wrapper_session(&event)?;
-                self.inner.tasks.read().ok()?.id_for_session(wrapper)
+                self.event_log()
+                    .session_record(wrapper)
+                    .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
         let seq = if event.is_host_local() {
             crate::events_v2::record(self, &event, origin, record.as_deref())
@@ -898,6 +902,14 @@ impl DaemonState {
         origin: vapor_events::Origin,
         session: Option<&str>,
     ) -> Option<u64> {
+        // A removal waits for a session record update that already looked at the table
+        // to go out first; see [`Self::publish_if_present`].
+        let _order = matches!(event, PoolEvent::TaskRemoved { .. }).then(|| {
+            self.event_log()
+                .order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         let seq = crate::events_v2::record(self, &event, origin, session);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
@@ -914,6 +926,27 @@ impl DaemonState {
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
         seq
+    }
+
+    /// Publishes a session record change made under the table's lock and released
+    /// before publishing, unless the record was removed since. The check and the
+    /// broadcast hold the publish order lock, which every removal's publish takes, so
+    /// readers never hear of an update after the record's removal.
+    fn publish_if_present(&self, task: TaskRecord) -> bool {
+        let _order = self
+            .event_log()
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let present = self
+            .inner
+            .tasks
+            .read()
+            .is_ok_and(|tasks| tasks.get(&task.id).is_some());
+        if present {
+            self.publish(PoolEvent::TaskUpdated(task));
+        }
+        present
     }
 
     /// Works out what changed about `task` since plugins last saw it and sends each change
@@ -1227,8 +1260,8 @@ impl DaemonState {
             )
         };
         let (renamed, generate_art, title_changed, changed) = renamed;
-        if changed {
-            self.publish(PoolEvent::TaskUpdated(renamed.clone()));
+        if changed && !self.publish_if_present(renamed.clone()) {
+            return;
         }
         self.after_rename(renamed, generate_art, title_changed)
             .await;
@@ -1434,7 +1467,9 @@ impl DaemonState {
             store.upsert(current.clone());
             current
         };
-        self.publish(PoolEvent::TaskUpdated(renamed.clone()));
+        if !self.publish_if_present(renamed.clone()) {
+            return Ok(None);
+        }
         self.after_rename(renamed.clone(), generate_art, true).await;
         Ok(Some(renamed))
     }
@@ -2013,7 +2048,7 @@ impl DaemonState {
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
-            state.publish(PoolEvent::TaskUpdated(task));
+            state.publish_if_present(task);
             Ok(())
         })
         .await
@@ -4100,6 +4135,45 @@ mod tests {
             acquired_at_secs: now,
             expires_at_secs: now + 60,
         }
+    }
+
+    // A session record change published after the table's lock was released is never
+    // heard after the record's removal: it goes out before the removal, or not at all.
+    #[test]
+    fn a_session_update_is_never_heard_after_the_record_is_removed() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
+        task.host_id = None;
+        let removed = || PoolEvent::TaskRemoved {
+            task_id: task.id.clone(),
+        };
+        let mut rx = state.subscribe();
+
+        // Removed between the rename's change and its publish: no update goes out.
+        state.inner.tasks.write().unwrap().upsert(task.clone());
+        state.inner.tasks.write().unwrap().remove(&task.id);
+        state.emit_event(removed());
+        assert!(!state.publish_if_present(task.clone()));
+        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
+        assert!(rx.try_recv().is_err());
+
+        // Removed after the rename looked at the table: the removal waits for the
+        // update, which holds the publish order lock from its look through its publish.
+        state.inner.tasks.write().unwrap().upsert(task.clone());
+        let order = state.event_log().order.lock().unwrap();
+        state.inner.tasks.write().unwrap().remove(&task.id);
+        let remover = {
+            let state = state.clone();
+            let event = removed();
+            std::thread::spawn(move || state.emit_event(event))
+        };
+        state.publish(PoolEvent::TaskUpdated(task.clone()));
+        drop(order);
+        remover.join().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskUpdated(_))));
+        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
     }
 
     #[tokio::test]

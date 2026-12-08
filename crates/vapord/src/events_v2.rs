@@ -1,6 +1,7 @@
 //! The event log on the daemon: recording each broadcast, reconciliation at start,
 //! retention, and the `/v2` routes that serve the log, behind the page guard.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,7 +38,8 @@ pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
 
 /// What the daemon keeps in memory for the log: the latest position, which wakes
 /// waiting readers, the person's local token, the count of broadcasts the log
-/// failed to record, and whether the daemon is shutting down.
+/// failed to record, whether the daemon is shutting down, which session record each
+/// wrapper session belongs to, and the lock that orders session record publishes.
 #[derive(Debug)]
 pub(crate) struct EventLogNotes {
     head: watch::Sender<u64>,
@@ -45,6 +47,13 @@ pub(crate) struct EventLogNotes {
     lost: AtomicU64,
     last_lost_ms: AtomicU64,
     closing: watch::Sender<bool>,
+    /// Wrapper session id to session record id, as the log last heard of them, so a
+    /// wrapper report finds its subject without waiting on the session table's lock.
+    sessions: StdMutex<HashMap<String, String>>,
+    /// Held by a publish of a session record change made after the table's lock was
+    /// released, from its last look at the table through the broadcast, and by every
+    /// publish of a removal, so a removal is never followed by a stale update.
+    pub(crate) order: StdMutex<()>,
 }
 
 impl Default for EventLogNotes {
@@ -55,6 +64,8 @@ impl Default for EventLogNotes {
             lost: AtomicU64::new(0),
             last_lost_ms: AtomicU64::new(0),
             closing: watch::Sender::new(false),
+            sessions: StdMutex::new(HashMap::new()),
+            order: StdMutex::new(()),
         }
     }
 }
@@ -78,6 +89,24 @@ impl EventLogNotes {
         let lost = self.lost.load(Ordering::Relaxed);
         let at = self.last_lost_ms.load(Ordering::Relaxed);
         (lost, (lost > 0).then(|| Timestamp::from_millis(at)))
+    }
+
+    /// The session record a wrapper session belongs to, as the log last heard.
+    pub(crate) fn session_record(&self, wrapper: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(wrapper)
+            .cloned()
+    }
+
+    /// Notes which wrapper session a record has, or that the record is gone.
+    fn note_session(&self, record: &str, wrapper: Option<&str>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, id| id != record);
+        if let Some(wrapper) = wrapper {
+            sessions.insert(wrapper.to_owned(), record.to_owned());
+        }
     }
 
     fn note_lost(&self, count: u64, at: Timestamp) {
@@ -152,15 +181,21 @@ pub(crate) fn append_drafts(
 /// log.
 ///
 /// Callers must not hold the session table's lock: the append can wait up to
-/// [`APPEND_BUSY`] on another process.
+/// [`APPEND_BUSY`] for the store.
 // spec[impl event.log.single]
-// spec[impl event.log.order]
 pub(crate) fn record(
     state: &DaemonState,
     event: &PoolEvent,
     origin: Origin,
     session: Option<&str>,
 ) -> Option<u64> {
+    match event {
+        PoolEvent::TaskUpdated(task) => state
+            .event_log()
+            .note_session(&task.id, task.session_id.as_ref().map(|s| s.0.as_str())),
+        PoolEvent::TaskRemoved { task_id } => state.event_log().note_session(task_id, None),
+        _ => {}
+    }
     if let PoolEvent::TaskUpdated(task) = event
         && task
             .host_id
@@ -212,8 +247,13 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
             })
         })
         .collect();
-    let sessions: Vec<Loaded> = state
-        .list_tasks()
+    let tasks = state.list_tasks();
+    for task in &tasks {
+        state
+            .event_log()
+            .note_session(&task.id, task.session_id.as_ref().map(|s| s.0.as_str()));
+    }
+    let sessions: Vec<Loaded> = tasks
         .iter()
         .filter(|task| {
             task.host_id
@@ -637,6 +677,11 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
 }
 
 impl DaemonState {
+    /// How many page waits and streams are following the log now.
+    pub fn event_followers(&self) -> usize {
+        self.event_log().head.receiver_count()
+    }
+
     /// Sets the person's local token that `/v2` writes must present.
     pub fn set_local_token(&self, token: String) {
         *self

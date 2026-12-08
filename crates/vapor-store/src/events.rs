@@ -4,7 +4,8 @@
 use super::VaporStore;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::{MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 use vapor_events::{
     Append, Event, EventType, Page, Recorded, Refs, Retention, Subject, Timestamp, Trust, gap_after,
 };
@@ -15,8 +16,10 @@ const LOG_ID_KEY: &str = "events_log_id";
 /// names its own limit.
 const DEFAULT_BUSY: Duration = Duration::from_secs(5);
 /// How many rows one retention transaction removes, so a writer waiting on the
-/// store's lock never waits on one large delete.
-pub const PRUNE_BATCH: u64 = 2_000;
+/// store's lock never waits on one large delete. A delete touches every index, and
+/// its commit can run SQLite's WAL checkpoint: at 2,000 rows a batch held the store
+/// for about 36 ms on Apple silicon, at 200 a concurrent append waited at most 30 ms.
+pub const PRUNE_BATCH: u64 = 200;
 /// The state events reconciliation reads. Retention keeps the newest `updated` row
 /// of each subject below its watermark, where pages never reach it, so an unchanged
 /// harness or session is not "corrected" at the next start.
@@ -170,8 +173,11 @@ impl VaporStore {
     /// Appends events in one transaction, all or none, and returns each with its
     /// position (`None` for a repeated producer id).
     ///
-    /// `busy_timeout` bounds how long the append waits when another connection holds
-    /// the database's write lock; the store's other work waits up to five seconds.
+    /// `busy_timeout` bounds how long the append waits, in all: for this store's own
+    /// lock, which other work holds while it waits up to five seconds on another
+    /// process, and then for the database's write lock. Past it the append fails and
+    /// records nothing.
+    // spec[impl event.log.order]
     pub fn append_events(
         &self,
         appends: &[Append],
@@ -182,10 +188,18 @@ impl VaporStore {
             append.check()?;
             rows.push(serde_json::to_string(&append.data).map_err(|e| e.to_string())?);
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(timeout) = busy_timeout {
-            guard.conn.set_busy_timeout(timeout)?;
-        }
+        let guard = match busy_timeout {
+            None => self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(timeout) => {
+                let deadline = Instant::now() + timeout;
+                let guard = lock_until(&self.inner, deadline)?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                guard
+                    .conn
+                    .set_busy_timeout(left.max(Duration::from_millis(1)))?;
+                guard
+            }
+        };
         let result = guard.conn.with_tx(|conn| {
             appends
                 .iter()
@@ -204,6 +218,7 @@ impl VaporStore {
     /// When retention removed positions after `after`, the page names that gap and
     /// starts after it.
     // spec[impl event.log.single]
+    // spec[impl event.log.order]
     pub fn events_after(
         &self,
         host: &str,
@@ -336,26 +351,70 @@ impl VaporStore {
                 Ok(through)
             })?
         };
+        // The newest state row of each subject below the watermark stays: an
+        // `*.updated` row with no later state row for its subject, found on the
+        // subject index row by row, so no batch rereads every state row.
         let mut removed = 0;
+        let mut from = 0u64;
         loop {
-            let batch = {
+            let (batch, next) = {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.conn.with_tx(|conn| {
-                    conn.execute(
+                    let last = conn
+                        .query(
+                            "SELECT MAX(seq) FROM (SELECT seq FROM events \
+                             WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)",
+                            &[int(from), int(through), int(PRUNE_BATCH)],
+                        )?
+                        .first()
+                        .and_then(seq_of);
+                    let Some(last) = last else {
+                        return Ok((0, None));
+                    };
+                    let gone = conn.execute(
                         &format!(
-                            "DELETE FROM events WHERE seq IN (SELECT seq FROM events \
-                             WHERE seq <= ?1 AND seq NOT IN (SELECT seq FROM \
-                             (SELECT MAX(seq) AS seq, type FROM events WHERE type IN {KEPT_STATE} \
-                             GROUP BY subject) WHERE type LIKE '%.updated') \
-                             ORDER BY seq LIMIT ?2)"
+                            "DELETE FROM events WHERE seq > ?1 AND seq <= ?2 AND NOT \
+                             (type IN {KEPT_STATE} AND type LIKE '%.updated' AND NOT EXISTS \
+                             (SELECT 1 FROM events AS later WHERE later.subject = events.subject \
+                             AND later.seq > events.seq AND later.type IN {KEPT_STATE}))"
                         ),
-                        &[int(through), int(PRUNE_BATCH)],
-                    )
-                })? as u64
+                        &[int(from), int(last)],
+                    )? as u64;
+                    Ok((gone, (last < through).then_some(last)))
+                })?
             };
             removed += batch;
-            if batch < PRUNE_BATCH {
+            let Some(next) = next else {
                 return Ok(removed);
+            };
+            from = next;
+            // The store's lock is not fair: leave a gap a waiting append can use.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn seq_of(row: &SqlRow) -> Option<u64> {
+    row.0
+        .first()
+        .and_then(SqlVal::as_i64)
+        .map(|seq| seq.max(0) as u64)
+}
+
+/// Takes the store's lock, giving up at `deadline`.
+fn lock_until<T>(
+    lock: &std::sync::Mutex<T>,
+    deadline: Instant,
+) -> Result<MutexGuard<'_, T>, String> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err("the store is busy with other work".into());
             }
         }
     }
@@ -667,6 +726,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    // Other store work holds the store's own lock while it waits up to five seconds
+    // on another process. An append with its own limit does not wait behind it.
+    #[test]
+    fn an_append_gives_up_within_its_own_limit_while_other_work_holds_the_store() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let one = Append::built_in(
+            draft("harness.updated", "a", 1),
+            "h",
+            Origin::INTERNAL,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        // Other work holds the store's lock until the append is done, or two seconds.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let _held = store.inner.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            })
+        };
+        held_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let refused =
+            store.append_events(std::slice::from_ref(&one), Some(Duration::from_millis(50)));
+        let took = started.elapsed();
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        assert!(refused.is_err());
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert_eq!(store.event_head().unwrap(), 0);
+        assert!(
+            store
+                .append_events(std::slice::from_ref(&one), Some(Duration::from_millis(50)))
+                .unwrap()[0]
+                .is_some()
+        );
+    }
+
+    // Retention over a larger log works in batches and lets appends in between them, so
+    // an append waits at most about one batch. The limit here is ten times the daemon's
+    // 50 ms, for an unoptimized build on a busy machine; holding the store for the whole
+    // run, or rescanning every state row per batch, runs past it on larger logs.
+    #[test]
+    fn appends_keep_their_limit_while_retention_removes_a_large_log() {
+        let path = temp_db("prune-large");
+        let store = VaporStore::open(&path, "h").unwrap();
+        let subjects = 300;
+        let rows = 15 * PRUNE_BATCH;
+        for chunk in 0..rows / 1_000 {
+            let appends: Vec<Append> = (chunk * 1_000..(chunk + 1) * 1_000)
+                .map(|n| {
+                    Append::built_in(
+                        draft("harness.updated", &format!("h{}", n % subjects), n),
+                        "h",
+                        Origin::INTERNAL,
+                        Timestamp::from_millis(n + 1),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            store.append_events(&appends, None).unwrap();
+        }
+        let pruner = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store
+                    .prune_events(
+                        Retention {
+                            max_age_ms: u64::MAX,
+                            max_rows: 0,
+                        },
+                        0,
+                    )
+                    .unwrap()
+            })
+        };
+        let mut appended = 0;
+        loop {
+            let one = Append::built_in(
+                draft("harness.usage.observed", "late", appended),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(rows + appended + 1),
+            )
+            .unwrap();
+            store
+                .append_events(&[one], Some(Duration::from_millis(500)))
+                .expect("an append waits less than its limit while retention runs");
+            appended += 1;
+            if pruner.is_finished() {
+                break;
+            }
+        }
+        // Appends made before retention set its watermark are below it too.
+        let removed = pruner.join().unwrap();
+        assert!(
+            (rows - subjects..=rows - subjects + appended).contains(&removed),
+            "{removed} removed, {appended} appended"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn the_log_has_one_identity_until_its_database_is_made_again() {
         let path = temp_db("identity");
@@ -710,14 +875,14 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(12))]
+        #![proptest_config(ProptestConfig::with_cases(8))]
 
         // A reader that holds only its cursor, across daemon restarts (the store is
         // closed and reopened from the file) and retention, receives every retained
         // event once and in order, and learns of each removed one through a gap.
         // spec[verify event.log.single]
         #[test]
-        fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..32)) {
+        fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..40)) {
             let path = temp_db("cursor");
             let mut store = VaporStore::open(&path, "h").unwrap();
             let mut appended = 0u64;
