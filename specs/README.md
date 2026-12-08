@@ -63,4 +63,4 @@ bash specs/check.sh
 
 ## Running in CI
 
-When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in two jobs: `TLA_SET=main` for every configuration but one, and `TLA_SET=group` for the group fork rule at four versions. The `Formal (Tamarin join and group proofs)` job runs `specs/tamarin/check.sh` when `specs/tamarin/` changes.
+When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in two jobs: `TLA_SET=main` for every configuration but one, and `TLA_SET=group` for the group fork rule at four versions. The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, and `mutants`.

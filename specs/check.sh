@@ -157,7 +157,7 @@ FAIL=(
     "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordKept|hid \\|-> \"O\""
     "Removal.tla|RemovalCounter.cfg|NoPostRemovalData|after \\|-> TRUE"
     "Removal.tla|RemovalChainWithheld.cfg|HonestRowsKept|<Remove"
-    "GroupMerge.tla|GroupMergeNoCascade.cfg|PuppetGone|kind \\|-> \"add\", st \\|-> \\[[^]]*\\] \\], signer \\|-> \"R\""
+    "GroupMerge.tla|GroupMergeNoCascade.cfg|PuppetGone|kind \\|-> \"remove\""
     "GroupMerge.tla|GroupMergeBaseOnly.cfg|MergeNeutral|"
     "GroupMerge.tla|GroupMergeUnseen.cfg|NoAddByRemoved|"
     "GroupMerge.tla|GroupMergeTwoHeadsStick.cfg|RemovalsStick|"

@@ -82,10 +82,24 @@ open(out, "w").write(text.replace(old, new))
 PY
 }
 
+# unreuse theory: drops the [reuse] attributes of helper lemmas in place. A
+# mutant can make a helper false, and Tamarin assumes a reused lemma
+# without proving it in a run that names other lemmas, which could hide the
+# attack the mutant is kept for.
+unreuse() {
+    python3 - "$1" <<'PY'
+import sys
+p = sys.argv[1]
+text = open(p).read()
+text = text.replace(" [reuse, use_induction]:", " [use_induction]:").replace(" [reuse]:", ":")
+open(p, "w").write(text)
+PY
+}
+
 status=0
 
-# prove label theory lemma...: every named lemma (all when none) must be
-# verified.
+# prove label theory lemma...: each named lemma must be verified; with no
+# lemma named, every lemma of the theory must be.
 prove() {
     local label="$1" theory="$2"
     shift 2
@@ -98,8 +112,18 @@ prove() {
     local out="$WORK/out"
     "$TAMARIN" "${args[@]}" "$theory" >"$out" 2>&1 || true
     sed -n '/summary of summaries/,$p' "$out"
+    local ok=1
     if ! grep -q "summary of summaries" "$out" \
-        || grep -Eq "falsified|analysis incomplete|wellformedness check failed" "$out"; then
+        || grep -q "wellformedness check failed" "$out"; then
+        ok=0
+    elif [[ $# -eq 0 ]]; then
+        grep -Eq "falsified|analysis incomplete" "$out" && ok=0
+    else
+        for l in "$@"; do
+            grep -Eq "^ *$l \((all-traces|exists-trace)\): verified" "$out" || ok=0
+        done
+    fi
+    if [[ $ok -eq 0 ]]; then
         echo "==> $label: not every lemma was proved." >&2
         tail -40 "$out" >&2
         status=1
@@ -111,7 +135,7 @@ falsify() {
     echo "==> Expecting $1 to falsify $3..."
     local out="$WORK/out"
     "$TAMARIN" "--prove=$3" "$2" >"$out" 2>&1 || true
-    sed -n '/summary of summaries/,$p' "$out"
+    grep -E "^ *$3 \(" "$out" || true
     if ! grep -Eq "^ *$3 \(all-traces\): falsified" "$out"; then
         echo "==> $1: $3 was not falsified." >&2
         tail -40 "$out" >&2
@@ -122,48 +146,72 @@ falsify() {
 J="$SCRIPT_DIR/join.spthy"
 G="$SCRIPT_DIR/group.spthy"
 
-# The join's security lemmas, with the short-code equations.
-prove "join.spthy" "$J" relay_key_never_added add_needs_both_confirmations \
-    joined_agrees_with_approver epoch_key_secret
+# TAMARIN_SET picks what to run: "join", "group", "mutants", or "all" (the
+# default). CI runs the first three as parallel jobs.
+TAMARIN_SET="${TAMARIN_SET:-all}"
+case "$TAMARIN_SET" in
+    join | group | mutants | all) ;;
+    *)
+        echo "TAMARIN_SET must be join, group, mutants, or all, not $TAMARIN_SET." >&2
+        exit 1
+        ;;
+esac
 
-# The join's runs complete. Proved on a copy without the short-code
-# equations: they only add to what the relay can do, so a run that completes
-# without them completes with them, and Tamarin does not end the search for
-# a run with them.
-mutate "$J" "$WORK/join-runs.spthy" \
-    "equations: short(code(pN, pA, rN, grind(<pN, pA, rN, hd, t>), hd)) = t,
+if [[ "$TAMARIN_SET" == join || "$TAMARIN_SET" == all ]]; then
+    # The join's security lemmas, with the short-code equations.
+    prove "join.spthy" "$J" relay_key_never_added add_needs_both_confirmations \
+        joined_agrees_with_approver epoch_key_secret
+
+    # The join's runs complete. Proved on a copy without the short-code
+    # equations: they only add to what the relay can do, so a run that
+    # completes without them completes with them, and Tamarin does not end
+    # the search for a run with them.
+    mutate "$J" "$WORK/join-runs.spthy" \
+        "equations: short(code(pN, pA, rN, grind(<pN, pA, rN, hd, t>), hd)) = t,
            short(code(pN, pA, grind(<pN, pA, rA, hd, t>), rA, hd)) = t" ""
-prove "join.spthy runs" "$WORK/join-runs.spthy" join_possible join_possible_qr
+    prove "join.spthy runs" "$WORK/join-runs.spthy" join_possible join_possible_qr
+fi
 
-prove "group.spthy" "$G"
+if [[ "$TAMARIN_SET" == group || "$TAMARIN_SET" == all ]]; then
+    prove "group.spthy" "$G"
+fi
 
-# Mutants: each must falsify the lemma it is kept for (see sync-models.md).
-mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
-falsify "join without the commitment check" "$WORK/join-no-commit.spthy" relay_key_never_added
-falsify "join without the commitment check" "$WORK/join-no-commit.spthy" add_needs_both_confirmations
-mutate "$J" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
-falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
-mutate "$J" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
-falsify "join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
-mutate "$J" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
-    "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
-falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
-mutate "$G" "$WORK/group-seal-puppet.spthy" \
-    "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
+if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
+    # Each mutant must falsify the lemma it is kept for (see sync-models.md).
+    mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
+    unreuse "$WORK/join-no-commit.spthy"
+    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" relay_key_never_added
+    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" add_needs_both_confirmations
+    mutate "$J" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
+    unreuse "$WORK/join-no-mac.spthy"
+    falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
+    mutate "$J" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
+    unreuse "$WORK/join-no-verify.spthy"
+    falsify "join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
+    mutate "$J" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
+        "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
+    unreuse "$WORK/join-clear-epoch.spthy"
+    falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
+    mutate "$G" "$WORK/group-seal-puppet.spthy" \
+        "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
 
 restriction Only_A_or_B_remove" \
-    "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)), Out(aenc(~e2, x)) ]
+        "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)), Out(aenc(~e2, x)) ]
 
 restriction Only_A_or_B_remove"
-falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
-mutate "$G" "$WORK/group-no-verify.spthy" \
-    "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
-falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
-mutate "$G" "$WORK/group-rotate-member.spthy" \
-    "[ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
+    unreuse "$WORK/group-seal-puppet.spthy"
+    falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
+    mutate "$G" "$WORK/group-no-verify.spthy" \
+        "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
+    unreuse "$WORK/group-no-verify.spthy"
+    falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
+    mutate "$G" "$WORK/group-rotate-member.spthy" \
+        "[ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
   --[ NIn(D, x, by), Eq(verify(sig, v, rpk), true), AcceptRotate" \
-    "[ View(D, hd, sR, x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
+        "[ View(D, hd, sR, x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
   --[ NIn(D, x, by), Eq(verify(sig, v, spk), true), AcceptRotate"
-falsify "group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
+    unreuse "$WORK/group-rotate-member.spthy"
+    falsify "group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
+fi
 
 exit "$status"

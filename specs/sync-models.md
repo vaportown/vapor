@@ -8,14 +8,15 @@ These models were written before the sync and device code exists. They state wha
 bash specs/check.sh              # every TLA+ model, the trace validator
 TLA_SET=main bash specs/check.sh # all but the four-version group fork rule
 TLA_SET=group bash specs/check.sh # only that one
-bash specs/tamarin/check.sh      # the Tamarin proofs and mutants (Linux x86_64)
+bash specs/tamarin/check.sh      # the Tamarin proofs and mutants (Linux x86_64);
+                                 # TAMARIN_SET=join, group, or mutants for one part
 ```
 
 `specs/check.sh` needs Java 11 or later and `tla2tools.jar` v1.8.0. Pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar` or put the jar in `~/.local/share/`. In CI the script downloads the pinned release and verifies its SHA-256 on every run, from the cache or not.
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs the TLA+ models in two jobs: `TLA_SET=main` (every configuration but one) and `TLA_SET=group` (the group fork rule at four versions, the only configuration that takes minutes).
+CI runs the Tamarin checks in three parallel jobs, one per `TAMARIN_SET`; the group proof takes about 8 minutes. CI runs the TLA+ models in two jobs: `TLA_SET=main` (every configuration but one) and `TLA_SET=group` (the group fork rule at four versions, the only configuration that takes minutes).
 
 ## What a failing configuration means
 
@@ -89,12 +90,12 @@ Properties dropped because they held by construction, whatever the rule said:
 | `ClockSkew` | 3 writes, 3 devices, 2 ticks, one released client signing in | Seconds |
 | `Removal` | 3 items, all R's, fields `x` and `s`, 1 tick, 1 fence | 26 s |
 | `RemovalLate` | 2 items by any member, fields `x` and `s`, 3 ticks | 13 s |
-| `GroupMerge` | Every graph of up to 4 versions over A, B, stolen R, and added X, with merges of 2 or 3 heads by two merge signers | About 75 s on 18 cores |
+| `GroupMerge` | Every graph of up to 4 versions over A, B, stolen R, and added X, with merges of 2 or 3 heads by two merge signers | 75 s locally, 30 s in CI |
 | `GroupMergeTwoAdded` | Up to 3 versions with added X and Y | 4 s |
 
 `Removal.cfg` took 87 s of the TLA job's 137 s. It is bounded to R's own writes over the shared field and the setting, one tick, and one fence; the owned row `o` and A and B's writes are left to the counterexample configurations and `RemovalLate`. What is lost: the passing chain configuration does not interleave A and B's writes with three of R's, and does not cover the owned row's fences.
 
-The four-version group check runs in its own CI job. At 5 versions with added X, TLC explored every graph locally (`GroupMerge.cfg` with `MaxVersions = 5`); it takes too long for CI.
+The four-version group check runs in its own CI job. At 5 versions with added X (`GroupMerge.cfg` with `MaxVersions = 5`), TLC explored 1.08 million graphs locally without a violation before it was stopped; that search is not exhaustive. An earlier run at 5 versions found the cascade bug fixed in this rule (a keep on one removal was applied across all removals).
 
 ### Counterexamples kept, and the proposed fixes
 
@@ -145,7 +146,7 @@ The merged history G is every version on any head. Each version is judged at its
 - A removal also removes the devices its target added, unless the remover keeps them; the remover keeps itself. Keeps apply per removal.
 - The result is computed once from the genesis set over G. There is no fixed point, so the answer is a function of the set of versions, whatever order they arrived in.
 
-Properties that pass: `StolenStaysOut`, `NoRevival`, `RemovalsStick`, `OnlyTrustedRemove`, `NoAddByRemoved`, `SeenAddStands`, `PuppetGone`, and `MergeNeutral` (merging through merge versions equals merging the latest changes directly), over every graph of up to 4 versions with three branches, merges of 2 and 3 heads, merges of merge versions, and duplicate merges with two latest common ancestors, with the relay plus stolen R as the attacker. Locally also at 5 versions.
+Properties that pass: `StolenStaysOut`, `NoRevival`, `RemovalsStick`, `OnlyTrustedRemove`, `NoAddByRemoved`, `SeenAddStands`, `PuppetGone`, and `MergeNeutral` (merging through merge versions equals merging the latest changes directly), over every graph of up to 4 versions with three branches, merges of 2 and 3 heads, merges of merge versions, and duplicate merges with two latest common ancestors, with the relay plus stolen R as the attacker. At 5 versions the search was partial, above.
 
 What it gives up:
 

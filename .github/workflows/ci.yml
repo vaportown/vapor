@@ -135,11 +135,15 @@ jobs:
         run: TLA_SET=group bash specs/check.sh
 
   formal-tamarin:
-    name: Formal (Tamarin join and group proofs)
+    name: Formal (Tamarin ${{ matrix.set }})
     needs: changes
     if: needs.changes.outputs.tamarin == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [join, group, mutants]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -150,6 +154,8 @@ jobs:
           path: ~/.cache/vapor-tamarin
           key: tamarin-1.12.0-maude-3.5.1-archives
       - name: Prove the Tamarin models
+        env:
+          TAMARIN_SET: ${{ matrix.set }}
         run: bash specs/tamarin/check.sh
 
   formal-lean:
