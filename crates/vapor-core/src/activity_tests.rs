@@ -1238,6 +1238,114 @@ fn user_names_prompts_and_payloads_in_free_text_go() {
     }
 }
 
+// spec[verify session.activity.redacted]
+#[test]
+fn a_quoted_name_hides_its_whole_quoted_value() {
+    for (text, gone) in [
+        (
+            r#"{"password": "correct horse battery"}"#,
+            ["correct", "horse", "battery"],
+        ),
+        (r#"{"api_key": "abc def"}"#, ["abc", "def", "def"]),
+        ("'token': 'alpha beta'", ["alpha", "beta", "beta"]),
+    ] {
+        let shown = shorten_message(text);
+        assert!(shown.contains("•••"), "{shown:?}");
+        for word in gone {
+            assert!(!shown.contains(word), "{word} in {shown:?}");
+        }
+    }
+    assert_eq!(
+        shorten_message(r#"{"note": "two words"}"#),
+        r#"{"note": "two words"}"#
+    );
+}
+
+#[test]
+fn short_password_flags_arrows_open_code_and_ssh_targets_hide_their_values() {
+    for (text, want) in [
+        ("mysql -p hunter2 payroll", "mysql -p ••• payroll"),
+        ("ssh -p 2222 box", "ssh -p 2222 box"),
+        ("token => hunter2", "token => •••"),
+        ("Running `psql -U alice payroll", "Running psql"),
+        ("Then ssh root@10.0.0.5 to look", "Then ssh to look"),
+    ] {
+        assert_eq!(shorten_message(text), want, "{text:?}");
+    }
+}
+
+/// Inputs of 100 KB shaped to make scanning slow: the caps and the step window keep each
+/// build short. The bound is loose, for a debug build on a busy runner.
+#[test]
+fn large_adversarial_inputs_stay_cheap() {
+    let shapes = [
+        "[".repeat(100_000),
+        "[](".repeat(34_000),
+        "/".repeat(100_000),
+        "a/a?".repeat(25_000),
+        "@".repeat(100_000),
+        "`".repeat(100_000),
+        "\"".repeat(100_000),
+        "password=".repeat(11_000),
+        "\u{301}".repeat(50_000),
+        "x ".repeat(50_000),
+    ];
+    let started = std::time::Instant::now();
+    for shape in &shapes {
+        let args = ToolArgs {
+            path: Some(shape.clone()),
+            query: Some(shape.clone()),
+            command: Some(shape.clone()),
+            label: Some(shape.clone()),
+            url: Some(shape.clone()),
+            agent: Some(shape.clone()),
+            recipient: Some(shape.clone()),
+            wake_at: Some(shape.clone()),
+            ..ToolArgs::default()
+        };
+        let mut steps = vec![
+            Step::Reasoning {
+                text: Some(shape.clone()),
+                at_ms: 0,
+            },
+            Step::Message {
+                text: shape.clone(),
+                at_ms: 1,
+            },
+        ];
+        for kind in [
+            ToolKind::Read,
+            ToolKind::Search,
+            ToolKind::Execute,
+            ToolKind::Fetch,
+        ] {
+            steps.push(tool("Tool", Some(kind), CallStatus::Done, args.clone()));
+        }
+        steps.push(tool(shape, None, CallStatus::Done, args.clone()));
+        let line = build(&ActivityInput {
+            client: Client::ClaudeCode,
+            steps: &steps,
+            lanes_running: 0,
+            now_ms: 2,
+        });
+        assert!(line.groups.len() <= GROUPS_SHOWN);
+        let _ = (thinking_text(shape), command_display(Some(shape), None));
+    }
+    // A long exploring turn: only the newest tool steps are read.
+    let reads: Vec<Step> = (0..20_000)
+        .map(|i| done("Read", path(&format!("/repo/src/f{i}.rs"))))
+        .collect();
+    let line = build(&ActivityInput {
+        client: Client::ClaudeCode,
+        steps: &reads,
+        lanes_running: 0,
+        now_ms: 2,
+    });
+    assert_eq!(line.groups[0].count, 256);
+    let ms = started.elapsed().as_millis();
+    assert!(ms < 5_000, "{ms} ms");
+}
+
 #[test]
 fn a_name_glued_to_a_value_ending_in_two_separators_ends() {
     assert_eq!(shorten_message("password=x=pw:: ok"), "password=••• ok");
@@ -1405,6 +1513,15 @@ fn secret() -> impl Strategy<Value = Piece> {
         )
             .prop_map(|(n, v)| piece(format!("--{n} {v}"), vec![v])),
         "zqv[a-z]{5}".prop_map(|v| piece(format!("-p{v}"), vec![v])),
+        "zqv[a-z]{5}".prop_map(|v| piece(format!("-p {v}"), vec![v])),
+        (
+            proptest::sample::select(vec!["password", "api_key", "token", "client_secret"]),
+            proptest::sample::select(vec!["\"", "'"]),
+            "zqv[a-z]{5}",
+            "zqw[a-z]{5}",
+        )
+            .prop_map(|(n, q, v, w)| piece(format!("{{{q}{n}{q}: {q}{v} {w}{q}}}"), vec![v, w])),
+        "zqv[a-z]{5}".prop_map(|v| piece(format!("token => {v}"), vec![v])),
         (
             proptest::sample::select(vec![
                 "Cookie: sid=",

@@ -11,6 +11,13 @@
 //! host only, paths their file name only, and any span shaped
 //! like a secret shows as `•••`. Tool input bodies and outputs are never read; the only
 //! result fields used are line counts, exit codes, and plan step counts.
+//!
+//! The work is bounded: each text input is read up to 4 KiB (a message from its start,
+//! thinking from its end, cut at a word), a path, URL, label, agent description,
+//! recipient, tool name, or server over 4 KiB is treated as absent, and a build reads
+//! the newest 256 tool steps since the last message.
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -682,13 +689,18 @@ pub fn build(input: &ActivityInput<'_>) -> ActivityText {
         .iter()
         .rposition(|s| matches!(s, Step::Message { .. }))
         .map_or(0, |i| i + 1);
-    let items: Vec<Item> = input.steps[since..]
+    // The newest tool steps only, so the work per build does not grow with the turn.
+    let mut items: Vec<Item> = input.steps[since..]
         .iter()
+        .rev()
         .filter_map(|s| match s {
-            Step::Tool(call) => Some(item(input.client, call)),
+            Step::Tool(call) => Some(call),
             _ => None,
         })
+        .take(TOOL_STEPS_READ)
+        .map(|call| item(input.client, call))
         .collect();
+    items.reverse();
     let mut groups: Vec<ToolGroup> = group(&items)
         .iter()
         .map(|g| render_group(g, input.now_ms))
@@ -832,6 +844,7 @@ fn headline(steps: &[Step], now_ms: i64) -> Option<Headline> {
 /// `**` has not arrived is skipped.
 #[must_use]
 pub fn thinking_text(text: &str) -> Option<String> {
+    let text = cap_tail(text);
     let heading = text.lines().rev().find_map(|line| {
         let t = line.trim();
         let inner = t.strip_prefix("**")?.strip_suffix("**")?;
@@ -856,7 +869,7 @@ pub fn thinking_text(text: &str) -> Option<String> {
 /// at a word with an ellipsis.
 #[must_use]
 pub fn shorten_message(text: &str) -> String {
-    let Some(first) = paragraphs(text).into_iter().next() else {
+    let Some(first) = paragraphs(cap_head(text)).into_iter().next() else {
         return String::new();
     };
     let text = clean(&plain_markdown(&first));
@@ -942,7 +955,10 @@ fn inline_code(text: &str) -> String {
                 rest = &rest[body_start + close + ticks..];
             }
             None => {
-                out.push_str(&rest[open..]);
+                // An unclosed span, as in a message cut mid-stream, reads as code too.
+                if let Some(shown) = command_display(Some(&rest[body_start..]), None) {
+                    out.push_str(&shown);
+                }
                 rest = "";
             }
         }
@@ -978,18 +994,25 @@ fn plain_markdown(text: &str) -> String {
     let joined = lines.join(" ");
     let mut out = String::with_capacity(joined.len());
     let mut rest = joined.as_str();
+    // Once a `[` finds no `](…)` after it, no later `[` can, so the search stops.
+    let mut links = true;
     while let Some(c) = rest.chars().next() {
         if c == '!' && rest[1..].starts_with('[') {
             rest = &rest[1..];
             continue;
         }
-        if c == '['
-            && let Some(close) = rest.find("](")
-            && let Some(end) = rest[close..].find(')')
-        {
-            out.push_str(&rest[1..close]);
-            rest = &rest[close + end + 1..];
-            continue;
+        if c == '[' && links {
+            match rest
+                .find("](")
+                .and_then(|close| rest[close..].find(')').map(|end| (close, end)))
+            {
+                Some((close, end)) => {
+                    out.push_str(&rest[1..close]);
+                    rest = &rest[close + end + 1..];
+                    continue;
+                }
+                None => links = false,
+            }
         }
         out.push(c);
         rest = &rest[c.len_utf8()..];
@@ -1053,9 +1076,10 @@ fn split_mcp_name(name: &str) -> Option<(&str, &str)> {
 }
 
 fn class_of(client: Client, call: &ToolCall) -> Class {
+    let name = within_cap(Some(&call.name)).unwrap_or("");
     if let Some(i) = FIXED_PHRASES
         .iter()
-        .position(|f| f.client == client && f.name == call.name)
+        .position(|f| f.client == client && f.name == name)
     {
         return Class::Fixed(i);
     }
@@ -1063,59 +1087,63 @@ fn class_of(client: Client, call: &ToolCall) -> Class {
         Some(kind) if kind != ToolKind::Other => return Class::Kind(kind),
         _ => {}
     }
-    if let Some(server) = call.server.as_deref() {
-        let tool = split_mcp_name(&call.name).map_or(call.name.as_str(), |(_, t)| t);
+    if let Some(server) = within_cap(call.server.as_deref()) {
+        let tool = split_mcp_name(name).map_or(name, |(_, t)| t);
         return Class::Mcp {
             server: tool_name(server, MCP_NAME_LIMIT),
             tool: tool_name(tool, MCP_NAME_LIMIT),
         };
     }
-    if let Some((server, tool)) = split_mcp_name(&call.name) {
+    if let Some((server, tool)) = split_mcp_name(name) {
         return Class::Mcp {
             server: tool_name(server, MCP_NAME_LIMIT),
             tool: tool_name(tool, MCP_NAME_LIMIT),
         };
     }
-    match (call.kind, kind_of(client, &call.name)) {
+    match (call.kind, kind_of(client, name)) {
         (None, Some(kind)) => Class::Kind(kind),
-        _ => Class::Unknown(tool_name(&call.name, OBJECT_LIMIT)),
+        _ => Class::Unknown(tool_name(name, OBJECT_LIMIT)),
     }
 }
 
 fn item(client: Client, call: &ToolCall) -> Item {
     let class = class_of(client, call);
     let args = &call.args;
+    // Free text is cut to the cap; a name over the cap is treated as absent, since a cut
+    // path or name would show the wrong part.
     let text = |s: &Option<String>, limit: usize| {
         s.as_deref()
-            .map(|s| cut_end(&clean(s), limit))
+            .map(|s| cut_end(&clean(cap_head(s)), limit))
             .filter(|s| !s.is_empty())
             .map(Object::Text)
     };
+    let whole =
+        |s: &Option<String>| text(&within_cap(s.as_deref()).map(str::to_string), OBJECT_LIMIT);
     let (key, object) = match &class {
         Class::Kind(ToolKind::Read | ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
-            let name = args.path.as_deref().and_then(file_name);
+            let path = within_cap(args.path.as_deref());
+            let name = path.and_then(file_name);
             (
-                args.path.clone(),
+                path.map(str::to_string),
                 name.map(|n| Object::File(cut_middle(&redact(&n), FILE_NAME_LIMIT))),
             )
         }
         Class::Kind(ToolKind::Search) => (None, text(&args.query, OBJECT_LIMIT)),
         Class::Kind(ToolKind::Execute) => (
             None,
-            match label_display(args.label.as_deref()) {
+            match label_display(within_cap(args.label.as_deref())) {
                 Some(label) => Some(Object::Label(label)),
                 None => command_display(args.command.as_deref(), None).map(Object::Text),
             },
         ),
         Class::Kind(ToolKind::Fetch) => (
             None,
-            args.url
-                .as_deref()
+            within_cap(args.url.as_deref())
                 .and_then(host_of)
                 .map(|h| Object::Text(cut_end(&redact(&h), OBJECT_LIMIT))),
         ),
-        Class::Kind(ToolKind::Agent) => (None, text(&args.agent, OBJECT_LIMIT)),
-        Class::Kind(ToolKind::Message) => (None, text(&args.recipient, OBJECT_LIMIT)),
+        Class::Kind(ToolKind::Agent) => (None, whole(&args.agent)),
+        Class::Kind(ToolKind::Message) => (None, whole(&args.recipient)),
         Class::Kind(ToolKind::Plan) => (
             None,
             args.plan
@@ -1183,12 +1211,13 @@ fn group(items: &[Item]) -> Vec<Vec<Item>> {
 
 /// The distinct objects a group counts.
 fn distinct(items: &[&Item]) -> u32 {
-    let mut keys: Vec<&str> = Vec::new();
+    let mut keys: HashSet<&str> = HashSet::new();
     let mut unkeyed = 0u32;
     for it in items {
         match it.key.as_deref() {
-            Some(k) if !keys.contains(&k) => keys.push(k),
-            Some(_) => {}
+            Some(k) => {
+                keys.insert(k);
+            }
             None => unkeyed = unkeyed.saturating_add(1),
         }
     }
@@ -1421,11 +1450,11 @@ fn elapsed(ms: i64) -> String {
 // spec[impl session.activity.no-arguments]
 #[must_use]
 pub fn command_display(command: Option<&str>, label: Option<&str>) -> Option<String> {
-    if let Some(label) = label_display(label) {
+    if let Some(label) = label_display(within_cap(label)) {
         return Some(label);
     }
     let line = command?.lines().find(|l| !l.trim().is_empty())?;
-    let (program, sub, extra) = parse_command(&redact(line), 0)?;
+    let (program, sub, extra) = parse_command(&redact(cap_head(line)), 0)?;
     let mut shown = program;
     if let Some(sub) = sub {
         shown.push(' ');
@@ -1878,7 +1907,7 @@ fn clean(text: &str) -> String {
                 let mut reduced = reduce_word(w).0;
                 // A credential name glued to the end of a URL keeps its place, so the
                 // value after it is found.
-                let trimmed = w.trim_end_matches(['=', ':']);
+                let trimmed = w.trim_end_matches(['=', ':']).trim_end_matches(['"', '\'']);
                 let name_at = trimmed
                     .char_indices()
                     .rev()
@@ -1888,6 +1917,7 @@ fn clean(text: &str) -> String {
                 // A flag keeps its dashes, so `--password` is read as a flag.
                 let start = match run.rfind("--") {
                     Some(at) if is_secret_name(&run[at + 2..]) => Some(at),
+                    _ if run == "-p" => Some(0),
                     _ => secret_name_start(run),
                 };
                 if let Some(from) = start {
@@ -2035,7 +2065,12 @@ fn is_prompt(word: &str) -> bool {
                 .chars()
                 .take_while(|&c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
                 .collect();
-            user_ends_here && !host.trim_matches('.').contains('.')
+            // A user at an IPv4 address names a machine as a prompt does.
+            let ipv4 = host.split('.').count() == 4
+                && host
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            user_ends_here && (ipv4 || !host.trim_matches('.').contains('.'))
         })
 }
 
@@ -2053,24 +2088,33 @@ fn is_path(word: &str) -> bool {
 /// `example.com#…`, or `user:pass@example.com`, wherever it starts in the word.
 fn bare_host(s: &str) -> Option<String> {
     let has_userinfo = s.find('@').is_some_and(|at| s[..at].contains(':'));
+    let last_at = s.rfind('@');
+    let bytes = s.as_bytes();
+    let host_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
     for (cut, _) in s.match_indices(['/', '?', '#']).chain([(s.len(), "")]) {
         if cut == s.len() && !has_userinfo {
             break;
         }
-        let before = &s[..cut];
-        let before = match before.rsplit_once(':') {
-            Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
-            _ => before,
-        };
-        let host = &before[before
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
-            .map_or(0, |(i, c)| i + c.len_utf8())..];
+        // Back over a port, then over the host's characters: each scan stops at the
+        // cut before, so the whole loop is linear.
+        let mut end = cut;
+        while end > 0 && bytes[end - 1].is_ascii_digit() {
+            end -= 1;
+        }
+        if !(end > 0 && bytes[end - 1] == b':') {
+            end = cut;
+        } else {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && host_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        let host = &s[start..end];
         if !is_hostlike(host) {
             continue;
         }
-        if s[cut..].contains('@') {
+        if last_at.is_some_and(|at| at > cut) {
             // The cut fell inside a user part: nothing here is certain to be the host.
             return Some(String::new());
         }
@@ -2244,10 +2288,17 @@ fn is_secret_name(name: &str) -> bool {
 /// runs to its closing quote; an `Authorization` scheme word takes the word after it;
 /// a cookie list goes on while its parts end in `;`.
 fn value_after(text: &str, end: usize, flag: bool) -> Option<(usize, usize)> {
+    // A quoted name (`"password": …`, `'token': …`) closes its quote before the separator.
+    let end = match text[end..].strip_prefix(['"', '\'']) {
+        Some(after) if after.trim_start_matches(' ').starts_with([':', '=']) => end + 1,
+        _ => end,
+    };
     let rest = &text[end..];
     let after_space = rest.trim_start_matches(' ');
     let mut at = end + (rest.len() - after_space.len());
-    if after_space.starts_with(['=', ':']) {
+    if after_space.starts_with("=>") {
+        at += 2;
+    } else if after_space.starts_with(['=', ':']) {
         at += 1;
     } else if !(flag && at > end) {
         return None;
@@ -2265,7 +2316,10 @@ fn value_after(text: &str, end: usize, flag: bool) -> Option<(usize, usize)> {
             .find(first)
             .map_or(text.len(), |i| at + 1 + i + 1)
     } else {
-        word_end(at)
+        // Brackets that close around the value ("{…: x}") stay.
+        let end = word_end(at);
+        let kept = text[at..end].trim_end_matches(['}', ']', ')']).len();
+        if kept == 0 { end } else { at + kept }
     };
     let word = &text[at..stop];
     if ["bearer", "basic", "digest", "token"]
@@ -2306,7 +2360,9 @@ fn secret_name_start(run: &str) -> Option<usize> {
 /// The end of a credential name that closes `value` ("x=password", "x=--token", "pw:"), if
 /// any, and whether it is a `--` flag.
 fn glued_name_end(value: &str) -> Option<(usize, bool)> {
-    let trimmed = value.trim_end_matches(['=', ':', ' ']);
+    let trimmed = value
+        .trim_end_matches(['=', ':', ' ', '>'])
+        .trim_end_matches(['"', '\'']);
     let at = trimmed
         .char_indices()
         .rev()
@@ -2320,6 +2376,35 @@ fn glued_name_end(value: &str) -> Option<(usize, bool)> {
         .unwrap_or(name)
         .trim_start_matches('-');
     is_secret_name(bare).then_some((trimmed.len(), flag))
+}
+
+/// The end of a redacted value from `start` to `stop`, carried on while the value ends
+/// in another credential name (whose value follows) or in a `-p` flag.
+fn hand_on(text: &str, start: usize, mut stop: usize) -> usize {
+    loop {
+        if let Some((next, flag)) = glued_name_end(&text[start..stop])
+            && let Some((_, after)) = value_after(text, start + next, flag)
+            && after > stop
+        {
+            stop = after;
+            continue;
+        }
+        let value = &text[start..stop];
+        if value.ends_with("-p")
+            && !value[..value.len() - 2]
+                .chars()
+                .next_back()
+                .is_some_and(is_name_char)
+            && let Some(next) = text[stop..].strip_prefix(' ')
+        {
+            let word = &next[..next.find(' ').unwrap_or(next.len())];
+            if !word.is_empty() && !word.chars().all(|c| c.is_ascii_digit()) {
+                stop += 1 + word.len();
+                continue;
+            }
+        }
+        return stop;
+    }
 }
 
 fn redact_named(text: &str) -> String {
@@ -2353,22 +2438,32 @@ fn redact_named(text: &str) -> String {
             prev_name = false;
             continue;
         }
+        // `-p SECRET`: a word that is not a number (a port) or a flag.
+        if run == "-p"
+            && let Some(next) = text[end..].strip_prefix(' ')
+        {
+            let word_len = next.find(' ').unwrap_or(next.len());
+            let word = &next[..word_len];
+            if !word.is_empty()
+                && !word.starts_with('-')
+                && !word.chars().all(|c| c.is_ascii_digit())
+            {
+                out.push_str("-p ");
+                out.push_str(REDACTED);
+                i = hand_on(text, end + 1, end + 1 + word_len);
+                prev_name = false;
+                continue;
+            }
+        }
         out.push_str(run);
         i = end;
         prev_name = false;
         if is_secret_name(bare)
-            && let Some((start, mut stop)) = value_after(text, end, dashes == 2)
+            && let Some((start, stop)) = value_after(text, end, dashes == 2)
         {
             out.push_str(&text[end..start]);
             out.push_str(REDACTED);
-            // A value that ends in another credential name hands on to its value.
-            while let Some((next, flag)) = glued_name_end(&text[start..stop])
-                && let Some((_, after)) = value_after(text, start + next, flag)
-                && after > stop
-            {
-                stop = after;
-            }
-            i = stop;
+            i = hand_on(text, start, stop);
         }
     }
     out
@@ -2456,6 +2551,46 @@ fn redact_runs(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Cutting
 // ---------------------------------------------------------------------------
+
+/// The most bytes of one input this module reads. The headline uses at most 140
+/// characters, so 4 KiB is ample, and it bounds the work on any input.
+const INPUT_CAP: usize = 4 * 1024;
+
+/// The most tool steps since the last message that one build reads, newest first.
+const TOOL_STEPS_READ: usize = 256;
+
+/// The front of `text` within [`INPUT_CAP`], without a word cut in half, so a secret cut
+/// short cannot slip past redaction as a fragment.
+fn cap_head(text: &str) -> &str {
+    if text.len() <= INPUT_CAP {
+        return text;
+    }
+    let mut end = INPUT_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    head.rfind(char::is_whitespace).map_or("", |i| &head[..i])
+}
+
+/// The back of `text` within [`INPUT_CAP`], by the same rule: thinking text is read
+/// from its newest part.
+fn cap_tail(text: &str) -> &str {
+    if text.len() <= INPUT_CAP {
+        return text;
+    }
+    let mut start = text.len() - INPUT_CAP;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    tail.find(char::is_whitespace).map_or("", |i| &tail[i..])
+}
+
+/// A name, path, or address within [`INPUT_CAP`], else `None`.
+fn within_cap(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| s.len() <= INPUT_CAP)
+}
 
 fn chars(s: &str) -> usize {
     s.chars().count()
