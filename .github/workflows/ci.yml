@@ -112,7 +112,8 @@ jobs:
           fi
       - name: Run the PTY binary repeatedly at three concurrency levels
         run: |
-          bin=$(cargo test -p vapor --test e2e_pty_rotation --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\)).*/\1/p')
+          bin=$(cargo test -p vapor --test e2e_pty_rotation --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "e2e_pty_rotation") | .executable')
+          test -x "$bin"
           echo "binary: $bin"; "$bin" --list --format terse | wc -l
           lscpu | sed -n 's/^Model name:[[:space:]]*//p'; nproc
           for threads in 4 default 18; do
