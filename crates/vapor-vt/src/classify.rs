@@ -70,6 +70,121 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
 }
 
+/// Word stems of a choice that would move the account onto paid usage: credits, extra
+/// usage, pay-as-you-go, billing, overage, buying or a plan upgrade. Broad on purpose: they
+/// are only looked for in the choices of a menu, where a false match costs an automated
+/// key, and a miss could cost money.
+const PAID_USAGE_STEMS: [&str; 12] = [
+    "credit",
+    "upgrade",
+    "extra usage",
+    "more usage",
+    "pay-as-you-go",
+    "pay as you go",
+    "billing",
+    "overage",
+    "purchase",
+    "buy ",
+    "add funds",
+    "api usage",
+];
+
+/// Rows above the screen's last row searched for the menu.
+const PAID_MENU_REACH: usize = 18;
+
+/// Marks a client draws in front of the highlighted (or every) choice of a menu.
+const CHOICE_MARKS: [char; 10] = ['❯', '›', '>', '▶', '→', '*', '●', '◉', '○', '◯'];
+
+/// Rows that tell how to answer a menu.
+const MENU_HINTS: [&str; 9] = [
+    "to confirm",
+    "esc to cancel",
+    "to select",
+    "enter continue",
+    "esc back",
+    "navigate",
+    "↑/↓",
+    "↑↓",
+    "press enter",
+];
+
+/// Whether any client's screen offers a choice that would move the account onto paid
+/// usage, such as Claude's "Switch to usage credits".
+///
+/// Vapor sends no automated key at all while this holds. Enter answers whatever choice is
+/// highlighted and a digit picks a choice outright, so a key meant for an editor or a
+/// folder question must never land on such a menu. The person's own keys are not held
+/// back.
+///
+/// Only a menu at the bottom of the screen counts: a numbered choice with the pointer on
+/// it, or choices next to a row that tells how to answer them. A choice wrapped over
+/// several rows is read whole. Prose, a list in a reply or a past prompt that mentions
+/// credits further up is not a menu.
+#[must_use]
+pub fn offers_paid_usage(screen: &VtScreen) -> bool {
+    offers_paid_usage_lines(&screen.visible_lines())
+}
+
+/// [`offers_paid_usage`] for screen lines read directly.
+#[must_use]
+pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
+    let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let rows: Vec<&str> = lines[last.saturating_sub(PAID_MENU_REACH)..=last]
+        .iter()
+        .map(|line| {
+            line.trim()
+                .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
+                .trim()
+        })
+        .collect();
+
+    let numbered = |text: &str| {
+        text.split_once(['.', ')']).is_some_and(|(digits, rest)| {
+            (1..=2).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && rest.starts_with(' ')
+                && !rest.trim().is_empty()
+        })
+    };
+    fn marked(row: &str) -> Option<&str> {
+        row.strip_prefix(CHOICE_MARKS)
+            .map(str::trim_start)
+            .filter(|rest| !rest.is_empty())
+    }
+    let hint = |row: &str| {
+        let lower = row.to_lowercase();
+        MENU_HINTS.iter().any(|h| lower.contains(h))
+    };
+
+    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
+    if !pointed_number && !rows.iter().any(|row| hint(row)) {
+        return false;
+    }
+
+    // Each choice with the rows a narrow terminal wrapped it onto.
+    let mut choices: Vec<String> = Vec::new();
+    let mut open = false;
+    for row in &rows {
+        if row.is_empty() || hint(row) {
+            open = false;
+            continue;
+        }
+        if numbered(row) || marked(row).is_some() {
+            choices.push(row.to_lowercase());
+            open = true;
+        } else if open && let Some(choice) = choices.last_mut() {
+            choice.push(' ');
+            choice.push_str(&row.to_lowercase());
+        }
+    }
+    choices.iter().any(|choice| {
+        let compact = choice.split_whitespace().collect::<Vec<_>>().join(" ") + " ";
+        PAID_USAGE_STEMS.iter().any(|stem| compact.contains(stem))
+    })
+}
+
 /// Whether `screen` shows text typed into the client's editor and not yet sent: a draft
 /// that is not the client's own placeholder, with no turn in progress. Used to tell
 /// whether Enter after typed-in text started a turn or was taken as part of the text.
@@ -631,5 +746,82 @@ mod tests {
             ProviderKind::ClaudeCode,
             &feed_screen(12, 80, "RECEIVED: hi")
         ));
+    }
+    #[test]
+    fn a_paid_usage_choice_in_a_menu_is_seen() {
+        use crate::samples::CLAUDE_LIMIT_MENU;
+        assert!(offers_paid_usage(&feed_screen(12, 80, CLAUDE_LIMIT_MENU)));
+        let lines = |rows: &[&str]| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        const HINT: &str = " Enter to confirm · Esc to cancel";
+        for rows in [
+            &[
+                " ❯ 1. Stop and wait",
+                "   2. Switch to usage credits",
+                "",
+                HINT,
+            ][..],
+            &[" ❯ 3. Switch to usage credits (pay-as-you-go)"],
+            &[
+                "│ ❯ 1. Stop and wait for limit to reset │",
+                "│   2. Buy extra usage │",
+            ],
+            &[" ❯ 1. Stop and wait", "   3. Upgrade your plan"],
+            // Wrapped in a narrow terminal, mid-phrase.
+            &[
+                " ❯ 1. Stop and",
+                "      wait",
+                "   3. Switch to",
+                "      usage credits",
+                HINT,
+            ],
+            &[" ❯ 1. Stop and wait", "   2. Buy extra", "      usage"],
+            &[" ❯ 1. Stop and wait", "   2. Upgrade to Max"],
+            &[" ❯ 1. Keep waiting", "   2. Purchase more credits"],
+            &[
+                "› 1. Wait",
+                "  2. Switch to API usage billing",
+                "  enter continue · esc back",
+            ],
+            &["❯ Switch to usage credits", "  Stop and wait", HINT],
+            &[
+                "● Use AI credits",
+                "○ Wait for reset",
+                "↑/↓ Navigate · enter Confirm",
+            ],
+        ] {
+            assert!(offers_paid_usage_lines(&lines(rows)), "{rows:?}");
+        }
+        // Prose, a list in a reply or a past prompt is not a menu.
+        for rows in [
+            &["⏺ Vapor never switches to usage credits on its own."][..],
+            &[
+                "> we should never pick extra usage by accident",
+                "",
+                "⏺ Agreed.",
+            ],
+            &[
+                "⏺ Plan:",
+                "  1. Add extra usage tracking",
+                "  2. Upgrade the parser",
+            ],
+            &["❯ "],
+            &[
+                " ❯ 1. Stop and wait for limit to reset",
+                "   2. Wait here",
+                HINT,
+            ],
+        ] {
+            assert!(!offers_paid_usage_lines(&lines(rows)), "{rows:?}");
+        }
+        // A menu at the bottom is found under a long transcript that mentions credits.
+        let mut long: Vec<String> = (0..40)
+            .map(|i| format!("⏺ line {i} about credits"))
+            .collect();
+        long.extend(lines(&[
+            " ❯ 1. Stop and wait",
+            "   2. Switch to usage credits",
+            HINT,
+        ]));
+        assert!(offers_paid_usage_lines(&long));
     }
 }

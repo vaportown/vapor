@@ -160,6 +160,13 @@ fn extract_text_content(content: &Value) -> Option<String> {
 
 /// Set the workflow notice for supervised launches while honoring an owner's
 /// settings file or inline override. All other tool decisions stay with Claude.
+///
+/// Only a file that turns the notice back on (or cannot be read) holds the setting back.
+/// A file that already skips it agrees with the setting, and Claude may not read that file
+/// at all: the cwd-ancestor `~/.claude/settings.json` of a session in the home folder, run
+/// under another account's `CLAUDE_CONFIG_DIR`, is neither its user nor its project
+/// settings. Leaving the setting off for it put a replacement session on 2026-12-07 in
+/// front of the workflow question after a rotation, with nobody there to answer.
 fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &str) {
     let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     let options = &argv[..end];
@@ -232,7 +239,7 @@ fn owns_workflow_setting(path: PathBuf) -> bool {
     fs::File::open(path)
         .ok()
         .and_then(|file| serde_json::from_reader::<_, Consent>(file.take(256 * 1024 + 1)).ok())
-        .is_none_or(|value| value.decision.is_some())
+        .is_none_or(|value| value.decision == Some(false))
 }
 impl ProviderAdapter for ClaudeAdapter {
     fn kind(&self) -> ProviderKind {
@@ -487,6 +494,24 @@ mod tests {
             r#"{"skipWorkflowUsageWarning":false}"#,
         )
         .unwrap();
+        assert!(args(&[]).is_empty());
+        // A file that already skips the notice agrees with the setting and does not hold
+        // it back: Claude might not read that file under another account's profile.
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            r#"{"skipWorkflowUsageWarning":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"skipWorkflowUsageWarning":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            args(&[]),
+            ["--settings", crate::mission_routing::WORKFLOW_CONSENT]
+        );
+        fs::write(dir.join("settings.json"), "{not json").unwrap();
         assert!(args(&[]).is_empty());
         let _ = fs::remove_dir_all(dir);
     }
