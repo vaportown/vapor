@@ -1,0 +1,54 @@
+-- Landings (pull requests `vapord` watches until they merge) and the messages it
+-- holds for a session's wrapper to type. Host-local like the event log: nothing
+-- here feeds the replication outbox.
+-- Additive only: an older daemon that opens this file ignores these tables.
+CREATE TABLE IF NOT EXISTS landings (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    -- owner/name
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL CHECK(pr > 0),
+    url TEXT NOT NULL,
+    -- Whether to queue the merge once the required checks pass.
+    merge INTEGER NOT NULL CHECK(merge IN (0, 1)),
+    -- The wire name of the phase. Not checked here, so a later build can add one.
+    phase TEXT NOT NULL,
+    -- The head commit the checks were last read for.
+    head_sha TEXT,
+    -- The head commit a merge was last queued for.
+    merge_sha TEXT,
+    -- What the landing reducer remembers between polls.
+    state_json TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    -- When to read the forge next, in seconds. NULL once the landing is over.
+    next_poll INTEGER,
+    UNIQUE(host, repo, pr)
+);
+CREATE INDEX IF NOT EXISTS landings_due ON landings(host, next_poll) WHERE next_poll IS NOT NULL;
+-- The session records registered on a landing, with the wrapper session each ran as.
+CREATE TABLE IF NOT EXISTS landing_sessions (
+    landing_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    wrapper_session TEXT,
+    registered INTEGER NOT NULL,
+    PRIMARY KEY(landing_id, session)
+) WITHOUT ROWID;
+-- One row per message. The id is the sender's key: a message stored twice under
+-- one key is sent once.
+CREATE TABLE IF NOT EXISTS session_inbox (
+    id TEXT PRIMARY KEY,
+    -- The session record the message is for.
+    session TEXT NOT NULL,
+    -- The wrapper session that claims and types it.
+    wrapper_session TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued', 'claimed', 'delivered', 'failed')),
+    created INTEGER NOT NULL,
+    claimed_at INTEGER,
+    settled_at INTEGER,
+    outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS session_inbox_waiting ON session_inbox(wrapper_session, created)
+    WHERE state IN ('queued', 'claimed');

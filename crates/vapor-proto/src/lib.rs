@@ -532,6 +532,152 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The facet a session record carries while `vapord` lands its pull request.
+pub const LANDING_FACET: &str = "vapor.landing";
+
+/// Where a landing stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingPhase {
+    /// `vapord` watches the checks of the current head commit.
+    Checking,
+    /// A check failed on the current head commit. Only a new head commit leaves this phase.
+    Failed,
+    /// The merge is queued and waits on the forge.
+    Merging,
+    /// The pull request merged. Final.
+    Merged,
+    /// The pull request merged while checks that are not required still run.
+    Advisory,
+    /// The pull request closed without merging, the landing timed out, or it was cancelled. Final.
+    Abandoned,
+}
+
+impl LandingPhase {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checking => "checking",
+            Self::Failed => "failed",
+            Self::Merging => "merging",
+            Self::Merged => "merged",
+            Self::Advisory => "advisory",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    /// Whether the landing is over: `vapord` stops watching it.
+    #[must_use]
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Merged | Self::Abandoned)
+    }
+}
+
+/// The value of [`LANDING_FACET`]: the pull request a session lands and how far it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLanding {
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    pub phase: LandingPhase,
+    pub checks_passed: u32,
+    pub checks_total: u32,
+    /// A short reason, omitted on the wire when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+impl TaskRecord {
+    /// The landing this record carries, when it has a readable [`LANDING_FACET`].
+    #[must_use]
+    pub fn landing(&self) -> Option<TaskLanding> {
+        TaskLanding::deserialize(self.facets.get(LANDING_FACET)?).ok()
+    }
+}
+
+/// Request payload for `POST /v1/landings`: watch a pushed pull request for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandRequest {
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    /// The wrapper session that asked (`VAPOR_SESSION_ID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// The session record that asked (`VAPOR_TASK_ID`), for a dispatched pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Queue the merge once the required checks pass. `false` only watches.
+    #[serde(default = "default_true")]
+    pub merge: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One landing as `vapord` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingRecord {
+    pub id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    pub phase: LandingPhase,
+    pub checks_passed: u32,
+    pub checks_total: u32,
+    /// A short reason, omitted on the wire when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// Whether `vapord` queues the merge once the required checks pass.
+    pub merge: bool,
+    /// The head commit the checks were last read for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// The session records registered on it, the newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    pub created_at_secs: u64,
+    pub updated_at_secs: u64,
+}
+
+/// Response payload for `POST /v1/landings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandResponse {
+    pub landing: LandingRecord,
+    /// `false` when the pull request was already being landed and the session joined it.
+    pub created: bool,
+}
+
+/// One message `vapord` holds for a session's wrapper to type at an empty prompt.
+/// `GET /v1/sessions/{id}/inbox` answers with the next one, or `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub id: String,
+    /// One line with no control characters.
+    pub text: String,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/inbox/{message}`: what became of a
+/// claimed message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxSettle {
+    /// [`InboxSettle::SENT`], [`InboxSettle::LEFT_IN_EDITOR`], or a short reason
+    /// the message was not typed.
+    pub outcome: String,
+}
+
+impl InboxSettle {
+    /// The wrapper typed and submitted the message, and the session started working.
+    pub const SENT: &'static str = "sent";
+    /// The wrapper typed the message and left it for the person to submit.
+    pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";
+}
+
 /// Request payload for `POST /v1/tasks/{id}/rename`. A title pins that name; `null` (or an
 /// empty one) unpins it and returns the task to its automatic name.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1989,6 +2135,108 @@ mod tests {
     }
 
     #[test]
+    fn landing_facet_and_inbox_wire_types_round_trip() {
+        let mut task = build_golden_fixtures_v1().task_record;
+        let facet = serde_json::json!({
+            "repo": "vaportown/vapor", "pr": 84,
+            "url": "https://github.com/vaportown/vapor/pull/84",
+            "phase": "checking", "checks_passed": 3, "checks_total": 5
+        });
+        task.facets.insert(LANDING_FACET.to_string(), facet.clone());
+        let landing = task.landing().unwrap();
+        assert_eq!(landing.phase, LandingPhase::Checking);
+        assert_eq!((landing.checks_passed, landing.checks_total), (3, 5));
+        // An empty detail stays off the wire, so the facet reads back byte for byte.
+        assert_eq!(serde_json::to_value(&landing).unwrap(), facet);
+        let decoded: TaskRecord =
+            serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
+        assert_eq!(decoded.landing(), Some(landing.clone()));
+
+        for phase in [
+            LandingPhase::Checking,
+            LandingPhase::Failed,
+            LandingPhase::Merging,
+            LandingPhase::Merged,
+            LandingPhase::Advisory,
+            LandingPhase::Abandoned,
+        ] {
+            assert_eq!(
+                serde_json::to_value(phase).unwrap(),
+                serde_json::json!(phase.as_str())
+            );
+            assert_eq!(
+                phase.is_final(),
+                matches!(phase, LandingPhase::Merged | LandingPhase::Abandoned)
+            );
+        }
+        // A facet this build cannot read is no landing, never a panic.
+        task.facets.insert(
+            LANDING_FACET.to_string(),
+            serde_json::json!({"phase": "queued"}),
+        );
+        assert_eq!(task.landing(), None);
+
+        let request: LandRequest = serde_json::from_value(serde_json::json!({
+            "repo": "vaportown/vapor", "pr": 84,
+            "url": "https://github.com/vaportown/vapor/pull/84",
+            "session_id": "wrapper-1"
+        }))
+        .unwrap();
+        assert!(request.merge);
+        assert_eq!(request.session_id, Some(SessionId("wrapper-1".into())));
+        assert_eq!(request.task_id, None);
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded.get("task_id"), None);
+        assert_eq!(
+            serde_json::from_value::<LandRequest>(encoded).unwrap(),
+            request
+        );
+
+        let response = LandResponse {
+            landing: LandingRecord {
+                id: "land-1".into(),
+                repo: landing.repo,
+                pr: landing.pr,
+                url: landing.url,
+                phase: LandingPhase::Failed,
+                checks_passed: 3,
+                checks_total: 5,
+                detail: "build failed".into(),
+                merge: true,
+                head_sha: Some("0123abcd".into()),
+                sessions: vec!["record-1".into()],
+                created_at_secs: 10,
+                updated_at_secs: 20,
+            },
+            created: true,
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["landing"]["phase"], "failed");
+        assert_eq!(encoded["landing"]["detail"], "build failed");
+        assert_eq!(encoded["landing"]["pr"], 84);
+        assert_eq!(
+            serde_json::from_value::<LandResponse>(encoded).unwrap(),
+            response
+        );
+
+        let message = InboxMessage {
+            id: "landing/land-1/failed/0123abcd/1".into(),
+            text: "A check failed.".into(),
+        };
+        let encoded = serde_json::to_string(&Some(&message)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Option<InboxMessage>>(&encoded).unwrap(),
+            Some(message)
+        );
+        assert_eq!(
+            serde_json::from_str::<Option<InboxMessage>>("null").unwrap(),
+            None
+        );
+        let settle: InboxSettle = serde_json::from_str(r#"{"outcome":"sent"}"#).unwrap();
+        assert_eq!(settle.outcome, InboxSettle::SENT);
+    }
+
+    #[test]
     fn sync_ui_ml_and_facets_wire_types_round_trip() {
         let mut task = build_golden_fixtures_v1().task_record;
         task.facets.insert(
@@ -2003,6 +2251,7 @@ mod tests {
         assert!(encoded_task.contains(r#""facets":{"session-art":"#));
         let decoded_task: TaskRecord = serde_json::from_str(&encoded_task).unwrap();
         assert_eq!(decoded_task, task);
+        assert_eq!(task.landing(), None);
 
         assert_eq!(ViewportClass::from_width_pt(619.9), ViewportClass::Compact);
         assert_eq!(ViewportClass::from_width_pt(620.0), ViewportClass::Regular);

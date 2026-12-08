@@ -169,7 +169,12 @@ fn scoped_router(
                 post(crate::qualification::qualify),
             )
             .route("/v1/trail/advice", get(trail_advice))
-            .route("/v1/trail/leases/{token}", get(trail_lease_binding));
+            .route("/v1/trail/leases/{token}", get(trail_lease_binding))
+            .route("/v1/sessions/{id}/inbox", get(crate::inbox::claim))
+            .route(
+                "/v1/sessions/{id}/inbox/{message}",
+                post(crate::inbox::settle),
+            );
     }
     let mut protected = protected.with_state(state);
 
