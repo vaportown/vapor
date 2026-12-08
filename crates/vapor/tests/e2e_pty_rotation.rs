@@ -1,16 +1,27 @@
 //! Real-PTY end-to-end integration tests for `PtySessionRunner` in-place rotation.
 //!
 //! Each test drives real shells through a PTY and spends most of its time waiting on the
-//! session's pacing timers, not on the CPU. libtest runs at most one test per CPU at a
-//! time, so on a four-CPU runner these tests queued behind each other and the binary's
-//! time grew with every test added. This file therefore has its own small harness
-//! (`harness = false` in Cargo.toml) that starts every selected test at once. It takes
-//! libtest's usual arguments (name filters, `--exact`, `--skip`, `--list`,
-//! `--test-threads`, `RUST_TEST_THREADS`) and prints libtest's summary line.
+//! session's pacing timers, not on the CPU. libtest runs one test per CPU at a time, so
+//! on a four-CPU runner these tests queued behind each other and the binary's time grew
+//! with every test added. This file therefore has its own small harness
+//! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
+//! than that starves the mocks: at four PTY tests per CPU, mock commands started late
+//! enough to miss the session's settle windows. It takes libtest's usual arguments (name
+//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`),
+//! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
-//! A new test is a plain `fn real_pty_...()` in `unix_e2e` added to [`unix_e2e::TRIALS`].
-//! Do not mark it `#[test]`: this harness would never run it, so the harness refuses to
-//! start while this file holds such an attribute or an unlisted `real_pty_` function.
+//! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
+//! `unix_e2e::TRIALS`. Do not mark it `#[test]`: this harness would never run it, so the
+//! harness refuses to start while this file holds a test attribute or an unlisted
+//! `real_pty_` function.
+
+/// `(name, function)` pairs whose names cannot drift from the functions they run.
+#[cfg(unix)]
+macro_rules! trials {
+    ($($test:ident),* $(,)?) => {
+        &[$((concat!("unix_e2e::", stringify!($test)), $test as fn())),*]
+    };
+}
 
 fn main() {
     #[cfg(unix)]
@@ -31,18 +42,25 @@ mod harness {
 
     pub type Trial = (&'static str, fn());
 
+    /// At most this many tests per CPU run at once.
+    const TESTS_PER_CPU: usize = 2;
+
     const SOURCE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/e2e_pty_rotation.rs"
     ));
 
-    /// Every `real_pty_` function in this file is listed, and no `#[test]` attribute is
-    /// left for libtest, which does not run this binary.
+    /// Every `real_pty_` function in this file is listed, and no test attribute is left
+    /// for libtest, which does not run this binary.
     fn check_registry(trials: &[Trial]) -> Result<(), String> {
-        let attribute = concat!("#[", "test]");
-        if SOURCE.lines().any(|line| line.trim() == attribute) {
+        let attributes = [concat!("#[", "test"), concat!("#[", "tokio::test")];
+        if let Some(line) = SOURCE.lines().map(str::trim).find(|line| {
+            attributes
+                .iter()
+                .any(|attribute| line.starts_with(attribute))
+        }) {
             return Err(format!(
-                "{attribute} has no effect in this file; list the test in unix_e2e::TRIALS"
+                "`{line}` has no effect in this file; name the test in trials! instead"
             ));
         }
         for line in SOURCE.lines() {
@@ -55,13 +73,14 @@ mod harness {
             );
             if !trials.iter().any(|(listed, _)| *listed == name) {
                 return Err(format!(
-                    "{name} is not listed in unix_e2e::TRIALS, so it would never run"
+                    "{name} is not named in trials!, so it would never run"
                 ));
             }
         }
         Ok(())
     }
 
+    #[derive(Default)]
     struct Args {
         filters: Vec<String>,
         skips: Vec<String>,
@@ -72,42 +91,64 @@ mod harness {
         threads: Option<usize>,
     }
 
-    fn parse_args() -> Args {
-        let mut args = Args {
-            filters: Vec::new(),
-            skips: Vec::new(),
-            exact: false,
-            list: false,
-            terse: false,
-            ignored_only: false,
-            threads: std::env::var("RUST_TEST_THREADS")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-        };
-        let mut it = std::env::args().skip(1);
+    fn parse_threads(value: &str, source: &str) -> Result<usize, String> {
+        match value.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(format!(
+                "{source} must be a number above zero, not `{value}`"
+            )),
+        }
+    }
+
+    /// libtest's options that a run of this file can use. Anything else is an error, as
+    /// it is for libtest, so a typo never turns into a run of no tests that passes.
+    fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
+        let mut args = Args::default();
+        if let Ok(value) = std::env::var("RUST_TEST_THREADS") {
+            args.threads = Some(parse_threads(&value, "RUST_TEST_THREADS")?);
+        }
+        let mut it = argv.into_iter();
         while let Some(arg) = it.next() {
+            if !arg.starts_with('-') {
+                args.filters.push(arg);
+                continue;
+            }
             let (flag, inline) = match arg.split_once('=') {
                 Some((flag, value)) if flag.starts_with("--") => {
                     (flag.to_string(), Some(value.to_string()))
                 }
                 _ => (arg.clone(), None),
             };
-            let mut value = || inline.clone().or_else(|| it.next()).unwrap_or_default();
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
             match flag.as_str() {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
-                "--skip" => args.skips.push(value()),
-                "--test-threads" => args.threads = value().parse().ok(),
-                "--format" => args.terse |= value() == "terse",
-                "--color" | "--logfile" | "-Z" => {
-                    value();
+                "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
+                | "--show-output" => {}
+                "--skip" => args.skips.push(value()?),
+                "--test-threads" => {
+                    args.threads = Some(parse_threads(&value()?, "--test-threads")?);
                 }
-                _ if flag.starts_with('-') => {}
-                _ => args.filters.push(arg),
+                "--format" => match value()?.as_str() {
+                    "pretty" => {}
+                    "terse" => args.terse = true,
+                    other => {
+                        return Err(format!("--format {other} is not supported by this harness"));
+                    }
+                },
+                "--color" => {
+                    value()?;
+                }
+                _ => return Err(format!("Unrecognized option: `{arg}`")),
             }
         }
-        args
+        Ok(args)
     }
 
     fn matches(name: &str, pattern: &str, exact: bool) -> bool {
@@ -123,8 +164,14 @@ mod harness {
             eprintln!("e2e_pty_rotation: {problem}");
             return 101;
         }
-        let args = parse_args();
-        let selected: Vec<Trial> = trials
+        let args = match parse_args(std::env::args().skip(1)) {
+            Ok(args) => args,
+            Err(problem) => {
+                eprintln!("error: {problem}");
+                return 101;
+            }
+        };
+        let mut selected: Vec<Trial> = trials
             .iter()
             .copied()
             .filter(|_| !args.ignored_only)
@@ -133,19 +180,23 @@ mod harness {
             })
             .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
             .collect();
+        selected.sort_unstable_by_key(|(name, _)| *name);
         let filtered_out = trials.len() - selected.len();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
         if args.list {
             for (name, _) in &selected {
                 println!("{name}: test");
             }
             if !args.terse {
-                println!("\n{} tests, 0 benchmarks", selected.len());
+                let n = selected.len();
+                println!("\n{n} test{}, 0 benchmarks", plural(n));
             }
             return 0;
         }
 
         // Panic messages from a test's own thread are kept and printed with its failure, as
-        // libtest does. Panics on other threads keep the default report.
+        // libtest does, with a backtrace when RUST_BACKTRACE asks for one. Panics on other
+        // threads keep the default report.
         let messages: Arc<Mutex<HashMap<String, String>>> = Arc::default();
         let default_hook = panic::take_hook();
         let kept = Arc::clone(&messages);
@@ -156,21 +207,35 @@ mod harness {
                 .filter(|name| names.contains(name))
             {
                 Some(name) => {
-                    kept.lock()
-                        .unwrap()
-                        .entry(name.to_string())
-                        .or_default()
-                        .push_str(&format!("{info}\n"));
+                    let trace = std::backtrace::Backtrace::capture();
+                    let mut kept = kept.lock().unwrap();
+                    let entry = kept.entry(name.to_string()).or_default();
+                    entry.push_str(&format!("{info}\n"));
+                    if trace.status() == std::backtrace::BacktraceStatus::Captured {
+                        entry.push_str(&format!("{trace}\n"));
+                    }
                 }
                 None => default_hook(info),
             }
         }));
 
-        println!("\nrunning {} tests", selected.len());
+        let n = selected.len();
+        println!("\nrunning {n} test{}", plural(n));
         let started = Instant::now();
-        let limit = args.threads.unwrap_or(selected.len()).max(1);
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let limit = args.threads.unwrap_or(cpus * TESTS_PER_CPU).max(1);
         let slots = Arc::new((Mutex::new(limit), Condvar::new()));
         let (tx, rx) = mpsc::channel();
+        let mut failed = Vec::new();
+        let mut passed = 0;
+        let mut report = |(name, ok): (&'static str, bool)| {
+            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+            if ok {
+                passed += 1;
+            } else {
+                failed.push(name);
+            }
+        };
         for &(name, test) in &selected {
             let slots = Arc::clone(&slots);
             let tx = tx.clone();
@@ -179,27 +244,23 @@ mod harness {
                 let mut free = wake.wait_while(free.lock().unwrap(), |n| *n == 0).unwrap();
                 *free -= 1;
             }
+            while let Ok(done) = rx.try_recv() {
+                report(done);
+            }
             std::thread::Builder::new()
                 .name(name.to_string())
                 .spawn(move || {
-                    let passed = panic::catch_unwind(test).is_ok();
+                    let ok = panic::catch_unwind(test).is_ok();
                     let (free, wake) = &*slots;
                     *free.lock().unwrap() += 1;
                     wake.notify_one();
-                    let _ = tx.send((name, passed));
+                    let _ = tx.send((name, ok));
                 })
                 .expect("spawn test thread");
         }
         drop(tx);
-        let mut failed = Vec::new();
-        let mut passed = 0;
-        for (name, ok) in rx {
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
-            if ok {
-                passed += 1;
-            } else {
-                failed.push(name);
-            }
+        for done in rx {
+            report(done);
         }
         failed.sort_unstable();
         if !failed.is_empty() {
@@ -1488,78 +1549,24 @@ mod unix_e2e {
 
     /// Every test in this file. The harness at the top refuses to run while a
     /// `real_pty_` function here is missing from this list.
-    pub(crate) const TRIALS: &[crate::harness::Trial] = &[
-        (
-            "unix_e2e::real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff",
-            real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own",
-            real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_sends_no_key_into_a_paid_usage_menu",
-            real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_reports_the_paid_choice_returned_after_enter",
-            real_pty_rotation_reports_the_paid_choice_returned_after_enter,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it",
-            real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing",
-            real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_reports_a_limit_after_enter_without_another_redraw",
-            real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_reports_a_codex_refusal_after_enter",
-            real_pty_rotation_reports_a_codex_refusal_after_enter,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_keeps_an_unknown_response_unconfirmed",
-            real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_leaves_a_new_question_alone_before_first_enter",
-            real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_sends_no_more_keys_into_a_different_draft",
-            real_pty_rotation_sends_no_more_keys_into_a_different_draft,
-        ),
-        (
-            "unix_e2e::real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes",
-            real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
-        ),
-        (
-            "unix_e2e::real_pty_answers_the_replacements_folder_question_with_arrow_then_enter",
-            real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
-        ),
-        (
-            "unix_e2e::real_pty_answers_the_launch_folder_question_for_its_own_folder",
-            real_pty_answers_the_launch_folder_question_for_its_own_folder,
-        ),
-        (
-            "unix_e2e::real_pty_reports_the_clients_window_title_without_its_animated_glyph",
-            real_pty_reports_the_clients_window_title_without_its_animated_glyph,
-        ),
-        (
-            "unix_e2e::real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you",
-            real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
-        ),
-        (
-            "unix_e2e::real_pty_continues_a_turn_that_failed_transiently_and_only_once",
-            real_pty_continues_a_turn_that_failed_transiently_and_only_once,
-        ),
-        (
-            "unix_e2e::real_pty_types_nothing_when_auto_continue_is_off",
-            real_pty_types_nothing_when_auto_continue_is_off,
-        ),
+    pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
+        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
+        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
+        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
+        real_pty_rotation_reports_a_codex_refusal_after_enter,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
+        real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_reports_the_clients_window_title_without_its_animated_glyph,
+        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_types_nothing_when_auto_continue_is_off,
     ];
 }
