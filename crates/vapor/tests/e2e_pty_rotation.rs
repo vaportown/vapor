@@ -87,6 +87,7 @@ mod harness {
         exact: bool,
         list: bool,
         terse: bool,
+        help: bool,
         ignored_only: bool,
         threads: Option<usize>,
     }
@@ -104,11 +105,12 @@ mod harness {
     /// it is for libtest, so a typo never turns into a run of no tests that passes.
     fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let mut args = Args::default();
-        if let Ok(value) = std::env::var("RUST_TEST_THREADS") {
-            args.threads = Some(parse_threads(&value, "RUST_TEST_THREADS")?);
-        }
         let mut it = argv.into_iter();
         while let Some(arg) = it.next() {
+            if arg == "--" {
+                args.filters.extend(it.by_ref());
+                break;
+            }
             if !arg.starts_with('-') {
                 args.filters.push(arg);
                 continue;
@@ -129,8 +131,9 @@ mod harness {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
+                "-h" | "--help" => args.help = true,
                 "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
-                | "--show-output" => {}
+                | "--show-output" | "--bench" | "--test" => {}
                 "--skip" => args.skips.push(value()?),
                 "--test-threads" => {
                     args.threads = Some(parse_threads(&value()?, "--test-threads")?);
@@ -142,11 +145,17 @@ mod harness {
                         return Err(format!("--format {other} is not supported by this harness"));
                     }
                 },
-                "--color" => {
+                "--color" | "--logfile" => {
                     value()?;
                 }
                 _ => return Err(format!("Unrecognized option: `{arg}`")),
             }
+        }
+        // As in libtest, the variable counts only when --test-threads is not given.
+        if args.threads.is_none()
+            && let Ok(value) = std::env::var("RUST_TEST_THREADS")
+        {
+            args.threads = Some(parse_threads(&value, "RUST_TEST_THREADS")?);
         }
         Ok(args)
     }
@@ -171,6 +180,14 @@ mod harness {
                 return 101;
             }
         };
+        if args.help {
+            println!(
+                "Usage: e2e_pty_rotation [FILTERS...] [--exact] [--skip FILTER] [--list] \
+                 [--format pretty|terse] [--test-threads N]\n\n\
+                 Runs up to {TESTS_PER_CPU} real-PTY tests per CPU at once."
+            );
+            return 0;
+        }
         let mut selected: Vec<Trial> = trials
             .iter()
             .copied()
@@ -189,7 +206,8 @@ mod harness {
             }
             if !args.terse {
                 let n = selected.len();
-                println!("\n{n} test{}, 0 benchmarks", plural(n));
+                let gap = if n == 0 { "" } else { "\n" };
+                println!("{gap}{n} test{}, 0 benchmarks", plural(n));
             }
             return 0;
         }
