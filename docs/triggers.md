@@ -120,10 +120,11 @@ The session needs Rex, as `vapor dispatch` does. When the daemon cannot reach Re
 A started session runs with nobody at its terminal, as `vapor dispatch` runs one, and acts with your authority:
 
 - Its client runs with the approval settings you gave it for the harness routing picks. Vapor adds no permission flags, so a client you set to approve its own tool calls does so here too.
-- The wrapper answers the client's launch question about working in the session's folder, and types a turn again when it ended in a transient API failure. A client you type into turns both off, and nobody types into a started session. `VAPOR_AUTO_APPROVE=0` and `VAPOR_AUTO_CONTINUE=0` in the environment Rex gives its panes turn them off for every wrapped session.
-- A session that stops at a permission prompt waits there for you, and keeps its trigger busy until you answer it or end it.
+- The wrapper answers yes to the client's launch question about trusting the session's own folder, and types a turn again when it ended in a transient API failure. A client you type into turns both off, and nobody types into a started session. `VAPOR_AUTO_APPROVE=0` and `VAPOR_AUTO_CONTINUE=0` in the environment Rex gives its panes turn them off for every wrapped session.
+- The client remembers that answer after the session ends. Trusting a folder turns on the folder's own settings for the client, such as a project's hooks, allow rules, MCP servers, or approval mode, and these then run with nobody watching.
+- The wrapper never answers a prompt asking to allow a tool or a command. A session that stops at one waits there for you, and keeps its trigger busy until you answer it or end it.
 
-Read a definition's prompt and folder before you add it, and point it at a folder whose files you would let the client change.
+Read a definition's prompt and folder before you add it. Point it only at a folder whose files and client settings you trust, since the session trusts them for you.
 
 ### The prompt and the event
 
@@ -144,25 +145,27 @@ When the daemon stops during a start, the next start settles the firing from wha
 | No record for the firing's start | The daemon starts the session |
 | A record whose pane Rex reported open, or whose session reported itself, or no record because you removed it | The start counts as `started`, and the actions after it run |
 | A record whose pane was never reported open | The start is `unknown`, and the actions after it do not run |
+| A record that names another firing | The firing fails with the reason, starts nothing, and reports nothing of that record |
 
 A firing that ends for another reason while its start's record is written, because its trigger changed or its store work kept failing, is settled the same way from the record.
 
 ### The launch deadline
 
-A record whose session has not attached two minutes after it was written, the time a Mission's launch is given, is marked failed with that reason, and stops holding its trigger. Until then it counts as running, whether the start was `started` or `unknown`. If its session attaches later, the record shows it working again, and it holds its trigger and its place among the 4 again while it runs.
+A record whose session has not attached two minutes after it was written, the time a Mission's launch is given, is marked failed with that reason, and stops holding its trigger. The two minutes count from when the daemon started, when that is later, so a daemon that was down does not fail a record whose wrapper is attaching as it starts. Until then the record counts as running, whether the start was `started` or `unknown`. If its session attaches later, the record shows it working again, and it holds its trigger and its place among the 4 again while it runs. Such a session runs beside whatever its trigger started meanwhile, so a late session can take its trigger past its overlap policy and the host past 4.
 
 ### Events from a started session
 
-A session a trigger started reports its start, activity, title, and end like any other. An event about it that nothing else caused, such as a wrapper's report, names the firing's `trigger.fired` event as its `cause` and is one level deeper; the change to the session's record that a report brings names the report and is one level deeper again. So every event of the session leads back to the firing: the trigger that started the session never fires on them, they count toward the 256 firings caused by the event that fired it, and the depth limit of 16 ends any chain of triggers on them. Other triggers fire on them as usual. Only the stored record says which firing started a session: an event's own content, or one sent through `POST /v1/events/emit`, never does.
+A session a trigger started reports its start, activity, title, and end like any other. The trigger that started it never fires on an event about it while the session's record exists, removed from the session list or not, whatever the event's trust or cause: the evaluator reads the trigger from the record's row when it decides. Other triggers fire on those events as usual.
 
-The log keeps the `trigger.fired` event for 30 days at most, and less once it holds 250,000 events. A session that runs past that has events whose cause leads nowhere, so its trigger can fire on them as on any session's, within its overlap policy: under `coalesce`, one firing waits and starts a session when this one ends.
+An event about the session that nothing else caused, such as a wrapper's report, names the firing's `trigger.fired` event as its `cause` and is one level deeper; the change to the session's record that a report brings names the report and is one level deeper again. This link is what counts the session's events toward the 256 firings caused by the event that fired it, and toward the depth limit of 16, for the other triggers that fire on them. Only the stored record gives the link: an event's own content, or one sent through `POST /v1/events/emit`, never does. The link is lost, and those events count afresh, when the store is too busy for the daemon to read the record within 50 ms, when the record was removed, and once the log drops the `trigger.fired` event, after 30 days at most and sooner once it holds 250,000 events.
 
 ### How many sessions
 
 - At most 4 sessions that triggers started run at once on a host, across every trigger. A firing that would start another waits `starting` until one ends, and firings start in the order they were recorded.
 - A trigger holds one `start` at most, so a firing starts one session at most.
-- A trigger that starts a session records at most 12 firings in any hour, not counting suppressed ones. The next is recorded `suppressed` with the reason, and it fires again once an hour has passed since the earliest of the 12.
+- A trigger that starts a session records at most 12 firings in any hour, counting failed ones and not suppressed ones. The next event it matches is recorded as one `suppressed` firing with the reason, and later events that hour fold into it, raising its count. A firing by hand past the bound answers with its own firing, `suppressed`, and the reason. The trigger fires again once an hour has passed since the earliest of the 12.
 - A trigger that starts a session cannot be `reentrant`.
+- These bounds are per trigger. Triggers that start sessions fire on each other's sessions, so N of them can start up to 12 times N sessions an hour on a host, 4 at a time: four triggers on any `session.ended` start 48 in an hour before the bound suppresses the rest. A start trigger on a harness event is not linked to the session that caused that event, so it can keep itself going at 12 an hour.
 
 A session a trigger started keeps its trigger busy for [overlap](#overlap) as an unfinished firing would, from when its record is written until it ends: its client exits, its pane closes, the daemon finds its wrapper's process gone, or its launch deadline passes. A session you keep open, or one waiting for you at a prompt, holds its trigger that whole time. A record removed from the session list frees the trigger, and a daemon that starts again counts the sessions from the records it loads.
 
@@ -204,7 +207,7 @@ Events that retention removed before the daemon decided them are not evaluated. 
 | `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger with one source. Also takes `--match <json>` and `--disabled`. `--file <definition.json>` writes any definition, with trust marks, emit data, the overlap policy, `reentrant`, and `run` and `start` actions. It asks nothing, so read a definition before you add one that runs a command or starts a session |
 | `vapor trigger ls`, `show <trigger>` | Lists triggers, or prints one with its definition and revision; a trigger that runs a command also shows `runs` and `folder`, and one that starts a session shows `starts` |
 | `vapor trigger enable <trigger>`, `disable <trigger>`, `rm <trigger>` | Changes or removes a trigger. Removing it removes its firings |
-| `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent, and a repeat finishes a firing an earlier attempt left `starting`. A trigger that runs a command or starts a session answers with its firing `starting`, and its command or start runs once the evaluator picks it up |
+| `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent, and a repeat finishes a firing an earlier attempt left `starting`. A trigger that runs a command or starts a session answers with its firing `starting`, and its command or start runs once the evaluator picks it up; past a start trigger's hourly bound it answers with the firing `suppressed` and the reason |
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger as if it were enabled and created before the event, with no firing in progress. Records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 

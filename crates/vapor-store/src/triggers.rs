@@ -86,9 +86,15 @@ pub enum StartClaim {
     Recorded(Option<u64>),
     /// A session record already holds the key: a session was started for it.
     Exists,
+    /// A session record holds the key and names another firing, or none: it is
+    /// not this firing's, and nothing was written.
+    Foreign,
     /// The firing is not claimed, or its trigger changed; nothing was written.
     NotClaimed,
 }
+
+/// The facet a session record a `start` wrote carries, naming its firing.
+const START_FACET: &str = "vapor.trigger";
 
 /// One stored trigger.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -233,6 +239,8 @@ pub struct NewFiring {
 
 /// The window [`NewFiring::hourly`] counts a trigger's firings over: an hour.
 pub const RATE_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// How the reason of a firing suppressed by [`NewFiring::hourly`] begins.
+const RATE_REASON: &str = "the trigger fired";
 
 /// The most triggers one host holds.
 pub const MAX_TRIGGERS: u64 = 1000;
@@ -701,14 +709,20 @@ impl VaporStore {
             if current.is_empty() {
                 return Ok(StartClaim::NotClaimed);
             }
-            if !conn
-                .query(
-                    "SELECT 1 FROM core_tasks WHERE id = ?1",
-                    &[task.id.as_str().into()],
-                )?
-                .is_empty()
-            {
-                return Ok(StartClaim::Exists);
+            let held = conn.query(
+                "SELECT facets_json FROM core_tasks WHERE id = ?1",
+                &[task.id.as_str().into()],
+            )?;
+            if let Some(row) = held.first() {
+                let firing = row
+                    .json::<Value>(0)
+                    .ok()
+                    .and_then(|f| f[START_FACET]["firing"].as_str().map(str::to_owned));
+                return Ok(if firing.as_deref() == Some(id) {
+                    StartClaim::Exists
+                } else {
+                    StartClaim::Foreign
+                });
             }
             let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
             super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;
@@ -1202,8 +1216,30 @@ fn insert_firing(
             .first()
             .map_or(0, |row| row.get_u64(0));
         if recent >= limit {
+            // An event past the bound folds into the window's one suppressed firing,
+            // so a frequent event does not record a firing and an event each time.
+            // A firing by hand keeps its own record, which answers its caller.
+            if firing.first_event.is_some() {
+                let folded = conn.execute(
+                    "UPDATE trigger_firings SET count = count + 1, last_event = ?2, last_at = ?3, \
+                     updated = ?4 WHERE rowid = (SELECT rowid FROM trigger_firings \
+                     WHERE trigger_id = ?1 AND created > ?5 AND state = 'suppressed' \
+                     AND first_event IS NOT NULL AND reason LIKE ?6 ORDER BY rowid DESC LIMIT 1)",
+                    &[
+                        firing.trigger.as_str().into(),
+                        opt_int(firing.last_event),
+                        int(firing.last.millis()),
+                        int(now.millis()),
+                        int(since),
+                        format!("{RATE_REASON}%").into(),
+                    ],
+                )?;
+                if folded > 0 {
+                    return Ok((false, None));
+                }
+            }
             suppressed = Some(format!(
-                "the trigger fired {recent} times in the last hour, its most for a trigger that starts a session"
+                "{RATE_REASON} {limit} times in the last hour, its most for a trigger that starts a session"
             ));
         }
     }
@@ -1529,13 +1565,26 @@ mod tests {
             hourly: Some(12),
             ..firing(&row, &format!("event/{key}"), Some(key))
         };
-        let first: Vec<NewFiring> = (1..=14).map(at).collect();
+        let first: Vec<NewFiring> = (1..=15).map(at).collect();
         let (rows, _) = store
             .record_firings(HOST, None, None, &first, now(RATE_WINDOW_MS))
             .unwrap();
         let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
         assert_eq!(states[..12], ["starting"; 12]);
-        assert_eq!(states[12..], ["suppressed"; 2]);
+        assert_eq!(states[12..], ["suppressed"], "one record for the rest");
+        let held = store.firing(&rows[12].id).unwrap().unwrap();
+        assert_eq!((held.count, held.last_event), (3, Some(15)));
+        // A firing by hand past the bound has its own record to answer with.
+        let by_hand = NewFiring {
+            first_event: None,
+            last_event: None,
+            ..at(99)
+        };
+        let manual = store
+            .record_firings(HOST, None, None, &[by_hand], now(RATE_WINDOW_MS))
+            .unwrap()
+            .0;
+        assert_eq!(manual[0].state, "suppressed");
         assert!(
             rows[12]
                 .reason
@@ -2394,7 +2443,11 @@ mod tests {
         let row = create(&store, "r1", "on-end");
         let f = firing(&row, "manual/a", None);
         record(&store, &f);
-        let task = crate::tests::sample_task("trigger-k1", "t", 3);
+        let mut task = crate::tests::sample_task("trigger-k1", "t", 3);
+        task.facets.insert(
+            START_FACET.into(),
+            json!({"trigger": row.id, "firing": f.id}),
+        );
         let entry = json!([{"start": "starting", "session": "trigger-k1"}]);
         assert_eq!(
             store
@@ -2431,6 +2484,35 @@ mod tests {
                 .unwrap(),
             StartClaim::Exists,
             "a removed record still holds its key"
+        );
+        // A record holding a key that names another firing, or none, is not this
+        // firing's: it is never taken for the session this firing started.
+        let g = firing(&row, "manual/b", None);
+        record(&store, &g);
+        assert_eq!(store.claim_firing(&g.id, now(6)).unwrap(), Claim::Claimed);
+        assert_eq!(
+            store
+                .begin_start(&g.id, &[], &json!([]), &task, now(6))
+                .unwrap(),
+            StartClaim::Foreign
+        );
+        let plain = crate::tests::sample_task("trigger-k2", "t", 6);
+        store.upsert_task(&plain).unwrap();
+        let mut keyed = plain.clone();
+        keyed.facets.insert(
+            START_FACET.into(),
+            json!({"trigger": row.id, "firing": g.id}),
+        );
+        assert_eq!(
+            store
+                .begin_start(&g.id, &[], &json!([]), &keyed, now(6))
+                .unwrap(),
+            StartClaim::Foreign
+        );
+        assert_eq!(
+            store.firing(&g.id).unwrap().unwrap().result,
+            None,
+            "nothing written"
         );
     }
 

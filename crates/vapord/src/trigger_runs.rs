@@ -77,6 +77,8 @@ pub(crate) const LAUNCH_EXPIRED: &str =
 /// The first part of every session record id a `start` action writes, and of no
 /// other: the daemon's own dispatches, Missions, and adopted sessions use their own.
 pub(crate) const SESSION_PREFIX: &str = "trigger-";
+/// What a start says when a session record it did not write holds its key.
+const FOREIGN_KEY: &str = "a session record this firing did not write holds its session's id, so the session did not start";
 /// What a start whose launch Rex did not acknowledge, or that an earlier process
 /// left, says when its pane may have opened.
 const START_NOT_KNOWN: &str = "so whether its session opened is not known; it is not started again, and its record counts as running until the session reports or two minutes pass";
@@ -221,6 +223,20 @@ pub(crate) struct RunNotes {
     pub(crate) freed: Arc<Notify>,
     /// When the admission a launch deadline asked for is due, in seconds.
     deadline: StdMutex<Option<u64>>,
+    /// When this daemon started, in seconds: no launch deadline falls before
+    /// [`LAUNCH_DEADLINE`] past it, so a wrapper attaching as the daemon starts
+    /// again keeps its record.
+    pub(crate) born: Born,
+}
+
+/// A time in seconds, the current time by default.
+#[derive(Debug)]
+pub(crate) struct Born(pub(crate) std::sync::atomic::AtomicU64);
+
+impl Default for Born {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(DaemonState::now_secs()))
+    }
 }
 
 impl std::fmt::Debug for RunNotes {
@@ -689,7 +705,8 @@ fn admit(state: &DaemonState) -> usize {
     // A started session that never reported by its launch deadline stops holding
     // its trigger; an admission is due again when the next one falls due.
     let now_secs = DaemonState::now_secs();
-    if let Some(due) = state.expire_trigger_launches(now_secs, LAUNCH_DEADLINE.as_secs()) {
+    let born = notes.born.0.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(due) = state.expire_trigger_launches(now_secs, born, LAUNCH_DEADLINE.as_secs()) {
         state.admit_at(due, now_secs);
     }
     // Read before any store work: the session table is never waited on while the
@@ -836,15 +853,40 @@ fn store_trouble(err: &str) -> String {
     format!("the daemon could not record the firing ({kind})")
 }
 
-/// Whether the session a start wrote record `session` for opened, as far as the
-/// daemon can tell: its record is gone (a person removed it), it left launching,
-/// its session attached, or Rex said its pane opened.
-fn start_opened(state: &DaemonState, session: &str) -> bool {
-    state.get_task(session).is_none_or(|t| {
-        t.state != vapor_proto::TaskState::Launching
-            || t.session_id.is_some()
-            || t.rex_block.is_some()
-    })
+/// What a start's session record says, as far as the daemon can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// It opened: the record is gone (a person removed it), it left launching, its
+    /// session attached, or Rex said its pane opened.
+    Opened,
+    /// It is launching with no pane reported: it may yet open.
+    Pending,
+    /// The record holding the key names another firing, or none: it is not this
+    /// start's, and says nothing about it.
+    Foreign,
+}
+
+/// What a start's session record `session`, which `firing` should have written,
+/// says. Reads the session table, so call it on the blocking pool.
+fn start_seen(state: &DaemonState, session: &str, firing: &str) -> Seen {
+    let Some(task) = state.get_task(session) else {
+        return Seen::Opened;
+    };
+    let named = task
+        .facets
+        .get(crate::tasks::TRIGGER_FACET)
+        .and_then(|f| f["firing"].as_str());
+    if named != Some(firing) {
+        return Seen::Foreign;
+    }
+    if task.state != vapor_proto::TaskState::Launching
+        || task.session_id.is_some()
+        || task.rex_block.is_some()
+    {
+        Seen::Opened
+    } else {
+        Seen::Pending
+    }
 }
 
 /// Settles a firing that ends, for `why`, while its last action is a start whose
@@ -868,8 +910,12 @@ pub(crate) fn settle_pending_start(
     };
     let session = last["session"].as_str().unwrap_or_default().to_owned();
     let index = results.len() - 1;
-    let opened = start_opened(state, &session);
-    let word = if opened { "started" } else { "unknown" };
+    let seen = start_seen(state, &session, &firing.id);
+    let word = match seen {
+        Seen::Opened => "started",
+        Seen::Pending => "unknown",
+        Seen::Foreign => "failed",
+    };
     results[index] = json!({ "start": word, "session": session });
     let report = action_event(
         &state.host_id().0,
@@ -877,16 +923,21 @@ pub(crate) fn settle_pending_start(
         name,
         index,
         "start",
-        !opened,
+        seen != Seen::Opened,
         json!({ "outcome": word, "session": session }),
     )?;
     let results = Value::Array(results);
-    let done = if opened {
-        let reason = format!("{why}; its session started, and the actions after it did not run");
-        db.finish_kept(&firing.id, &[report], &reason, &results, now())?
-    } else {
-        let reason = format!("{why}, {START_NOT_KNOWN}");
-        db.finish_unknown(&firing.id, &[report], &reason, &results, now())?
+    let done = match seen {
+        Seen::Opened => {
+            let reason =
+                format!("{why}; its session started, and the actions after it did not run");
+            db.finish_kept(&firing.id, &[report], &reason, &results, now())?
+        }
+        Seen::Pending => {
+            let reason = format!("{why}, {START_NOT_KNOWN}");
+            db.finish_unknown(&firing.id, &[report], &reason, &results, now())?
+        }
+        Seen::Foreign => db.finish_kept(&firing.id, &[report], FOREIGN_KEY, &results, now())?,
     };
     if let Some((_, Some(seq))) = done {
         state.event_log().note_head(seq);
@@ -1508,6 +1559,9 @@ impl DaemonState {
             (Err(_), Some(StartClaim::Exists)) => {
                 self.settle_start(at, session, effects, results).await
             }
+            (Err(_), Some(StartClaim::Foreign)) => {
+                self.end_start_foreign(at, effects, results).await
+            }
             (Err(_), Some(StartClaim::NotClaimed)) => {
                 // Changed or settled since it was read: the pass's finish says why.
                 let (state, db, firing) = (self.clone(), at.db.clone(), at.firing.clone());
@@ -1560,13 +1614,35 @@ impl DaemonState {
         results: &mut Vec<Value>,
     ) -> Result<bool, String> {
         results.truncate(at.index);
-        if start_opened(self, &session) {
+        let seen = {
+            let (state, session, firing) = (self.clone(), session.clone(), at.firing.id.clone());
+            blocking(move || Ok(start_seen(&state, &session, &firing))).await?
+        };
+        if seen == Seen::Opened {
             results.push(json!({ "start": "started", "session": session }));
             let outcome = json!({ "outcome": "started", "session": session });
             return self.end_start(at, effects, None, outcome, results).await;
         }
+        if seen == Seen::Foreign {
+            return self.end_start_foreign(at, effects, results).await;
+        }
         let reason = format!("the daemon stopped while it started the session, {START_NOT_KNOWN}");
         self.end_start_unknown(at, effects, &session, reason, results)
+            .await
+    }
+
+    /// Fails a firing whose start's key is held by a record it did not write: it
+    /// starts nothing and reports nothing of that record.
+    async fn end_start_foreign(
+        &self,
+        at: Start<'_>,
+        effects: Vec<Append>,
+        results: &mut Vec<Value>,
+    ) -> Result<bool, String> {
+        results.truncate(at.index);
+        results.push(json!({ "start": "failed" }));
+        let outcome = json!({ "outcome": "failed" });
+        self.end_start(at, effects, Some(FOREIGN_KEY.into()), outcome, results)
             .await
     }
 
@@ -3386,6 +3462,22 @@ mod tests {
         task.created_at_secs -= LAUNCH_DEADLINE.as_secs();
         db.upsert_task(&task).unwrap();
         state.reload_tasks();
+        // This daemon started less than the deadline ago: a wrapper may be
+        // attaching right now, so the record keeps its time.
+        state.start_runs().await;
+        state.runs_settled(0).await;
+        assert_eq!(
+            state.get_task(&key).unwrap().state,
+            vapor_proto::TaskState::Launching
+        );
+        assert_eq!(rex.launched().len(), 1);
+        // A daemon that started as the record was written.
+        state
+            .triggers()
+            .runs
+            .born
+            .0
+            .store(task.created_at_secs, std::sync::atomic::Ordering::Relaxed);
         state.start_runs().await;
         state.runs_settled(0).await;
         let expired = state.get_task(&key).unwrap();
@@ -3588,5 +3680,127 @@ mod tests {
         );
         let got = of(&started, Internal);
         assert_eq!((got.cause, got.depth), (Some(1), 2));
+    }
+
+    // A trigger that starts sessions never fires on an event about a session it
+    // started, whatever the event's cause or trust: when the store was too busy to
+    // link the event to its firing, when the person removed the session's record,
+    // or when the event came through the released emit route.
+    // spec[verify trigger.loop.self]
+    #[tokio::test]
+    async fn a_start_trigger_never_fires_on_its_own_sessions_events_when_their_cause_is_lost() {
+        for case in ["unlinked", "removed", "legacy"] {
+            let label = format!("start-own-{case}");
+            let rex = Arc::new(FakeRex::default());
+            let state = fake(
+                DaemonState::new(RoutingPolicy::default(), None, None),
+                &rex,
+                &label,
+            );
+            let mut spec = start_spec(
+                "s",
+                &project(&label),
+                json!({"overlap": "parallel", "parallel": 4}),
+            );
+            spec["on"] = json!([
+                {"event": "session.ended", "match": {"trust": ["internal", "legacy"]}},
+                {"event": "session.removed"}
+            ]);
+            create_with(&state, spec);
+            state.run_triggers().await.unwrap();
+            ended(&state);
+            state.run_triggers().await.unwrap();
+            state.runs_settled(0).await;
+            let key = rex.launched()[0].clone();
+            let attach: vapor_proto::AttachTaskRequest = serde_json::from_value(json!({
+                "pid": 1, "session_id": format!("wrapper-{case}"), "account_id": "claude:work"
+            }))
+            .unwrap();
+            state.attach_task(&key, attach).await.unwrap().unwrap();
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+            let mut end = fixtures["pool_events"]["session_ended"].clone();
+            end["session_id"] = json!(format!("wrapper-{case}"));
+            let end: vapor_proto::PoolEvent = serde_json::from_value(end).unwrap();
+            match case {
+                // What a lookup that gave up leaves: the event, with no cause.
+                "unlinked" => {
+                    let seq = crate::events_v2::record_with(
+                        &state,
+                        &end,
+                        vapor_events::Origin::INTERNAL,
+                        Some(&key),
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(event_at(&state, seq).cause, None);
+                }
+                "removed" => assert!(state.dismiss_task(&key).await.unwrap()),
+                _ => state.emit_event_as(
+                    end,
+                    vapor_events::Origin {
+                        trust: vapor_events::Trust::Legacy,
+                        cause: None,
+                        depth: 0,
+                    },
+                ),
+            }
+            state.run_triggers().await.unwrap();
+            state.runs_settled(0).await;
+            assert_eq!(rex.launched().len(), 1, "{case}: never a second session");
+            assert_eq!(firings_of(&state, "s").len(), 1, "{case}");
+        }
+    }
+
+    // A session record that holds a start's key and names another firing is not
+    // that start's: the firing fails with the reason, starts nothing, and never
+    // reports the record as its session, whether it finds the record as it starts
+    // or as it resumes.
+    #[tokio::test]
+    async fn a_record_another_firing_wrote_never_counts_as_this_starts_session() {
+        let label = "start-foreign";
+        let rex = Arc::new(FakeRex::default());
+        let state = fake(
+            DaemonState::new(RoutingPolicy::default(), None, None),
+            &rex,
+            label,
+        );
+        create_with(&state, start_spec("s", &project(label), json!({})));
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        let firing = firings_of(&state, "s")[0].clone();
+        let key = key_of(&state, &firing);
+        let facet = json!({"trigger": "t-another", "firing": "another", "cause": 1, "depth": 2});
+        let db = state.vapor_store().unwrap();
+        db.upsert_task(&launching(&key, &state, true, facet.clone()))
+            .unwrap();
+        state.reload_tasks();
+        state.start_runs().await;
+        state.runs_settled(0).await;
+        let row = db.firing(&firing.id).unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.reason.as_deref(), Some(FOREIGN_KEY));
+        assert!(rex.launched().is_empty());
+
+        // As it resumes: its stored entry names the key, and the record there is
+        // another firing's.
+        let label = "start-foreign-resumed";
+        let (first, firing, key) = left_start(label, &rex, true, json!({})).await;
+        let db = first.vapor_store().unwrap();
+        let mut task = first.get_task(&key).unwrap();
+        task.facets
+            .insert(crate::tasks::TRIGGER_FACET.into(), facet);
+        db.upsert_task(&task).unwrap();
+        let second = fake(first.restarted(), &rex, label);
+        second.reload_tasks();
+        second.run_triggers().await.unwrap();
+        second.runs_settled(0).await;
+        let row = db.firing(&firing.id).unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.reason.as_deref(), Some(FOREIGN_KEY));
+        assert_eq!(row.result.as_ref().unwrap()[1], json!({"start": "failed"}));
+        assert!(rex.launched().is_empty());
     }
 }

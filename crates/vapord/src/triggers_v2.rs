@@ -215,7 +215,11 @@ fn evaluate(
     let mut open = unfinished.to_vec();
     for event in events {
         let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
+        let starter = started_by(db, event);
         for (index, trigger) in triggers.iter().enumerate() {
+            if own_session(trigger, starter.as_deref()) {
+                continue;
+            }
             let (source, suppressed, merge) = match decide(trigger, event, &chain, open[index]) {
                 Outcome::NoMatch(_) => continue,
                 // The event joins the firing left starting and raises its count,
@@ -249,6 +253,27 @@ fn evaluate(
         through: next,
     });
     chunks
+}
+
+/// The trigger whose `start` wrote the session record `event` is about, read from
+/// the record's stored `vapor.trigger` facet, whether or not the record was
+/// removed. `None` for an event about anything else, or when the store cannot say.
+fn started_by(db: &vapor_store::VaporStore, event: &Event) -> Option<String> {
+    let id = event.subject.id();
+    if event.subject.kind() != "session" || !id.starts_with(crate::trigger_runs::SESSION_PREFIX) {
+        return None;
+    }
+    let facet = db.task_facet_any(id, crate::tasks::TRIGGER_FACET).ok()??;
+    facet["trigger"].as_str().map(str::to_owned)
+}
+
+/// Whether `trigger` starts sessions and `starter` says it started the session an
+/// event is about. Such a trigger never fires on its own session's events, whatever
+/// their trust or cause: a cause the log lost (a busy store, a removed record, or
+/// retention) would otherwise let it start a session for each of them.
+// spec[impl trigger.loop.self]
+fn own_session(trigger: &Armed, starter: Option<&str>) -> bool {
+    trigger.definition.starts() && starter == Some(trigger.id.as_str())
 }
 
 /// The event the action at `index` of a firing records. Its id is the firing id with
@@ -1052,7 +1077,12 @@ fn test(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<
     trigger.enabled = true;
     trigger.since = 0;
     let (chain, _) = chain_triggers(&event, |s| link_of(db, s));
-    let (outcome, source, reason) = match decide(&trigger, &event, &chain, 0) {
+    let decided = if own_session(&trigger, started_by(db, &event).as_deref()) {
+        Outcome::NoMatch(vapor_triggers::Miss::OwnAction)
+    } else {
+        decide(&trigger, &event, &chain, 0)
+    };
+    let (outcome, source, reason) = match decided {
         Outcome::NoMatch(miss) => ("no_match", None, Some(miss.as_str())),
         Outcome::Fire { source } => ("fire", Some(source), None),
         Outcome::Merge { source } => ("merge", Some(source), None),

@@ -287,6 +287,20 @@ pub(crate) fn record(
     session: Option<&str>,
     id: Option<&str>,
 ) -> Option<u64> {
+    record_with(state, event, origin, session, id, true)
+}
+
+/// [`record`], looking up the origin of an event about a session a trigger started
+/// only when `resolve` is set: a caller that already did ([`effective_origin`])
+/// passes the result, so each event is looked up once.
+pub(crate) fn record_with(
+    state: &DaemonState,
+    event: &PoolEvent,
+    origin: Origin,
+    session: Option<&str>,
+    id: Option<&str>,
+    resolve: bool,
+) -> Option<u64> {
     match event {
         PoolEvent::TaskUpdated(task) => state
             .event_log()
@@ -302,7 +316,11 @@ pub(crate) fn record(
     {
         return None;
     }
-    let origin = effective_origin(state, event, origin, session);
+    let origin = if resolve {
+        effective_origin(state, event, origin, session)
+    } else {
+        origin
+    };
     append_drafts(
         state,
         vapor_events::map::from_pool_event(event, session),

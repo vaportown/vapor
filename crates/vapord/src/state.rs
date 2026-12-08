@@ -981,9 +981,9 @@ impl DaemonState {
         // a started session's events lead back to the firing that started it.
         let origin = crate::events_v2::effective_origin(self, &event, origin, record.as_deref());
         let seq = if event.is_host_local() {
-            crate::events_v2::record(self, &event, origin, record.as_deref(), id)
+            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, false)
         } else {
-            self.publish_as(event, origin, record.as_deref(), id)
+            self.publish_resolved(event, origin, record.as_deref(), id)
         };
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
@@ -1052,6 +1052,23 @@ impl DaemonState {
         self.broadcast(event, origin, session, id)
     }
 
+    /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
+    /// gave already, so the log does not look it up a second time.
+    fn publish_resolved(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+        id: Option<&str>,
+    ) -> Option<u64> {
+        let _order = matches!(
+            event,
+            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+        )
+        .then(|| self.publish_order());
+        self.broadcast_with(event, origin, session, id, false)
+    }
+
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.event_log()
             .order
@@ -1073,7 +1090,18 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record(self, &event, origin, session, id);
+        self.broadcast_with(event, origin, session, id, true)
+    }
+
+    fn broadcast_with(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+        id: Option<&str>,
+        resolve: bool,
+    ) -> Option<u64> {
+        let seq = crate::events_v2::record_with(self, &event, origin, session, id, resolve);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -2248,16 +2276,25 @@ impl DaemonState {
 
     /// Marks failed each session a trigger started on this host whose record has
     /// been launching, with no session attached, for `deadline_secs` since it was
-    /// written, so it stops holding its trigger. Returns when the next such record
-    /// falls due, in seconds. A late attach makes a failed record work again.
-    pub(crate) fn expire_trigger_launches(&self, now_secs: u64, deadline_secs: u64) -> Option<u64> {
+    /// written or since this daemon started at `born_secs`, whichever is later, so
+    /// it stops holding its trigger. Returns when the next such record falls due,
+    /// in seconds. A late attach makes a failed record work again.
+    pub(crate) fn expire_trigger_launches(
+        &self,
+        now_secs: u64,
+        born_secs: u64,
+        deadline_secs: u64,
+    ) -> Option<u64> {
         let db = self.vapor_store().ok()?;
         let mut next: Option<u64> = None;
         let mut expired = Vec::new();
         {
             let mut tasks = self.inner.tasks.write().ok()?;
             for mut task in tasks.started_launching(&self.inner.host_id) {
-                let due = task.created_at_secs.saturating_add(deadline_secs);
+                let due = task
+                    .created_at_secs
+                    .max(born_secs)
+                    .saturating_add(deadline_secs);
                 if due > now_secs {
                     next = Some(next.map_or(due, |n| n.min(due)));
                     continue;

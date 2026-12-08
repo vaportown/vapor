@@ -715,6 +715,20 @@ impl VaporStore {
         get_task_locked(&guard.conn, id)
     }
 
+    /// The facet `namespace` of session record `id`, removed or not: a removed
+    /// record keeps its facets for as long as its row exists.
+    pub fn task_facet_any(&self, id: &str, namespace: &str) -> Result<Option<Value>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT facets_json FROM core_tasks WHERE id = ?1",
+            &[SqlVal::from(id)],
+        )?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.json::<BTreeMap<String, Value>>(0).ok())
+            .and_then(|mut facets| facets.remove(namespace)))
+    }
+
     /// [`Self::get_task`], giving up at `deadline` when other work holds the store.
     pub fn get_task_until(
         &self,
