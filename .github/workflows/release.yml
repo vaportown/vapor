@@ -92,6 +92,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
+          readelf -lSW "target/${{ matrix.target }}/release/vapor-runtime" || true
 
       - name: Package release archive
         env:
