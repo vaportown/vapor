@@ -695,6 +695,14 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() {
+    // The daemon finds the sandbox helper beside its own executable, as installed.
+    #[cfg(target_os = "macos")]
+    let _slot = crate::NATIVE_FIXTURES.acquire().await.unwrap();
+    if crate::support::rerun_in_installed_layout(
+        "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
+    ) {
+        return;
+    }
     let dir = temp_dir("run");
     let state =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)

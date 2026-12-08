@@ -183,11 +183,15 @@ impl EventLogNotes {
 
     /// Takes back a count [`Self::note_lost`] made for a report a repeat recorded.
     pub(crate) fn note_found(&self, count: u64) {
-        let _ = self
-            .lost
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |lost| {
-                Some(lost.saturating_sub(count))
-            });
+        let mut lost = self.lost.load(Ordering::Relaxed);
+        while let Err(now) = self.lost.compare_exchange_weak(
+            lost,
+            lost.saturating_sub(count),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            lost = now;
+        }
     }
 }
 
