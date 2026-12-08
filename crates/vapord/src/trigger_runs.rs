@@ -203,6 +203,10 @@ struct Trouble {
 #[derive(Default)]
 pub(crate) struct RunNotes {
     admitting: StdMutex<()>,
+    /// Run once by the next admission between its read of the running firings and
+    /// its read of the session table, so a test can finish a firing there.
+    #[cfg(test)]
+    between: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     live: StdMutex<Live>,
     /// Told each time a command's end is recorded.
     ended: Notify,
@@ -709,23 +713,10 @@ fn admit(state: &DaemonState) -> usize {
     if let Some(due) = state.expire_trigger_launches(now_secs, born, LAUNCH_DEADLINE.as_secs()) {
         state.admit_at(due, now_secs);
     }
-    // Read before any store work: the session table is never waited on while the
-    // store's lock is held.
-    let sessions = state.trigger_sessions();
     let scanned = (|| -> Result<(), String> {
         let db = state.vapor_store().map_err(|e| e.to_string())?;
         let (_, triggers) = armed(state, &db)?;
-        // A session a trigger started counts for its trigger's overlap and against
-        // the host's limit while it runs, beyond the firings still open, which
-        // count on their own.
-        let unfinished: HashSet<String> =
-            db.starting_firings()?.into_iter().map(|f| f.id).collect();
         let mut live_sessions = 0;
-        for (trigger, firings) in &sessions {
-            let live = firings.iter().filter(|f| !unfinished.contains(*f)).count();
-            *running.entry(trigger.clone()).or_default() += live;
-            live_sessions += live;
-        }
         let starts = |id: &str| triggers.iter().any(|t| t.id == id && t.definition.starts());
         // Each left firing is settled on its own: one that cannot be is tried
         // again after a wait, and the others go on.
@@ -768,7 +759,30 @@ fn admit(state: &DaemonState) -> usize {
                 }
             }
         }
-        for firing in db.starting_firings()? {
+        // A session a trigger started counts for its trigger's overlap and against
+        // the host's limit while it runs, beyond the firings that are open, which
+        // count on their own. The table is read after the running firings, so a
+        // firing that finishes meanwhile is counted at least once: as a firing, as
+        // its session, or both until the next admission. The store's lock is not
+        // held here, so the table is never waited on under it.
+        #[cfg(test)]
+        {
+            let hook = notes.between.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let starting = db.starting_firings()?;
+        let unfinished: HashSet<&str> = starting.iter().map(|f| f.id.as_str()).collect();
+        for (trigger, firings) in &state.trigger_sessions() {
+            let live = firings
+                .iter()
+                .filter(|f| !unfinished.contains(f.as_str()))
+                .count();
+            *running.entry(trigger.clone()).or_default() += live;
+            live_sessions += live;
+        }
+        for firing in starting {
             open.insert(firing.id.clone());
             if free == 0 {
                 continue;
@@ -3828,5 +3842,74 @@ mod tests {
         assert_eq!(row.reason.as_deref(), Some(FOREIGN_KEY));
         assert_eq!(row.result.as_ref().unwrap()[1], json!({"start": "failed"}));
         assert!(rex.launched().is_empty());
+    }
+
+    // A firing that finishes while admission counts, its session's record written
+    // to the table as it ends, is counted at least once: it is never missed as a
+    // firing that ended and a session not yet listed, which would admit one more
+    // session than the host's limit.
+    #[tokio::test]
+    async fn a_firing_that_finishes_while_admission_counts_keeps_its_place() {
+        let label = "start-cap-race";
+        let rex = Arc::new(FakeRex::default());
+        let state = fake(
+            DaemonState::new(RoutingPolicy::default(), None, None),
+            &rex,
+            label,
+        );
+        create_with(
+            &state,
+            start_spec(
+                "s",
+                &project(label),
+                json!({"overlap": "parallel", "parallel": 8}),
+            ),
+        );
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        let firings = firings_of(&state, "s");
+        let (running, waiting) = (firings[0].clone(), firings[1].clone());
+        let db = state.vapor_store().unwrap();
+        // Three sessions run, and this process runs a fourth firing's start.
+        for i in 0..MAX_SESSIONS - 1 {
+            let facet = json!({"trigger": running.trigger, "firing": format!("earlier-{i}")});
+            db.upsert_task(&launching(
+                &format!("trigger-earlier-{i}"),
+                &state,
+                true,
+                facet,
+            ))
+            .unwrap();
+        }
+        state.reload_tasks();
+        assert_eq!(db.claim_firing(&running.id, now()).unwrap(), Claim::Claimed);
+        let (stop, _) = watch::channel(false);
+        state
+            .triggers()
+            .runs
+            .live()
+            .firings
+            .insert(running.id.clone(), Running { stop });
+        // Between admission's two reads, that start ends: its record is listed and
+        // its firing is done.
+        let (hooked, key) = (state.clone(), key_of(&state, &running));
+        *state.triggers().runs.between.lock().unwrap() = Some(Box::new(move || {
+            let db = hooked.vapor_store().unwrap();
+            let facet = json!({"trigger": running.trigger, "firing": running.id});
+            db.upsert_task(&launching(&key, &hooked, true, facet))
+                .unwrap();
+            hooked.reload_tasks();
+            let entry = json!([{"start": "started", "session": key}]);
+            db.finish_kept(&running.id, &[], "started", &entry, now())
+                .unwrap();
+            hooked.triggers().runs.live().firings.remove(&running.id);
+        }));
+        state.start_runs().await;
+        state.runs_settled(0).await;
+        assert!(state.triggers().runs.between.lock().unwrap().is_none());
+        assert_eq!(db.firing(&waiting.id).unwrap().unwrap().state, "starting");
+        assert!(rex.launched().is_empty(), "the limit of 4 holds");
     }
 }
