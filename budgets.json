@@ -5,10 +5,11 @@
   "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.2.0: 5,149,264 bytes on x86_64 GNU Linux, 4,410,936 on ARM64 musl, 4,135,984 on Apple silicon.",
   "budgets": {
     "workspace_test_ms": {
-      "max": 10000,
+      "max": 12000,
       "unit": "ms",
       "goal": 4000,
-      "note": "Warm cargo test --workspace --all-targets wall-clock duration; rustdoc is checked separately before timing so compiler work is excluded (ratcheted 15000 -> 10000 ms)."
+      "ratchetHeadroomRatio": 0.45,
+      "note": "Warm cargo test --workspace --all-targets wall-clock duration, fastest of up to three runs; rustdoc is checked separately before timing so compiler work is excluded. Hosted runners come in at least three CPU classes and the same commit's suite takes 6.5 to 10.3 s across them, so the limit sits about 20% above the slowest class rather than at a fast run (15000 -> 10000 ms on 2026-12-04 failed about one main run in three on the slow class; 10000 -> 12000 ms on 2026-12-08). Ratchet only from runs on the slowest class: the step prints the CPU model."
     },
     "route_dispatch_us_p99": {
       "max": 6,
@@ -20,7 +21,7 @@
       "min": 130,
       "unit": "MB/s",
       "goal": 200,
-      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 -> 130 MB/s; measured ~170 MB/s)."
+      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput, best of five 2 MiB parses after a warm-up (release; ratcheted 80 -> 110 -> 130 MB/s). Single cold samples on hosted runners clustered near 142, 200, and 285 MB/s by CPU class and once fell to 122 MB/s; best-of-five was added 2026-12-08."
     },
     "vapor_bin_mb": {
       "max": 3.5,

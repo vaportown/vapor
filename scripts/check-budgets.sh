@@ -13,6 +13,10 @@ cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --no
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
 MAX_MS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["budgets"]["workspace_test_ms"]["max"])' "$ROOT_DIR/budgets.json")"
+# The limit is set for the slowest CPU class seen on hosted runners; print the
+# class so a ratchet can be judged against runs on that class.
+CPU_MODEL="$( (lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p'; sysctl -n machdep.cpu.brand_string 2>/dev/null) | head -n 1)"
+echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 ELAPSED_MS=""
 for _ in 1 2 3; do
   START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
@@ -81,10 +85,11 @@ for key, spec in budgets.items():
         goal_str = f">= {goal} {unit}"
         suggested = round(actual * 0.8, 1)
 
-    status = "FAIL" if not ok else ("RATCHET" if headroom >= ratchet_ratio else "OK")
+    ratio = spec.get("ratchetHeadroomRatio", ratchet_ratio)
+    status = "FAIL" if not ok else ("RATCHET" if headroom >= ratio else "OK")
     if not ok:
         failures.append(f"{key}: {actual} {unit} violates {limit_str}")
-    elif headroom >= ratchet_ratio:
+    elif headroom >= ratio:
         ratchets.append(f"{key}: {actual} {unit} ({int(headroom * 100)}% headroom — consider ratcheting to {suggested} {unit})")
 
     rows.append(f"| `{key}` | **{actual} {unit}** | {limit_str} | {goal_str} | {status} |")
@@ -98,7 +103,7 @@ lines = [
     "",
 ]
 if ratchets:
-    lines.append("**Ratchet opportunities (>20% headroom):**")
+    lines.append("**Ratchet opportunities (headroom above each budget's ratchet ratio):**")
     lines.extend(f"- {r}" for r in ratchets)
     lines.append("")
 
