@@ -1624,9 +1624,18 @@ mod unix_e2e {
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
     /// second for one key, and reports the key it got. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
-    /// after the session hands the request to the person.
-    fn approval_script(dir: &Path, frame: &str, tenths: u32, stop: &Path) -> PathBuf {
+    /// after the session hands the request to the person. With `redraw`, it keeps writing
+    /// empty frames while it waits, as Codex does under an MCP tool approval.
+    fn approval_script(dir: &Path, frame: &str, tenths: u32, stop: &Path, redraw: bool) -> PathBuf {
         let script = dir.join("mock_claude_approval.sh");
+        let (start_redraw, stop_redraw) = if redraw {
+            (
+                "( while :; do printf '\\033[?2026h\\033[?2026l'; sleep 0.01; done ) & redraw=$!",
+                "kill $redraw 2>/dev/null; wait $redraw 2>/dev/null",
+            )
+        } else {
+            (":", ":")
+        };
         write_executable_script(
             &script,
             &format!(
@@ -1634,6 +1643,7 @@ mod unix_e2e {
                  {WATCHDOG}\n\
                  stty -icanon -echo min 0 time 1\n\
                  cat '{question}'\n\
+                 {start_redraw}\n\
                  keys=''\n\
                  left={tenths}\n\
                  while [ \"$left\" -gt 0 ]; do\n\
@@ -1642,6 +1652,7 @@ mod unix_e2e {
                    left=$((left - 1))\n\
                    if [ -f '{stop}' ] && [ \"$left\" -gt {STOP_GRACE_TENTHS} ]; then left={STOP_GRACE_TENTHS}; fi\n\
                  done\n\
+                 {stop_redraw}\n\
                  cat '{idle}'\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
                  exit 0\n",
@@ -1666,12 +1677,21 @@ mod unix_e2e {
         frame: &str,
         tenths: u32,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
+        run_approval_with(label, frame, tenths, false)
+    }
+
+    fn run_approval_with(
+        label: &str,
+        frame: &str,
+        tenths: u32,
+        redraw: bool,
+    ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         let stop = dir.join("needs-you");
-        let script = approval_script(&dir, frame, tenths, &stop);
+        let script = approval_script(&dir, frame, tenths, &stop, redraw);
 
         let store = LocalPoolStore::in_memory();
         store
@@ -1755,6 +1775,23 @@ mod unix_e2e {
         );
     }
 
+    // Regression: under an MCP tool approval Codex writes empty frames many times a
+    // second, so its output never went quiet, and an approved request was never pressed.
+    fn real_pty_presses_an_approved_request_while_the_client_redraws_nothing() {
+        let (captured, records, _) = run_approval_with(
+            "approval-redraw",
+            samples::CLAUDE_COMMAND_APPROVAL,
+            40,
+            true,
+        );
+        assert!(captured.contains("DONE keys=[0a]"), "captured:\n{captured}");
+        assert_eq!(
+            approval_states(&records),
+            [ApprovalState::Reviewing, ApprovalState::Approved],
+            "{records:?}"
+        );
+    }
+
     fn real_pty_escalates_a_hard_floor_command_without_a_key() {
         let frame =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
@@ -1798,5 +1835,6 @@ mod unix_e2e {
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
     ];
 }

@@ -2,7 +2,10 @@
 //!
 //! Each `.raw` file in `fixtures/` is what a client wrote to a 120x40 terminal up to the
 //! moment it waited on the request. Only the working folder's path was changed, to a
-//! neutral one of the same length, so every cursor position still holds.
+//! neutral one of the same length, so every cursor position still holds. In
+//! `codex-command-approval` and `codex-edit-approval`, the names of the MCP servers Codex
+//! started were changed the same way. The other Codex recordings were made with only a
+//! test MCP server, `vcanary`, enabled.
 //!
 //! - `claude-bash-approval-120x40.raw`: Claude Code 2.1.339 asks to run a command.
 //! - `claude-create-file-approval-120x40.raw`: the same asks to create a file.
@@ -10,6 +13,19 @@
 //! - `codex-command-approval-120x40.raw`: Codex 0.174 asks to run a command outside its
 //!   sandbox.
 //! - `codex-edit-approval-120x40.raw`: the same asks to apply a patch.
+//! - `codex-clipped-command-approval-120x40.raw`: Codex 0.174 asks to run a `printf` of 60
+//!   lines, too tall for its box: it shows the first rows and `[… 67 lines] ⌃a view all`
+//!   in place of the rest.
+//! - `codex-subagent-command-approval-120x40.raw`: Codex 0.174 asks to run a command for a
+//!   subagent, with a `Thread:` row and "o to open thread" in its key row.
+//! - `codex-permissions-approval-120x40.raw`: Codex 0.174 asks to grant network access
+//!   through its `request_permissions` tool.
+//! - `codex-file-permissions-approval-120x40.raw`: the same asks to grant write access to
+//!   a folder.
+//! - `codex-send-input-approval-120x40.raw`: Codex 0.174 asks to send a line to a `cat` it
+//!   started outside its sandbox.
+//! - `codex-mcp-tool-approval-120x40.raw`: Codex 0.174 asks before it calls a tool on a
+//!   local MCP server, in the layout of a form.
 //! - `antigravity-reasoned-approval-120x40.raw`: Antigravity 1.5.25 asks to run a command
 //!   and says why it asks.
 //! - `antigravity-command-approval-120x40.raw`: Antigravity 1.5.22, without a reason.
@@ -121,6 +137,88 @@ fn codex_edit() {
         "/private/tmp/vapor-fixture/approval-recordings-------/proj/notes.txt"
     );
     assert_eq!(request.reason.as_deref(), Some("Apply proposed file edits"));
+}
+
+// Regression: the row that stands for the hidden rest of a tall command was read as one
+// more line of it, and the request as complete.
+#[test]
+fn codex_command_too_tall_for_its_box_is_unclear() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-clipped-command-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Command);
+    assert!(request.unclear.is_some());
+    assert!(!request.summary.contains("view all"), "{}", request.summary);
+    assert!(request.summary.starts_with("printf 'l1\nl2\n"));
+}
+
+#[test]
+fn codex_subagent_command() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-subagent-command-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Command);
+    assert_eq!(request.summary, "echo sub-ok > sub-qual.txt");
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 3));
+}
+
+#[test]
+fn codex_permission_grant() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-permissions-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(request.summary, "Grant permissions: network");
+    assert_eq!(
+        request.reason.as_deref(),
+        Some("Network access for this turn, as requested.")
+    );
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 4));
+}
+
+#[test]
+fn codex_file_permission_grant_is_unclear() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-file-permissions-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert!(
+        request
+            .summary
+            .starts_with("Grant permissions: write `/private/tmp/")
+    );
+    assert!(request.unclear.is_some());
+}
+
+#[test]
+fn codex_send_input() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-send-input-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Command);
+    assert_eq!(request.summary, "hello-qual\n");
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 2));
+}
+
+#[test]
+fn codex_mcp_tool_call() {
+    let request = read(
+        ProviderKind::Codex,
+        include_bytes!("fixtures/codex-mcp-tool-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(request.summary, "vcanary - canary_echo(text: hello-qual)");
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 2));
+    assert_eq!(request.next_step(), FolderStep::Confirm);
 }
 
 #[test]
@@ -413,6 +511,14 @@ fn partial_frames_never_read_as_another_request() {
         (
             ProviderKind::Codex,
             &include_bytes!("fixtures/codex-command-approval-120x40.raw")[..],
+        ),
+        (
+            ProviderKind::Codex,
+            &include_bytes!("fixtures/codex-clipped-command-approval-120x40.raw")[..],
+        ),
+        (
+            ProviderKind::Codex,
+            &include_bytes!("fixtures/codex-mcp-tool-approval-120x40.raw")[..],
         ),
         (
             ProviderKind::Antigravity,
