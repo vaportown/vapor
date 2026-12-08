@@ -752,7 +752,11 @@ async fn wrapper_reports_and_record_updates_share_the_session_subject() {
         .find(|e| e.event_type.as_str() == "session.titled")
         .unwrap();
     assert_eq!(titled.data["wrapper_session"], "wrap-1");
-    let unknown = events.last().unwrap();
+    // Background work (naming the session) can record after the reports.
+    let unknown = events
+        .iter()
+        .find(|e| e.data["wrapper_session"] == "nobody")
+        .expect("the report with no record is in the log");
     assert_eq!(unknown.subject.to_string(), "wrapper-session/nobody");
     assert_eq!(unknown.refs.session, None);
     server.abort();
