@@ -383,7 +383,7 @@ impl LocalPoolStore {
             .ledger
             .get_account(&id)
             .cloned()
-            .ok_or_else(|| "upserted account missing from ledger".to_string())?;
+            .ok_or_else(|| "added harness missing from the ledger".to_string())?;
         self.persist_locked(&guard)?;
         Ok(stored)
     }
@@ -413,7 +413,7 @@ impl LocalPoolStore {
         let updated = guard
             .ledger
             .set_account_readiness(id, AccountReadiness::Held { reason })
-            .ok_or_else(|| format!("account `{}` not found", id.0))?;
+            .ok_or_else(|| format!("harness `{}` not found", id.0))?;
         self.persist_locked(&guard)?;
         Ok(updated)
     }
@@ -429,7 +429,7 @@ impl LocalPoolStore {
             let row = guard
                 .ledger
                 .get_account(id)
-                .ok_or_else(|| format!("account `{}` not found", id.0))?;
+                .ok_or_else(|| format!("harness `{}` not found", id.0))?;
             let profile = std::env::var_os("HOME").and_then(|home| {
                 let home = Path::new(&home);
                 let path = claude_auth::enrolled_profile(row, home)?;
@@ -456,7 +456,7 @@ impl LocalPoolStore {
             .lock()
             .map_err(|_| "pool mutex poisoned".to_owned())?;
         let updated = claude_auth::finish_unhold(&mut guard.ledger, id, revision, native)
-            .ok_or_else(|| format!("account `{}` not found", id.0))?;
+            .ok_or_else(|| format!("harness `{}` not found", id.0))?;
         self.persist_locked(&guard)?;
         Ok(updated)
     }
@@ -475,9 +475,9 @@ impl LocalPoolStore {
             .ledger
             .remove_account(id, force)
             .map_err(|err| match err {
-                RemoveAccountError::NotFound => format!("account `{}` not found", id.0),
+                RemoveAccountError::NotFound => format!("harness `{}` not found", id.0),
                 RemoveAccountError::ActiveSessions(n) => format!(
-                    "account `{}` has {n} active session(s) (pass `--force` to revoke and remove)",
+                    "harness `{}` has {n} active session(s) (pass `--force` to revoke and remove)",
                     id.0
                 ),
             })?;
@@ -831,7 +831,7 @@ impl VaporClient {
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(account)
-                .map_err(|e| format!("failed to serialize account: {e}"))?;
+                .map_err(|e| format!("failed to serialize harness: {e}"))?;
             match self
                 .req_async(ep, "POST", "/v1/accounts", Some(&body))
                 .await
@@ -841,7 +841,7 @@ impl VaporClient {
                         return Ok(account.clone());
                     }
                     return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
                 }
                 Ok(resp) => {
                     return Err(format!("vapord /v1/accounts returned HTTP {}", resp.status));
@@ -938,7 +938,7 @@ impl VaporClient {
         .await?;
         if response.status != 200 {
             return Err(format!(
-                "Account verification returned HTTP {}. Sync the accounts to check the work profile.",
+                "Harness verification returned HTTP {}. Sync the harnesses to check the work profile.",
                 response.status
             ));
         }
@@ -966,10 +966,10 @@ impl VaporClient {
             match self.req_async(ep, "POST", &path, Some(&body)).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
                 }
                 Ok(resp) if resp.status == 404 => {
-                    return Err(format!("account `{}` not found", account_id.0));
+                    return Err(format!("harness `{}` not found", account_id.0));
                 }
                 Ok(resp) => {
                     return Err(format!("vapord {path} returned HTTP {}", resp.status));
@@ -995,10 +995,10 @@ impl VaporClient {
             match self.req_async(ep, "POST", &path, None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
                 }
                 Ok(resp) if resp.status == 404 => {
-                    return Err(format!("account `{}` not found", account_id.0));
+                    return Err(format!("harness `{}` not found", account_id.0));
                 }
                 Ok(resp) => {
                     return Err(format!("vapord {path} returned HTTP {}", resp.status));
@@ -1036,19 +1036,19 @@ impl VaporClient {
                         .map_err(|e| format!("invalid remove response JSON from vapord: {e}"));
                 }
                 Ok(resp) if resp.status == 404 => {
-                    return Err(format!("account `{}` not found", account_id.0));
+                    return Err(format!("harness `{}` not found", account_id.0));
                 }
                 Ok(resp) if resp.status == 409 => {
                     if let Ok(conflict) =
                         serde_json::from_slice::<RemoveAccountConflict>(&resp.body)
                     {
                         return Err(format!(
-                            "account `{}` has {} active session(s) (pass `--force` to revoke and remove)",
+                            "harness `{}` has {} active session(s) (pass `--force` to revoke and remove)",
                             account_id.0, conflict.active_sessions
                         ));
                     }
                     return Err(format!(
-                        "account `{}` has active sessions (pass `--force` to revoke and remove)",
+                        "harness `{}` has active sessions (pass `--force` to revoke and remove)",
                         account_id.0
                     ));
                 }
@@ -1324,7 +1324,7 @@ impl VaporClient {
             return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
         }
         serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid tasks JSON from vapord: {e}"))
+            .map_err(|e| format!("invalid sessions JSON from vapord: {e}"))
     }
 
     pub async fn search(
@@ -1763,13 +1763,13 @@ impl VaporClient {
         let path = format!("/v1/tasks/{}", encode_path_segment(id));
         let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status == 404 {
-            return Err(format!("task `{id}` not found"));
+            return Err(format!("session `{id}` not found"));
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
         }
         serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid task JSON from vapord: {e}"))
+            .map_err(|e| format!("invalid session JSON from vapord: {e}"))
     }
 
     /// Pins `title` as a task's name, or with `None` returns it to its automatic name
@@ -1808,16 +1808,16 @@ impl VaporClient {
         .map_err(|e| format!("failed to serialize rename request: {e}"))?;
         let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
         if resp.status == 404 {
-            return Err(format!("task `{id}` not found"));
+            return Err(format!("session `{id}` not found"));
         }
         if resp.status == 409 {
-            return Err("More than one host advertises this task. Set VAPOR_HOST_ID and run vapor tasks rename.".into());
+            return Err("More than one host advertises this session. Set VAPOR_HOST_ID and run vapor sessions rename.".into());
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
         }
         serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid task JSON from vapord: {e}"))
+            .map_err(|e| format!("invalid session JSON from vapord: {e}"))
     }
 
     /// Asks the daemon to scan its plugins folder again (`POST /v1/plugins/reload`) and
@@ -1869,7 +1869,7 @@ impl VaporClient {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
         }
         serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid attach task JSON from vapord: {e}"))
+            .map_err(|e| format!("invalid attach session JSON from vapord: {e}"))
     }
 
     /// Registers a session started in the user's own terminal (`POST /v1/sessions/adopt`) so

@@ -82,10 +82,11 @@ def verify(bins, home, fixture):
             assert daemon.poll() is None and time.monotonic() < deadline, "Daemon socket unavailable"
             time.sleep(0.05)
         (home / "expired").touch()
+        # The retired `pool` form and the `harness` form run the same command.
         first = cli("pool", "import")
-        assert "pool qualify codex:managed:" in first and "another machine" in first, first
+        assert "harness qualify codex:managed:" in first and "another machine" in first, first
         cli("pool", "qualify", "codex:managed:" + fixture["KEY"])
-        second = cli("pool", "import")
+        second = cli("harness", "import")
         assert "Already in the pool" in second and "another machine" in second, second
         project = home / "src" / "studio"
         (project / ".git").mkdir(parents=True)

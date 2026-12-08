@@ -245,9 +245,9 @@ main() {
 
     log ""
     log "Next steps:"
-    log "  1. Import existing accounts:   vapor pool import"
-    log "  2. Open the live pool TUI:     vapor"
-    log "  3. Launch an agent session:    vapor claude  (or: vapor codex, vapor agy)"
+    log "  1. Add your signed-in harnesses:  vapor harness import"
+    log "  2. Open the live pool TUI:        vapor"
+    log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
 }
 
 main "$@"

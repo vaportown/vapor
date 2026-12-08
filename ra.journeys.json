@@ -24,23 +24,23 @@
       "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "onboard-codex-work": {
-      "title": "Import and launch a managed Codex account",
-      "start": "A temporary home contains two synthetic work seats. One has an expired check and the other belongs to another host.",
+      "title": "Import and launch a managed Codex harness",
+      "start": "A temporary home contains two synthetic work harnesses. One has an expired check and the other belongs to another host.",
       "steps": [
-        {"action":"Run vapor pool import.","expect":"The local seat offers its verification command. The other seat shows its assigned-machine restriction."},
-        {"action":"Verify the local seat, then repeat the import.","expect":"Vapor reports the existing enrollment and keeps the second seat unavailable."},
-        {"action":"Start vapor codex and let the synthetic client exit.","expect":"Codex starts in the selected work profile on a foreground terminal. The profile manager releases its session record."}
+        {"action":"Run vapor harness import.","expect":"The local harness offers its verification command. The other harness shows its assigned-machine restriction."},
+        {"action":"Verify the local harness, then repeat the import.","expect":"Vapor reports the enrollment it has and keeps the second harness unavailable."},
+        {"action":"Start vapor codex and let the synthetic client exit.","expect":"Codex starts in the selected work harness on a foreground terminal. The profile manager releases its session record."}
       ],
       "run":["python3","scripts/test-account-onboarding.py","target/debug"],
       "sources":["scripts/test-account-onboarding.py","crates/vapor-providers/src/onboarding.rs","crates/vapord/src/qualification.rs"]
     },
     "trail-budget": {
-      "title": "Check a task budget against a verified account meter",
-      "start": "A temporary local daemon has an enrolled synthetic Codex seat with one native meter.",
+      "title": "Check a fuel budget against a verified provider login meter",
+      "start": "A temporary local daemon has an enrolled synthetic Codex harness with one native meter.",
       "steps": [
-        {"action":"Probe the seat and request a budget forecast.","expect":"The CLI reports the native 25% meter. Pool status projects the reset before exhaustion from the previous readings. The task budget remains unknown until priced calls have enough coverage."},
-        {"action":"Acquire and release a local lease.","expect":"The lease exposes a verified opaque account until release."},
-        {"action":"Change the enrollment to a different profile.","expect":"The earlier account identity is unavailable until another successful probe."}
+        {"action":"Probe the harness and request a budget forecast.","expect":"The CLI reports the native 25% meter. Pool status projects the reset before exhaustion from the previous readings. The fuel budget remains unknown until priced calls have enough coverage."},
+        {"action":"Acquire and release a local lease.","expect":"The lease exposes a verified opaque provider login until release."},
+        {"action":"Change the enrollment to a different harness configuration folder.","expect":"The earlier provider login identity is unavailable until another successful probe."}
       ],
       "run": ["python3","scripts/test-trail.py","target/debug"],
       "sources": ["crates/vapord/src/trail.rs","crates/vapor/src/trail.rs","scripts/test-trail.py"]
@@ -51,7 +51,7 @@
       "steps": [
         {"action":"Open Sessions in a 110-column terminal.","expect":"Needs you comes before Working, with the selected session alongside its detail.","image":"regular.svg"},
         {"action":"Search for terminal receipts, confirm, and open the result in 54 columns.","expect":"The selected session's prompt and headline fill the compact detail view.","image":"compact.svg"},
-        {"action":"Return to the list and add a character that matches no task.","expect":"The empty search explains that no sessions match.","image":"empty.svg"},
+        {"action":"Return to the list and add a character that matches no session.","expect":"The empty search explains that no sessions match.","image":"empty.svg"},
         {"action":"Press Escape to clear the query.","expect":"Both sessions return and can be selected.","image":"recovered.svg"}
       ],
       "run": ["cargo","test","-p","vapor-tui","--test","session_journey","find_session_then_recover"],

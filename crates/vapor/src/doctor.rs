@@ -931,7 +931,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         let mut parts = vec![format!("v{ver}"), report.vapord.url.clone()];
         if let Some(ref acc) = report.vapord.accounts {
             parts.push(format!(
-                "accounts: {} ready / {} limited / {} held / {} signed_out ({}/{} fresh usage)",
+                "harnesses: {} ready / {} limited / {} held / {} signed_out ({}/{} fresh usage)",
                 acc.ready, acc.limited, acc.held, acc.signed_out, acc.fresh_usage, acc.total
             ));
         }
@@ -939,7 +939,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             parts.push(format!("leases: {leases}"));
         }
         if let Some(ref tasks) = report.vapord.tasks {
-            parts.push(format!("tasks: {}/{} active", tasks.active, tasks.total));
+            parts.push(format!("sessions: {}/{} active", tasks.active, tasks.total));
         }
         if report.vapord.plugins.is_empty() {
             parts.push("plugins: none".to_string());
@@ -1357,7 +1357,7 @@ vapord shutting down...\n";
         assert!(rendered.contains("Vapor Doctor (⚠)"));
         assert!(rendered.contains("✓ vapord"));
         assert!(rendered.contains("2 ready / 1 limited / 0 held / 0 signed_out (2/3 fresh usage)"));
-        assert!(rendered.contains("tasks: 1/4 active"));
+        assert!(rendered.contains("sessions: 1/4 active"));
         assert!(rendered.contains("claude-reset(hook)"));
         assert!(rendered.contains("✓ rex"));
         assert!(rendered.contains("3 live session(s)"));

@@ -37,7 +37,7 @@ fn read(
         length: meta.len(),
         cwd: cwd.into(),
         profile: a.config_dir.clone().unwrap_or_default(),
-        profile_key: binding_key(a).ok_or("Cannot identify account profile")?,
+        profile_key: binding_key(a).ok_or("Cannot identify the harness configuration folder")?,
         account: a.id.clone(),
     };
     let stamp = Instant::now();
@@ -61,7 +61,9 @@ fn read(
             .metadata()
             .is_ok_and(|m| m.len() == key.length && m.modified().ok() == Some(key.modified))
     {
-        result = Err("Provider installation or account profile changed during discovery".into());
+        result = Err(
+            "Provider installation or harness configuration folder changed during discovery".into(),
+        );
     }
     if let Ok(mut cache) = CACHE.lock() {
         cache.retain(|_, (time, v)| stamp.saturating_duration_since(*time) < ttl(v));
@@ -88,7 +90,7 @@ pub(super) fn probe_all<'a>(
     fresh: bool,
 ) -> Result<Vec<Answer<'a>>, String> {
     if jobs.len() > 256 {
-        return Err("Model discovery supports up to 256 enrolled accounts".into());
+        return Err("Model discovery supports up to 256 harnesses".into());
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     let total = jobs.len();

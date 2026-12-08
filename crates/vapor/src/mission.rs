@@ -490,7 +490,7 @@ const ROUTING_HELP: &str = "Choose model families and preview their order.
   vapor routing setup
   vapor routing set --json-stdin
 
-Settings apply on this host. Preview checks the models offered by its accounts.";
+Settings apply on this host. Preview checks the models offered by its harnesses.";
 
 const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed ordered model families and the highest supported effort. Use vapor routing preview for examples. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
 

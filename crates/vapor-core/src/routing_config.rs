@@ -842,4 +842,113 @@ mod tests {
         assert!(rule.matches("app", "/home/dev/app/src", "task", None));
         assert!(!rule.matches("app", "/home/dev/application", "task", None));
     }
+
+    /// The keys the first release that read `routing.toml` (v0.3.0) accepts. Every later
+    /// release accepts the same keys, and each rejects a key it does not know.
+    const OLDEST_ROOT_KEYS: &[&str] = &["max_panes_per_window", "default_provider"];
+    const OLDEST_TABLES: &[&str] = &["buckets", "rules"];
+    const OLDEST_RULE_KEYS: &[&str] = &[
+        "project",
+        "cwd_prefix",
+        "prompt_contains",
+        "provider",
+        "set_project",
+        "set_cwd",
+        "set_session",
+        "set_window",
+        "set_pane",
+        "set_provider",
+        "max_panes_per_window",
+    ];
+
+    /// The `routing.toml` examples in the documents, skipping plugin manifests.
+    fn documented_routing_files() -> Vec<String> {
+        let docs = [
+            include_str!("../../../README.md"),
+            include_str!("../../../docs/programmable-routing.md"),
+        ];
+        let mut files = Vec::new();
+        for doc in docs {
+            let mut rest = doc;
+            while let Some(start) = rest.find("```toml\n") {
+                let body = &rest[start + "```toml\n".len()..];
+                let end = body.find("```").expect("closed toml fence");
+                if !body[..end].contains("command =") {
+                    files.push(body[..end].to_string());
+                }
+                rest = &body[end..];
+            }
+        }
+        files
+    }
+
+    /// A newer CLI and its documents must never hand an older daemon a `routing.toml`
+    /// key it rejects: a new key goes in a new file instead.
+    // spec[verify naming.compat.older-config]
+    #[test]
+    fn compat_routing_toml_keys_parse_in_the_oldest_daemon() {
+        let mut rule = serde_json::to_value(RoutingRule::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut oldest_rule = OLDEST_RULE_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>();
+        rule.sort();
+        oldest_rule.sort();
+        assert_eq!(
+            rule, oldest_rule,
+            "a rule key differs from the oldest daemon's"
+        );
+        let mut root = serde_json::to_value(RoutingConfig::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut oldest_root = OLDEST_ROOT_KEYS
+            .iter()
+            .chain(OLDEST_TABLES)
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>();
+        root.sort();
+        oldest_root.sort();
+        assert_eq!(
+            root, oldest_root,
+            "a top-level key differs from the oldest daemon's"
+        );
+
+        let files = documented_routing_files();
+        assert!(
+            files.len() >= 2,
+            "found {} routing.toml examples",
+            files.len()
+        );
+        for file in &files {
+            RoutingConfig::parse_toml(file).unwrap_or_else(|e| panic!("{e}\n{file}"));
+            let mut section = "";
+            for line in file.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    section = line.trim_matches(|c| c == '[' || c == ']');
+                    assert!(OLDEST_TABLES.contains(&section), "[{section}] in\n{file}");
+                    continue;
+                }
+                let Some((key, _)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                let known = match section {
+                    "" => OLDEST_ROOT_KEYS.contains(&key),
+                    "rules" => OLDEST_RULE_KEYS.contains(&key),
+                    _ => true,
+                };
+                assert!(known, "an older daemon rejects `{key}` in\n{file}");
+            }
+        }
+    }
 }

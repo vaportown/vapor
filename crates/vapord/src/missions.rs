@@ -456,7 +456,7 @@ impl DaemonState {
             .filter(|a| crate::trail::local_ready(a, host))
             .collect();
         if accounts.is_empty() {
-            return Err("waiting for an eligible local account".into());
+            return Err("waiting for an eligible local harness".into());
         }
         let home = self.effective_home_dir();
         let class = record.admission.pass_work_class();

@@ -407,7 +407,7 @@ async fn hold_account(
         .map_err(internal_error)?
     {
         Some(acc) => Ok(Json(acc)),
-        None => Err((StatusCode::NOT_FOUND, format!("account '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
 
@@ -421,7 +421,7 @@ async fn unhold_account(
         .map_err(internal_error)?
     {
         Some(acc) => Ok(Json(acc)),
-        None => Err((StatusCode::NOT_FOUND, format!("account '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
 
@@ -441,7 +441,7 @@ async fn remove_account(
         )
             .into_response(),
         Err(RemoveAccountStateError::Ledger(RemoveAccountError::NotFound)) => {
-            (StatusCode::NOT_FOUND, format!("account '{id}' not found")).into_response()
+            (StatusCode::NOT_FOUND, format!("harness '{id}' not found")).into_response()
         }
         Err(RemoveAccountStateError::Ledger(RemoveAccountError::ActiveSessions(n))) => (
             StatusCode::CONFLICT,
@@ -591,7 +591,7 @@ async fn get_task(
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     match state.get_task(&id) {
         Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -602,7 +602,7 @@ async fn attach_task(
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     match state.attach_task(&id, req).await.map_err(internal_error)? {
         Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -635,7 +635,7 @@ async fn focus_task(
         .map_err(|err| (StatusCode::BAD_GATEWAY, err))?
     {
         Some(resp) => Ok(Json(resp)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -650,7 +650,7 @@ async fn rename_task(
         .map_err(internal_error)?
     {
         Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -681,7 +681,7 @@ async fn close_task(
         .map_err(task_control_error)?
     {
         Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -691,7 +691,7 @@ async fn stop_task(
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     match state.stop_task(&id).await.map_err(task_control_error)? {
         Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 
@@ -703,7 +703,7 @@ async fn dismiss_task(
     if dismissed {
         Ok(Json(DismissTaskResponse { dismissed: true }))
     } else {
-        Err((StatusCode::NOT_FOUND, format!("task '{id}' not found")))
+        Err((StatusCode::NOT_FOUND, format!("session '{id}' not found")))
     }
 }
 

@@ -249,7 +249,7 @@ const ENV_NOTES: &str = r#"#   VAPOR_EVENT        what this run is for
 #   VAPOR_PLUGIN_DIR   this folder (also the working directory)
 #   VAPOR_DAEMON_URL   where the Vapor daemon listens, for calling its HTTP API
 #   VAPOR_TASK_ID  VAPOR_TASK_TITLE  VAPOR_TASK_PROMPT  VAPOR_TASK_CWD  VAPOR_TASK_STATE
-#   VAPOR_TASK_PROJECT  VAPOR_TASK_PROVIDER  VAPOR_TASK_HEADLINE   (when it is about a task)"#;
+#   VAPOR_TASK_PROJECT  VAPOR_TASK_PROVIDER  VAPOR_TASK_HEADLINE   (when it is about a session)"#;
 
 /// The files `vapor plugin new <name>` writes.
 pub fn new_plugin_files(name: &str, scaffold: &Scaffold) -> Vec<ScaffoldFile> {

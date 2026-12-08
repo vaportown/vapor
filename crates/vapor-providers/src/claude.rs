@@ -259,7 +259,7 @@ impl ProviderAdapter for ClaudeAdapter {
     ) -> Result<SpawnSpec, String> {
         if account.provider != ProviderKind::Claude {
             return Err(format!(
-                "ClaudeAdapter cannot spawn account `{}` with provider `{}`",
+                "ClaudeAdapter cannot spawn harness `{}` with provider `{}`",
                 account.id.0,
                 account.provider.as_str()
             ));

@@ -1,6 +1,7 @@
 //! CLI and in-place PTY swap wrapper for `vapor`.
 
 mod command;
+mod compat;
 mod mission_panel;
 pub use command::run_from_env;
 

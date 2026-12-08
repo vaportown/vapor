@@ -1,7 +1,13 @@
 {
   "names": {
-    "account": 121,
-    "task": 86
+    "account": 21,
+    "task": 47
   },
-  "verified": []
+  "verified": [
+    "naming.compat.alias",
+    "naming.compat.help",
+    "naming.compat.older-config",
+    "naming.harness.sense",
+    "naming.session.sense"
+  ]
 }

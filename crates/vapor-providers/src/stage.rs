@@ -192,8 +192,8 @@ pub fn build_continuation_prompt(
     extra_note: Option<&str>,
 ) -> String {
     let mut prompt = format!(
-        "You are continuing an active coding session in `{cwd}` after an automatic account rotation.\n\
-         Read the handoff bundle at `{}` for recent conversation turns, terminal context, and any staged transcript, then resume the user's in-progress task seamlessly without asking redundant questions.",
+        "You are continuing an active coding session in `{cwd}` after Vapor switched this session to another harness.\n\
+         Read the handoff bundle at `{}` for recent conversation turns, terminal context, and any staged transcript, then resume the work in progress without asking redundant questions.",
         handoff_path.display()
     );
 

@@ -86,11 +86,11 @@ Local state consolidates into `~/.local/share/vapor/vapor.db` (WAL SQLite with `
 
 ### Sync mechanics and `$10/mo` cost bounds
 On Vapor Pro (`$10/mo`, or **`~$9.41/mo` net after Stripe**), Cloudflare Workers Paid includes **100,000 D1 databases at `$0` base surcharge**:
-- **Per-user isolated D1 (`vapor-u-<accountId>`):** Provisioned via the Cloudflare D1 Control Plane API on first Pro sync (`users.d1_database_id` in the central auth D1) and sequenced through single-threaded `UserPoolDO`. Every user gets physical tenant isolation, safe plugin `CREATE TABLE` DDL, and single-command account deletion (`DROP DATABASE`).
+- **Per-user isolated D1 (`vapor-u-<accountId>`):** Provisioned via the Cloudflare D1 Control Plane API on first Pro sync (`users.d1_database_id` in the central auth D1) and sequenced through single-threaded `UserPoolDO`. Every user gets physical tenant isolation, safe plugin `CREATE TABLE` DDL, and single-command vapor.town account deletion (`DROP DATABASE`).
 - **Trigger-deduplicated outbox and string HLC:** Rapid local edits to the same `(namespace, table_name, pk)` coalesce in SQLite via `UNIQUE(namespace, table_name, pk)` triggers before the `1.5s` flush, using fixed-width lexicographic HLCs (`<ms:13><counter:4>-<device:16hex>`) for field-level LWW and `max(fence)` for task claims.
 - **D1, R2, and local storage split:**
   - **Blobs `> 8 KB` (icons, screenshots, audio, and snapshots)** go to **Cloudflare R2** (`$0.015/GB-mo`, 50× lower than D1's `$0.75/GB-mo`, `$0` egress), gated by `sha256` verification and outbound secret scrubbing.
   - **`FTS5` and `int8` embeddings stay local** (never creating shadow FTS5 tables in D1, avoiding 10–25× D1 row-write amplification), and plugin D1 tables cap at `<= 3` secondary indexes.
-- **Per-account hard quotas in `UserPoolDO`:**
+- **Hard quotas per vapor.town account in `UserPoolDO`:**
   - `500 MB` D1 cap (`$0.375/mo` max), `10 GB` R2 cap (`$0.15/mo` max), `500,000` synced write ops/mo (`60/min` token bucket per plugin, `~$0.50–$1.20/mo` max), and indexed `server_seq` pulls (`50M` scans/mo = `$0.05/mo`).
   - Under this quota model, a typical active Pro user is budgeted at **`~$0.06/mo` (`99%` gross margin)**, and a 100%-saturated user stays bounded below **`~$1.20–$1.89/mo` (`>80%` gross margin)**, falling back to local-only SQLite if a runaway plugin exhausts its rate bucket.

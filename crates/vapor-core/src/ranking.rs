@@ -294,7 +294,7 @@ pub fn decide_on_limit(
     // 5) No viable candidate; wait.
     LimitDecision::Wait {
         reason: format!(
-            "no eligible ready account available for provider {}",
+            "no eligible ready harness available for provider {}",
             ctx.current_provider.as_str()
         ),
     }

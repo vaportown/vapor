@@ -6,7 +6,7 @@ A **Mission** keeps that responsibility until you end it. A **goal** is a piece 
 
 ## Start the first pass
 
-Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, import an eligible provider account, and make the Rex executable available to the daemon. Run the commands below from a project the host recognizes, such as a Git checkout under `~/src`. [Install Vapor and import accounts](../README.md#quickstart)
+Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, import an eligible harness, and make the Rex executable available to the daemon. Run the commands below from a project the host recognizes, such as a Git checkout under `~/src`. [Install Vapor and import harnesses](../README.md#quickstart)
 
 1. **Create the Mission.** For an interview about its scope, pace, and first wake, run `vapor mission setup`. To set those directly, give the Mission an ID and a brief.
 
@@ -30,7 +30,7 @@ Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, 
    vapor mission passes guide
    ```
 
-To start from a previous session, add `--from-session TASK_ID` when creating a Mission. Vapor links the session and uses its project and directory. You still supply the standing brief.
+To start from a previous session, add `--from-session SESSION_ID` when creating a Mission. Vapor links the session and uses its project and directory. You still supply the standing brief.
 
 In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. To use the project and directory of an existing session, choose **Make this a Mission** from that session. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
 
@@ -50,7 +50,7 @@ With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` 
 
 ## Set the pace with fuel
 
-One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows still govern account availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-task-budgets-and-subscription-value)
+One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-task-budgets-and-subscription-value)
 
 The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The agent can finish its work if it uses more. If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
 
@@ -63,7 +63,7 @@ The example starts with 90 fuel. Its allowance refills continuously at 60 fuel p
 
 Use Vapor 0.7.2 or later on the execution host to read or replace a shared allowance over Cloud Relay. Both operations return the complete set of Mission IDs and weights. You can also run `vapor mission pool studio` directly on the host.
 
-Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that account. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport an account, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
+Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that harness. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport a harness, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
 
 In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor kept the reserved amount while it waits for complete evidence. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
 
@@ -79,13 +79,13 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 | Complex reasoning and engineering | Astra, Fable, Opus, Neon, Sol |
 | Routine work | Opus, Neon, Sol |
 
-Run `vapor routing preview taste` in the project to see the models available through that host's enrolled accounts. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family and requests its highest advertised effort.
+Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family and requests its highest advertised effort.
 
-Vapor checks managed CLI installations for updates before launch, up to once every six hours after a successful check. A failed update can retry after a minute. Package-manager installations follow their own update channel. Each account must advertise a model before Vapor can select it. A new goal can use a different work class, and account switches follow your family order.
+Vapor checks managed CLI installations for updates before launch, up to once every six hours after a successful check. A failed update can retry after a minute. Package-manager installations follow their own update channel. Each harness must advertise a model before Vapor can select it. A new goal can use a different work class, and harness switches follow your family order.
 
-On supervised Claude launches, Vapor accepts the initial workflow-use notice by default. Set `skipWorkflowUsageWarning` in the Claude account or project settings to choose how that notice behaves. Claude applies your tool permissions throughout the session.
+On supervised Claude launches, Vapor accepts the initial workflow-use notice by default. Set `skipWorkflowUsageWarning` in the harness's Claude settings or the project settings to choose how that notice behaves. Claude applies your tool permissions throughout the session.
 
-Pass history records the requested model and effort for each account used. The observed model appears when the native session reports it. To preview a paired host, select it with `VAPOR_HOST_ID` and supply the project name and its absolute directory on that host.
+Pass history records the requested model and effort for each harness used. The observed model appears when the native session reports it. To preview a paired host, select it with `VAPOR_HOST_ID` and supply the project name and its absolute directory on that host.
 
 ```sh
 VAPOR_HOST_ID="$host_id" vapor routing preview taste --project guide --cwd "$project_on_host"
@@ -93,7 +93,7 @@ VAPOR_HOST_ID="$host_id" vapor routing preview taste --project guide --cwd "$pro
 
 ## Steer an existing Mission
 
-**Why is the Mission quiet?** Check `vapor mission show guide` for its next wake, then `vapor mission passes guide` for its latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable account, or confirmed launch evidence. Its execution host needs to be online to start work.
+**Why is the Mission quiet?** Check `vapor mission show guide` for its next wake, then `vapor mission passes guide` for its latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
 
 **What happens if I pause in the middle?** Run `vapor mission pause guide`. An unlaunched reservation returns to the balance. A pass that has claimed its launch can reach its checkpoint. Use `vapor mission resume guide` to permit future work, or `vapor mission end guide` to close the Mission permanently.
 

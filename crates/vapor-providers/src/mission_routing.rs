@@ -631,7 +631,7 @@ fn resolve_using(
             Ok(rows) => rows,
             Err(_) => {
                 problems.insert(format!(
-                    "{} did not confirm available models for its enrolled account",
+                    "{} did not confirm available models for its harness",
                     a.provider.as_str()
                 ));
                 continue;
