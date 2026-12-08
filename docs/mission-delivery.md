@@ -6,9 +6,9 @@ Missions give a project a standing brief, one execution host, and a record of wh
 
 - **Authority.** The host stores each request ID and conditional revision. It verifies the project before admission and captures the brief for that pass. Paired clients send commands to the host. Each local wrapper can checkpoint only its own run.
 - **Lifetime.** One Mission can pursue many goals. A checkpoint chooses a manual, timed, interval, named-event, or exact Forum-question wake. Competing wake reasons coalesce. End is an owner command.
-- **Recovery.** Reservation, launch claim, and process exit are distinct states. The host writes the claim and initial task row together before invoking Rex. Missing Rex leaves a reservation retryable. An uncertain acknowledgement keeps the launch claim until the host has process evidence. Pause refunds an unclaimed reservation. A claimed pass can checkpoint and finish.
-- **Fuel.** The host accrues allowance up to the savings cap and reserves the estimate before launch. Trail prices correlated native sessions and workers. Provisional settlement keeps its estimate. A late price takes effect at the original settlement time, preserving subsequent caps, grants, and reservations. Shares divide a daily rate. Spare capacity additionally requires a matching account, a reference price, and a usable quota forecast. The host rechecks the enrollment revisions and active lease after the forecast returns.
-- **Routing.** The host stores editable family preferences for taste, complex, and routine work. It resolves the account's available model IDs, requests the highest supported effort, and records requested and observed models separately. Model selection and workspace permissions have separate authority.
+- **Recovery.** Reservation, launch claim, and process exit are distinct states. The host writes the claim and initial session row together before invoking Rex. Missing Rex leaves a reservation retryable. An uncertain acknowledgement keeps the launch claim until the host has process evidence. Pause refunds an unclaimed reservation. A claimed pass can checkpoint and finish.
+- **Fuel.** The host accrues allowance up to the savings cap and reserves the estimate before launch. Trail prices correlated native sessions and workers. Provisional settlement keeps its estimate. A late price takes effect at the original settlement time, preserving subsequent caps, grants, and reservations. Shares divide a daily rate. Spare capacity additionally requires a matching harness, a reference price, and a usable quota forecast. The host rechecks the enrollment revisions and active lease after the forecast returns.
+- **Routing.** The host stores editable family preferences for taste, complex, and routine work. It resolves the harness's available model IDs, requests the highest supported effort, and records requested and observed models separately. Model selection and workspace permissions have separate authority.
 - **Forum.** Decisions, claims, and answers belong to the project. A question wake names one project question and survives beyond the recent-question display limit. Claim updates and release check the local holder and fence. Disconnected peers can make competing initial claims until their records converge.
 
 ## Delivery and verification
@@ -19,7 +19,7 @@ The implementation followed four parallel tracks after the host command format a
 | --- | --- |
 | Store and Forum | Reopening SQLite, competing commands, exact question wakeups, scoped claims, and out-of-order fuel receipts. |
 | Execution and Trail | A daemon restart between reservation and launch, recovery when Rex becomes available, pause during a pass, a Forum answer, and a named event delivered twice. A separate run checks spare subscription capacity. |
-| Providers and routing | A qualified model and account at launch, foreground terminal custody, ranked account handoff, and deferral when a payer changes or a session releases its lease during a capacity forecast. |
+| Providers and routing | A qualified model and harness at launch, foreground terminal custody, ranked harness handoff, and deferral when a payer changes or a session releases its lease during a capacity forecast. |
 | Clients and relay | Terminal detail and recovery, repeated grant requests, per-host revisions, exact fuel amounts across the relay, and paginated Mission and pass history. The Mac and iPhone builds linked the published Apple SDK. |
 
 The core and Trail releases provide the CLI, daemon, and metering companion. The three release archives each ran the Mission lifecycle and installation tests before publication. [Vapor 0.7.0](https://github.com/vaportown/vapor/releases/tag/v0.7.0) · [Trail 0.1.3](https://github.com/vaportown/vapor-trail/releases/tag/v0.1.3) · [Release checks](https://github.com/vaportown/vapor/actions/runs/47740549891)
@@ -30,7 +30,7 @@ The public walkthrough lets you try a Mission that runs over its allowance. The 
 
 ## Reproduce the runtime evidence
 
-Build both binaries and stage the pinned public Trail release beside them. The journey runs a real daemon, CLI, and PTY wrapper in a temporary home. Rex, provider accounts, native transcripts, and usage meters are fixtures.
+Build both binaries and stage the pinned public Trail release beside them. The journey runs a real daemon, CLI, and PTY wrapper in a temporary home. Rex, harnesses, native transcripts, and usage meters are fixtures.
 
 ```sh
 cargo build -p vapor -p vapord --bins
@@ -40,7 +40,7 @@ python3 scripts/test-mission-lifecycle.py target/debug
 
 The repository also registers the journey as `ra walk mission-lifecycle`. Its two cases verify these outcomes.
 
-1. The restarted host retains the reservation. Account recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
+1. The restarted host retains the reservation. Harness recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
 2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.
 
 The verified 0.1.3 zipapp had SHA-256 `07b4a1f07d38e33227c454d8a9db96a381a7484abfc738a7bfb5f9d7ceffbc79`. The release workflow reruns the journey against extracted binaries and their packaged companion. A successful fixture run establishes the package path and its behavior. Each production subscription supplies its own model and quota evidence.
@@ -59,13 +59,13 @@ VAPOR_TEST_BUILT_WORKER=1 bash scripts/check-released-mission-hosts.sh 0.7.3
 
 On x86-64 Ubuntu 26.04, pass `0.7.0 0.7.2` to the same script to compare the first Mission release with the first host that supports paired fuel pools. [Archive verification script](https://github.com/vaportown/vaportown/blob/1f4fcbbecf3531faec7fdedf8d553c58c8f72a7d/scripts/check-released-mission-hosts.sh) · [Paired client and host assertions](https://github.com/vaportown/vaportown/blob/1f4fcbbecf3531faec7fdedf8d553c58c8f72a7d/scripts/test-released-mission-relay.mjs)
 
-The Mac client and an iPhone simulator also read all three shares of a 60-fuel daily pool through the authenticated Worker and a released 0.7.3 host. A CLI preview with nine simulated provider accounts returned every route in 16.437 seconds. The production website deployed the same Worker revision. [Website deployment](https://github.com/vaportown/vaportown/actions/runs/47793765151)
+The Mac client and an iPhone simulator also read all three shares of a 60-fuel daily pool through the authenticated Worker and a released 0.7.3 host. A CLI preview with nine simulated harnesses returned every route in 16.437 seconds. The production website deployed the same Worker revision. [Website deployment](https://github.com/vaportown/vaportown/actions/runs/47793765151)
 
 With the Mission paused after its first pass, the iPhone simulator answered its Forum question through the relay and kept the decision. The owner resumed the Mission and retried Resume. Both requests returned the same receipt. The next pass received the answer `Favor paper white`. Sending a named event twice launched one further pass. Trail priced all three passes using fixture provider records.
 
 On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** after an answer arrived with the Mission still in debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
 
-A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A task with `--provider claude` kept the explicit provider.
+A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A session with `--provider claude` kept the explicit provider.
 
 ## Storage and scheduling checks
 
@@ -99,7 +99,7 @@ CI measures the released files on disk. On Linux x86-64 the full runtime has a 7
 
 The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
 
-The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and an account lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
+The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and a harness lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
 
 | Published native executables | Vapor 0.6.7 | Vapor 0.7.0 |
 | --- | ---: | ---: |
@@ -111,4 +111,4 @@ Each total counts the separate plugin host and the bytes occupied by both comman
 
 ## Earlier milestones
 
-On December 6, review identified a Rex launch before the durable task write, a dropped Forum dependency projection after sync, and linked questions outside the newest 100 rows. The integration added regressions for each. The standalone Forum documentation reached main at `13e592e`. Trail 0.1.2 introduced attributable Mission receipts, and 0.1.3 added the native model pricing checks used by the final fixture.
+On December 6, review identified a Rex launch before the durable session write, a dropped Forum dependency projection after sync, and linked questions outside the newest 100 rows. The integration added regressions for each. The standalone Forum documentation reached main at `13e592e`. Trail 0.1.2 introduced attributable Mission receipts, and 0.1.3 added the native model pricing checks used by the final fixture.

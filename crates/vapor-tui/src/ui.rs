@@ -249,7 +249,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let block = Block::default()
         .title(Span::styled(
-            " Account Pool & Quota ",
+            " Harnesses and quota ",
             Style::default()
                 .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
                 .add_modifier(Modifier::BOLD),
@@ -262,7 +262,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let ranked = rank_accounts(&state.snapshot.accounts, state.snapshot.generated_at_secs);
     if ranked.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
-            "No accounts enrolled in pool.",
+            "No harnesses in the pool.",
             Style::default().fg(TEXT_MUTED),
         )))
         .alignment(Alignment::Center)
@@ -277,7 +277,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let header_cells = [
         "#",
         "Provider",
-        "Account",
+        "Harness",
         "Readiness",
         "5h Usage",
         "7d Usage",
@@ -424,7 +424,7 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let header = Row::new(
-        ["Session", "Host", "Provider", "Account", "Tier", "TTL"]
+        ["Session", "Host", "Provider", "Harness", "Tier", "TTL"]
             .into_iter()
             .map(|h| {
                 Cell::from(h).style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))

@@ -1,0 +1,58 @@
+vapor {VERSION} · subscription router and in-place PTY swap wrapper
+
+USAGE:
+  vapor                                   Launch the interactive TUI
+  vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
+  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+      By default a wrapped session answers the client's launch question about working in
+      the folder it was started in, and retries a turn that died of a transient API error.
+      Neither happens in a client you have typed into. Switch them off with the flags
+      above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+  vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor routing --help                    Choose models for your work
+  vapor mission --help                    Create and steer a project Mission
+  vapor trail [ARGS...]                   Run Vapor Trail on this machine
+  vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
+  vapor sessions
+  vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
+  vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
+      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
+  vapor harness ls
+  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
+  vapor harness import
+  vapor harness status
+  vapor harness hold <harness-id> [--reason <reason>]
+  vapor harness unhold <harness-id>
+  vapor harness qualify <managed-codex-id>
+  vapor harness rm <harness-id> [--force]
+  vapor harness claim-reset <harness-id>
+  vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
+  vapor daemon start | restart | stop | uninstall | status
+  vapor login [--url https://vapor.town]
+  vapor logout
+  vapor cloud status
+  vapor cloud link --json-stdin
+  vapor cloud unlink --json-stdin
+  vapor plugin ls                         Plugins and built-ins, with each one's last error
+  vapor plugin test <name>
+  vapor plugin reload                     Reread the plugins folder now
+  vapor plugin new <name> [--capability name_task | --events a,b] [--force]
+  vapor plugin inspect <file.vpkg> <publisher-public-key>
+  vapor plugin registry list
+  vapor plugin registry preview <id> <version> <sha256>
+  vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
+  vapor plugin install <file.vpkg> <publisher-public-key> [--approve]
+  vapor plugin eject session-namer [--force]
+      Write an editable copy of the built-in session namer into
+      ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
+  vapor rex status
+  vapor search <query> [--project <name>]
+  vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
+  vapor doctor [--json]
+  vapor --help | --version
+
+ENVIRONMENT:
+  VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)
+  VAPOR_BROWSER_URL  vapor-browser URL (default: http://127.0.0.1:7846)

@@ -285,7 +285,7 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                task.headline = format!("Switching accounts: {reason}");
+                task.headline = format!("Switching harness: {reason}");
                 task.updated_at_secs = now_secs;
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())

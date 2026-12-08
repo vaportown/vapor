@@ -99,7 +99,7 @@ impl InPlaceRotation {
 
                     effects.push(RotationEffect::EmitOsc7501 {
                         status: OscStatus::Working,
-                        message: Some(format!("Rotating account: {reason}")),
+                        message: Some(format!("Switching harness: {reason}")),
                     });
                     effects.push(RotationEffect::RequestReplacementLease {
                         exclude: self.tried_accounts.clone(),
@@ -141,7 +141,7 @@ impl InPlaceRotation {
                         message: Some(reason.clone()),
                     });
                     effects.push(RotationEffect::ShowInlineNotice {
-                        text: format!("No replacement account available: {reason}"),
+                        text: format!("No other harness is available: {reason}"),
                     });
                 }
             }
@@ -205,7 +205,8 @@ impl InPlaceRotation {
                         message: Some("Replacement admission timed out".to_string()),
                     });
                     effects.push(RotationEffect::ShowInlineNotice {
-                        text: "Account rotation timed out; staying on current session.".to_string(),
+                        text: "The harness switch timed out; staying on the current harness."
+                            .to_string(),
                     });
                 }
             }
@@ -234,7 +235,7 @@ impl InPlaceRotation {
                             ),
                         });
                         effects.push(RotationEffect::ShowInlineNotice {
-                            text: "Original session recovered; staying on current account."
+                            text: "Original session recovered; staying on the current harness."
                                 .to_string(),
                         });
                     } else if let Some(new_lease) = self.pending_lease.take() {

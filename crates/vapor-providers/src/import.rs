@@ -1,11 +1,11 @@
 //! Read-only discovery of existing local Claude Code, Codex, and Antigravity
-//! sign-ins for `vapor pool import`.
+//! sign-ins for `vapor harness import`.
 //!
 //! Scans standard default CLI locations (never mutating credentials or reading tokens):
 //! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if set) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
 //! 2. **Codex:** `$CODEX_HOME` (if set) and `<home_dir>/.codex`.
 //! 3. **Antigravity (`agy`):** `<home_dir>/.gemini/antigravity-cli` (or `VAPOR_AGY_BIN` when set).
-//! 4. **Vapor-managed profiles:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
+//! 4. **Harness configuration folders Vapor manages:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
 
 use serde_json::Value;
 use std::collections::BTreeSet;

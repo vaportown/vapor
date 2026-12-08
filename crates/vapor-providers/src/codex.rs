@@ -281,7 +281,7 @@ impl ProviderAdapter for CodexAdapter {
     ) -> Result<SpawnSpec, String> {
         if account.provider != ProviderKind::Codex {
             return Err(format!(
-                "CodexAdapter cannot spawn account `{}` with provider `{}`",
+                "CodexAdapter cannot spawn harness `{}` with provider `{}`",
                 account.id.0,
                 account.provider.as_str()
             ));

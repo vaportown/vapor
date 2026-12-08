@@ -156,7 +156,7 @@ impl SurfaceProjection {
                     return Ok(SurfaceUpdate::Snapshot);
                 } else {
                     let mut next: Vec<TaskRecord> = serde_json::from_value(frame.body)
-                        .map_err(|_| "invalid surface tasks snapshot")?;
+                        .map_err(|_| "invalid surface sessions snapshot")?;
                     for change in replay.filter(|e| pool_projection::is_task_event(&e.event)) {
                         pool_projection::apply_tasks(
                             &mut next,

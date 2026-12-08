@@ -367,7 +367,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
-        eprintln!("vapord: failed to settle tasks left over from before a restart: {err}");
+        eprintln!("vapord: failed to settle sessions left over from before a restart: {err}");
     }
     let mission_supervisor = state.spawn_mission_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
@@ -472,7 +472,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     }
 
     if let Err(err) = state.persist_tasks().await {
-        eprintln!("vapord: failed to persist task state: {err}");
+        eprintln!("vapord: failed to persist session state: {err}");
     }
     if let Err(err) = state.persist().await {
         eprintln!("vapord: failed to persist state on shutdown: {err}");

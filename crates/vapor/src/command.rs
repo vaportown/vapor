@@ -141,7 +141,7 @@ where
         });
     };
 
-    match first.as_str() {
+    match crate::compat::aliases::command(first.as_str()) {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
@@ -160,16 +160,16 @@ where
             provider: ProviderKind::Antigravity,
             extra_args: iter.collect(),
         }),
-        "pool" => parse_pool_args(iter),
+        "harness" | "harnesses" => parse_pool_args(iter),
         "daemon" => parse_daemon_args(iter),
         "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         "dispatch" => parse_dispatch_args(iter),
-        "tasks" => match iter.next().as_deref() {
+        "sessions" | "session" => match iter.next().as_deref() {
             None => Ok(Command::Tasks),
             Some("-h" | "--help") => Ok(Command::Help),
             Some("rename") => parse_task_rename_args(iter),
-            Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor tasks`")),
+            Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor sessions`")),
         },
         "search" | "index-media" => {
             let media = first == "index-media";
@@ -315,7 +315,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `pool` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
+            "missing `harness` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
                 .to_string(),
         );
     };
@@ -326,7 +326,7 @@ where
         "status" => Ok(Command::PoolStatus),
         "hold" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<account-id>` for `vapor pool hold`".to_string());
+                return Err("missing `<harness-id>` for `vapor harness hold`".to_string());
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
@@ -339,7 +339,7 @@ where
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
-                        return Err(format!("unknown flag `{other}` for `vapor pool hold`"));
+                        return Err(format!("unknown flag `{other}` for `vapor harness hold`"));
                     }
                 }
             }
@@ -347,14 +347,14 @@ where
         }
         "unhold" | "qualify" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing account ID for `vapor pool {sub}`"));
+                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
             }
             if let Some(extra) = iter.next() {
                 return Err(format!(
-                    "unexpected argument `{extra}` for `vapor pool {sub}`"
+                    "unexpected argument `{extra}` for `vapor harness {sub}`"
                 ));
             }
             Ok(if sub == "qualify" {
@@ -371,12 +371,12 @@ where
                     "--force" | "-f" => force = true,
                     "-h" | "--help" => return Ok(Command::Help),
                     other if other.starts_with('-') => {
-                        return Err(format!("unknown flag `{other}` for `vapor pool rm`"));
+                        return Err(format!("unknown flag `{other}` for `vapor harness rm`"));
                     }
                     other => {
                         if account_id.is_some() {
                             return Err(format!(
-                                "unexpected argument `{other}` for `vapor pool rm`"
+                                "unexpected argument `{other}` for `vapor harness rm`"
                             ));
                         }
                         account_id = Some(other.to_string());
@@ -385,19 +385,19 @@ where
             }
             let account_id = account_id
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| "missing `<account-id>` for `vapor pool rm`".to_string())?;
+                .ok_or_else(|| "missing `<harness-id>` for `vapor harness rm`".to_string())?;
             Ok(Command::PoolRm { account_id, force })
         }
         "claim-reset" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<account-id>` for `vapor pool claim-reset`".to_string());
+                return Err("missing `<harness-id>` for `vapor harness claim-reset`".to_string());
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
             }
             if let Some(extra) = iter.next() {
                 return Err(format!(
-                    "unexpected argument `{extra}` for `vapor pool claim-reset`"
+                    "unexpected argument `{extra}` for `vapor harness claim-reset`"
                 ));
             }
             Ok(Command::PoolClaimReset { account_id })
@@ -429,7 +429,7 @@ where
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
-                        return Err(format!("unknown flag `{other}` for `vapor pool add`"));
+                        return Err(format!("unknown flag `{other}` for `vapor harness add`"));
                     }
                 }
             }
@@ -451,7 +451,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
         )),
     }
 }
@@ -505,14 +505,13 @@ where
     }
 }
 
-/// `vapor tasks rename <id> <title...>` pins a name; `vapor tasks rename <id> --auto`
-/// returns the task to its automatic name.
+/// `vapor sessions rename <id> <title...>` pins a name; `vapor sessions rename <id> --auto`
+/// returns the session to its automatic name.
 fn parse_task_rename_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
-    const USAGE: &str =
-        "usage: vapor tasks rename <id> <title...> | vapor tasks rename <id> --auto";
+    const USAGE: &str = "usage: vapor sessions rename <session-id> <title...> | vapor sessions rename <session-id> --auto";
     let Some(id) = iter.next().filter(|v| !v.is_empty()) else {
         return Err(USAGE.to_string());
     };
@@ -766,21 +765,26 @@ where
     })
 }
 
-/// Strips `--task <id>` (or `--task=<id>`) from provider args, returning `Ok(Some(task_id))` if present.
+/// Strips `--session <id>` (or `--session=<id>`) from provider args, returning
+/// `Ok(Some(id))` if present. The retired spelling of the flag is read through
+/// [`crate::compat::aliases`].
 fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
+    const MISSING: &str = "flag `--session` requires a `<session-id>` value";
     let mut task_id: Option<String> = None;
     let mut kept = Vec::with_capacity(args.len());
     let mut iter = std::mem::take(args).into_iter();
     while let Some(arg) = iter.next() {
-        if arg == "--task" {
+        let flag = crate::compat::aliases::provider_flag(&arg);
+        let flag = flag.as_deref().unwrap_or(&arg);
+        if flag == "--session" {
             let val = iter
                 .next()
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| "flag `--task` requires a `<task-id>` value".to_string())?;
+                .ok_or_else(|| MISSING.to_string())?;
             task_id = Some(val);
-        } else if let Some(val) = arg.strip_prefix("--task=") {
+        } else if let Some(val) = flag.strip_prefix("--session=") {
             if val.is_empty() {
-                return Err("flag `--task` requires a `<task-id>` value".to_string());
+                return Err(MISSING.to_string());
             }
             task_id = Some(val.to_string());
         } else {
@@ -861,16 +865,26 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
 }
 
 fn print_help() {
-    println!(
+    println!("{}", help_text());
+}
+
+/// Root help. It names commands, flags, and placeholders by their glossary names only;
+/// the retired names in [`crate::compat::aliases`] keep working without being listed.
+///
+/// spec[impl naming.compat.help]
+/// spec[impl naming.harness.sense]
+/// spec[impl naming.session.sense]
+fn help_text() -> String {
+    format!(
         "\
-vapor {VERSION} — Subscription router and in-place PTY swap wrapper
+vapor {VERSION} · subscription router and in-place PTY swap wrapper
 
 USAGE:
-  vapor                                   Launch interactive pool TUI
-  vapor tui [--no-graphics | --graphics]  Launch interactive TUI with graphics override
-  vapor claude [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor codex [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor agy [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor                                   Launch the interactive TUI
+  vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
+  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       Neither happens in a client you have typed into. Switch them off with the flags
@@ -878,21 +892,21 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
-  vapor trail [ARGS...]                    Run Vapor Trail on this machine
+  vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
-  vapor tasks
-  vapor tasks rename <id> <title...>      Pin a name; automatic renaming leaves it alone
-  vapor tasks rename <id> --auto          Unpin: the name follows the work again
-      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same task ID.
-  vapor pool ls
-  vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
-  vapor pool import
-  vapor pool status
-  vapor pool hold <account-id> [--reason <reason>]
-  vapor pool unhold <account-id>
-  vapor pool qualify <managed-codex-id>
-  vapor pool rm <account-id> [--force]
-  vapor pool claim-reset <account-id>
+  vapor sessions
+  vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
+  vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
+      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
+  vapor harness ls
+  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
+  vapor harness import
+  vapor harness status
+  vapor harness hold <harness-id> [--reason <reason>]
+  vapor harness unhold <harness-id>
+  vapor harness qualify <managed-codex-id>
+  vapor harness rm <harness-id> [--force]
+  vapor harness claim-reset <harness-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart | stop | uninstall | status
   vapor login [--url https://vapor.town]
@@ -921,7 +935,7 @@ USAGE:
 ENVIRONMENT:
   VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)
   VAPOR_BROWSER_URL  vapor-browser URL (default: http://127.0.0.1:7846)"
-    );
+    )
 }
 
 #[tokio::main]
@@ -933,6 +947,11 @@ pub async fn run_from_env() -> ExitCode {
         .is_some_and(|a| a == "__diocles-codex-foreground")
     {
         return crate::managed_foreground::run(&args[1..]);
+    }
+    if let Some(hint) = crate::compat::aliases::hint(&args)
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
+        eprintln!("{hint}");
     }
     let cmd = match parse_args(args) {
         Ok(c) => c,
@@ -1134,7 +1153,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                     if let Some(session) = &mut *feed.borrow_mut() {
                                         session.after_mutation();
                                     }
-                                    state.status_message = Some("Task dispatched".into());
+                                    state.status_message = Some("Session dispatched".into());
                                 }
                                 Err(err) => state.status_message = Some(err),
                             }
@@ -1196,14 +1215,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let snap = client.snapshot().await?;
             if snap.accounts.is_empty() {
                 println!(
-                    "No accounts enrolled in pool. Run `vapor pool add` or `vapor pool import`."
+                    "No harnesses in the pool. Run `vapor harness add` or `vapor harness import`."
                 );
                 return Ok(0);
             }
-            println!(
-                "{:<24} {:<12} {:<20} {:<10} {:<8} CONFIG_DIR",
-                "ID", "PROVIDER", "LABEL", "STATE", "SESSIONS"
-            );
+            println!("{}", harness_table_header());
             for acc in &snap.accounts {
                 let state = format_readiness(&acc.readiness);
                 println!(
@@ -1242,7 +1258,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             };
             let stored = client.upsert_account(&record).await?;
             println!(
-                "Enrolled account `{}` ({}, label: {})",
+                "Added harness `{}` ({}, label: {})",
                 stored.id.0,
                 stored.provider.as_str(),
                 stored.label
@@ -1254,12 +1270,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let resp = client.import_accounts().await?;
             if resp.imported.is_empty() && resp.skipped.is_empty() && resp.inventory.is_empty() {
                 println!(
-                    "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor pool import` again."
+                    "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor harness import` again."
                 );
                 return Ok(0);
             }
             if !resp.inventory.is_empty() {
-                // The snapshot supplies display names for seats discovered on a previous sync.
+                // The snapshot supplies display names for harnesses discovered on a previous sync.
                 let snapshot = client.snapshot().await.ok();
                 for row in &resp.inventory {
                     let name = row
@@ -1278,7 +1294,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         && let Some(id) = &row.account_id
                     {
                         println!(
-                            "{name} · {} · Verify with `vapor pool qualify {}`",
+                            "{name} · {} · Verify with `vapor harness qualify {}`",
                             row.provider.as_str(),
                             id.0
                         );
@@ -1304,9 +1320,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for skipped in &resp.skipped {
                 println!("Skipped  `{}` (already enrolled)", skipped.0);
             }
+            let imported = resp.imported.len();
             println!(
-                "Imported {} account(s), skipped {} existing.",
-                resp.imported.len(),
+                "Imported {imported} {}, skipped {} existing.",
+                if imported == 1 {
+                    "harness"
+                } else {
+                    "harnesses"
+                },
                 resp.skipped.len()
             );
             Ok(0)
@@ -1317,7 +1338,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let row = response
                 .inventory
                 .first()
-                .ok_or("Missing account verification result")?;
+                .ok_or("Missing harness verification result")?;
             if row.status == vapor_proto::ImportStatus::Unavailable {
                 return Err(import_outcome(row).into());
             }
@@ -1353,11 +1374,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 .await?;
             if resp.revoked_leases > 0 {
                 println!(
-                    "Removed `{account_id}` from pool (revoked {} active lease(s); disk profile untouched).",
+                    "Removed `{account_id}` from the pool (revoked {} active lease(s); its configuration folder is untouched).",
                     resp.revoked_leases
                 );
             } else {
-                println!("Removed `{account_id}` from pool (disk profile untouched).");
+                println!(
+                    "Removed `{account_id}` from the pool (its configuration folder is untouched)."
+                );
             }
             Ok(0)
         }
@@ -1403,7 +1426,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 .count();
             println!("Pool mode:      {mode}");
             println!(
-                "Accounts:       {} total ({ready_count} ready)",
+                "Harnesses:      {} total ({ready_count} ready)",
                 snap.accounts.len()
             );
             println!("Active leases:  {}", snap.leases.len());
@@ -1420,7 +1443,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let client = VaporClient::from_env()?;
             let resp = client.claim_reset(&AccountId(account_id)).await?;
             println!(
-                "Account:   {} ({})",
+                "Harness:   {} ({})",
                 resp.account_id.0,
                 resp.provider.as_str()
             );
@@ -1482,10 +1505,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            println!(
-                "{:<24} {:<8} {:<9} {:<28} CAPABILITIES",
-                "NAME", "MODE", "ENABLED", "EVENTS"
-            );
+            println!("{}", plugin_table_header());
             for p in &plugins {
                 let events = if p.events.is_empty() {
                     "-".to_string()
@@ -1615,13 +1635,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let client = VaporClient::from_env()?;
             let tasks = client.list_tasks().await?;
             if tasks.is_empty() {
-                println!("No tasks tracked. Run `vapor dispatch <prompt...>` to launch one.");
+                println!("No sessions yet. Run `vapor dispatch <prompt...>` to start one.");
                 return Ok(0);
             }
-            println!(
-                "{:<20} {:<10} {:<14} {:<10} {:<24} HEADLINE",
-                "ID", "STATE", "PROJECT", "PROVIDER", "TITLE"
-            );
+            println!("{}", session_table_header());
             for t in &tasks {
                 println!(
                     "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
@@ -1713,7 +1730,7 @@ async fn run_provider(
         {
             config.mission_class = Some(
                 serde_json::from_value(class.clone())
-                    .map_err(|_| "Unknown work class in dispatched task")?,
+                    .map_err(|_| "Unknown work class in dispatched session")?,
             );
         }
         config.initial_prompt = Some(task.prompt);
@@ -1740,7 +1757,7 @@ async fn run_provider(
                 ToDaemon::Attach(task_id, request) => {
                     if let Err(err) = event_client.attach_task(&task_id, &request).await {
                         // The terminal is in raw mode: a bare newline would stair-step.
-                        eprint!("vapor: warning: failed to attach task `{task_id}`: {err}\r\n");
+                        eprint!("vapor: warning: failed to attach session `{task_id}`: {err}\r\n");
                     }
                 }
                 // Best effort; the session runs either way.
@@ -1825,16 +1842,40 @@ enum ToDaemon {
     Adopt(AdoptSessionRequest),
 }
 
+/// Column names of `vapor harness ls`.
+fn harness_table_header() -> String {
+    format!(
+        "{:<24} {:<12} {:<20} {:<10} {:<8} CONFIG_DIR",
+        "ID", "PROVIDER", "LABEL", "STATE", "SESSIONS"
+    )
+}
+
+/// Column names of `vapor sessions`.
+fn session_table_header() -> String {
+    format!(
+        "{:<20} {:<10} {:<14} {:<10} {:<24} HEADLINE",
+        "ID", "STATE", "PROJECT", "PROVIDER", "TITLE"
+    )
+}
+
+/// Column names of `vapor plugin ls`.
+fn plugin_table_header() -> String {
+    format!(
+        "{:<24} {:<8} {:<9} {:<28} CAPABILITIES",
+        "NAME", "MODE", "ENABLED", "EVENTS"
+    )
+}
+
 fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
     use vapor_proto::ImportStatus;
     match row.status {
         ImportStatus::Imported => "Added to the pool",
         ImportStatus::Existing => "Already in the pool",
-        ImportStatus::Alias => "Shares an account already in the pool",
+        ImportStatus::Alias => "Shares a provider login with a harness already in the pool",
         ImportStatus::Unavailable => match row.reason.as_deref() {
             Some("authority_offline") => "Open your profile manager, then sync again",
             Some("qualification_expired") => {
-                "Verify the work login with `vapor pool qualify <account-id>`"
+                "Verify the work login with `vapor harness qualify <harness-id>`"
             }
             Some("needs_reconciliation") => "Check the last session in your profile manager",
             Some("busy") => "In use by another session",
@@ -2602,6 +2643,207 @@ mod tests {
 
         let mut bad_args = vec_s(&["--task"]);
         assert!(extract_task_flag(&mut bad_args).is_err());
+    }
+
+    /// Every retired command form next to its glossary form. Errors count too: a retired
+    /// form that is wrong must fail with the same message as the glossary form.
+    const RETIRED_AND_CURRENT: &[(&[&str], &[&str])] = &[
+        (&["pool"], &["harness"]),
+        (&["pool", "ls"], &["harness", "ls"]),
+        (&["pool", "list"], &["harness", "list"]),
+        (&["pool", "import"], &["harness", "import"]),
+        (&["pool", "status"], &["harness", "status"]),
+        (&["pool", "--help"], &["harness", "--help"]),
+        (&["pool", "nope"], &["harness", "nope"]),
+        (
+            &[
+                "pool",
+                "add",
+                "--id",
+                "claude:work",
+                "--provider",
+                "claude",
+                "--label",
+                "Work",
+            ],
+            &[
+                "harness",
+                "add",
+                "--id",
+                "claude:work",
+                "--provider",
+                "claude",
+                "--label",
+                "Work",
+            ],
+        ),
+        (
+            &["pool", "add", "--id", "x"],
+            &["harness", "add", "--id", "x"],
+        ),
+        (
+            &["pool", "hold", "claude:work", "--reason", "audit"],
+            &["harness", "hold", "claude:work", "--reason", "audit"],
+        ),
+        (&["pool", "hold"], &["harness", "hold"]),
+        (
+            &["pool", "unhold", "claude:work"],
+            &["harness", "unhold", "claude:work"],
+        ),
+        (
+            &["pool", "qualify", "codex:managed:k"],
+            &["harness", "qualify", "codex:managed:k"],
+        ),
+        (&["pool", "qualify"], &["harness", "qualify"]),
+        (
+            &["pool", "rm", "claude:work", "-f"],
+            &["harness", "rm", "claude:work", "-f"],
+        ),
+        (
+            &["pool", "remove", "claude:work"],
+            &["harness", "remove", "claude:work"],
+        ),
+        (&["pool", "rm"], &["harness", "rm"]),
+        (
+            &["pool", "claim-reset", "codex:work"],
+            &["harness", "claim-reset", "codex:work"],
+        ),
+        (&["pool", "claim-reset"], &["harness", "claim-reset"]),
+        (&["tasks"], &["sessions"]),
+        (&["tasks", "--help"], &["sessions", "--help"]),
+        (&["tasks", "extra"], &["sessions", "extra"]),
+        (
+            &["tasks", "rename", "task-1", "Router", "lint"],
+            &["sessions", "rename", "task-1", "Router", "lint"],
+        ),
+        (
+            &["tasks", "rename", "task-1", "--auto"],
+            &["sessions", "rename", "task-1", "--auto"],
+        ),
+        (
+            &["tasks", "rename", "task-1"],
+            &["sessions", "rename", "task-1"],
+        ),
+    ];
+
+    // spec[verify naming.compat.alias]
+    #[test]
+    fn compat_every_retired_form_parses_like_its_replacement() {
+        for (retired, current) in RETIRED_AND_CURRENT {
+            assert_eq!(
+                parse_args(vec_s(retired)),
+                parse_args(vec_s(current)),
+                "{retired:?} and {current:?}"
+            );
+        }
+        // The singular and plural spellings of a glossary command are one command.
+        for (one, other) in [
+            (&["harnesses", "ls"][..], &["harness", "ls"][..]),
+            (&["session"], &["sessions"]),
+            (
+                &["session", "rename", "t", "--auto"],
+                &["sessions", "rename", "t", "--auto"],
+            ),
+        ] {
+            assert_eq!(parse_args(vec_s(one)), parse_args(vec_s(other)));
+        }
+
+        // A retired provider flag is read as its replacement, in both spellings.
+        for (retired, current) in [
+            (
+                &["--task", "task-42", "--model", "opus"][..],
+                &["--session", "task-42", "--model", "opus"][..],
+            ),
+            (
+                &["--task=task-99", "--verbose"],
+                &["--session=task-99", "--verbose"],
+            ),
+            (
+                &["--resume", "--task", "t"],
+                &["--resume", "--session", "t"],
+            ),
+            (&["--task"], &["--session"]),
+            (&["--task="], &["--session="]),
+        ] {
+            let (mut old, mut new) = (vec_s(retired), vec_s(current));
+            assert_eq!(
+                extract_task_flag(&mut old),
+                extract_task_flag(&mut new),
+                "{retired:?}"
+            );
+            assert_eq!(old, new, "{retired:?}");
+        }
+
+        // Every entry of the alias table is exercised above.
+        for alias in crate::compat::aliases::ALIASES {
+            let covered = RETIRED_AND_CURRENT
+                .iter()
+                .any(|(retired, _)| retired.first() == Some(&alias.retired))
+                || alias.kind == crate::compat::aliases::Kind::ProviderFlag
+                    && extract_task_flag(&mut vec_s(&[alias.retired, "x"])).unwrap()
+                        == Some("x".to_string());
+            assert!(covered, "{} has no test", alias.retired);
+        }
+    }
+
+    /// The words of `text`, split where a letter, digit, or underscore ends.
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+
+    // spec[verify naming.compat.help]
+    #[test]
+    fn help_and_table_headers_show_only_glossary_names() {
+        let help = help_text();
+        let shown = [
+            help.clone(),
+            harness_table_header(),
+            session_table_header(),
+            plugin_table_header(),
+        ];
+        for text in &shown {
+            for word in words(text) {
+                assert!(
+                    !matches!(word.as_str(), "account" | "accounts" | "task" | "tasks"),
+                    "retired word `{word}` in:\n{text}"
+                );
+            }
+        }
+        for alias in crate::compat::aliases::ALIASES {
+            let retired = match alias.kind {
+                crate::compat::aliases::Kind::Command => format!("vapor {} ", alias.retired),
+                crate::compat::aliases::Kind::ProviderFlag => format!("{} ", alias.retired),
+            };
+            assert!(!help.contains(&retired), "help lists `{retired}`");
+        }
+        for current in [
+            "vapor harness ls",
+            "vapor harness import",
+            "vapor sessions rename <session-id>",
+            "vapor claude [--session <session-id>]",
+            "<harness-id>",
+        ] {
+            assert!(help.contains(current), "help lacks `{current}`");
+        }
+    }
+
+    /// `tests/golden/help.txt` holds the root help with the version left as `{VERSION}`.
+    /// Run with `UPDATE_FIXTURES=1` to rewrite it after a deliberate change.
+    #[test]
+    fn help_matches_golden_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/help.txt");
+        let actual = help_text().replacen(VERSION, "{VERSION}", 1) + "\n";
+        if env::var_os("UPDATE_FIXTURES").is_some() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &actual).unwrap();
+        }
+        let golden = fs::read_to_string(&path).expect("read tests/golden/help.txt");
+        assert_eq!(
+            actual, golden,
+            "root help differs from tests/golden/help.txt"
+        );
     }
 
     #[test]

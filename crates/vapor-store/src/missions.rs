@@ -750,7 +750,7 @@ impl VaporStore {
             || task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
             || task.state != vapor_proto::TaskState::Launching
         {
-            return Err("Mission launch task identity mismatch".into());
+            return Err("Mission launch session identity mismatch".into());
         }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
@@ -766,13 +766,13 @@ impl VaporStore {
             let run = run_value(&row)?;
             let scope = &run.admission.brief;
             if task.project != scope.project || task.cwd != scope.cwd {
-                return Err("Mission launch task outside admitted scope".into());
+                return Err("Mission launch session outside admitted scope".into());
             }
             if !conn
                 .query("SELECT 1 FROM core_tasks WHERE id=?1", &[id.into()])?
                 .is_empty()
             {
-                return Err("Mission launch task ID already exists".into());
+                return Err("Mission launch session ID already exists".into());
             }
             let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
             super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;

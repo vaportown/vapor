@@ -182,7 +182,7 @@ fn headless_render_empty_pool_and_unicode_mode() {
     let rendered = buffer_to_string(&terminal);
     assert!(rendered.contains("UNICODE"));
     assert!(rendered.contains("0/0 ready"));
-    assert!(rendered.contains("No accounts enrolled in pool."));
+    assert!(rendered.contains("No harnesses in the pool."));
     assert!(rendered.contains("No active sessions."));
 }
 

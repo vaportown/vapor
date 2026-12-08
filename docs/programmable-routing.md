@@ -1,6 +1,6 @@
 # Programmable routing
 
-Vapor can choose a model for a single task and open it in the project’s Rex window. It classifies an unpinned prompt as taste, complex, or routine work, then checks the host’s model preferences against its eligible accounts.
+Vapor can choose a model for a single session and open it in the project’s Rex window. It classifies an unpinned prompt as taste, complex, or routine work, then checks the host’s model preferences against its eligible harnesses.
 
 ```sh
 vapor dispatch --project studio "Draft the release notes for the new presets"
@@ -8,7 +8,7 @@ vapor dispatch --project studio "Draft the release notes for the new presets"
 
 This prompt uses the taste preferences. Run `vapor routing setup` to change the family order or `vapor routing preview taste` from the project to see eligible models. Mission passes use the same preferences with the work class in the brief or checkpoint. [Model preferences and defaults](missions.md#choose-the-model)
 
-Passing `--provider`, setting `default_provider`, or selecting a provider through a rule or plugin pins the provider for that dispatch. A rule that only chooses a Rex window leaves model selection to your preferences. Standalone `vapor claude`, `vapor codex`, and `vapor agy` start with the named provider and use the ordinary account and tier policy.
+Passing `--provider`, setting `default_provider`, or selecting a provider through a rule or plugin pins the provider for that dispatch. A rule that only chooses a Rex window leaves model selection to your preferences. Standalone `vapor claude`, `vapor codex`, and `vapor agy` start with the named provider and use the ordinary harness and tier policy.
 
 ## Dispatch rules
 
@@ -29,7 +29,7 @@ set_provider = "codex"
 max_panes_per_window = 1
 ```
 
-`max_panes_per_window` sets how many panes a Rex window (tab) holds before Vapor opens the next tab; the default is 4. Panes split into a balanced 2×2 grid: second to the right of first, third below first, and fourth below second. Windows in one bucket are named `main`, `main-2`, `main-3`, and so on, and Vapor fills the earliest window with an open slot first. When every window in the bucket is full, an exited dispatched task's pane (once Rex confirms its process ended) is reused before opening another window.
+`max_panes_per_window` sets how many panes a Rex window (tab) holds before Vapor opens the next tab; the default is 4. Panes split into a balanced 2×2 grid: second to the right of first, third below first, and fourth below second. Windows in one bucket are named `main`, `main-2`, `main-3`, and so on, and Vapor fills the earliest window with an open slot first. When every window in the bucket is full, an exited dispatched session's pane (once Rex confirms its process ended) is reused before opening another window.
 
 Custom buckets run before the built-in `ci`, `ui`, `auth`, and `main` buckets. They match whole alphanumeric words (or substrings for multiword/punctuation keywords), in alphabetical bucket-name order. Rules run in file order; the first matching rule applies. All specified matchers must match:
 
@@ -44,7 +44,7 @@ A rule can set `set_project`, `set_cwd`, `set_session`, `set_window`, `set_pane`
 
 The TOML subset supports string/integer keys, single- or double-quoted strings, string arrays, comments, `[buckets]`, and `[[rules]]`. Double-quoted strings support `\"`, `\\`, `\n`, `\r`, and `\t`. Unsupported or duplicate keys are errors. JSON uses the same fields. Policies are limited to 64 KiB. TOML takes precedence when both files exist; a missing or invalid policy falls back to deterministic defaults and an invalid policy emits a warning.
 
-`set_account` and `set_host` are not dispatch-policy fields. Use the account hook below for subscription preferences. Device eligibility stays governed by account host pins and the configured fleet setup. Dispatch runs on the daemon's Rex host; these rules do not transfer credentials or launch work on another machine.
+`set_account` and `set_host` are not dispatch-policy fields. Use the harness hook below for subscription preferences. Device eligibility stays governed by harness host pins and the configured fleet setup. Dispatch runs on the daemon's Rex host; these rules do not transfer credentials or launch work on another machine.
 
 ## Capability hooks
 
@@ -59,9 +59,9 @@ timeout_secs = 2
 max_concurrency = 1
 ```
 
-Plugins load at daemon startup and again whenever the plugins folder changes; [extensions](extensions.md) describes the folder, the environment a plugin runs in, and the other capabilities. Each invocation receives one JSON object on stdin and returns one JSON object on stdout. A final JSON line after diagnostic lines is also accepted. Hooks are owner-controlled executables: a dispatch hook receives the prompt, account metadata, and local paths. Do not print credentials or secrets. Output streams are limited to 1 MiB each.
+Plugins load at daemon startup and again whenever the plugins folder changes; [extensions](extensions.md) describes the folder, the environment a plugin runs in, and the other capabilities. Each invocation receives one JSON object on stdin and returns one JSON object on stdout. A final JSON line after diagnostic lines is also accepted. Hooks are owner-controlled executables: a dispatch hook receives the prompt, harness metadata, and local paths. Do not print credentials or secrets. Output streams are limited to 1 MiB each.
 
-For `route_dispatch`, the request contains `action: "route_dispatch"`, `prompt`, `explicit_project`, `explicit_cwd`, `provider`, `known_projects`, `rex_sessions`, `accounts`, and `default_plan`. `default_plan` is the result after declarative rules. Return any subset of:
+For `route_dispatch`, the request contains `action: "route_dispatch"`, `prompt`, `explicit_project`, `explicit_cwd`, `provider`, `known_projects`, `rex_sessions`, `accounts` (the harnesses), and `default_plan`. `default_plan` is the result after declarative rules. Return any subset of:
 
 ```json
 {"window_label":"release","pane_label":"ship","provider":"codex"}
@@ -75,7 +75,7 @@ For `select_account`, declare `capabilities = ["select_account"]`. The request i
 {"account_id":"claude:work"}
 ```
 
-The suggestion prefers an eligible account within the standard provider and tier selection passes. It cannot bypass readiness, host pins, exclusions, image support, frontier limits, or request/policy fallback flags. The ledger rechecks eligibility under its write lock after the hook returns. The deadline, including slot wait, is at most **1000 ms**. An unknown/ineligible account, invalid JSON, nonzero exit, or timeout falls back to the normal ranking. Dispatch-hook failure similarly keeps the declarative/default plan.
+The suggestion prefers an eligible harness within the standard provider and tier selection passes. It cannot bypass readiness, host pins, exclusions, image support, frontier limits, or request/policy fallback flags. The ledger rechecks eligibility under its write lock after the hook returns. The deadline, including slot wait, is at most **1000 ms**. An unknown/ineligible harness, invalid JSON, nonzero exit, or timeout falls back to the normal ranking. Dispatch-hook failure similarly keeps the declarative/default plan.
 
 On macOS and Linux, a timed-out or canceled hook stops the invocation's process group, including descendants that keep its pipes open. Cleanup fits within the same deadline. Each output stream is limited to 1 MiB. Successful hooks may start independent services that detach and close their inherited streams.
 

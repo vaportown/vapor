@@ -639,7 +639,7 @@ impl TuiState {
     fn begin_rename(&mut self) {
         if let Some(task) = self.selected_task() {
             if self.tasks.iter().filter(|row| row.id == task.id).count() != 1 {
-                self.status_message = Some("Multiple hosts advertise this task. Use VAPOR_HOST_ID with vapor tasks rename.".into());
+                self.status_message = Some("Multiple hosts advertise this session. Use VAPOR_HOST_ID with vapor sessions rename.".into());
                 return;
             }
             let title = task.title.clone();

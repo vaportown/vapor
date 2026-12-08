@@ -7,7 +7,7 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Run Claude Code, Codex, and Antigravity across the subscriptions you already have. When an account reaches its limit, Vapor can continue the work in the same terminal pane on macOS or Linux.
+  Run Claude Code, Codex, and Antigravity across the subscriptions you already have. When a harness reaches its limit, Vapor can continue the work in the same terminal pane on macOS or Linux.
   <br /><br />
   <a href="#install">Install</a>
   ·
@@ -34,8 +34,8 @@
 
 ## How Vapor routes sessions
 
-- **Pools your local subscriptions.** Run `vapor claude`, `vapor codex`, or `vapor agy` in any terminal; `vapord` assigns the account with the most 5-hour and weekly headroom.
-- **Rotates in the same pane.** At a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready account with a 20-turn handoff file.
+- **Pools your local subscriptions.** Run `vapor claude`, `vapor codex`, or `vapor agy` in any terminal; `vapord` assigns the harness with the most 5-hour and weekly headroom.
+- **Rotates in the same pane.** At a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
 
@@ -73,26 +73,26 @@ On **Linux**, start the daemon in a terminal. Leave it running and use a second 
 vapord --state ~/.config/vapor/pool.json
 ```
 
-On either platform, import your existing sign-ins, then start Claude Code on the account with the most headroom.
+On either platform, import your sign-ins as harnesses, then start Claude Code on the harness with the most headroom.
 
 ```bash
-vapor pool import
+vapor harness import
 vapor claude
 ```
 
-Vapor checks the provider CLIs and supported local profile managers. Run the import again after signing in or switching accounts. The result shows which seats were added, which share a subscription, and which need attention.
+Vapor checks the provider CLIs and supported local profile managers. Run the import again after signing in or switching provider logins. The result shows which harnesses were added, which share a provider login, and which need attention.
 
 ```text
 Claude (default) · claude · Added to the pool
 Studio · codex · Already in the pool
-Work · codex · Verify with `vapor pool qualify <managed-codex-id>`
+Work · codex · Verify with `vapor harness qualify <managed-codex-id>`
 ```
 
-Codex sessions on managed accounts use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local account view shows the Google email and plan reported by the native status line. The daemon checks again on the first usage probe after 11 minutes. The displayed identity expires after 15 minutes or when a new check cannot verify it. Sync Accounts clears it and requests a fresh check.
+Codex sessions on managed harnesses use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local harness view shows the Google email and plan reported by the native status line. The daemon checks again on the first usage probe after 11 minutes. The displayed identity expires after 15 minutes or when a new check cannot verify it. Syncing harnesses clears it and requests a fresh check.
 
-Run `vapor pool status` to see enrolled accounts, readiness, and active session counts.
+Run `vapor harness status` to see harnesses, readiness, and active session counts.
 
-`vapord` polls 5-hour and weekly usage, coordinates active account assignments, claims Codex resets, and runs plugins. Without `vapord`, `vapor claude` launches and switches accounts at a limit using enrollment order instead of live usage headroom.
+`vapord` polls 5-hour and weekly usage, coordinates harness assignments, claims Codex resets, and runs plugins. Without `vapord`, `vapor claude` launches and switches harnesses at a limit using enrollment order instead of live usage headroom.
 
 ## Missions
 
@@ -100,7 +100,7 @@ Give an agent a project to look after. You write the standing brief and decide w
 
 For example, ask an agent to keep the first exercise in a synthesizer guide playable as presets change. Let it fix the steps it can verify and ask the musician about sound choices. When the musician answers, the next pass can pick up that decision in the same project.
 
-Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible provider account. In Vapor for Mac 0.12.0, open **Missions** in the Sessions toolbar and choose **New Mission**. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
+Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible harness. In Vapor for Mac 0.12.0, open **Missions** in the Sessions toolbar and choose **New Mission**. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
 
 To start from the CLI, run these commands from the project directory.
 
@@ -112,18 +112,18 @@ vapor routing preview taste
 
 Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
 
-Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine tasks. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
+Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine work. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
 ## Rotation at a quota limit
 
 <p align="center">
-  <img alt="Split terminal showing Vapor rotating from a spent Claude account to a second Claude account in the same pane with a 20-turn handoff." src="docs/images/limit-switch.png" width="100%" />
+  <img alt="Split terminal showing Vapor switching from a spent Claude harness to a second Claude harness in the same pane with a 20-turn handoff." src="docs/images/limit-switch.png" width="100%" />
 </p>
 
 1. Vapor watches terminal output from the wrapped session and detects when Claude Code or Codex reports a 5-hour or weekly quota limit.
-2. If the limited account is a Codex account with a free reset banked, Vapor redeems the reset and continues in the same session.
-3. Otherwise, Vapor selects the ready account with the most headroom, skipping paused accounts. If every Claude account is spent, it can fall back to Codex, and vice versa.
-4. Vapor starts a fresh session on that account in the same terminal pane and passes a handoff file containing the last 20 turns and the full transcript path.
+2. If the limited harness is a Codex harness with a free reset banked, Vapor redeems the reset and continues in the same session.
+3. Otherwise, Vapor selects the ready harness with the most headroom, skipping held harnesses. If every Claude harness is spent, it can fall back to Codex, and vice versa.
+4. Vapor starts a fresh session on that harness in the same terminal pane and passes a handoff file containing the last 20 turns and the full transcript path.
 
 See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for handoff format details.
 
@@ -131,34 +131,34 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 | Command | Action |
 | --- | --- |
-| `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the account with the most headroom. Trailing arguments pass through (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` disable supervision helpers. |
-| `vapor` · `vapor tui` | Open the full-screen terminal workspace of accounts, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
+| `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the harness with the most headroom. Trailing arguments pass through (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` disable supervision helpers. |
+| `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
-| `vapor pool import` | Discover local sign-ins, Vapor profiles, and work accounts declared by a supported profile manager. |
-| `vapor pool qualify <account-id>` | Verify an expired Codex work login on its assigned machine. |
-| `vapor pool add --id claude:work --provider claude --label work --config-dir <dir>` | Enroll an additional sign-in directory. |
-| `vapor pool ls` · `vapor pool status` | List enrolled accounts, readiness, active session counts, and config directories. |
-| `vapor pool hold <id>` · `unhold <id>` | Hold routing of new sessions to an account, or resume routing to it. |
-| `vapor pool claim-reset <id>` | Claim an available free quota reset on an account. |
-| `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Dispatch a task into a dedicated Rex pane (requires Rex). |
-| `vapor tasks` | List dispatched and interactive sessions with their current state. |
-| `vapor tasks rename <id> <name>` · `rename <id> --auto` | Pin a custom session name, or restore automatic title tracking. |
+| `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
+| `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |
+| `vapor harness add --id claude:work --provider claude --label work --config-dir <dir>` | Add a harness from another sign-in directory. |
+| `vapor harness ls` · `vapor harness status` | List harnesses, readiness, active session counts, and config directories. |
+| `vapor harness hold <harness-id>` · `unhold <harness-id>` | Hold routing of new sessions to a harness, or resume routing to it. |
+| `vapor harness claim-reset <harness-id>` | Claim an available free quota reset on a harness. |
+| `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Dispatch a session into a dedicated Rex pane (requires Rex). |
+| `vapor sessions` | List dispatched and interactive sessions with their current state. |
+| `vapor sessions rename <session-id> <name>` · `rename <session-id> --auto` | Pin a custom session name, or restore automatic title tracking. |
 | `vapor plugin ls` · `vapor plugin reload` · `vapor plugin test <name>` | List installed plugins and built-ins, reload `~/.config/vapor/plugins/`, or test a plugin with a sample event. |
 | `vapor plugin new <name>` · `vapor plugin eject <session-namer\|bonsai-namer\|forum>` | Scaffold a new plugin, or eject a built-in plugin as an editable script or TypeScript lens. |
 | `vapor plugin inspect <file.vpkg> <key>` · `install <file.vpkg> <key> --approve` | Inspect permissions and Ed25519 signature of a `.vpkg` bundle, or install it after approval. |
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS. On Linux, run `vapord --state ~/.config/vapor/pool.json` (add `--sync` for Vapor Pro workspace replication). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
-| `vapor trail --help` | Inspect local session costs, token fuel, and account forecasts with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
-| `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local accounts in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
+| `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
+| `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
 
-On each quota check, `vapord` records subscription usage in [Vapor Trail](https://github.com/vaportown/vapor-trail)'s local SQLite database. The Pool tab and `vapor pool status` then display projected wall-clock runway before reset. Codex reports its account ID directly, Claude reports its signed-in seat and organization, and Antigravity requires a provider account ID with a single local enrollment. `vapor trail advise` compares a proposed fuel budget against Vapor's routing order using live window data.
+On each quota check, `vapord` records subscription usage in [Vapor Trail](https://github.com/vaportown/vapor-trail)'s local SQLite database. The Pool tab and `vapor harness status` then display projected wall-clock runway before reset. Codex reports its provider login ID directly, Claude reports its signed-in provider login and organization, and Antigravity requires a provider login ID with a single local harness. `vapor trail advise` compares a proposed fuel budget against Vapor's routing order using live window data.
 
-Vapor attributes session tokens to a subscription only when the vendor CLI confirms the same account before and after the run. It matches Claude's session ID or the active Codex rollout file; shared servers, custom billing routes, and unconfirmed sign-ins stay unassigned. When installing from Cargo source, run `bash scripts/stage-trail.sh /path/to/bin` to place the verified `trail` companion beside `vapor` and `vapord`.
+Vapor attributes session tokens to a subscription only when the client confirms the same provider login before and after the run. It matches Claude's session ID or the active Codex rollout file; shared servers, custom billing routes, and unconfirmed sign-ins stay unassigned. When installing from Cargo source, run `bash scripts/stage-trail.sh /path/to/bin` to place the verified `trail` companion beside `vapor` and `vapord`.
 
 ### Session supervision
 
@@ -166,25 +166,25 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
 
 - **Workspace trust prompt.** When Claude Code or Codex asks whether to trust the launch folder, Vapor approves that folder one keystroke at a time. It sends `Enter` only while the selector sits on the accept option, and it disables itself permanently once you press a key. It never approves parent directories, permission bypasses, MCP servers, or managed settings (`--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` turns it off).
 - **Transient API failures.** When a turn aborts on an overloaded or unreachable API, Vapor waits 15 seconds (doubling up to 30 minutes) and asks the agent to continue. Retries cap at 12 per six hours, trigger only at an idle prompt on an unshared transcript, and stop after manual keystrokes (`--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` turns it off).
-- **Attention tracking.** When a session waits on a permission, question, or sign-in, `vapord` marks the task `waiting` with the request summary (`attention` on `/v1/tasks`). [`Vapor.app`](https://github.com/vaportown/vapor-mac) renders that count in your menu bar. Interactive `vapor claude` sessions appear alongside dispatched tasks and disappear automatically within seconds after their local terminal closes.
+- **Attention tracking.** When a session waits on a permission, question, or sign-in, `vapord` marks the session `waiting` with the request summary (`attention` on `/v1/tasks`). [`Vapor.app`](https://github.com/vaportown/vapor-mac) renders that count in your menu bar. Interactive `vapor claude` sessions appear alongside dispatched sessions and disappear automatically within seconds after their local terminal closes.
 
 ### Quota resets
 
 <p align="center">
-  <img alt="Terminal showing Codex continuing on the same account after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
+  <img alt="Terminal showing Codex continuing on the same harness after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex account hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that account. `vapord` also redeems one without a running session when a usage check shows a native account at 100% with more than an hour until it resets. Held and Diocles-managed accounts are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held and Diocles-managed harnesses are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor harness claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
 
-### Rex task dispatch and `routing.toml`
+### Rex session dispatch and `routing.toml`
 
 ```bash
 vapor dispatch --project api "fix the flaky sync test"
 vapor dispatch "@api audit the websocket backoff"
-vapor tasks
+vapor sessions
 ```
 
-Vapor resolves the repository and routes each prompt into a Rex tab for its work bucket (`ci`, `ui`, `auth`, or `main`). Each tab tiles up to four panes in a 2×2 grid (`max_panes_per_window = 4`), and a fifth task opens `main-2`. Tabs with an open slot fill first; when every tab is full, an exited task's pane is reused before opening another tab. Customize buckets, pane limits, and provider overrides in `~/.config/vapor/routing.toml`:
+Vapor resolves the repository and routes each prompt into a Rex tab for its work bucket (`ci`, `ui`, `auth`, or `main`). Each tab tiles up to four panes in a 2×2 grid (`max_panes_per_window = 4`), and a fifth session opens `main-2`. Tabs with an open slot fill first; when every tab is full, an exited session's pane is reused before opening another tab. Customize buckets, pane limits, and provider overrides in `~/.config/vapor/routing.toml`:
 
 ```toml
 max_panes_per_window = 4
@@ -218,38 +218,38 @@ Plugins subscribe to lifecycle events (`task_lifecycle`, `session_started`, `ses
 
 The Sessions view and Forum (shared project threads and task claims) share a local SQLite workspace at `~/.local/share/vapor/vapor.db`. `vapord` imports an earlier `tasks.json` once for recovery, and a custom `vapord --state` path places `vapor.db` beside the pool file. Run `vapor tui` to browse sessions and threads, or eject `bonsai-namer` or `forum` with `vapor plugin eject` to edit its `plugin.ts`.
 
-Inspect a signed TypeScript bundle with `vapor plugin inspect FILE.vpkg PUBLISHER_PUBLIC_KEY`, then install it with `vapor plugin install FILE.vpkg PUBLISHER_PUBLIC_KEY --approve` after reviewing permissions. `vapor-plugin-host` verifies each bundle's Ed25519 signature and runs it inside an isolated QuickJS context with capped memory and execution fuel. Start `vapord --sync` on a linked Vapor Pro account to replicate workspace rows across devices. See the [extensions guide](docs/extensions.md), [unified architecture](docs/unified-architecture.md), and [`examples/plugins`](examples/plugins).
+Inspect a signed TypeScript bundle with `vapor plugin inspect FILE.vpkg PUBLISHER_PUBLIC_KEY`, then install it with `vapor plugin install FILE.vpkg PUBLISHER_PUBLIC_KEY --approve` after reviewing permissions. `vapor-plugin-host` verifies each bundle's Ed25519 signature and runs it inside an isolated QuickJS context with capped memory and execution fuel. Start `vapord --sync` on a host linked to Vapor Pro to replicate workspace rows across devices. See the [extensions guide](docs/extensions.md), [unified architecture](docs/unified-architecture.md), and [`examples/plugins`](examples/plugins).
 
 On a Mac with EmbeddingGemma installed, run `vapor index-media example.png --project design` to index a PNG, JPEG, or mono 16 kHz PCM WAV. Search indexed media with `vapor search "map of the coast" --project design`; the database stores the filename and embedding while leaving files in place.
 
 ### Multi-machine setups
 
-To share one account ledger across two machines over SSH, forward port `7845` and point the second host at the tunnel:
+To share one harness ledger across two machines over SSH, forward port `7845` and point the second host at the tunnel:
 
 ```bash
 ssh -N -L 17845:127.0.0.1:7845 you@first-machine
 export VAPOR_DAEMON_URL=http://127.0.0.1:17845
-vapor pool status
+vapor harness status
 ```
 
-`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs, Linux hosts, and iPhone without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs task prompts, project names, account labels, and usage percentages while keeping terminal output and provider credentials local.
+`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs, Linux hosts, and iPhone without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
 
 ## Limits
 
-- **Credentials stay local.** Each account signs in through `claude`, `codex`, or `agy` on disk; Vapor never proxies API traffic, stores OAuth tokens, or raises vendor limits.
-- **Rotation starts a fresh process.** Replies cut off mid-stream stop at the limit, and Antigravity sessions stay on their launch account (`agy` emits no in-band limit signal).
+- **Credentials stay local.** Each harness signs in through `claude`, `codex`, or `agy` on disk; Vapor never proxies API traffic, stores OAuth tokens, or raises vendor limits.
+- **Rotation starts a fresh process.** Replies cut off mid-stream stop at the limit, and Antigravity sessions stay on their launch harness (`agy` emits no in-band limit signal).
 - **Rex is optional.** Mission passes, `vapor dispatch`, and the Mac app launcher use [Rex](https://www.superlogical.com/rex); `vapor claude`, rotation, and attention tracking work in Ghostty, iTerm2, tmux, VS Code, or SSH.
 
 ## Vapor suite
 
 <table>
   <tr>
-    <td width="30%"><img alt="Vapor Home tab showing one session waiting on a permission and three working sessions." src="docs/images/app-tasks.png" /></td>
-    <td width="30%"><img alt="Vapor menu listing four accounts with 5-hour and weekly usage meters." src="docs/images/app-accounts.png" /></td>
+    <td width="30%"><img alt="Vapor Home tab showing one session waiting on a permission and three working sessions." src="docs/images/app-sessions.png" /></td>
+    <td width="30%"><img alt="Vapor menu listing four harnesses with 5-hour and weekly usage meters." src="docs/images/app-harnesses.png" /></td>
     <td width="40%"><img alt="Vapor Browser window on a two-step verification page with a Return to agent button." src="docs/images/browser-handoff.png" /></td>
   </tr>
   <tr>
-    <td>Tasks and sessions in <a href="https://github.com/vaportown/vapor-mac">Vapor for Mac</a>, ordered with sessions waiting on you first.</td>
+    <td>Sessions in <a href="https://github.com/vaportown/vapor-mac">Vapor for Mac</a>, ordered with sessions waiting on you first.</td>
     <td>5-hour and weekly usage across every enrolled subscription.</td>
     <td><a href="https://github.com/vaportown/vapor-browser">Vapor Browser</a> handing a 2FA challenge back to you.</td>
   </tr>
@@ -277,7 +277,7 @@ vapor pool status
   </picture>
 </p>
 
-`vapor` wraps each child CLI inside a pseudo-terminal (`portable-pty`) and parses terminal streams with the zero-I/O `vapor-vt` state machine. It answers `OSC 7501` capability queries directly so structured attention reports (permission, question, and sign-in waits) work in any terminal. `vapord` polls vendor usage tools (`claude -p /usage`, `codex app-server`, and `agy usage --json`) and issues fenced `LeaseToken` grants across concurrent sessions. Account rotation runs as a pure `InPlaceRotation` state machine enforcing `SwapEpoch`, `NoStaleOriginalStop`, `KeepTypedReplacement`, and `NoLostQueuedPrompts`. Signed `.vpkg` bundles bind `["vapor-vpkg-v1", id, version, permissions, source]` under Ed25519 (`vapor_store::sign_plugin_bundle`) before execution in `vapor-plugin-host`.
+`vapor` wraps each child CLI inside a pseudo-terminal (`portable-pty`) and parses terminal streams with the zero-I/O `vapor-vt` state machine. It answers `OSC 7501` capability queries directly so structured attention reports (permission, question, and sign-in waits) work in any terminal. `vapord` polls vendor usage tools (`claude -p /usage`, `codex app-server`, and `agy usage --json`) and issues fenced `LeaseToken` grants across concurrent sessions. The switch at a quota limit runs as a pure `InPlaceRotation` state machine enforcing `SwapEpoch`, `NoStaleOriginalStop`, `KeepTypedReplacement`, and `NoLostQueuedPrompts`. Signed `.vpkg` bundles bind `["vapor-vpkg-v1", id, version, permissions, source]` under Ed25519 (`vapor_store::sign_plugin_bundle`) before execution in `vapor-plugin-host`.
 
 | Method | Location | What it verifies |
 | --- | --- | --- |

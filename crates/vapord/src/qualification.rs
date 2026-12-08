@@ -29,7 +29,10 @@ fn enrolled(row: Option<&AccountRecord>, state: &DaemonState) -> Result<(), Fail
                 && r.config_dir.is_none()
                 && crate::trail::local_enrollment(r, state.host_id())
         })
-        .ok_or((StatusCode::NOT_FOUND, "Local managed account not found"))?;
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "Local managed Codex harness not found",
+        ))?;
     if row.active_sessions != 0
         || matches!(
             row.readiness,
@@ -38,7 +41,7 @@ fn enrolled(row: Option<&AccountRecord>, state: &DaemonState) -> Result<(), Fail
     {
         return Err((
             StatusCode::CONFLICT,
-            "Account is paused, signed out, or in use",
+            "The harness is held, signed out, or in use",
         ));
     }
     Ok(())
@@ -76,47 +79,50 @@ pub(crate) async fn qualify(
         .filter(|key| managed_codex::valid_key(key))
         .ok_or((
             StatusCode::BAD_REQUEST,
-            "Select a managed Codex work account",
+            "Select a managed Codex work harness",
         ))?
         .to_owned();
     let id = AccountId(id);
     let _permit = WORKER
         .try_acquire()
-        .map_err(|_| (StatusCode::CONFLICT, "Another account check is running"))?;
+        .map_err(|_| (StatusCode::CONFLICT, "Another harness check is running"))?;
     enrolled(state.ledger().read().await.get_account(&id), &state)?;
     let home = state.effective_home_dir();
     let manager_home = home.clone();
     let seat = crate::blocking::run(move || managed_codex::qualify(&manager_home, &key)).await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Profile manager unavailable"))?
-        .map_err(|_| (StatusCode::CONFLICT, "The profile manager could not verify this account. Sync accounts to check its status."))?;
+        .map_err(|_| (StatusCode::CONFLICT, "The profile manager could not verify this harness. Sync harnesses to check its status."))?;
     if format!("{}{}", managed_codex::PREFIX, seat.profile_key) != id.0 {
         return Err((
             StatusCode::BAD_GATEWAY,
-            "Profile manager returned another account",
+            "Profile manager returned another harness",
         ));
     }
     let (response, _) = state
         .reconcile_local_accounts(&home, Reconcile::Qualify(&id))
         .await
         .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "Local managed account not found"),
+            io::ErrorKind::NotFound => (
+                StatusCode::NOT_FOUND,
+                "Local managed Codex harness not found",
+            ),
             io::ErrorKind::WouldBlock => (
                 StatusCode::CONFLICT,
-                "Account is paused, signed out, or in use",
+                "The harness is held, signed out, or in use",
             ),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not reconcile local account inventory",
+                "Could not reconcile the local harness inventory",
             ),
         })?;
     let receipt = response.inventory.first().ok_or((
         StatusCode::CONFLICT,
-        "The work account is no longer declared by the profile manager",
+        "The profile manager no longer declares this work harness",
     ))?;
     let failure = match receipt.reason.as_deref() {
         None | Some("duplicate" | "quota_limited" | "reserve_held") => None,
-        Some("other_machine") => Some("This work account is assigned to another machine"),
-        Some("busy") => Some("This work account is in use"),
+        Some("other_machine") => Some("This work harness is assigned to another machine"),
+        Some("busy") => Some("This work harness is in use"),
         Some("needs_reconciliation") => Some("The profile manager must reconcile the last session"),
         Some(_) => Some("The profile manager could not verify this login"),
     };

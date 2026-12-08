@@ -10,7 +10,7 @@ A plugin is a directory containing a manifest and an executable. Vapor invokes t
 ```
 
 ```bash
-vapor plugin new notify                  # scaffold one that runs on task changes
+vapor plugin new notify                  # scaffold one that runs on session changes
 vapor plugin new notify --events limit_hit,handoff_committed
 vapor plugin new namer --capability name_task
 vapor plugin eject session-namer         # an editable copy of a built-in (--dir overrides folder)
@@ -55,15 +55,15 @@ macOS applies a Seatbelt profile; Linux x86_64 and ARM64 require Landlock ABI 3 
 | `VAPOR_EVENT` | The event or capability this run is for, such as `task_lifecycle` or `name_task` |
 | `VAPOR_PLUGIN_DIR` | The plugin's folder |
 | `VAPOR_PLUGIN_NAME` | The plugin's name |
-| `VAPOR_DAEMON_URL` | Where the Vapor service listens. The `vapor` CLI reads it too, so `vapor tasks rename "$VAPOR_TASK_ID" ...` inside a plugin talks to the right service. |
-| `VAPOR_TASK_ID`, `VAPOR_TASK_TITLE`, `VAPOR_TASK_PROMPT`, `VAPOR_TASK_CWD`, `VAPOR_TASK_STATE`, `VAPOR_TASK_PROJECT`, `VAPOR_TASK_PROVIDER`, `VAPOR_TASK_HEADLINE` | The task, for runs about one (`task_updated`, `task_lifecycle`, `name_task`). `VAPOR_TASK_STATE` is `launching`, `working`, `waiting`, `idle`, `exited`, or `failed`. |
+| `VAPOR_DAEMON_URL` | Where the Vapor service listens. The `vapor` CLI reads it too, so `vapor sessions rename "$VAPOR_TASK_ID" ...` inside a plugin talks to the right service. |
+| `VAPOR_TASK_ID`, `VAPOR_TASK_TITLE`, `VAPOR_TASK_PROMPT`, `VAPOR_TASK_CWD`, `VAPOR_TASK_STATE`, `VAPOR_TASK_PROJECT`, `VAPOR_TASK_PROVIDER`, `VAPOR_TASK_HEADLINE` | The session, for runs about one (`task_updated`, `task_lifecycle`, `name_task`). `VAPOR_TASK_STATE` is `launching`, `working`, `waiting`, `idle`, `exited`, or `failed`. |
 | `VAPOR_TRANSITION` | For `task_lifecycle`: what changed (below) |
 | `VAPOR_TERMINAL_TITLE` | For `task_lifecycle` and `name_task`: the window title the client last set, without its status glyph |
 | `VAPOR_NAME_REASON` | For `name_task`: `created`, `terminal_title`, `idle`, or `unpinned` |
 
 A value longer than 4096 bytes (a long prompt) is cut in the environment; stdin has it whole.
 
-A plugin is your own program running as you. It is handed prompts, folders, and account names, so do not print them where they should not go. Output is limited to 1 MiB per stream, and a run that outlives its deadline is stopped along with anything it started.
+A plugin is your own program running as you. It is handed prompts, folders, and harness names, so do not print them where they should not go. Output is limited to 1 MiB per stream, and a run that outlives its deadline is stopped along with anything it started.
 
 ## Events
 
@@ -71,12 +71,12 @@ Event plugins run asynchronously and their stdout is ignored. If an invocation e
 
 | Event | When |
 | --- | --- |
-| `task_lifecycle` | A task changed in a way worth acting on. One run per change, with `transition` (and `VAPOR_TRANSITION`) set to `created`, `state_changed`, `needs_you` (it is waiting on a person), `idle` (a turn finished), `exited`, or `renamed`. The payload is `{"event":"task_lifecycle","transition":...,"task":{...},"previous_state":...,"previous_title":...,"terminal_title":...}`. |
-| `task_updated`, `task_removed` | Every change to a task record, and its removal. Chattier than `task_lifecycle`. |
+| `task_lifecycle` | A session changed in a way worth acting on. One run per change, with `transition` (and `VAPOR_TRANSITION`) set to `created`, `state_changed`, `needs_you` (it is waiting on a person), `idle` (a turn finished), `exited`, or `renamed`. The payload is `{"event":"task_lifecycle","transition":...,"task":{...},"previous_state":...,"previous_title":...,"terminal_title":...}`. |
+| `task_updated`, `task_removed` | Every change to a session record, and its removal. Chattier than `task_lifecycle`. |
 | `session_started`, `session_ended` | An agent session began or ended. |
-| `limit_hit`, `handoff_committed` | An account hit its limit; the session moved to another account. |
+| `limit_hit`, `handoff_committed` | A harness hit its limit; the session moved to another harness. |
 | `reset_eligible` | A free reset can be claimed. |
-| `lease_acquired`, `lease_released`, `account_updated`, `usage_observed`, `snapshot` | Account bookkeeping. |
+| `lease_acquired`, `lease_released`, `account_updated`, `usage_observed`, `snapshot` | Harness bookkeeping. |
 | `*` | Every event above. |
 
 ## Capabilities
@@ -86,15 +86,15 @@ A capability plugin receives a JSON request on stdin and returns one response li
 | Capability | Question | Answer | Deadline |
 | --- | --- | --- | --- |
 | `name_task` | What should this session be called? | `{"title": "..."}`, or raw text (the first non-empty line). `{}` or empty output keeps the current name. | 10 s |
-| `route_dispatch` | Where should this dispatched task go? | See [programmable routing](programmable-routing.md). | 1.5 s |
-| `select_account` | Which account should this session get? | See [programmable routing](programmable-routing.md). | 1 s |
-| `claim_reset:<provider>` | Claim this account's free reset. | A claim result. | The manifest's timeout |
+| `route_dispatch` | Where should this dispatched session go? | See [programmable routing](programmable-routing.md). | 1.5 s |
+| `select_account` | Which harness should this session get? | See [programmable routing](programmable-routing.md). | 1 s |
+| `claim_reset:<provider>` | Claim this harness's free reset. | A claim result. | The manifest's timeout |
 
 ### Naming sessions
 
 Session titles resolve in priority order:
 
-1. **Pinned name.** Run `vapor tasks rename <id> "My name"`, or press `⌘R` in `Vapor.app`. Automatic naming skips pinned sessions until you run `vapor tasks rename <id> --auto`.
+1. **Pinned name.** Run `vapor sessions rename <session-id> "My name"`, or press `⌘R` in `Vapor.app`. Automatic naming skips pinned sessions until you run `vapor sessions rename <session-id> --auto`.
 2. **Capability namer (`name_task`).** Invoked when a session starts, updates its terminal window title, finishes a turn, or unpins its name. The built-in namer (`builtin:session-namer`) strips status glyphs, client names, and directory prefixes from the terminal title.
 3. **Initial fallback.** Uses the opening words of the prompt (or the working directory name for interactive sessions) until `name_task` returns a title.
 
@@ -133,11 +133,11 @@ A lens granted `session.detail.footer` can add a summary beneath the selected se
 
 A page can return `{kind:"isolated_web_surface", title, html, height_pt}` once the device grants both its page or slot and the `web.surface` UI permission. The runtime binds the document to its publisher, capping titles at 160 UTF-8 bytes, HTML at 32 KiB, and heights between 64 and 600 points. Apple clients serve the document from an ephemeral custom scheme with network access disabled, while the terminal displays its title.
 
-### Account, project, and Forum post facets
+### Harness, project, and Forum post facets
 
-Daemon snapshots expose an optional `facets` map on accounts, projects, and Forum posts. Read one entry with `GET /v1/facets/{kind}/{id}?namespace=example%2Fcolor`, or replace it with `PATCH` to the same URL and body `{"value":{"color":"purple"}}` (`null` removes the entry; missing entries return `404` and writes return `204`). Authenticated host routes accept an optional `host_id`. Use `account` with the account ID, `forum_post` with the post ID, or `project` with the opaque `facet_id` returned by `/v1/projects` (projects under `$HOME` keep their identity across machines sharing the same relative checkout path).
+Daemon snapshots expose an optional `facets` map on harnesses, projects, and Forum posts. Read one entry with `GET /v1/facets/{kind}/{id}?namespace=example%2Fcolor`, or replace it with `PATCH` to the same URL and body `{"value":{"color":"purple"}}` (`null` removes the entry; missing entries return `404` and writes return `204`). Authenticated host routes accept an optional `host_id`. Use `account` with the harness ID, `forum_post` with the post ID, or `project` with the opaque `facet_id` returned by `/v1/projects` (projects under `$HOME` keep their identity across machines sharing the same relative checkout path).
 
-Each namespace tracks its own durable last-write clock and outbox entry while keeping Forum post bodies append-only. Facet updates sync only the entity key, namespace, and value; provider profiles, account configuration, and filesystem paths stay on the host, and the sync worker verifies the relay account binding before uploading or applying deltas.
+Each namespace tracks its own durable last-write clock and outbox entry while keeping Forum post bodies append-only. Facet updates sync only the entity key, namespace, and value; harness configuration folders, harness settings, and filesystem paths stay on the host, and the sync worker verifies the relay's vapor.town account binding before uploading or applying deltas.
 
 ### Install a signed workspace package
 
@@ -150,7 +150,7 @@ vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
 
 `preview` displays the requested capabilities and permissions on this device and issues an approval token bound to the current grant state. Clients verify the SHA-256 digest, Ed25519-signed source, declared permissions, and pinned first-party publisher from `https://registry.vapor.town/index.json` before installation.
 
-When account sync is enabled, other paired devices see installed packages as offers, approve their own copy independently, and can fetch verified bytes from `GET /v1/registry/blobs/<sha256>.vpkg` or directly from the public registry. Published bundles also carry a detached signature at `blobs/<sha256>.vpkg.minisig`; verify offline with `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` using `registry/publisher.minisign.pub`.
+When vapor.town account sync is enabled, other paired devices see installed packages as offers, approve their own copy independently, and can fetch verified bytes from `GET /v1/registry/blobs/<sha256>.vpkg` or directly from the public registry. Published bundles also carry a detached signature at `blobs/<sha256>.vpkg.minisig`; verify offline with `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` using `registry/publisher.minisign.pub`.
 
 ### Open an approved workspace page
 

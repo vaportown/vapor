@@ -1032,7 +1032,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         let initial_lease = self.acquire(initial_req)?.ok_or_else(|| {
             format!(
-                "no eligible account available in pool for provider `{}`",
+                "no eligible harness in the pool for provider `{}`",
                 self.config.provider.as_str()
             )
         })?;
@@ -1293,7 +1293,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if is_limit_state(view.classification).is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
                                     AttentionKind::Limit,
-                                    format!("{reason}. No other account is available."),
+                                    format!("{reason}. No other harness is available."),
                                 )));
                             }
                         }
@@ -1609,7 +1609,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Ok(None) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
-                                reason: "all eligible accounts exhausted".to_string(),
+                                reason: "all eligible harnesses exhausted".to_string(),
                             });
                             queue.extend(next);
                         }
@@ -1994,7 +1994,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         accounts
             .into_iter()
             .find(|a| &a.id == id)
-            .ok_or_else(|| format!("account `{}` not found in pool", id.0))
+            .ok_or_else(|| format!("harness `{}` not found in the pool", id.0))
     }
 
     fn build_spawn_spec(
@@ -2007,7 +2007,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if self.config.mission_class.is_some()
             && !route.as_ref().is_some_and(|r| r.matches_account(account))
         {
-            return Err("Cannot confirm the Mission route for the leased account".into());
+            return Err("Cannot confirm the Mission route for the leased harness".into());
         }
         let mut extra = route
             .as_ref()
