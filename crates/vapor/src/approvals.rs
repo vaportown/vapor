@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vapor_core::approval::{
-    ApprovalContext, FloorFacts, Verdict, hard_floor_with, judge_prompt, redact_secrets,
+    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, Verdict, hard_floor_with, judge_prompt,
+    redact_secrets,
 };
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
@@ -226,10 +227,15 @@ pub struct SessionFacts {
 /// outside a repository, on a detached `HEAD`, or when `HEAD` cannot be read: the floor
 /// then treats a force push with no branch named as aimed at a default branch.
 pub fn checked_out_branch(folder: &Path) -> Option<String> {
+    // The nearest `.git`, even a broken link: a repository Vapor cannot read is not its
+    // parent's.
     let dot_git = folder
         .ancestors()
         .map(|dir| dir.join(".git"))
-        .find(|p| p.exists())?;
+        .find(|p| p.symlink_metadata().is_ok())?;
+    if !dot_git.exists() {
+        return None;
+    }
     let git_dir = if dot_git.is_file() {
         // A worktree or submodule: `.git` names the folder that holds `HEAD`.
         let pointer = std::fs::read_to_string(&dot_git).ok()?;
@@ -568,8 +574,13 @@ impl Approver {
                 record.rationale = Some("Auto-approval is off.".into());
                 (Phase::Escalated, None)
             }
-            (_, _) if request.unclear.is_some() => {
-                let why = request.unclear.unwrap_or_default();
+            (_, _)
+                if request.unclear.is_some()
+                    || request.summary.chars().count() > MAX_REQUEST_CHARS =>
+            {
+                let why = request
+                    .unclear
+                    .unwrap_or("The request is longer than a judge reads.");
                 record.rationale = Some(format!("Vapor could not read the request: {why}"));
                 (Phase::Escalated, None)
             }
@@ -1002,6 +1013,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(checked_out_branch(&worktree), None);
+        // Regression: a broken `.git` link sent the walk on to the parent repository.
+        let broken = repo.join("nested");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), broken.join(".git")).unwrap();
+        assert_eq!(checked_out_branch(&broken), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
