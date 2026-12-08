@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod approval;
 #[allow(clippy::large_enum_variant)]
 pub mod contracts;
