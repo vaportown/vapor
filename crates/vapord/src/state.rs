@@ -377,6 +377,7 @@ struct RuntimeNotes {
     auto_claim_reset: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
+    event_log: crate::events_v2::EventLogNotes,
 }
 
 impl Default for RuntimeNotes {
@@ -400,6 +401,7 @@ impl Default for RuntimeNotes {
             )
             .into(),
             auto_claims: Mutex::default(),
+            event_log: crate::events_v2::EventLogNotes::default(),
         }
     }
 }
@@ -794,9 +796,20 @@ impl DaemonState {
         self.inner.events.subscribe()
     }
 
+    /// The event log's in-memory notes: the latest position and the local token.
+    pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
+        &self.inner.runtime.event_log
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
+        self.emit_event_as(event, vapor_events::Origin::INTERNAL);
+    }
+
+    /// [`Self::emit_event`] for an event that arrived by `origin`. The log records it
+    /// with that origin's trust mark, and the changes it causes keep the mark.
+    pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -818,9 +831,12 @@ impl DaemonState {
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
         }
-        if !event.is_host_local() {
-            self.publish(event);
-        }
+        let seq = if event.is_host_local() {
+            crate::events_v2::record(self, &event, origin)
+        } else {
+            self.publish_as(event, origin)
+        };
+        let origin = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -843,7 +859,7 @@ impl DaemonState {
             } else {
                 PoolEvent::TaskUpdated(task)
             };
-            self.publish(task_event);
+            self.publish_as(task_event, origin);
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
                 spawn_background(async move {
@@ -858,6 +874,16 @@ impl DaemonState {
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
     /// what changed about a task.
     fn publish(&self, event: PoolEvent) {
+        self.publish_as(event, vapor_events::Origin::INTERNAL);
+    }
+
+    /// [`Self::publish`], recording the event in the log first, so the log holds it
+    /// before any reader is told. Returns its position in the log, if it has one.
+    /// The broadcast itself is unchanged: v1 subscribers and plugins receive the same
+    /// `PoolEvent` they always have.
+    // spec[impl event.compat.released-readers]
+    fn publish_as(&self, event: PoolEvent, origin: vapor_events::Origin) -> Option<u64> {
+        let seq = crate::events_v2::record(self, &event, origin);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -872,6 +898,7 @@ impl DaemonState {
         }
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
+        seq
     }
 
     /// Works out what changed about `task` since plugins last saw it and sends each change
@@ -2587,6 +2614,7 @@ impl DaemonState {
 
         crate::probe::invalidate_claude_reset_cache(&account_id.0);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
+        crate::events_v2::record_harness_removed(self, account_id);
         let snapshot = self.snapshot().await;
         self.emit_event(PoolEvent::Snapshot(snapshot));
 

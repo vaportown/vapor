@@ -632,6 +632,8 @@ pub async fn execute_rpc(
             sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
         }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
+        // What this host serves. The event log itself is not readable through the relay.
+        ("GET", ["", "v2", "meta"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
         | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])
@@ -915,6 +917,21 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_rpc_serves_the_feature_list_but_not_the_event_log() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.emit_event(PoolEvent::TaskRemoved {
+            task_id: "t1".into(),
+        });
+        let app = relay_router(state);
+        let (status, meta) = execute_rpc(&app, "GET", "/v2/meta", None).await;
+        assert_eq!(status, 200, "{meta}");
+        assert_eq!(meta["features"][0]["name"], "events");
+        for path in ["/v2/events?after=0", "/v2/events/stream"] {
+            assert_eq!(execute_rpc(&app, "GET", path, None).await.0, 403, "{path}");
         }
     }
 

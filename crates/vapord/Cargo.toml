@@ -12,6 +12,7 @@ webpki-roots.workspace = true
 base64.workspace = true
 vapor-store.workspace = true
 vapor-proto = { workspace = true }
+vapor-events = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
 axum = { workspace = true, features = ["query"] }
