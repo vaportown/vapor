@@ -4,6 +4,7 @@ members = [
     "crates/vapor-proto",
     "crates/vapor-events",
     "crates/vapor-triggers",
+    "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
@@ -25,6 +26,7 @@ license = "FSL-1.1-MIT"
 vapor-proto = { version = "0.7.7", path = "crates/vapor-proto" }
 vapor-events = { version = "0.7.7", path = "crates/vapor-events" }
 vapor-triggers = { version = "0.7.7", path = "crates/vapor-triggers" }
+vapor-notify = { version = "0.7.7", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.7", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.7", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.7", path = "crates/vapor-providers" }

@@ -278,9 +278,9 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 3);
+    assert_eq!(meta.features.len(), 4);
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
-    assert!(meta.has_feature("reports"));
+    assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
     assert_eq!(meta.log.id.len(), 32);
     assert_eq!(meta.log.head, 1);
     assert_eq!((meta.log.lost, meta.log.last_lost), (0, None));

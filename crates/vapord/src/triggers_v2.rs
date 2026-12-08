@@ -361,6 +361,8 @@ fn effects(
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
             }
+            // Written by `finish` before the firing ends; this holds its place.
+            Action::Deliver { surfaces } => results.push(json!({ "deliver": surfaces })),
             Action::Run { .. } | Action::Start { .. } => {
                 return Err("a command or a session start runs only on its own task".into());
             }
@@ -400,9 +402,17 @@ pub(crate) fn finish(
             Some("the trigger changed before its actions ran".to_owned()),
         )
     } else {
-        match Definition::parse(&trigger.definition)
-            .and_then(|definition| effects(&state.host_id().0, firing, &definition))
-        {
+        match Definition::parse(&trigger.definition).and_then(|definition| {
+            let (appends, mut result) = effects(&state.host_id().0, firing, &definition)?;
+            // Deliveries are keyed by record, surface, and round, so a finish that a
+            // crash interrupts writes them again as nothing.
+            for (index, action) in definition.actions.iter().enumerate() {
+                if let Action::Deliver { surfaces } = action {
+                    result[index] = crate::notifications_v2::deliver(state, db, firing, surfaces)?;
+                }
+            }
+            Ok((appends, result))
+        }) {
             Ok((appends, result)) => (appends, result, None),
             Err(err) => (
                 Vec::new(),
@@ -962,6 +972,14 @@ fn command(
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
+    if let TriggerChange::Create { name, .. } = &cmd.change
+        && name.starts_with(vapor_notify::BUILT_IN_PREFIX)
+    {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "names that start with core. belong to built-in triggers; choose another name",
+        ));
+    }
     // Enabling a trigger that runs a command or starts a session lets it act as
     // the person, so only the person does it, as only the person writes or fires
     // one. Disable and remove stop it and follow the ordinary owner rule.

@@ -75,4 +75,12 @@ echo "==> Running TLC on MissionPass.tla..."
         -config MissionPass.cfg MissionPass.tla
 )
 
+echo "==> Running TLC on NotificationRecord.tla..."
+(
+    cd "$SCRIPT_DIR"
+    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+        -deadlock -workers auto -metadir "$TMP_META/notification" \
+        -config NotificationRecord.cfg NotificationRecord.tla
+)
+
 echo "==> All TLA+ checks and trace validations passed."

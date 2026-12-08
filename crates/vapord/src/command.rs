@@ -374,6 +374,8 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
     let retention = crate::events_v2::spawn_retention(state.clone());
+    // The built-in delivery triggers exist before the evaluator's first pass.
+    let notification_clock = state.start_notifications();
     // Follows the log from its cursor; its first pass finishes firings a crash left.
     let trigger_evaluator = state.spawn_trigger_evaluator();
     // Sessions that ended with a machine restart left tasks whose process ids now belong
@@ -469,6 +471,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     // never done, before the evaluator goes.
     state.stop_trigger_runs().await;
     trigger_evaluator.abort();
+    notification_clock.abort();
     reaper.abort();
     if let Some(prober) = prober {
         prober.abort();

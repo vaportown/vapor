@@ -170,7 +170,7 @@ fn add(name: &str, flags: &[(&str, &str)]) -> Result<Value, String> {
 }
 
 /// A request id the daemon has not seen: 16 random bytes in hex.
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -190,7 +190,7 @@ fn request_id() -> String {
 /// local token is never read or sent. Otherwise it is `VAPOR_AUTH_TOKEN` when set
 /// (the daemon's `--auth-token`), else the local token the daemon writes beside its
 /// database at each start.
-fn write_token(
+pub(crate) fn write_token(
     local: bool,
     session: Option<String>,
     auth: Option<String>,
@@ -260,7 +260,7 @@ async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Resu
 
 /// What `vapor trigger` prints for the daemon's answer: the body on success, the
 /// refusal's reason otherwise, both through [`terminal_safe`].
-fn answer(status: u16, reply: &[u8]) -> Result<String, String> {
+pub(crate) fn answer(status: u16, reply: &[u8]) -> Result<String, String> {
     if (200..300).contains(&status) {
         return Ok(terminal_safe(&String::from_utf8_lossy(reply)));
     }
@@ -275,7 +275,7 @@ fn answer(status: u16, reply: &[u8]) -> Result<String, String> {
 /// other C0 and C1 control character, ESC and DEL included, is dropped. Firings
 /// carry a command's output, and nothing a daemon or a command sends may drive the
 /// terminal.
-fn terminal_safe(text: &str) -> String {
+pub(crate) fn terminal_safe(text: &str) -> String {
     text.chars()
         .filter(|&c| c == '\n' || c == '\t' || !(c.is_control()))
         .collect()

@@ -15,6 +15,7 @@ mod forum_prime;
 pub mod hlc;
 pub mod landings;
 pub mod missions;
+pub mod notifications;
 mod offers;
 mod registry_store;
 pub mod replication;
@@ -573,6 +574,7 @@ impl VaporStore {
         conn.exec_batch(include_str!("triggers.sql"))?;
         conn.exec_batch(include_str!("landings.sql"))?;
         triggers::migrate(&conn)?;
+        conn.exec_batch(include_str!("notifications.sql"))?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {

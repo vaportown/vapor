@@ -14,6 +14,7 @@ mod missions;
 mod routing_preview;
 
 mod local_auth;
+mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;
 pub mod probe;

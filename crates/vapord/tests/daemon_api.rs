@@ -4,6 +4,7 @@
 mod support;
 
 mod event_log;
+mod notifications;
 mod reports;
 mod triggers;
 

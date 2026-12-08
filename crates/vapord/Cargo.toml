@@ -13,6 +13,7 @@ base64.workspace = true
 vapor-store.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
+vapor-notify = { workspace = true }
 vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }

@@ -1,0 +1,591 @@
+//! `vapor notification`, `vapor ask`, and `vapor report`: read and act on this
+//! host's notification records, ask the person a question from a session, and
+//! leave a report.
+//!
+//! The daemon checks every request and answers in JSON; the CLI builds one request,
+//! prints the answer, and leaves the checking to the daemon.
+use crate::VaporClient;
+use crate::trigger_cli::{answer, request_id, terminal_safe, write_token};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const HELP: &str = "Read and act on what needs you on this host.
+
+  vapor notification ls [--all] [--session <session>] [--limit <n>]
+  vapor notification show <id>
+  vapor notification status
+  vapor notification ack <id>
+  vapor notification snooze <id> --for <seconds | 10m | 2h | 1d>
+  vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
+  vapor notification resolve <id> [--reason withdrawn | expired | superseded | cleared]
+
+ls lists open records, newest first; --all adds resolved ones. status prints the
+needs-you count every surface shows. ack keeps a record open and stops its
+reminders; snooze hides it until the time given, then it returns. answer applies
+once: a second answer is refused and names the first. --seen refuses the answer if
+the record changed after the version you read. Only the person's local token
+answers; a session's token cannot. Answers print as JSON.";
+
+const ASK_HELP: &str = "Ask the person a question and wait for the answer.
+
+  vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
+            [--wait <seconds> | --no-wait] [--key <key>]
+  vapor ask --forum <question...>
+
+With no --choice the person answers with text. Two or more --choice options make
+it a choice; --many lets the person pick several. The command waits until the
+person answers, the request is withdrawn, or --wait seconds pass, then prints the
+record's state and resolution as JSON; --no-wait prints the record at once. The
+same --key asks again without opening a second request. --forum asks the Mission's
+Forum instead, as `vapor mission ask-question --text` does.";
+
+const REPORT_HELP: &str = "Leave the person a report or a problem.
+
+  vapor report <title...> [--body <text>] [--problem]
+
+A report is listed and never interrupts; --problem names something that went wrong
+and is shown on the Mac app.";
+
+const USE: &str = "Run `vapor notification --help` for the commands.";
+
+/// One request to the daemon: the path and, for a write, its body.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Help(&'static str),
+    Read(String),
+    Write(String, Value),
+    /// Open the record, then wait for its answer up to the seconds given, or not
+    /// at all for zero, or until it resolves for `None`.
+    Ask(Value, Option<u64>),
+    Forum(String),
+}
+
+/// Words and `--flag value` pairs, in the order given.
+type Split<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>);
+
+/// Splits arguments into words and `--flag value` pairs; the flags in `bare` take
+/// no value.
+fn split<'a>(rest: &'a [String], bare: &[&str]) -> Result<Split<'a>, String> {
+    let mut words = Vec::new();
+    let mut flags = Vec::new();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            flag if bare.contains(&flag) => flags.push((flag, "")),
+            flag if flag.starts_with("--") => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value."))?;
+                flags.push((flag, value.as_str()));
+            }
+            word => words.push(word),
+        }
+    }
+    Ok((words, flags))
+}
+
+fn help_asked(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|a| matches!(a.as_str(), "help" | "-h" | "--help"))
+        || args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+fn only(flags: &[(&str, &str)], allowed: &[&str], what: &str) -> Result<(), String> {
+    match flags.iter().find(|(f, _)| !allowed.contains(f)) {
+        Some((flag, _)) => Err(format!("{flag} does not go with `{what}`.")),
+        None => Ok(()),
+    }
+}
+
+fn value<'a>(flags: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
+    flags.iter().find(|(f, _)| *f == name).map(|(_, v)| *v)
+}
+
+/// A record id as the daemon writes them.
+fn record_id(words: &[&str]) -> Result<String, String> {
+    match words {
+        [id] if id.len() <= 64
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            Ok((*id).to_owned())
+        }
+        _ => Err(format!("Name one notification by its id. {USE}")),
+    }
+}
+
+/// `90`, `10m`, `2h`, or `1d`, in seconds.
+fn duration(text: &str) -> Result<u64, String> {
+    let (digits, unit) = match text.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&text[..i], c),
+        _ => (text, 's'),
+    };
+    let scale = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => 0,
+    };
+    match digits.parse::<u64>() {
+        Ok(n) if n > 0 && scale > 0 => Ok(n * scale),
+        _ => Err("--for takes seconds, or a number with m, h, or d.".into()),
+    }
+}
+
+fn notification(args: &[String]) -> Result<Plan, String> {
+    let Some((verb, rest)) = args.split_first() else {
+        return Ok(Plan::Help(HELP));
+    };
+    if help_asked(args) {
+        return Ok(Plan::Help(HELP));
+    }
+    let (words, flags) = split(rest, &["--all"])?;
+    let what = format!("vapor notification {verb}");
+    let path = |id: &str, suffix: &str| format!("/v2/notifications/{id}{suffix}");
+    let write = |id: &str, verb: &str, mut body: Value| {
+        body["request_id"] = json!(request_id());
+        Ok(Plan::Write(path(id, &format!("/{verb}")), body))
+    };
+    match verb.as_str() {
+        "ls" | "list" => {
+            only(&flags, &["--all", "--session", "--limit"], &what)?;
+            if !words.is_empty() {
+                return Err(format!("ls takes no names. {USE}"));
+            }
+            let mut query = Vec::new();
+            if value(&flags, "--all").is_some() {
+                query.push("all=true".to_owned());
+            }
+            if let Some(session) = value(&flags, "--session") {
+                if !session
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                {
+                    return Err("--session takes a session id.".into());
+                }
+                query.push(format!("session={session}"));
+            }
+            if let Some(limit) = value(&flags, "--limit") {
+                match limit.parse::<u64>() {
+                    Ok(n) if (1..=500).contains(&n) => query.push(format!("limit={n}")),
+                    _ => return Err("--limit takes a whole number from 1 to 500.".into()),
+                }
+            }
+            let query = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", query.join("&"))
+            };
+            Ok(Plan::Read(format!("/v2/notifications{query}")))
+        }
+        "status" | "count" => {
+            only(&flags, &[], &what)?;
+            Ok(Plan::Read("/v2/notifications/count".into()))
+        }
+        "show" => {
+            only(&flags, &[], &what)?;
+            Ok(Plan::Read(path(&record_id(&words)?, "")))
+        }
+        "ack" | "acknowledge" => {
+            only(&flags, &[], &what)?;
+            write(&record_id(&words)?, "acknowledge", json!({}))
+        }
+        "snooze" => {
+            only(&flags, &["--for"], &what)?;
+            let secs = duration(value(&flags, "--for").ok_or("snooze needs --for.")?)?;
+            write(&record_id(&words)?, "snooze", json!({"seconds": secs}))
+        }
+        "resolve" => {
+            only(&flags, &["--reason"], &what)?;
+            let reason = value(&flags, "--reason").unwrap_or("withdrawn");
+            write(&record_id(&words)?, "resolve", json!({"reason": reason}))
+        }
+        "answer" => {
+            only(
+                &flags,
+                &["--choose", "--reply", "--action", "--seen"],
+                &what,
+            )?;
+            let id = record_id(&words)?;
+            let chosen: Vec<&str> = flags
+                .iter()
+                .filter(|(f, _)| *f == "--choose")
+                .map(|(_, v)| *v)
+                .collect();
+            let mut body = match (
+                chosen.as_slice(),
+                value(&flags, "--reply"),
+                value(&flags, "--action"),
+            ) {
+                ([one], None, None) => json!({"action": "choose", "value": one}),
+                ([one], None, Some("choose_many")) => {
+                    json!({"action": "choose_many", "value": [one]})
+                }
+                ([_, _, ..], None, None | Some("choose_many")) => {
+                    json!({"action": "choose_many", "value": chosen})
+                }
+                ([], Some(text), None | Some("reply")) => json!({"action": "reply", "text": text}),
+                ([], None, Some(action)) => json!({"action": action}),
+                _ => {
+                    return Err(format!(
+                        "answer takes --choose, --reply, or --action, one kind at a time. {USE}"
+                    ));
+                }
+            };
+            if let Some(seen) = value(&flags, "--seen") {
+                body["seen_updated"] = json!(seen);
+            }
+            write(&id, "answer", body)
+        }
+        _ => Err(format!("Unknown notification command {verb}. {USE}")),
+    }
+}
+
+fn ask(args: &[String]) -> Result<Plan, String> {
+    if args.is_empty() || help_asked(args) {
+        return Ok(Plan::Help(ASK_HELP));
+    }
+    let (words, flags) = split(args, &["--many", "--no-wait", "--forum"])?;
+    let question = words.join(" ");
+    if question.trim().is_empty() {
+        return Err("Write the question after `vapor ask`.".into());
+    }
+    if value(&flags, "--forum").is_some() {
+        only(&flags, &["--forum"], "vapor ask --forum")?;
+        return Ok(Plan::Forum(question));
+    }
+    only(
+        &flags,
+        &[
+            "--choice",
+            "--many",
+            "--body",
+            "--wait",
+            "--no-wait",
+            "--key",
+        ],
+        "vapor ask",
+    )?;
+    let options: Vec<&str> = flags
+        .iter()
+        .filter(|(f, _)| *f == "--choice")
+        .map(|(_, v)| *v)
+        .collect();
+    let many = value(&flags, "--many").is_some();
+    let request = match (options.len(), many) {
+        (0, false) => None,
+        (0 | 1, _) => return Err("Give two or more --choice options, or none.".into()),
+        (_, many) => {
+            let (kind, action, label) = if many {
+                ("multi", "choose_many", "Choose")
+            } else {
+                ("choice", "choose", "Choose")
+            };
+            Some(json!({
+                "answer": {"kind": kind, "options": options},
+                "actions": [
+                    {"id": action, "label": label},
+                    {"id": "dismiss", "label": "Dismiss"},
+                    {"id": "open", "label": "Open session"}
+                ],
+                "answer_path": "mailbox"
+            }))
+        }
+    };
+    let mut body = json!({"request_id": request_id(), "title": question});
+    if let Some(request) = request {
+        body["request"] = request;
+    }
+    if let Some(text) = value(&flags, "--body") {
+        body["body"] = json!(text);
+    }
+    if let Some(key) = value(&flags, "--key") {
+        body["key"] = json!(key);
+        // Asking again with the same key is the same request.
+        body["request_id"] = json!(format!("ask-{key}"));
+    }
+    let wait = match (value(&flags, "--wait"), value(&flags, "--no-wait")) {
+        (Some(_), Some(_)) => return Err("Use --wait or --no-wait, not both.".into()),
+        (Some(secs), None) => Some(
+            secs.parse::<u64>()
+                .map_err(|_| "--wait takes a whole number of seconds.")?,
+        ),
+        (None, Some(_)) => Some(0),
+        (None, None) => None,
+    };
+    Ok(Plan::Ask(body, wait))
+}
+
+fn report(args: &[String]) -> Result<Plan, String> {
+    if args.is_empty() || help_asked(args) {
+        return Ok(Plan::Help(REPORT_HELP));
+    }
+    let (words, flags) = split(args, &["--problem"])?;
+    only(&flags, &["--body", "--problem"], "vapor report")?;
+    let title = words.join(" ");
+    if title.trim().is_empty() {
+        return Err("Write the report's title after `vapor report`.".into());
+    }
+    let kind = if value(&flags, "--problem").is_some() {
+        "problem"
+    } else {
+        "report"
+    };
+    let mut body = json!({"request_id": request_id(), "kind": kind, "title": title});
+    if let Some(text) = value(&flags, "--body") {
+        body["body"] = json!(text);
+    }
+    Ok(Plan::Write("/v2/notifications".into(), body))
+}
+
+/// The token a write sends: the session's own inside a session, else the person's.
+fn token(client: &VaporClient) -> Result<String, String> {
+    let local = client.endpoint().is_some_and(|e| e.is_local());
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    write_token(
+        local,
+        crate::client::session_token_from_env(),
+        std::env::var("VAPOR_AUTH_TOKEN").ok(),
+        home.as_deref(),
+    )
+    .map_err(|e| e.replace("Triggers are written", "Notifications change"))
+}
+
+/// Names the session an ask or a report comes from when the session has no token of
+/// its own: the wrapper's session id, which the daemon resolves on this host.
+fn with_session(mut body: Value) -> Value {
+    if crate::client::session_token_from_env().is_none()
+        && let Ok(session) = std::env::var("VAPOR_SESSION_ID")
+        && !session.trim().is_empty()
+    {
+        body["session"] = json!(session);
+    }
+    body
+}
+
+async fn serves(client: &VaporClient) -> Result<(), String> {
+    let (status, meta) = client.v2_get("/v2/meta", Duration::from_secs(10)).await?;
+    let meta = serde_json::from_slice::<Value>(&meta).unwrap_or(Value::Null);
+    if meta["features"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|f| f["name"] == "notifications"))
+    {
+        return Ok(());
+    }
+    Err(match status {
+        403 => "Notifications are reachable only on their own host, not through Cloud Relay."
+            .into(),
+        200..=299 | 404 => "The running daemon predates notification records. Install this version of Vapor and run `vapor daemon restart`.".into(),
+        status => format!("The daemon answered {status} for /v2/meta."),
+    })
+}
+
+async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, String> {
+    let token = token(client)?;
+    let (status, reply) = client
+        .v2_send(
+            "POST",
+            path,
+            Some(body.to_string().as_bytes()),
+            Some(&token),
+            Duration::from_secs(10),
+        )
+        .await?;
+    let text = answer(status, &reply)?;
+    serde_json::from_str(&text).map_err(|e| format!("The daemon's answer was not JSON: {e}."))
+}
+
+/// Waits for the answer to record `id`, a minute at a time, up to `limit` seconds
+/// or until it resolves for `None`.
+async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    loop {
+        let left = limit.map(|l| l.saturating_sub(started.elapsed().as_secs()));
+        let wait = left.unwrap_or(60).min(60);
+        let (status, reply) = client
+            .v2_get(
+                &format!("/v2/notifications/{id}/answer?wait={wait}"),
+                Duration::from_secs(wait + 10),
+            )
+            .await?;
+        let text = answer(status, &reply)?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("The daemon's answer was not JSON: {e}."))?;
+        if value["state"] == "resolved" || left.is_some_and(|l| l <= wait) {
+            return Ok(value);
+        }
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    terminal_safe(&serde_json::to_string_pretty(value).unwrap_or_default())
+}
+
+async fn execute(plan: Plan) -> Result<i32, String> {
+    if let Plan::Help(text) = plan {
+        println!("{text}");
+        return Ok(0);
+    }
+    let client = VaporClient::from_env()?;
+    if let Plan::Forum(question) = &plan {
+        let asked = crate::mission_checkpoint::ask(&client, question).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&asked).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    serves(&client).await?;
+    match plan {
+        Plan::Read(path) => {
+            let (status, reply) = client.v2_get(&path, Duration::from_secs(10)).await?;
+            println!("{}", answer(status, &reply)?);
+            Ok(0)
+        }
+        Plan::Write(path, body) => {
+            let body = if path == "/v2/notifications" {
+                with_session(body)
+            } else {
+                body
+            };
+            println!("{}", pretty(&send(&client, &path, &body).await?));
+            Ok(0)
+        }
+        Plan::Ask(body, wait) => {
+            let opened = send(&client, "/v2/notifications", &with_session(body)).await?;
+            let record = &opened["notification"];
+            if wait == Some(0) {
+                println!("{}", pretty(record));
+                return Ok(0);
+            }
+            let id = record["id"].as_str().ok_or("The daemon named no record.")?;
+            let settled = await_answer(&client, id, wait).await?;
+            println!("{}", pretty(&settled));
+            // A wait that ran out without an answer is not success.
+            Ok(if settled["state"] == "resolved" { 0 } else { 2 })
+        }
+        Plan::Help(_) | Plan::Forum(_) => Ok(0),
+    }
+}
+
+/// Runs `vapor notification ...` and returns the exit code.
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    execute(notification(args)?).await
+}
+
+/// Runs `vapor ask ...` and returns the exit code.
+pub async fn run_ask(args: &[String]) -> Result<i32, String> {
+    execute(ask(args)?).await
+}
+
+/// Runs `vapor report ...` and returns the exit code.
+pub async fn run_report(args: &[String]) -> Result<i32, String> {
+    execute(report(args)?).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn write(plan: Plan) -> (String, Value) {
+        match plan {
+            Plan::Write(path, body) => (path, body),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn notification_commands_name_one_route_each() {
+        assert_eq!(
+            notification(&args("ls --all --limit 5")).unwrap(),
+            Plan::Read("/v2/notifications?all=true&limit=5".into())
+        );
+        assert_eq!(
+            notification(&args("status")).unwrap(),
+            Plan::Read("/v2/notifications/count".into())
+        );
+        let (path, body) = write(notification(&args("snooze ntf_1 --for 2h")).unwrap());
+        assert_eq!(path, "/v2/notifications/ntf_1/snooze");
+        assert_eq!(body["seconds"], 7200);
+        assert_eq!(body["request_id"].as_str().unwrap().len(), 32);
+        let (_, body) = write(notification(&args("answer ntf_1 --choose a --choose b")).unwrap());
+        assert_eq!(body["action"], "choose_many");
+        assert_eq!(body["value"], json!(["a", "b"]));
+        let (_, body) = write(
+            notification(&args(
+                "answer ntf_1 --reply yes --seen 2026-12-08T00:00:00.000Z",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(body["text"], "yes");
+        assert_eq!(body["seen_updated"], "2026-12-08T00:00:00.000Z");
+        let (path, body) = write(notification(&args("resolve ntf_1")).unwrap());
+        assert_eq!(path, "/v2/notifications/ntf_1/resolve");
+        assert_eq!(body["reason"], "withdrawn");
+        for refused in [
+            "show",
+            "show a/b",
+            "ack ntf_1 --for 2",
+            "snooze ntf_1 --for 0",
+            "answer ntf_1 --choose a --reply b",
+            "ls --session a/b",
+            "frob",
+        ] {
+            assert!(notification(&args(refused)).is_err(), "{refused}");
+        }
+        assert_eq!(notification(&args("ls --help")).unwrap(), Plan::Help(HELP));
+    }
+
+    #[test]
+    fn ask_builds_a_request_and_report_a_passive_record() {
+        let Plan::Ask(body, wait) = ask(&args(
+            "Which database? --choice Postgres --choice SQLite --wait 30",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(wait, Some(30));
+        assert_eq!(body["title"], "Which database?");
+        assert_eq!(
+            body["request"]["answer"]["options"],
+            json!(["Postgres", "SQLite"])
+        );
+        assert_eq!(body["request"]["answer_path"], "mailbox");
+        let Plan::Ask(body, wait) = ask(&args("Ready? --no-wait --key ready")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(wait, Some(0));
+        assert!(
+            body.get("request").is_none(),
+            "the daemon answers with text by default"
+        );
+        assert_eq!(body["request_id"], "ask-ready");
+        assert_eq!(
+            ask(&args("--forum Is it done?")).unwrap(),
+            Plan::Forum("Is it done?".into())
+        );
+        assert!(ask(&args("Pick --choice one")).is_err());
+        assert!(ask(&args("Pick --wait 3 --no-wait")).is_err());
+        let (path, body) = write(report(&args("Tests pass --problem --body all")).unwrap());
+        assert_eq!(path, "/v2/notifications");
+        assert_eq!(
+            (body["kind"].as_str(), body["body"].as_str()),
+            (Some("problem"), Some("all"))
+        );
+        assert_eq!(write(report(&args("Done")).unwrap()).1["kind"], "report");
+    }
+
+    #[test]
+    fn durations_read_as_seconds() {
+        assert_eq!(duration("90").unwrap(), 90);
+        assert_eq!(duration("10m").unwrap(), 600);
+        assert_eq!(duration("1d").unwrap(), 86_400);
+        assert!(duration("5w").is_err());
+        assert!(duration("m").is_err());
+    }
+}
