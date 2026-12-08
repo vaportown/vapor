@@ -286,6 +286,19 @@ fn has_empty_input_box(lines: &[String], placeholders: &[&str]) -> bool {
     false
 }
 
+/// Returns the text currently sitting in the provider's input composer: the
+/// remainder of the bottom-most prompt-prefixed line (`❯`, `›`, `>`), trimmed.
+/// `Some("")` means an empty composer; `None` means no composer is visible.
+///
+/// Wrapped drafts only report their first visual line, which is enough to
+/// recognize a prompt that was typed but never submitted.
+#[must_use]
+pub fn input_draft(lines: &[String]) -> Option<String> {
+    lines.iter().rev().find_map(|line| {
+        strip_prompt_prefix(strip_box_edges(line)).map(|rest| rest.trim().to_string())
+    })
+}
+
 fn strip_box_edges(line: &str) -> &str {
     line.trim()
         .trim_matches(|c| matches!(c, '│' | '┃' | '|'))
@@ -391,5 +404,32 @@ mod tests {
             classify(ProviderKind::Codex, &s),
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
         );
+    }
+
+    #[test]
+    fn input_draft_reports_unsubmitted_composer_text() {
+        let lines = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let pending = lines(&[
+            "  Claude Code v2.1.339",
+            "────────────────────",
+            "❯ You are continuing an active coding session in `/repo` after an",
+            "  automatic account rotation. Read the handoff bundle.",
+            "────────────────────",
+            "  ⏵⏵ auto mode on (shift+tab to cycle)",
+        ]);
+        assert_eq!(
+            input_draft(&pending).as_deref(),
+            Some("You are continuing an active coding session in `/repo` after an")
+        );
+
+        let submitted = lines(&[
+            "> You are continuing an active coding session",
+            "  Reading handoff…",
+            "│ ❯                 │",
+        ]);
+        assert_eq!(input_draft(&submitted).as_deref(), Some(""));
+
+        assert_eq!(input_draft(&lines(&["no composer here"])), None);
     }
 }

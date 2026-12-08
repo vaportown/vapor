@@ -18,11 +18,53 @@ use vapor_proto::{
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, ProgramStatus, ScreenClassification, VtScreen,
-    classify, encode_osc_7501,
+    classify, encode_osc_7501, input_draft,
 };
 
 const SCREEN_SCROLLBACK: usize = 256;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Pause between typing an injected prompt and pressing Enter. TUI input layers
+/// (Ink in Claude Code, ratatui in Codex) read a single large burst as a paste, so
+/// a CR in the same read as the text lands inside the paste and never submits.
+const SUBMIT_SETTLE: Duration = Duration::from_millis(200);
+/// Wait after Enter before checking whether the prompt is still in the composer.
+const SUBMIT_VERIFY_DELAY: Duration = Duration::from_millis(1500);
+/// Extra Enter presses sent while an injected prompt sits unsubmitted in the composer.
+const SUBMIT_MAX_RETRIES: u8 = 3;
+/// Characters of the collapsed prompt used to recognize it in the composer.
+const SUBMIT_NEEDLE_CHARS: usize = 24;
+
+/// Tracks injected prompts until they leave the composer, re-pressing Enter when
+/// the first CR was swallowed (for example, merged into a paste burst).
+#[derive(Debug)]
+struct PendingSubmit {
+    needles: Vec<String>,
+    next_check: Instant,
+    retries_left: u8,
+}
+
+impl PendingSubmit {
+    fn new(prompts: &[String], now: Instant) -> Option<Self> {
+        let needles: Vec<String> = prompts
+            .iter()
+            .map(|p| p.chars().take(SUBMIT_NEEDLE_CHARS).collect::<String>())
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        (!needles.is_empty()).then(|| Self {
+            needles,
+            next_check: now + SUBMIT_VERIFY_DELAY,
+            retries_left: SUBMIT_MAX_RETRIES,
+        })
+    }
+
+    /// Returns `true` when an injected prompt is still waiting in the composer.
+    fn is_stuck(&self, screen: &VtScreen) -> bool {
+        let lines = screen.visible_lines();
+        input_draft(&lines).is_some_and(|draft| {
+            !draft.is_empty() && self.needles.iter().any(|n| draft.starts_with(n.trim()))
+        })
+    }
+}
 
 /// Optional hook to customize a `SpawnSpec` before launching a child process
 /// (e.g., for deterministic test harnesses overriding the binary per account).
@@ -200,13 +242,28 @@ impl LivePty {
         })
     }
 
-    fn write_line(&mut self, line: &str) -> Result<(), String> {
+    /// Types `line` (collapsed to one line) into the child, then presses Enter as a
+    /// separate keystroke after `SUBMIT_SETTLE`. Returns the collapsed text.
+    ///
+    /// The Enter is best-effort: a child that exits during the settle window
+    /// surfaces as EOF in the main loop rather than as a delivery error.
+    fn write_prompt(&mut self, line: &str) -> Result<String, String> {
         let collapsed = collapse_prompt_line(line);
         self.writer
             .write_all(collapsed.as_bytes())
-            .and_then(|()| self.writer.write_all(b"\r"))
             .and_then(|()| self.writer.flush())
-            .map_err(|e| format!("failed to write prompt to PTY: {e}"))
+            .map_err(|e| format!("failed to write prompt to PTY: {e}"))?;
+        std::thread::sleep(SUBMIT_SETTLE);
+        self.press_enter();
+        Ok(collapsed)
+    }
+
+    /// Sends a lone CR. Errors are ignored: they only occur once the child is gone.
+    fn press_enter(&mut self) {
+        let _ = self
+            .writer
+            .write_all(b"\r")
+            .and_then(|()| self.writer.flush());
     }
 
     fn kill_and_reap(&mut self) {
@@ -382,6 +439,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut reset_tried_epoch: Option<u64> = None;
         let mut reset_redeemed_active = false;
+        let mut pending_submit: Option<PendingSubmit> = None;
 
         emit_osc(
             &mut host_out,
@@ -394,8 +452,22 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             // Forward any host stdin bytes to the active PTY.
             if let Some(in_rx) = &host_in {
                 while let Ok(bytes) = in_rx.try_recv() {
+                    // The user took over the composer: never press Enter on their behalf.
+                    pending_submit = None;
                     let _ = active.writer.write_all(&bytes);
                     let _ = active.writer.flush();
+                }
+            }
+
+            if let Some(pending) = pending_submit.as_mut()
+                && Instant::now() >= pending.next_check
+            {
+                if pending.retries_left > 0 && pending.is_stuck(&active.screen) {
+                    pending.retries_left -= 1;
+                    pending.next_check = Instant::now() + SUBMIT_VERIFY_DELAY;
+                    active.press_enter();
+                } else {
+                    pending_submit = None;
                 }
             }
 
@@ -496,6 +568,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                             &mut host_out,
                             &mut last_osc_status,
                             &mut handoff_receipts,
+                            &mut pending_submit,
                         )?;
 
                         if swapped {
@@ -590,6 +663,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
         handoff_receipts: &mut Vec<HandoffReceipt>,
+        pending_submit: &mut Option<PendingSubmit>,
     ) -> Result<bool, String> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut swapped = false;
@@ -801,9 +875,11 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         last_osc_status,
                     )?;
 
+                    let mut delivered = Vec::with_capacity(deliver_prompts.len());
                     for prompt in &deliver_prompts {
-                        active.write_line(&prompt.text)?;
+                        delivered.push(active.write_prompt(&prompt.text)?);
                     }
+                    *pending_submit = PendingSubmit::new(&delivered, Instant::now());
 
                     let receipt = HandoffReceipt {
                         session_id: self.config.session_id.clone(),
@@ -1335,6 +1411,80 @@ mod tests {
                 .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
             "expected HandoffCommitted PoolEvent: {recorded:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuation_prompt_is_resubmitted_when_first_enter_is_swallowed() {
+        let dir = unique_temp_dir("swallowed-enter");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            "#!/bin/sh\n\
+             printf \"You've hit your usage limit for Codex\\r\\n\"\n\
+             sleep 5\n",
+        );
+
+        // Replacement: shows an empty composer, then treats the first CR as part of a
+        // paste (prompt stays in the composer). Only a second Enter submits it.
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            "#!/bin/bash\n\
+             stty -echo\n\
+             printf \"\\r\\n› \\r\\n\"\n\
+             IFS= read -r first\n\
+             printf \"\\r\\n› %s\\r\\n\" \"$first\"\n\
+             if IFS= read -r -t 10 second; then\n\
+               printf \"\\r\\nSUBMITTED-ON-RETRY\\r\\n› \\r\\n\"\n\
+               sleep 0.1\n\
+               exit 0\n\
+             fi\n\
+             exit 3\n",
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("swallowed-enter-sess".to_string());
+        config.handoff_dir = dir.join("handoffs");
+
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let out = BufWriter::default();
+        let out_probe = out.clone();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                spec.program = if acc.id.0 == "codex:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(out, None)
+            .expect("runner should complete handoff");
+
+        let text = out_probe.text();
+        assert_eq!(
+            outcome.exit_code, 0,
+            "replacement never received a second Enter; output:\n{text}"
+        );
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert!(text.contains("SUBMITTED-ON-RETRY"), "output:\n{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }
