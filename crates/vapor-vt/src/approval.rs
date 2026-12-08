@@ -860,14 +860,18 @@ const CODEX_KEY_ROWS: [&str; 2] = [
     "Press enter to confirm or esc to cancel or o to open thread",
 ];
 
+/// Most arguments Codex shows in a tool call's approval
+/// (`APPROVAL_TOOL_PARAM_DISPLAY_LIMIT`).
+const CODEX_SHOWN_ARGUMENTS: usize = 3;
+
 /// The key row under a Codex MCP tool approval.
 const CODEX_TOOL_KEY_ROW: &str = "enter to submit | esc to cancel";
 
 /// Rows of Codex prompts that are for the person and never for Vapor: switching to a
 /// cheaper model, rate limits, folder trust, a form an MCP server asks to fill, the
-/// questions Codex itself asks, links and app installs. A request that shows one of these
-/// is never answered: alone it is not read at all, and inside a request it makes the
-/// request unclear.
+/// questions Codex itself asks, links and app installs. Alone, each of these prompts is
+/// not read because its layout is not an approval's. This list is a second guard: a row
+/// from it inside a request that does read makes that request unclear.
 const CODEX_NEVER: [&str; 12] = [
     "for lower credit usage?",
     "Approaching rate limits",
@@ -903,6 +907,8 @@ const CLIPPED: &str = "Codex hid part of the request.";
 const NEVER: &str = "The request shows a question Vapor never answers.";
 const GRANTS_FILES: &str = "The request grants access to files.";
 const UNKNOWN: &str = "Vapor does not know this kind of request.";
+const CONTROL_KEYS: &str = "The input is more than one line of plain text.";
+const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's arguments.";
 
 /// Codex draws a request as a question ("Would you like to …?", or "Do you want to approve
 /// network access to …?"), labelled detail rows (`Reason:`, `Destination:`, `Input:`,
@@ -995,6 +1001,11 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
             && label.starts_with(|c: char| c.is_ascii_uppercase())
         {
+            // A label drawn twice may be a reason that wrapped onto a row shaped like a
+            // label, which would hide the real one. Only a patch names several files.
+            if label != "Destination" && fields.iter().any(|(seen, _)| seen == label) {
+                unclear = Some(AMBIGUOUS);
+            }
             fields.push((label.to_string(), vec![value]));
         } else if let Some((_, values)) = fields.last_mut() {
             values.push(text);
@@ -1028,14 +1039,23 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             None => return None,
         }
     } else if question == "Would you like to make the following edits?" {
-        match field("Destination") {
-            Some(destination) => (
+        // Every file the patch touches, one per line.
+        let destinations: Vec<String> = fields
+            .iter()
+            .filter(|(label, _)| label == "Destination")
+            .map(|(_, values)| joined(values, cols))
+            .collect();
+        if destinations.iter().any(|d| d == "unavailable") {
+            unclear = unclear.or(Some(UNKNOWN));
+        }
+        match destinations.is_empty() {
+            false => (
                 ApprovalKind::Edit,
-                destination,
+                destinations.join("\n"),
                 field("Reason").or_else(|| field("Description")),
             ),
-            None if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
-            None => return None,
+            true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
+            true => return None,
         }
     } else if question.starts_with("Would you like to send input to ") {
         // Keys typed into a running process: read as a command, so the floor sees them.
@@ -1044,6 +1064,20 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             Some([one]) => debug_string(one),
             _ => None,
         };
+        // Vapor cannot tell what reads the input: a shell, a REPL or a remote session.
+        // Only one printable line, with at most one Enter after it, is clear. Control keys
+        // could edit, interrupt or run what comes before or after them.
+        if let Some(input) = &summary {
+            let line = input
+                .strip_suffix('\n')
+                .or_else(|| input.strip_suffix('\r'))
+                .unwrap_or(input);
+            if line.trim().is_empty() || line.chars().any(char::is_control) {
+                unclear = unclear.or(Some(CONTROL_KEYS));
+            }
+        }
+        // Input with no text is still read, as Codex shows it, for the person.
+        let summary = summary.filter(|input| !input.is_empty());
         let summary = summary.unwrap_or_else(|| {
             unclear = unclear.or(Some(UNKNOWN));
             field("Input").unwrap_or_else(|| question.to_string())
@@ -1080,8 +1114,17 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         unclear = Some(UNKNOWN);
     }
     // A grant of file access, with a command or alone, names paths the floor cannot place
-    // against the working folder from here.
-    if field("Permission rule").is_some_and(|rule| rule.contains('`') || rule.contains("glob")) {
+    // against the working folder from here. Every row but the command's is checked: a
+    // rule that wrapped, or a second rule, is still a rule.
+    let command_rows = fields
+        .iter()
+        .find(|(label, _)| label == "$")
+        .map_or(0, |(_, rows)| rows.len());
+    if fields.iter().any(|(label, _)| label == "Permission rule")
+        && details[..details.len() - command_rows]
+            .iter()
+            .any(|row| row.contains('`') || row.contains("glob"))
+    {
         unclear = unclear.or(Some(GRANTS_FILES));
     }
     if clipped {
@@ -1144,7 +1187,11 @@ fn debug_string(text: &str) -> Option<String> {
 /// `name: value` rows, choices with `Allow  Run the tool and continue` first and
 /// `Cancel  Cancel this tool call` last, and the key row "enter to submit | esc to
 /// cancel". The summary reads `<server> - <tool>(<arguments>)`. An argument Codex cut
-/// short with `...`, or a question in other words, is unclear.
+/// short with `...`, a value that wrapped, three or more arguments (Codex may have hidden
+/// more), or a question in other words, is unclear.
+///
+/// Codex tells a tool call from a server's own question by the request's metadata, so an
+/// MCP server could draw this layout itself. Allowing it would only answer that server.
 fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (_, above) = rows.split_last()?;
     let (selected, count, first_row) = choices(
@@ -1168,6 +1215,17 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .any(|row| row.ends_with("...") || row.ends_with('…'))
     {
         unclear = unclear.or(Some(CUT_SHORT));
+    }
+    // Codex shows at most three arguments, sorted by name, and marks none it leaves out.
+    if arguments.len() >= CODEX_SHOWN_ARGUMENTS {
+        unclear = unclear.or(Some(HIDDEN_ARGUMENTS));
+    }
+    // Each argument is one `name: value` row; anything else is a value that wrapped.
+    if arguments.iter().any(|row| {
+        row.split_once(": ")
+            .is_none_or(|(name, _)| name.is_empty() || name.starts_with(char::is_whitespace))
+    }) {
+        unclear = unclear.or(Some(UNKNOWN));
     }
     let call = question
         .strip_prefix("Allow the ")
@@ -2693,6 +2751,121 @@ mod tests {
         let mut tool = CODEX_TOOL.to_vec();
         tool[2] = "  note: Codex cannot display this form";
         assert_eq!(codex_rows(&tool).unwrap().unclear, Some(NEVER));
+    }
+
+    fn codex_input(input: &str) -> ApprovalRequest {
+        let row = format!("  Input: {input}");
+        codex_rows(&[
+            "  Would you like to send input to terminal 3?",
+            &row,
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap()
+    }
+
+    // Review: control keys in sent input were read as a clear command, and the floor
+    // glued them onto the next word.
+    #[test]
+    fn codex_input_is_clear_only_as_one_printable_line() {
+        assert_eq!(codex_input("\"ls -la\\n\"").unclear, None);
+        assert_eq!(codex_input("\"ls -la\\r\"").unclear, None);
+        assert_eq!(codex_input("\"ls -la\"").unclear, None);
+        for input in [
+            "\"ok\\u{3}rm -rf ~\\r\"",
+            "\"\\u{15}rm -rf ~\\n\"",
+            "\"\\u{1b}[A\\n\"",
+            "\"echo a\\rrm -rf ~\\n\"",
+            "\"echo a\\nrm -rf ~\\n\"",
+            "\"ls\\n\\n\"",
+            "\"\\t\\n\"",
+            "\"\\u{4}\"",
+            "\"\"",
+        ] {
+            assert!(codex_input(input).unclear.is_some(), "{input}");
+        }
+    }
+
+    // Review: Codex shows at most three of a tool call's arguments, with no mark for the
+    // rest, and a value that wraps is not an argument row.
+    #[test]
+    fn a_codex_tool_call_with_arguments_codex_may_have_hidden_is_unclear() {
+        let mut two = CODEX_TOOL.to_vec();
+        two.insert(3, "  mode: plain");
+        assert_eq!(codex_rows(&two).unwrap().unclear, None);
+        let mut three = two.clone();
+        three.insert(4, "  zeta: last");
+        assert_eq!(codex_rows(&three).unwrap().unclear, Some(HIDDEN_ARGUMENTS));
+        let mut wrapped = CODEX_TOOL.to_vec();
+        wrapped.insert(3, "continues the value above");
+        assert_eq!(codex_rows(&wrapped).unwrap().unclear, Some(UNKNOWN));
+    }
+
+    // Review: a model-written reason that wrapped onto a row shaped like a label hid the
+    // real permission rule, which was read first-match.
+    #[test]
+    fn a_repeated_codex_label_or_a_file_grant_anywhere_is_unclear() {
+        let request = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            &format!("  Reason: {}", "x".repeat(108)),
+            "  Permission rule: network",
+            "  Permission rule: write `/Users/me/.zshrc`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(request.unclear.is_some());
+        let wrapped_rule = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            "  Permission rule: network; write",
+            "  `/Users/me/.zshrc`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(wrapped_rule.unclear, Some(GRANTS_FILES));
+        let reason_twice = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Reason: tests",
+            "  Reason: more",
+            "  $ echo hi",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(reason_twice.unclear, Some(AMBIGUOUS));
+    }
+
+    // Every file a patch touches is read, not only the first.
+    #[test]
+    fn a_codex_edit_reads_every_destination() {
+        let request = codex_rows(&[
+            "  Would you like to make the following edits?",
+            "  Description: Apply proposed file edits",
+            "  Destination: /work/notes.txt",
+            "  Destination: /Users/me/.zshrc",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for these files (a)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(request.kind, ApprovalKind::Edit);
+        assert_eq!(request.summary, "/work/notes.txt\n/Users/me/.zshrc");
+        assert_eq!(request.unclear, None);
+        let unavailable = codex_rows(&[
+            "  Would you like to make the following edits?",
+            "  Destination: unavailable",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(unavailable.unclear.is_some());
     }
 
     #[test]

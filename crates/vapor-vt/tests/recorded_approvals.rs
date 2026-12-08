@@ -2,7 +2,10 @@
 //!
 //! Each `.raw` file in `fixtures/` is what a client wrote to a 120x40 terminal up to the
 //! moment it waited on the request. Only the working folder's path was changed, to a
-//! neutral one of the same length, so every cursor position still holds.
+//! neutral one of the same length, so every cursor position still holds. In
+//! `codex-command-approval` and `codex-edit-approval`, the names of the MCP servers Codex
+//! started were changed the same way. The other Codex recordings were made with only a
+//! test MCP server, `vcanary`, enabled.
 //!
 //! - `claude-bash-approval-120x40.raw`: Claude Code 2.1.339 asks to run a command.
 //! - `claude-create-file-approval-120x40.raw`: the same asks to create a file.
@@ -172,7 +175,7 @@ fn codex_permission_grant() {
     assert_eq!(request.summary, "Grant permissions: network");
     assert_eq!(
         request.reason.as_deref(),
-        Some("Requesting network access for this turn at your direction.")
+        Some("Network access for this turn, as requested.")
     );
     assert_eq!(request.unclear, None);
     assert_eq!((request.selected, request.choice_count), (0, 4));
