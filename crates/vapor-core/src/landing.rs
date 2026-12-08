@@ -1,0 +1,1554 @@
+//! Landing: the decisions `vapord` takes while it watches a pushed pull request.
+//!
+//! [`step`] is a pure reducer. The daemon reads the forge, hands what it read to
+//! `step` as an [`Observation`], carries out the [`Effect`]s it returns, and stores
+//! the [`LandingState`]. Nothing here reads a clock, a file, or the network, so the
+//! simulator replays any sequence of observations against the same code.
+//!
+//! The rules, in the order `step` applies them to a poll:
+//!
+//! 1. A final phase (`merged`, `abandoned`) changes nothing and returns no effects.
+//! 2. A new head commit clears everything known about the previous one and returns
+//!    the landing to `checking`.
+//! 3. A merged pull request is reported once. It is `advisory` while checks still
+//!    run, for at most [`ADVISORY_SECS`], and `merged` after.
+//! 4. A pull request closed without merging, or a landing older than
+//!    [`MAX_AGE_SECS`], is `abandoned`.
+//! 5. Any failed or cancelled check on the head commit, required or not, makes the
+//!    landing `failed`, and only a new head commit leaves that phase.
+//! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
+//!    abandons the landing and says so once.
+//! 7. The merge is queued once every member of the required set passed, and never
+//!    for a draft, a pull request labelled [`HOLD_LABEL`], or a landing registered
+//!    to watch only.
+//!
+//! Every effect is safe to carry out twice, so the daemon carries the effects out
+//! before it stores the state: a crash between the two repeats them.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use vapor_proto::{LandingPhase, TaskLanding};
+
+/// A head commit with no check after this long is never merged.
+pub const NO_CHECKS_SECS: u64 = 300;
+/// A landing older than this is abandoned.
+pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+/// The longest a merged pull request is watched for checks that still run.
+pub const ADVISORY_SECS: u64 = 3 * 60 * 60;
+/// How many times one head commit's merge is queued before the landing gives up on it.
+pub const MERGE_ATTEMPTS: u32 = 3;
+/// The label that keeps a pull request from being merged.
+pub const HOLD_LABEL: &str = "hold";
+
+const MERGED_KEY: &str = "merged";
+const ADVISORY_FAILED_KEY: &str = "advisory_failed";
+const NO_CHECKS_KEY: &str = "no_checks";
+
+/// The forge's summary of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bucket {
+    Pass,
+    Fail,
+    Pending,
+    Skipping,
+    Cancel,
+}
+
+impl Bucket {
+    /// Reads the forge's word. A word this build does not know counts as pending:
+    /// it neither passes a check nor fails it.
+    #[must_use]
+    pub fn parse(word: &str) -> Self {
+        match word {
+            "pass" => Self::Pass,
+            "fail" => Self::Fail,
+            "skipping" => Self::Skipping,
+            "cancel" => Self::Cancel,
+            _ => Self::Pending,
+        }
+    }
+
+    /// Whether the check failed. A cancelled check counts as failed.
+    #[must_use]
+    pub fn failed(self) -> bool {
+        matches!(self, Self::Fail | Self::Cancel)
+    }
+
+    fn passed_or_skipped(self) -> bool {
+        matches!(self, Self::Pass | Self::Skipping)
+    }
+}
+
+/// One check on the head commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub bucket: Bucket,
+    /// The workflow the check belongs to, empty for a status another service posted.
+    #[serde(default)]
+    pub workflow: String,
+    /// The forge's page for the check, empty when it has none.
+    #[serde(default)]
+    pub link: String,
+}
+
+/// Whether a pull request is open, closed without merging, or merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// What one read of the pull request found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrView {
+    pub state: PrState,
+    pub draft: bool,
+    /// The head commit. An empty one makes the poll count as a forge error.
+    pub head_sha: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The forge already holds a queued merge for this pull request.
+    #[serde(default)]
+    pub auto_merge: bool,
+}
+
+/// What the daemon learned since the last step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    /// One complete read: the pull request, the checks on its head commit, and the
+    /// names the forge calls required (empty when the repository requires none).
+    Poll {
+        pr: PrView,
+        checks: Vec<Check>,
+        required: Vec<String>,
+    },
+    /// The forge could not be read. Never a check failure.
+    ForgeError,
+    /// The forge refused the [`Effect::QueueMerge`] for `sha`.
+    MergeFailed { sha: String },
+    /// The person or the session cancelled the landing.
+    Cancelled,
+}
+
+/// The kind of message a landing sends to its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyKind {
+    /// A check failed on the head commit.
+    Failed,
+    /// The pull request merged.
+    Merged,
+    /// A check failed after the pull request merged.
+    AdvisoryFailed,
+    /// The head commit has no checks, so the landing gave up.
+    NoChecks,
+    /// The forge refused the merge [`MERGE_ATTEMPTS`] times.
+    MergeFailed,
+}
+
+impl NotifyKind {
+    /// The word message keys use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Merged => MERGED_KEY,
+            Self::AdvisoryFailed => ADVISORY_FAILED_KEY,
+            Self::NoChecks => NO_CHECKS_KEY,
+            Self::MergeFailed => "merge_failed",
+        }
+    }
+}
+
+/// What the daemon does after a step. Each is safe to carry out twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Queue the squash merge, bound to this head commit.
+    QueueMerge { sha: String },
+    /// Save the failed log of this check, which [`job_ref`] can address. Always
+    /// followed by the [`Effect::Notify`] that names the check.
+    FetchLog { check: Check },
+    /// Send the session one message. `key` is unique within the landing, so a
+    /// message stored under it is sent once.
+    Notify { key: String, kind: NotifyKind },
+    /// The landing is over: stop polling.
+    Stop,
+}
+
+/// The names that gate a merge, and whether the repository named them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredSet {
+    pub names: BTreeSet<String>,
+    /// The forge named no required check, so the names were chosen here and the
+    /// landing is the only gate before the merge.
+    pub fallback: bool,
+}
+
+/// The required set for one read of a head commit.
+///
+/// The forge's own list wins when it has any name. Without one the set is every
+/// check that is not skipped and belongs to a workflow; when no check does, every
+/// check that is not skipped.
+#[must_use]
+pub fn required_set(checks: &[Check], required: &[String]) -> RequiredSet {
+    let named: BTreeSet<String> = required
+        .iter()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .collect();
+    if !named.is_empty() {
+        return RequiredSet {
+            names: named,
+            fallback: false,
+        };
+    }
+    let live = || checks.iter().filter(|c| c.bucket != Bucket::Skipping);
+    let mut names: BTreeSet<String> = live()
+        .filter(|c| !c.workflow.is_empty())
+        .map(|c| c.name.clone())
+        .collect();
+    if names.is_empty() {
+        names = live().map(|c| c.name.clone()).collect();
+    }
+    RequiredSet {
+        names,
+        fallback: true,
+    }
+}
+
+/// Everything a landing remembers between polls. Stored as JSON beside the landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingState {
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    /// Whether to queue the merge. The daemon may change it between steps.
+    pub merge: bool,
+    pub phase: LandingPhase,
+    /// When the landing was registered, in seconds.
+    pub created: u64,
+    /// The head commit the rest describes, empty before the first poll.
+    #[serde(default)]
+    pub head_sha: String,
+    /// When `head_sha` was first seen.
+    #[serde(default)]
+    pub sha_since: u64,
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_total: u32,
+    #[serde(default)]
+    pub detail: String,
+    /// The check the last failure message names.
+    #[serde(default)]
+    pub failed_check: Option<Check>,
+    /// Every name the forge called required on `head_sha`.
+    #[serde(default)]
+    required_seen: BTreeSet<String>,
+    /// The fallback set that was complete on the previous poll.
+    #[serde(default)]
+    stable: Option<BTreeSet<String>>,
+    /// A failure with no log was seen once and waits for the next poll to confirm it.
+    #[serde(default)]
+    unconfirmed_failure: bool,
+    #[serde(default)]
+    merge_attempts: u32,
+    /// The forge refused the merge of `head_sha` too often to try again.
+    #[serde(default)]
+    merge_blocked: bool,
+    #[serde(default)]
+    merged_at: Option<u64>,
+    /// The key of every message sent, so none is sent twice.
+    #[serde(default)]
+    notified: BTreeSet<String>,
+    /// Forge errors in a row.
+    #[serde(default)]
+    errors: u32,
+}
+
+impl LandingState {
+    /// A landing registered at `now`, before its first poll.
+    #[must_use]
+    pub fn new(repo: &str, pr: u64, url: &str, merge: bool, now: u64) -> Self {
+        Self {
+            repo: repo.to_owned(),
+            pr,
+            url: url.to_owned(),
+            merge,
+            phase: LandingPhase::Checking,
+            created: now,
+            head_sha: String::new(),
+            sha_since: now,
+            checks_passed: 0,
+            checks_total: 0,
+            detail: String::new(),
+            failed_check: None,
+            required_seen: BTreeSet::new(),
+            stable: None,
+            unconfirmed_failure: false,
+            merge_attempts: 0,
+            merge_blocked: false,
+            merged_at: None,
+            notified: BTreeSet::new(),
+            errors: 0,
+        }
+    }
+
+    /// Whether a message was sent under `key`.
+    #[must_use]
+    pub fn notified(&self, key: &str) -> bool {
+        self.notified.contains(key)
+    }
+
+    fn finish(&mut self, phase: LandingPhase, detail: &str, out: &mut Vec<Effect>) {
+        self.phase = phase;
+        self.detail = detail.to_owned();
+        out.push(Effect::Stop);
+    }
+
+    /// Sends a message unless one went out under `key`. Returns whether it is new.
+    fn notify(&mut self, key: String, kind: NotifyKind, out: &mut Vec<Effect>) -> bool {
+        if !self.notified.insert(key.clone()) {
+            return false;
+        }
+        out.push(Effect::Notify { key, kind });
+        true
+    }
+
+    /// Like [`Self::notify`] for a failed check, with its log fetched first.
+    fn notify_failure(
+        &mut self,
+        key: String,
+        kind: NotifyKind,
+        check: &Check,
+        out: &mut Vec<Effect>,
+    ) -> bool {
+        if self.notified.contains(&key) {
+            return false;
+        }
+        if job_ref(&check.link).is_some() {
+            out.push(Effect::FetchLog {
+                check: check.clone(),
+            });
+        }
+        self.failed_check = Some(check.clone());
+        self.notify(key, kind, out)
+    }
+
+    /// Ends a landing that outlived its limit. Returns whether it ended.
+    fn expire(&mut self, now: u64, out: &mut Vec<Effect>) -> bool {
+        if self.phase == LandingPhase::Advisory {
+            let since = self.merged_at.unwrap_or(self.created);
+            if now.saturating_sub(since) >= ADVISORY_SECS {
+                self.finish(LandingPhase::Merged, "", out);
+                return true;
+            }
+            return false;
+        }
+        if now.saturating_sub(self.created) > MAX_AGE_SECS {
+            self.finish(LandingPhase::Abandoned, "timed out after 24 hours", out);
+            return true;
+        }
+        false
+    }
+
+    fn new_head(&mut self, sha: String, now: u64) {
+        self.head_sha = sha;
+        self.sha_since = now;
+        self.required_seen.clear();
+        self.stable = None;
+        self.unconfirmed_failure = false;
+        self.failed_check = None;
+        self.merge_attempts = 0;
+        self.merge_blocked = false;
+        self.detail.clear();
+        // A merged pull request stays merged whatever its head reads afterwards.
+        if self.phase != LandingPhase::Advisory {
+            self.phase = LandingPhase::Checking;
+        }
+    }
+
+    fn poll(
+        &mut self,
+        pr: PrView,
+        checks: &[Check],
+        required: Vec<String>,
+        now: u64,
+        out: &mut Vec<Effect>,
+    ) {
+        if pr.head_sha != self.head_sha {
+            self.new_head(pr.head_sha.clone(), now);
+        }
+        // Every read of this head adds to its required names, whatever comes of it.
+        self.required_seen
+            .extend(required.into_iter().filter(|name| !name.is_empty()));
+        let live = checks.iter().filter(|c| c.bucket != Bucket::Skipping);
+        self.checks_total = clamp(live.count());
+        self.checks_passed = clamp(checks.iter().filter(|c| c.bucket == Bucket::Pass).count());
+
+        match pr.state {
+            PrState::Merged => return self.merged(checks, now, out),
+            PrState::Closed if self.phase != LandingPhase::Advisory => {
+                return self.finish(LandingPhase::Abandoned, "closed without merging", out);
+            }
+            PrState::Closed | PrState::Open => {}
+        }
+        // The forge said merged before and says otherwise: keep what was reported
+        // and let the advisory limit end it.
+        if self.expire(now, out) || self.phase == LandingPhase::Advisory {
+            return;
+        }
+        if self.phase == LandingPhase::Failed {
+            return;
+        }
+        if let Some(check) = worst(checks) {
+            self.stable = None;
+            let count = checks.iter().filter(|c| c.bucket.failed()).count();
+            // A failure with no log to read may be a status that is still settling:
+            // it has to be there on two polls in a row.
+            if job_ref(&check.link).is_none() && !self.unconfirmed_failure {
+                self.unconfirmed_failure = true;
+                return;
+            }
+            self.phase = LandingPhase::Failed;
+            self.detail = failure_detail(&check.name, count);
+            let key = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
+            if !self.notify_failure(key, NotifyKind::Failed, check, out) {
+                self.failed_check = Some(check.clone());
+            }
+            return;
+        }
+        self.unconfirmed_failure = false;
+
+        if checks.is_empty()
+            && self.phase == LandingPhase::Checking
+            && now.saturating_sub(self.sha_since) >= NO_CHECKS_SECS
+        {
+            self.notify(NO_CHECKS_KEY.to_owned(), NotifyKind::NoChecks, out);
+            return self.finish(LandingPhase::Abandoned, "no checks ran", out);
+        }
+        if self.phase == LandingPhase::Merging {
+            return;
+        }
+        if pr.auto_merge {
+            self.phase = LandingPhase::Merging;
+            self.detail.clear();
+            return;
+        }
+        let ready = self.ready(checks);
+        let hold = pr
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
+        let wait = if !ready {
+            ""
+        } else if !self.merge {
+            "checks passed"
+        } else if pr.draft {
+            "draft"
+        } else if hold {
+            "held by the hold label"
+        } else if self.merge_blocked {
+            "the merge could not be queued"
+        } else {
+            self.merge_attempts = self.merge_attempts.saturating_add(1);
+            self.phase = LandingPhase::Merging;
+            self.detail.clear();
+            out.push(Effect::QueueMerge {
+                sha: self.head_sha.clone(),
+            });
+            return;
+        };
+        self.detail = wait.to_owned();
+    }
+
+    /// Whether every member of the required set passed on this poll. Without a
+    /// required check named by the forge, the same complete set has to be there on
+    /// two polls in a row.
+    fn ready(&mut self, checks: &[Check]) -> bool {
+        let named: Vec<String> = self.required_seen.iter().cloned().collect();
+        let set = required_set(checks, &named);
+        let complete = !set.names.is_empty()
+            && set.names.iter().all(|name| {
+                let mut members = checks.iter().filter(|c| c.name == *name).peekable();
+                members.peek().is_some() && members.all(|c| c.bucket.passed_or_skipped())
+            });
+        if !set.fallback {
+            self.stable = None;
+            return complete;
+        }
+        if !complete {
+            self.stable = None;
+            return false;
+        }
+        let same = self.stable.as_ref() == Some(&set.names);
+        self.stable = Some(set.names);
+        same
+    }
+
+    fn merged(&mut self, checks: &[Check], now: u64, out: &mut Vec<Effect>) {
+        let since = match self.merged_at {
+            Some(at) => at,
+            None => {
+                self.merged_at = Some(now);
+                self.notify(MERGED_KEY.to_owned(), NotifyKind::Merged, out);
+                now
+            }
+        };
+        if let Some(check) = worst(checks) {
+            // A failure the session already heard about is not reported again.
+            let heard = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
+            let told = !self.notified.contains(&heard)
+                && self.notify_failure(
+                    ADVISORY_FAILED_KEY.to_owned(),
+                    NotifyKind::AdvisoryFailed,
+                    check,
+                    out,
+                );
+            let detail = if told {
+                format!("{} failed after the merge", label(&check.name))
+            } else {
+                String::new()
+            };
+            return self.finish(LandingPhase::Merged, &detail, out);
+        }
+        let running = checks.iter().any(|c| c.bucket == Bucket::Pending);
+        if running && now.saturating_sub(since) < ADVISORY_SECS {
+            self.phase = LandingPhase::Advisory;
+            self.detail.clear();
+            return;
+        }
+        self.finish(LandingPhase::Merged, "", out);
+    }
+}
+
+fn clamp(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The failed check a message names: one whose log can be fetched when there is
+/// one, and the first by name among equals.
+fn worst(checks: &[Check]) -> Option<&Check> {
+    checks
+        .iter()
+        .filter(|c| c.bucket.failed())
+        .min_by_key(|c| (job_ref(&c.link).is_none(), c.name.as_str()))
+}
+
+/// A check name as interface text: no control characters, at most 60 characters.
+fn label(name: &str) -> String {
+    let text: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    let text = text.trim();
+    if text.is_empty() {
+        "a check".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn failure_detail(name: &str, count: usize) -> String {
+    match count.saturating_sub(1) {
+        0 => format!("{} failed", label(name)),
+        more => format!("{} and {more} more failed", label(name)),
+    }
+}
+
+/// Applies one observation at `now` (seconds) and returns what the daemon does next.
+///
+/// Total: every observation in every state returns, and a final phase absorbs
+/// everything.
+pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect> {
+    let mut out = Vec::new();
+    if state.phase.is_final() {
+        return out;
+    }
+    match seen {
+        // A pull request that merged stays merged: cancelling only ends the watch.
+        Observation::Cancelled if state.phase == LandingPhase::Advisory => {
+            state.finish(LandingPhase::Merged, "", &mut out);
+        }
+        Observation::Cancelled => state.finish(LandingPhase::Abandoned, "cancelled", &mut out),
+        Observation::Poll {
+            pr,
+            checks,
+            required,
+        } if !pr.head_sha.is_empty() => {
+            state.errors = 0;
+            state.poll(pr, &checks, required, now, &mut out);
+        }
+        Observation::Poll { .. } | Observation::ForgeError => {
+            state.errors = state.errors.saturating_add(1);
+            state.expire(now, &mut out);
+        }
+        Observation::MergeFailed { sha } => {
+            if state.phase == LandingPhase::Merging && sha == state.head_sha {
+                state.phase = LandingPhase::Checking;
+                state.stable = None;
+                if state.merge_attempts >= MERGE_ATTEMPTS {
+                    state.merge_blocked = true;
+                    state.detail = "the merge could not be queued".to_owned();
+                    let key = format!("{}/{sha}", NotifyKind::MergeFailed.as_str());
+                    state.notify(key, NotifyKind::MergeFailed, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Seconds until the next poll, or `None` when the landing is over.
+///
+/// A head commit is polled every 20 s for its first 5 minutes, every 30 s until
+/// 20 minutes, and every 60 s after; a merged pull request every 120 s. Forge
+/// errors in a row double a 30 s wait up to 10 minutes.
+#[must_use]
+pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
+    if state.phase.is_final() {
+        return None;
+    }
+    if state.errors > 0 {
+        return Some((30u64 << (state.errors - 1).min(5)).min(600));
+    }
+    if state.phase == LandingPhase::Advisory {
+        return Some(120);
+    }
+    Some(match now.saturating_sub(state.sha_since) {
+        0..300 => 20,
+        300..1200 => 30,
+        _ => 60,
+    })
+}
+
+/// The run and job a check link of the form `.../actions/runs/<run>/job/<job>`
+/// names. Any other link has no log to fetch.
+#[must_use]
+pub fn job_ref(link: &str) -> Option<(u64, u64)> {
+    let path = link.split(['?', '#']).next().unwrap_or(link);
+    let mut parts = path.trim_end_matches('/').rsplit('/');
+    let job = number(parts.next()?)?;
+    if parts.next()? != "job" {
+        return None;
+    }
+    let run = number(parts.next()?)?;
+    (parts.next()? == "runs" && parts.next()? == "actions").then_some((run, job))
+}
+
+fn number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// A check name reduced to ASCII letters, digits, `.`, `_`, and `-`, at most 64
+/// bytes, for a file name or a line typed into a session. Never empty.
+#[must_use]
+pub fn sanitize_check_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches(['-', '.']);
+    if out.is_empty() {
+        "check".to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// The facet value session records carry for this landing.
+#[must_use]
+pub fn facet(state: &LandingState) -> TaskLanding {
+    TaskLanding {
+        repo: state.repo.clone(),
+        pr: state.pr,
+        url: state.url.clone(),
+        phase: state.phase,
+        checks_passed: state.checks_passed,
+        checks_total: state.checks_total,
+        detail: state.detail.clone(),
+    }
+}
+
+/// Checks one step against the landing invariants: `before` and `after` are the
+/// state around `step(state, seen, _)` and `effects` is what it returned.
+///
+/// Property tests and the simulator call this after every step. It reads the
+/// observation itself, so it does not trust the decision it checks.
+pub fn verify_step(
+    before: &LandingState,
+    seen: &Observation,
+    after: &LandingState,
+    effects: &[Effect],
+) -> Result<(), String> {
+    use LandingPhase::{Advisory, Checking, Failed, Merged, Merging};
+
+    if before.phase.is_final() {
+        if after != before || !effects.is_empty() {
+            return Err("a final phase changed or returned effects".into());
+        }
+        return Ok(());
+    }
+    let poll = match seen {
+        Observation::Poll { pr, checks, .. } => Some((pr, checks)),
+        _ => None,
+    };
+    let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
+    let mut merges = 0;
+    let mut stops = 0;
+    let mut keys = BTreeSet::new();
+    for (index, effect) in effects.iter().enumerate() {
+        match effect {
+            Effect::QueueMerge { sha } => {
+                merges += 1;
+                let Some((pr, _)) = poll else {
+                    return Err("a merge was queued without a poll".into());
+                };
+                let held = pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL));
+                if failing {
+                    return Err("a merge was queued with a failed check on the head".into());
+                }
+                if !before.merge || !after.merge {
+                    return Err("a merge was queued for a landing that only watches".into());
+                }
+                if *sha != pr.head_sha || *sha != after.head_sha || sha.is_empty() {
+                    return Err("a merge was queued for a stale head commit".into());
+                }
+                if pr.state != PrState::Open || pr.draft || held || pr.auto_merge {
+                    return Err("a merge was queued for a pull request that takes none".into());
+                }
+                if before.phase == Failed && before.head_sha == *sha {
+                    return Err("a merge was queued from failed on the same head".into());
+                }
+                if after.phase != Merging {
+                    return Err("a queued merge did not enter merging".into());
+                }
+            }
+            Effect::FetchLog { check } => {
+                if !check.bucket.failed() || job_ref(&check.link).is_none() {
+                    return Err("a log was fetched for a check that has none".into());
+                }
+                if !matches!(
+                    effects.get(index + 1),
+                    Some(Effect::Notify {
+                        kind: NotifyKind::Failed | NotifyKind::AdvisoryFailed,
+                        ..
+                    })
+                ) {
+                    return Err("a fetched log has no failure message after it".into());
+                }
+            }
+            Effect::Notify { key, kind } => {
+                if before.notified.contains(key) || !keys.insert(key) {
+                    return Err(format!("the message {key} was sent twice"));
+                }
+                if !after.notified.contains(key) {
+                    return Err(format!("the message {key} was not recorded"));
+                }
+                if !key.starts_with(kind.as_str()) {
+                    return Err(format!("the message {key} is not of its kind"));
+                }
+                let fits = match kind {
+                    NotifyKind::Failed => after.phase == Failed && failing,
+                    NotifyKind::AdvisoryFailed => after.phase == Merged && failing,
+                    NotifyKind::Merged => {
+                        matches!(after.phase, Merged | Advisory)
+                            && poll.is_some_and(|(pr, _)| pr.state == PrState::Merged)
+                    }
+                    NotifyKind::NoChecks => {
+                        after.phase == LandingPhase::Abandoned
+                            && poll.is_some_and(|(_, checks)| checks.is_empty())
+                    }
+                    NotifyKind::MergeFailed => matches!(seen, Observation::MergeFailed { .. }),
+                };
+                if !fits {
+                    return Err(format!("the message {key} does not fit what was seen"));
+                }
+            }
+            Effect::Stop => stops += 1,
+        }
+    }
+    if merges > 1 {
+        return Err("one step queued more than one merge".into());
+    }
+    if stops != usize::from(after.phase.is_final()) {
+        return Err("a landing stops exactly when it reaches a final phase".into());
+    }
+    if matches!(after.phase, Merged | Advisory) && !after.notified.contains(MERGED_KEY) {
+        return Err("a merged landing sent no merged message".into());
+    }
+    if before.phase == Failed
+        && matches!(after.phase, Checking | Merging)
+        && after.head_sha == before.head_sha
+    {
+        return Err("failed was left without a new head commit".into());
+    }
+    if before.phase == Advisory && !matches!(after.phase, Advisory | Merged) {
+        return Err("a merged pull request left the merged phases".into());
+    }
+    if after.phase == Failed && !(failing || before.phase == Failed) {
+        return Err("a landing failed with no failed check".into());
+    }
+    if poll.is_none() && after.phase == Merging && before.phase != Merging {
+        return Err("merging was entered without a poll".into());
+    }
+    if !before.notified.is_subset(&after.notified) {
+        return Err("a sent message was forgotten".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use LandingPhase::{Abandoned, Advisory, Checking, Failed, Merged, Merging};
+
+    const A: &str = "aaaaaaa1";
+    const B: &str = "bbbbbbb2";
+    const JOB: &str = "https://github.com/o/r/actions/runs/11/job/22";
+
+    fn check(name: &str, bucket: Bucket) -> Check {
+        Check {
+            name: name.into(),
+            bucket,
+            workflow: "CI".into(),
+            link: JOB.into(),
+        }
+    }
+
+    fn status(name: &str, bucket: Bucket) -> Check {
+        Check {
+            name: name.into(),
+            bucket,
+            workflow: String::new(),
+            link: "https://ci.example/build/7".into(),
+        }
+    }
+
+    fn open(sha: &str) -> PrView {
+        PrView {
+            state: PrState::Open,
+            draft: false,
+            head_sha: sha.into(),
+            labels: Vec::new(),
+            auto_merge: false,
+        }
+    }
+
+    fn poll(pr: PrView, checks: &[Check], required: &[&str]) -> Observation {
+        Observation::Poll {
+            pr,
+            checks: checks.to_vec(),
+            required: required.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn new() -> LandingState {
+        LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 1_000)
+    }
+
+    /// Steps and checks the invariants on the way.
+    fn go(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect> {
+        let before = state.clone();
+        let effects = step(state, seen.clone(), now);
+        verify_step(&before, &seen, state, &effects).unwrap();
+        effects
+    }
+
+    fn queue(sha: &str) -> Effect {
+        Effect::QueueMerge { sha: sha.into() }
+    }
+
+    fn notify(key: &str, kind: NotifyKind) -> Effect {
+        Effect::Notify {
+            key: key.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn the_required_set_is_the_forges_list_or_a_fallback() {
+        let checks = [
+            check("build", Bucket::Pass),
+            check("lint", Bucket::Skipping),
+            status("deploy", Bucket::Pending),
+        ];
+        let named = required_set(&checks, &["Required".into(), String::new()]);
+        assert!(!named.fallback);
+        assert_eq!(named.names, BTreeSet::from(["Required".to_owned()]));
+
+        // No required name: the checks of a workflow that are not skipped.
+        let fallback = required_set(&checks, &[]);
+        assert!(fallback.fallback);
+        assert_eq!(fallback.names, BTreeSet::from(["build".to_owned()]));
+
+        // No check of a workflow: every check that is not skipped.
+        let statuses = [
+            status("deploy", Bucket::Pending),
+            status("old", Bucket::Skipping),
+        ];
+        let all = required_set(&statuses, &[]);
+        assert_eq!(all.names, BTreeSet::from(["deploy".to_owned()]));
+        assert!(required_set(&[], &[]).names.is_empty());
+    }
+
+    #[test]
+    fn required_checks_pass_then_the_merge_is_queued_and_reported_once() {
+        let mut s = new();
+        let pending = [check("build", Bucket::Pending), check("docs", Bucket::Pass)];
+        assert!(go(&mut s, poll(open(A), &pending, &["build"]), 1_010).is_empty());
+        assert_eq!((s.phase, s.checks_passed, s.checks_total), (Checking, 1, 2));
+        assert_eq!(s.head_sha, A);
+
+        // A check that is not required and still runs does not hold the merge.
+        let passed = [check("build", Bucket::Pass), check("docs", Bucket::Pending)];
+        assert_eq!(
+            go(&mut s, poll(open(A), &passed, &["build"]), 1_030),
+            [queue(A)]
+        );
+        assert_eq!(s.phase, Merging);
+        // While merging nothing is queued again.
+        let queued = PrView {
+            auto_merge: true,
+            ..open(A)
+        };
+        assert!(go(&mut s, poll(queued, &passed, &["build"]), 1_050).is_empty());
+        assert!(go(&mut s, poll(open(A), &passed, &["build"]), 1_055).is_empty());
+
+        let merged = PrView {
+            state: PrState::Merged,
+            ..open(A)
+        };
+        let done = [check("build", Bucket::Pass), check("docs", Bucket::Pass)];
+        assert_eq!(
+            go(&mut s, poll(merged.clone(), &done, &["build"]), 1_070),
+            [notify("merged", NotifyKind::Merged), Effect::Stop]
+        );
+        assert_eq!(s.phase, Merged);
+        assert_eq!(next_poll_secs(&s, 1_070), None);
+        // Final: nothing more happens, whatever is seen.
+        let frozen = s.clone();
+        assert!(go(&mut s, poll(merged, &done, &["build"]), 1_090).is_empty());
+        assert!(go(&mut s, Observation::Cancelled, 1_091).is_empty());
+        assert!(go(&mut s, Observation::ForgeError, 999_999).is_empty());
+        assert_eq!(s, frozen);
+    }
+
+    #[test]
+    fn a_required_check_that_is_missing_or_skipped_is_handled() {
+        let mut s = new();
+        // `build` is required and has not reported yet.
+        let docs = [check("docs", Bucket::Pass)];
+        assert!(go(&mut s, poll(open(A), &docs, &["build"]), 1_010).is_empty());
+        // A name required on this head stays required when a later read omits it.
+        assert!(go(&mut s, poll(open(A), &docs, &[]), 1_030).is_empty());
+        assert!(go(&mut s, poll(open(A), &docs, &[]), 1_050).is_empty());
+        assert_eq!(s.phase, Checking);
+        // A skipped required check counts as passed.
+        let skipped = [
+            check("docs", Bucket::Pass),
+            check("build", Bucket::Skipping),
+        ];
+        assert_eq!(go(&mut s, poll(open(A), &skipped, &[]), 1_070), [queue(A)]);
+
+        // Two checks share a required name: both have to pass.
+        let mut s = new();
+        let twins = [
+            check("build", Bucket::Pass),
+            check("build", Bucket::Pending),
+        ];
+        assert!(go(&mut s, poll(open(A), &twins, &["build"]), 1_010).is_empty());
+    }
+
+    #[test]
+    fn a_new_head_forgets_the_required_names_of_the_old_one() {
+        let mut s = new();
+        let docs = [check("docs", Bucket::Pass)];
+        assert!(go(&mut s, poll(open(A), &docs, &["build"]), 1_010).is_empty());
+        // On the new head the forge names `docs`, and `build` is gone.
+        assert_eq!(
+            go(&mut s, poll(open(B), &docs, &["docs"]), 1_030),
+            [queue(B)]
+        );
+    }
+
+    #[test]
+    fn without_required_checks_the_same_complete_set_is_needed_twice() {
+        let mut s = new();
+        let one = [check("build", Bucket::Pass)];
+        assert!(go(&mut s, poll(open(A), &one, &[]), 1_010).is_empty());
+        // A second workflow check appears: the set changed, so the count restarts.
+        let two = [check("build", Bucket::Pass), check("test", Bucket::Pass)];
+        assert!(go(&mut s, poll(open(A), &two, &[]), 1_030).is_empty());
+        // One of them runs again: not complete.
+        let rerun = [check("build", Bucket::Pass), check("test", Bucket::Pending)];
+        assert!(go(&mut s, poll(open(A), &rerun, &[]), 1_050).is_empty());
+        assert!(go(&mut s, poll(open(A), &two, &[]), 1_070).is_empty());
+        // A status with no workflow is outside the set and does not hold it.
+        let with_status = [
+            check("build", Bucket::Pass),
+            check("test", Bucket::Pass),
+            status("deploy", Bucket::Pending),
+        ];
+        assert_eq!(
+            go(&mut s, poll(open(A), &with_status, &[]), 1_090),
+            [queue(A)]
+        );
+
+        // Only statuses: every one that is not skipped has to pass, twice.
+        let mut s = new();
+        let statuses = [status("ci", Bucket::Pass), status("old", Bucket::Skipping)];
+        assert!(go(&mut s, poll(open(A), &statuses, &[]), 1_010).is_empty());
+        assert_eq!(go(&mut s, poll(open(A), &statuses, &[]), 1_030), [queue(A)]);
+
+        // Every check skipped: the set is empty and nothing is ever merged.
+        let mut s = new();
+        let skipped = [check("build", Bucket::Skipping)];
+        for at in [1_010, 1_030, 1_500, 5_000] {
+            assert!(go(&mut s, poll(open(A), &skipped, &[]), at).is_empty());
+        }
+        assert_eq!(s.phase, Checking);
+    }
+
+    #[test]
+    fn a_head_with_no_checks_after_five_minutes_is_abandoned_with_one_message() {
+        let mut s = new();
+        assert!(go(&mut s, poll(open(A), &[], &[]), 1_010).is_empty());
+        assert!(go(&mut s, poll(open(A), &[], &[]), 1_309).is_empty());
+        // A new head restarts the five minutes.
+        assert!(go(&mut s, poll(open(B), &[], &[]), 1_320).is_empty());
+        assert!(go(&mut s, poll(open(B), &[], &[]), 1_619).is_empty());
+        assert_eq!(s.phase, Checking);
+        assert_eq!(
+            go(&mut s, poll(open(B), &[], &[]), 1_620),
+            [notify("no_checks", NotifyKind::NoChecks), Effect::Stop]
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Abandoned, "no checks ran"));
+    }
+
+    #[test]
+    fn a_failed_check_with_a_log_fails_the_landing_at_once() {
+        let mut s = new();
+        // `docs` is not required, and its failure still counts.
+        let checks = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
+        let effects = go(&mut s, poll(open(A), &checks, &["build"]), 1_010);
+        assert_eq!(
+            effects,
+            [
+                Effect::FetchLog {
+                    check: checks[1].clone()
+                },
+                notify(&format!("failed/{A}"), NotifyKind::Failed),
+            ]
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Failed, "docs failed"));
+        assert_eq!(s.failed_check.as_ref(), Some(&checks[1]));
+        assert!(s.notified(&format!("failed/{A}")));
+
+        // A cancelled check counts as failed, and the message names one check.
+        let mut s = new();
+        let checks = [
+            check("zeta", Bucket::Cancel),
+            check("alpha", Bucket::Fail),
+            status("deploy", Bucket::Fail),
+        ];
+        let effects = go(&mut s, poll(open(A), &checks, &[]), 1_010);
+        assert_eq!(effects.len(), 2);
+        assert_eq!(s.detail, "alpha and 2 more failed");
+        let mut s = new();
+        let cancelled = [check("build", Bucket::Cancel)];
+        assert_eq!(go(&mut s, poll(open(A), &cancelled, &[]), 1_010).len(), 2);
+        assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn a_failure_with_no_log_has_to_be_seen_twice() {
+        let mut s = new();
+        let failing = [check("build", Bucket::Pass), status("deploy", Bucket::Fail)];
+        assert!(go(&mut s, poll(open(A), &failing, &["build"]), 1_010).is_empty());
+        // Unconfirmed, and no merge is queued although `build` passed.
+        assert_eq!(s.phase, Checking);
+        // It cleared before the next poll: no message, and the merge goes ahead.
+        let settled = [check("build", Bucket::Pass), status("deploy", Bucket::Pass)];
+        assert_eq!(
+            go(&mut s, poll(open(A), &settled, &["build"]), 1_030),
+            [queue(A)]
+        );
+
+        let mut s = new();
+        assert!(go(&mut s, poll(open(A), &failing, &["build"]), 1_010).is_empty());
+        // Still failing: a message with no log to fetch.
+        assert_eq!(
+            go(&mut s, poll(open(A), &failing, &["build"]), 1_030),
+            [notify(&format!("failed/{A}"), NotifyKind::Failed)]
+        );
+        assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn failed_is_left_only_by_a_new_head_and_each_head_is_reported_once() {
+        let mut s = new();
+        let failing = [check("build", Bucket::Fail)];
+        let passing = [check("build", Bucket::Pass)];
+        assert_eq!(
+            go(&mut s, poll(open(A), &failing, &["build"]), 1_010).len(),
+            2
+        );
+        // The check was run again and passed on the same head: the landing stays failed.
+        for at in [1_030, 1_050, 1_070] {
+            assert!(go(&mut s, poll(open(A), &passing, &["build"]), at).is_empty());
+            assert!(go(&mut s, poll(open(A), &failing, &["build"]), at + 5).is_empty());
+            assert_eq!(s.phase, Failed);
+        }
+        let queued = PrView {
+            auto_merge: true,
+            ..open(A)
+        };
+        assert!(go(&mut s, poll(queued, &passing, &["build"]), 1_100).is_empty());
+        assert!(go(&mut s, Observation::ForgeError, 1_110).is_empty());
+        assert!(go(&mut s, Observation::MergeFailed { sha: A.into() }, 1_120).is_empty());
+        assert_eq!(s.phase, Failed);
+
+        // A new head returns to checking with nothing carried over.
+        let pending = [check("build", Bucket::Pending)];
+        assert!(go(&mut s, poll(open(B), &pending, &["build"]), 1_200).is_empty());
+        assert_eq!((s.phase, s.detail.as_str()), (Checking, ""));
+        assert_eq!(s.failed_check, None);
+        assert_eq!(next_poll_secs(&s, 1_200), Some(20));
+        // The new head fails too: its own message.
+        assert_eq!(
+            go(&mut s, poll(open(B), &failing, &["build"]), 1_220)[1],
+            notify(&format!("failed/{B}"), NotifyKind::Failed)
+        );
+        // Back on the first head, which still fails: failed again, no second message.
+        assert!(go(&mut s, poll(open(A), &failing, &["build"]), 1_240).is_empty());
+        assert_eq!(s.phase, Failed);
+        assert_eq!(s.failed_check.as_ref(), Some(&failing[0]));
+    }
+
+    #[test]
+    fn a_check_that_fails_while_merging_fails_the_landing() {
+        let mut s = new();
+        let passed = [check("build", Bucket::Pass), check("docs", Bucket::Pending)];
+        assert_eq!(
+            go(&mut s, poll(open(A), &passed, &["build"]), 1_010),
+            [queue(A)]
+        );
+        let late = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
+        assert_eq!(go(&mut s, poll(open(A), &late, &["build"]), 1_030).len(), 2);
+        assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn nothing_is_queued_for_a_watch_only_landing_a_draft_or_a_held_pull_request() {
+        let passing = [check("build", Bucket::Pass)];
+        let mut s = LandingState::new("o/r", 84, "u", false, 1_000);
+        for at in [1_010, 1_030, 1_050] {
+            assert!(go(&mut s, poll(open(A), &passing, &["build"]), at).is_empty());
+        }
+        assert_eq!((s.phase, s.detail.as_str()), (Checking, "checks passed"));
+        // The daemon turns merging on: the next poll queues it.
+        s.merge = true;
+        assert_eq!(
+            go(&mut s, poll(open(A), &passing, &["build"]), 1_070),
+            [queue(A)]
+        );
+
+        let mut s = new();
+        let draft = PrView {
+            draft: true,
+            ..open(A)
+        };
+        assert!(go(&mut s, poll(draft, &passing, &["build"]), 1_010).is_empty());
+        assert_eq!(s.detail, "draft");
+        for label in ["hold", "Hold"] {
+            let held = PrView {
+                labels: vec!["bug".into(), label.into()],
+                ..open(A)
+            };
+            assert!(go(&mut s, poll(held, &passing, &["build"]), 1_030).is_empty());
+            assert_eq!(
+                (s.phase, s.detail.as_str()),
+                (Checking, "held by the hold label")
+            );
+        }
+        // A label that only contains the word does not hold.
+        let other = PrView {
+            labels: vec!["on-hold".into()],
+            ..open(A)
+        };
+        assert_eq!(
+            go(&mut s, poll(other, &passing, &["build"]), 1_050),
+            [queue(A)]
+        );
+
+        // A merge the forge already holds is not queued again.
+        let mut s = new();
+        let queued = PrView {
+            auto_merge: true,
+            ..open(A)
+        };
+        let pending = [check("build", Bucket::Pending)];
+        assert!(go(&mut s, poll(queued, &pending, &["build"]), 1_010).is_empty());
+        assert_eq!(s.phase, Merging);
+    }
+
+    #[test]
+    fn a_refused_merge_is_tried_three_times_per_head_then_reported_once() {
+        let mut s = new();
+        let passing = [check("build", Bucket::Pass)];
+        let refused = || Observation::MergeFailed { sha: A.into() };
+        let mut at = 1_010;
+        for attempt in 1..=MERGE_ATTEMPTS {
+            assert_eq!(
+                go(&mut s, poll(open(A), &passing, &["build"]), at),
+                [queue(A)]
+            );
+            // A refusal for another head is not this one's.
+            assert!(go(&mut s, Observation::MergeFailed { sha: B.into() }, at + 1).is_empty());
+            assert_eq!(s.phase, Merging);
+            let effects = go(&mut s, refused(), at + 2);
+            assert_eq!(s.phase, Checking);
+            if attempt < MERGE_ATTEMPTS {
+                assert!(effects.is_empty());
+            } else {
+                assert_eq!(
+                    effects,
+                    [notify(
+                        &format!("merge_failed/{A}"),
+                        NotifyKind::MergeFailed
+                    )]
+                );
+            }
+            at += 20;
+        }
+        for _ in 0..3 {
+            assert!(go(&mut s, poll(open(A), &passing, &["build"]), at).is_empty());
+            assert!(go(&mut s, refused(), at + 1).is_empty());
+            at += 20;
+        }
+        assert_eq!(s.detail, "the merge could not be queued");
+        // A new head is tried again.
+        assert_eq!(
+            go(&mut s, poll(open(B), &passing, &["build"]), at),
+            [queue(B)]
+        );
+    }
+
+    #[test]
+    fn a_merged_pull_request_is_advisory_while_checks_run() {
+        let merged = PrView {
+            state: PrState::Merged,
+            ..open(A)
+        };
+        let running = [check("build", Bucket::Pass), check("docs", Bucket::Pending)];
+        let done = [check("build", Bucket::Pass), check("docs", Bucket::Pass)];
+
+        let mut s = new();
+        assert_eq!(
+            go(&mut s, poll(merged.clone(), &running, &["build"]), 1_010),
+            [notify("merged", NotifyKind::Merged)]
+        );
+        assert_eq!(s.phase, Advisory);
+        assert_eq!(next_poll_secs(&s, 1_010), Some(120));
+        assert!(go(&mut s, poll(merged.clone(), &running, &["build"]), 1_130).is_empty());
+        // Nothing runs any more: merged, with no second message.
+        assert_eq!(
+            go(&mut s, poll(merged.clone(), &done, &["build"]), 1_250),
+            [Effect::Stop]
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Merged, ""));
+
+        // A failure after the merge: one message, with the log, and the landing ends.
+        let mut s = new();
+        go(&mut s, poll(merged.clone(), &running, &["build"]), 1_010);
+        let failed = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
+        assert_eq!(
+            go(&mut s, poll(merged.clone(), &failed, &["build"]), 1_130),
+            [
+                Effect::FetchLog {
+                    check: failed[1].clone()
+                },
+                notify("advisory_failed", NotifyKind::AdvisoryFailed),
+                Effect::Stop,
+            ]
+        );
+        assert_eq!(
+            (s.phase, s.detail.as_str()),
+            (Merged, "docs failed after the merge")
+        );
+
+        // Three hours: merged, by a poll or while the forge cannot be read.
+        for seen in [
+            poll(merged.clone(), &running, &["build"]),
+            Observation::ForgeError,
+        ] {
+            let mut s = new();
+            go(&mut s, poll(merged.clone(), &running, &["build"]), 1_010);
+            assert!(go(&mut s, Observation::ForgeError, 1_010 + ADVISORY_SECS - 1).is_empty());
+            assert_eq!(s.phase, Advisory);
+            assert_eq!(go(&mut s, seen, 1_010 + ADVISORY_SECS), [Effect::Stop]);
+            assert_eq!(s.phase, Merged);
+        }
+
+        // Cancelling the watch does not undo the merge.
+        let mut s = new();
+        go(&mut s, poll(merged.clone(), &running, &["build"]), 1_010);
+        assert_eq!(go(&mut s, Observation::Cancelled, 1_020), [Effect::Stop]);
+        assert_eq!((s.phase, s.detail.as_str()), (Merged, ""));
+
+        // The forge reads open again: the merge stays reported.
+        let mut s = new();
+        go(&mut s, poll(merged, &running, &["build"]), 1_010);
+        assert!(go(&mut s, poll(open(B), &done, &["build"]), 1_130).is_empty());
+        assert_eq!(s.phase, Advisory);
+        let closed = PrView {
+            state: PrState::Closed,
+            ..open(B)
+        };
+        assert!(go(&mut s, poll(closed, &done, &["build"]), 1_250).is_empty());
+        assert_eq!(s.phase, Advisory);
+    }
+
+    #[test]
+    fn a_failure_reported_before_the_merge_is_not_reported_after_it() {
+        let mut s = new();
+        let failed = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
+        assert_eq!(
+            go(&mut s, poll(open(A), &failed, &["build"]), 1_010).len(),
+            2
+        );
+        let merged = PrView {
+            state: PrState::Merged,
+            ..open(A)
+        };
+        assert_eq!(
+            go(&mut s, poll(merged, &failed, &["build"]), 1_030),
+            [notify("merged", NotifyKind::Merged), Effect::Stop]
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Merged, ""));
+    }
+
+    #[test]
+    fn closing_timing_out_and_cancelling_abandon_the_landing() {
+        let pending = [check("build", Bucket::Pending)];
+        let mut s = new();
+        go(&mut s, poll(open(A), &pending, &["build"]), 1_010);
+        let closed = PrView {
+            state: PrState::Closed,
+            ..open(A)
+        };
+        assert_eq!(
+            go(&mut s, poll(closed, &pending, &["build"]), 1_030),
+            [Effect::Stop]
+        );
+        assert_eq!(
+            (s.phase, s.detail.as_str()),
+            (Abandoned, "closed without merging")
+        );
+
+        for seen in [poll(open(A), &pending, &["build"]), Observation::ForgeError] {
+            let mut s = new();
+            go(&mut s, poll(open(A), &pending, &["build"]), 1_010);
+            assert!(go(&mut s, seen.clone(), 1_000 + MAX_AGE_SECS).is_empty());
+            assert_eq!(go(&mut s, seen, 1_001 + MAX_AGE_SECS), [Effect::Stop]);
+            assert_eq!(s.phase, Abandoned);
+            assert_eq!(s.detail, "timed out after 24 hours");
+        }
+
+        // Cancelling works from every phase that is not final.
+        let mut failed = new();
+        go(
+            &mut failed,
+            poll(open(A), &[check("build", Bucket::Fail)], &[]),
+            1_010,
+        );
+        for mut s in [new(), failed] {
+            assert_eq!(go(&mut s, Observation::Cancelled, 1_020), [Effect::Stop]);
+            assert_eq!((s.phase, s.detail.as_str()), (Abandoned, "cancelled"));
+        }
+    }
+
+    #[test]
+    fn forge_errors_back_off_and_never_fail_a_landing() {
+        let mut s = new();
+        let pending = [check("build", Bucket::Pending)];
+        go(&mut s, poll(open(A), &pending, &["build"]), 1_010);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            assert!(go(&mut s, Observation::ForgeError, 1_020).is_empty());
+            waits.push(next_poll_secs(&s, 1_020).unwrap());
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600, 600]);
+        assert_eq!((s.phase, s.head_sha.as_str()), (Checking, A));
+        // A read with no head commit is an error too.
+        let before = s.clone();
+        assert!(go(&mut s, poll(open(""), &[], &[]), 1_030).is_empty());
+        assert_eq!(s.head_sha, before.head_sha);
+        assert_eq!(next_poll_secs(&s, 1_030), Some(600));
+        // One good read ends the backoff.
+        go(&mut s, poll(open(A), &pending, &["build"]), 1_040);
+        assert_eq!(next_poll_secs(&s, 1_040), Some(20));
+        // Errors without end stay bounded.
+        s.errors = u32::MAX;
+        go(&mut s, Observation::ForgeError, 1_050);
+        assert_eq!(next_poll_secs(&s, 1_050), Some(600));
+    }
+
+    #[test]
+    fn a_head_is_polled_less_often_as_it_ages() {
+        let mut s = new();
+        let pending = [check("build", Bucket::Pending)];
+        go(&mut s, poll(open(A), &pending, &["build"]), 2_000);
+        for (age, wait) in [(0, 20), (299, 20), (300, 30), (1_199, 30), (1_200, 60)] {
+            assert_eq!(next_poll_secs(&s, 2_000 + age), Some(wait), "{age}");
+        }
+        // A clock that steps back reads as a new head, never a panic.
+        assert_eq!(next_poll_secs(&s, 0), Some(20));
+        assert!(go(&mut s, poll(open(A), &pending, &["build"]), 0).is_empty());
+        go(&mut s, poll(open(B), &pending, &["build"]), 9_000);
+        assert_eq!(next_poll_secs(&s, 9_000), Some(20));
+    }
+
+    #[test]
+    fn job_links_are_read_by_hand() {
+        assert_eq!(job_ref(JOB), Some((11, 22)));
+        assert_eq!(
+            job_ref("https://github.com/o/r/actions/runs/11/job/22?pr=84#step:3:1"),
+            Some((11, 22))
+        );
+        assert_eq!(job_ref("/actions/runs/1/job/2/"), Some((1, 2)));
+        for link in [
+            "",
+            "https://github.com/o/r/runs/22",
+            "https://github.com/o/r/actions/runs/11",
+            "https://github.com/o/r/actions/runs/11/job/",
+            "https://github.com/o/r/actions/runs/x/job/22",
+            "https://github.com/o/r/actions/runs/11/jobs/22",
+            "https://github.com/o/r/pulls/runs/11/job/22",
+            "https://github.com/o/r/actions/runs/11/job/+22",
+            "https://github.com/o/r/actions/runs/11/job/99999999999999999999999",
+            "runs/11/job/22",
+            "https://ci.example/build/7",
+        ] {
+            assert_eq!(job_ref(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn check_names_are_reduced_for_file_names_and_typed_lines() {
+        assert_eq!(sanitize_check_name("Required"), "Required");
+        assert_eq!(
+            sanitize_check_name("build (ubuntu-latest, 1.80)"),
+            "build-ubuntu-latest-1.80"
+        );
+        assert_eq!(sanitize_check_name("../../etc/passwd"), "etc-passwd");
+        assert_eq!(
+            sanitize_check_name("a\u{1b}[31m\nb; rm -rf /"),
+            "a-31m-b-rm-rf"
+        );
+        assert_eq!(sanitize_check_name("测试"), "check");
+        assert_eq!(sanitize_check_name(""), "check");
+        assert_eq!(sanitize_check_name("..."), "check");
+        let long = sanitize_check_name(&"x".repeat(500));
+        assert_eq!(long.len(), 64);
+        assert_eq!(label("\u{1b}\n"), "a check");
+        assert_eq!(label(&"y".repeat(100)).len(), 60);
+    }
+
+    #[test]
+    fn unknown_forge_words_count_as_pending() {
+        for (word, bucket) in [
+            ("pass", Bucket::Pass),
+            ("fail", Bucket::Fail),
+            ("pending", Bucket::Pending),
+            ("skipping", Bucket::Skipping),
+            ("cancel", Bucket::Cancel),
+            ("queued", Bucket::Pending),
+            ("", Bucket::Pending),
+        ] {
+            assert_eq!(Bucket::parse(word), bucket);
+        }
+        assert!(Bucket::Cancel.failed() && Bucket::Fail.failed());
+        assert!(!Bucket::Pending.failed() && !Bucket::Skipping.failed());
+    }
+
+    #[test]
+    fn the_state_reloads_from_json_and_gives_the_facet() {
+        let mut s = new();
+        let checks = [
+            check("build", Bucket::Pass),
+            check("docs", Bucket::Fail),
+            check("old", Bucket::Skipping),
+        ];
+        go(&mut s, poll(open(A), &checks, &["build"]), 1_010);
+        let stored = serde_json::to_string(&s).unwrap();
+        let loaded: LandingState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(loaded, s);
+        assert_eq!(
+            serde_json::to_value(facet(&loaded)).unwrap(),
+            serde_json::json!({
+                "repo": "o/r", "pr": 84, "url": "https://github.com/o/r/pull/84",
+                "phase": "failed", "checks_passed": 1, "checks_total": 2,
+                "detail": "docs failed"
+            })
+        );
+        // A state an earlier build stored, with only what it knew, still loads.
+        let minimal: LandingState = serde_json::from_value(serde_json::json!({
+            "repo": "o/r", "pr": 84, "url": "u", "merge": true,
+            "phase": "checking", "created": 5
+        }))
+        .unwrap();
+        assert_eq!(
+            minimal,
+            LandingState::new("o/r", 84, "u", true, 5).tap_since(0)
+        );
+    }
+
+    impl LandingState {
+        fn tap_since(mut self, since: u64) -> Self {
+            self.sha_since = since;
+            self
+        }
+    }
+
+    #[test]
+    fn the_invariant_check_refuses_a_wrong_decision() {
+        let before = new();
+        let failing = poll(open(A), &[check("build", Bucket::Fail)], &[]);
+        let mut after = before.clone();
+        after.head_sha = A.into();
+        after.phase = Merging;
+        assert!(verify_step(&before, &failing, &after, &[queue(A)]).is_err());
+        let passing = poll(open(A), &[check("build", Bucket::Pass)], &["build"]);
+        assert!(verify_step(&before, &passing, &after, &[queue(A)]).is_ok());
+        assert!(verify_step(&before, &passing, &after, &[queue(B)]).is_err());
+        assert!(verify_step(&before, &Observation::ForgeError, &after, &[queue(A)]).is_err());
+        let mut watching = before.clone();
+        watching.merge = false;
+        let mut watched = after.clone();
+        watched.merge = false;
+        assert!(verify_step(&watching, &passing, &watched, &[queue(A)]).is_err());
+        let merged = notify("merged", NotifyKind::Merged);
+        assert!(verify_step(&before, &passing, &after, &[merged]).is_err());
+        assert!(verify_step(&before, &passing, &after, &[Effect::Stop]).is_err());
+        let mut done = after.clone();
+        done.phase = Merged;
+        assert!(verify_step(&before, &passing, &done, &[Effect::Stop]).is_err());
+    }
+}
