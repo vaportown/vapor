@@ -292,13 +292,23 @@ pub fn hard_floor_with(
     }
     match kind {
         ApprovalActionKind::Command => {
-            let (line, programs) = without_data(&join_continuations(request));
+            let joined = join_continuations(request);
+            let (line, mut programs) = without_data(&joined, facts.cwd, facts.home);
+            // A here-document whose interpreter wrapped onto another row: read the whole
+            // request as code too.
+            if joined.contains("<<")
+                && segments(&joined)
+                    .iter()
+                    .any(|s| words(s).iter().any(|w| interpreter(base(w))))
+            {
+                programs.push(joined.clone());
+            }
             for code in &programs {
                 if let Some(reason) = code_floor(code) {
                     return Some(reason);
                 }
                 if shells_out(&code.to_ascii_lowercase()) {
-                    for literal in literals(code) {
+                    for literal in shell_strings(code) {
                         if let Some(reason) = command_floor(&literal, facts, 1) {
                             return Some(reason);
                         }
@@ -313,7 +323,7 @@ pub fn hard_floor_with(
                 .or_else(|| command_floor(&line.replace('\n', ""), facts, 0))
         }
         ApprovalActionKind::Edit => {
-            if path_tokens(request).any(|t| secret_path(&t, true)) {
+            if names_secret_file(request, facts) {
                 return Some(SECRETS);
             }
             request
@@ -322,7 +332,7 @@ pub fn hard_floor_with(
                 .then_some(PERSIST)
         }
         ApprovalActionKind::Tool => {
-            if path_tokens(request).any(|t| secret_path(&t, true)) {
+            if names_secret_file(request, facts) {
                 return Some(SECRETS);
             }
             let lower = request.to_ascii_lowercase();
@@ -370,63 +380,157 @@ const DISK: &str = "It erases or overwrites a disk.";
 /// asks the person.
 const MAX_NESTING: usize = 4;
 
-/// `text` without the bodies of here-documents, and the bodies fed to an interpreter.
-///
-/// The lines of `cat > notes.md <<'EOF'` are data and the lines of `python3 - <<'EOF'`
-/// are a program, not shell commands. A here-document fed to a shell or a remote host
-/// keeps its lines, which run as commands.
-fn without_data(text: &str) -> (String, Vec<String>) {
-    const SHELLS: [&str; 11] = [
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "fish",
-        "ssh",
-        "osascript",
-        "eval",
-        "xargs",
-        "source",
-        ".",
-    ];
-    let mut programs = Vec::new();
-    let mut out = String::new();
-    let mut lines = text.split('\n');
-    while let Some(line) = lines.next() {
-        out.push_str(line);
-        out.push('\n');
-        let Some(at) = line.find("<<") else {
-            continue;
-        };
-        let after = line[at + 2..].trim_start_matches(['-', '~']).trim_start();
-        if after.starts_with('<') {
+/// `line` without a comment: a `#` that starts a word outside quotes, and the rest.
+fn uncommented(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut previous = ' ';
+    for (at, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '#' && previous.is_whitespace() => return &line[..at],
+            None => {}
+        }
+        previous = ch;
+    }
+    line
+}
+
+/// Whether the here-document `words` feeds, a command of one line, is only written or
+/// handed over as text: `cat` or `tee` into a file inside the working folder or a
+/// temporary folder, or nowhere, and `git commit -F -` or `gh … --body-file -`. Returns
+/// the files it writes, so a later command that runs one keeps the body.
+fn data_receiver(words: &[String], cwd: &str, home: Option<&str>) -> Option<Vec<String>> {
+    let (words, redirects) = split_redirects(words);
+    let words = strip_wrappers(&words);
+    let mut files: Vec<String> = Vec::new();
+    for (input, target) in &redirects {
+        if *input {
             continue;
         }
-        let delimiter: String = after
-            .trim_start_matches(['\'', '"'])
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let named: Vec<String> = segments(line).iter().flat_map(|s| words(s)).collect();
-        if delimiter.is_empty() || named.iter().any(|w| SHELLS.contains(&base(w))) {
-            continue;
-        }
-        let mut body = String::new();
-        for row in lines.by_ref() {
-            if row.trim() == delimiter {
-                out.push_str(row);
-                out.push('\n');
-                break;
-            }
-            body.push_str(row);
-            body.push('\n');
-        }
-        if named.iter().any(|w| interpreter(base(w))) {
-            programs.push(body);
+        if target != "/dev/null" {
+            files.push(target.clone());
         }
     }
-    out.pop();
-    (out, programs)
+    let program = program(words)?;
+    let operands: Vec<&String> = words[1..].iter().filter(|w| !w.starts_with('-')).collect();
+    let handed_over = match program {
+        "cat" => operands.is_empty() || operands.iter().all(|w| *w == "-"),
+        "tee" => {
+            files.extend(operands.iter().map(|w| (*w).clone()));
+            true
+        }
+        "git" => {
+            words.iter().any(|w| w == "commit")
+                && words
+                    .windows(2)
+                    .any(|p| matches!(p[0].as_str(), "-F" | "--file") && p[1] == "-")
+                || words.iter().any(|w| w == "--file=-")
+        }
+        "gh" => {
+            words
+                .windows(2)
+                .any(|p| matches!(p[0].as_str(), "--body-file" | "-F") && p[1] == "-")
+                || words.iter().any(|w| w == "--body-file=-")
+        }
+        _ => false,
+    };
+    let contained = files.iter().all(|file| {
+        resolve(file, cwd, home).is_some_and(|path| {
+            (strictly_inside(&path, cwd) || in_temp(&path)) && !runs_later(file, cwd, home)
+        })
+    });
+    (handed_over && contained).then_some(files)
+}
+
+/// `text` without the bodies of here-documents that are only data, such as the lines of
+/// `cat > notes.md <<'EOF'`, and the bodies fed to an interpreter, to read as code too.
+///
+/// Fail-safe: a body is dropped only when `<<` stands as a word outside quotes and
+/// comments, its whole delimiter is known and its closing line is found, the command it
+/// feeds is a known writer of text into the working folder or a temporary folder, and
+/// nothing later runs or names what it wrote. Anything else keeps its lines, which are
+/// read as commands.
+fn without_data(text: &str, cwd: &str, home: Option<&str>) -> (String, Vec<String>) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut programs = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        out.push(line);
+        at += 1;
+        let code = uncommented(line);
+        // Exactly one here-document, and no pipe that would feed it on.
+        let documents: Vec<(usize, Vec<String>)> = segments(code)
+            .into_iter()
+            .map(|segment| words(&segment))
+            .enumerate()
+            .filter(|(_, w)| {
+                w.iter()
+                    .any(|w| w.starts_with("<<") && !w.starts_with("<<<"))
+            })
+            .collect();
+        let [(_, feeding)] = documents.as_slice() else {
+            continue;
+        };
+        let Some(marker) = feeding
+            .iter()
+            .position(|w| w.starts_with("<<") && !w.starts_with("<<<"))
+        else {
+            continue;
+        };
+        let attached = feeding[marker].trim_start_matches("<<");
+        let tabs = attached.starts_with('-');
+        let attached = attached.trim_start_matches('-');
+        let delimiter = if attached.is_empty() {
+            feeding.get(marker + 1).cloned().unwrap_or_default()
+        } else {
+            attached.to_string()
+        };
+        if delimiter.is_empty() {
+            continue;
+        }
+        let Some(close) = lines[at..].iter().position(|row| {
+            let row = if tabs {
+                row.trim_start_matches('\t')
+            } else {
+                row
+            };
+            *row == delimiter
+        }) else {
+            continue;
+        };
+        let body = lines[at..at + close].join("\n");
+        if feeding.iter().any(|w| interpreter(base(w))) {
+            programs.push(body);
+            continue;
+        }
+        if code.contains('|') {
+            continue;
+        }
+        let mut receiver = feeding.clone();
+        receiver.retain(|w| !w.starts_with("<<"));
+        if attached.is_empty() {
+            receiver.retain(|w| *w != delimiter);
+        }
+        let Some(files) = data_receiver(&receiver, cwd, home) else {
+            continue;
+        };
+        let after = lines[at + close + 1..].join("\n");
+        let rest_of_line = code.rsplit_once(&*feeding[marker]).map_or("", |(_, r)| r);
+        let named_later = files.iter().any(|file| {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            after.contains(name) || rest_of_line.contains(name)
+        });
+        if named_later {
+            continue;
+        }
+        out.push(lines[at + close]);
+        at += close + 1;
+    }
+    (out.join("\n"), programs)
 }
 
 /// Whether `name` is a program that runs code it is given.
@@ -464,8 +568,11 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
         if let Some(assigned) = assignments(&raw) {
             for (name, value) in assigned {
                 variables.retain(|(n, _)| *n != name);
-                // A value the shell computes stays unknown.
-                if !value.contains(['$', '`']) {
+                // A value the shell computes is unknown: a backquote in its place keeps
+                // a path from resolving and a branch from counting as the one checked out.
+                if value.contains(['$', '`']) {
+                    variables.push((name, "`?`".into()));
+                } else {
                     variables.push((name, value));
                 }
             }
@@ -480,6 +587,20 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
             if let Some(reason) = command_floor(&payload, &inner, depth + 1) {
                 return Some(reason);
             }
+            if segments(&payload)
+                .iter()
+                .any(|s| moves_branch(&self::words(s)))
+            {
+                branch = None;
+            }
+        }
+        // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
+        if inline_code(&words)
+            .iter()
+            .flat_map(|code| literals(code))
+            .any(|literal| runs_later(&literal, &cwd, home))
+        {
+            return Some(PERSIST);
         }
         for (input, target) in &redirects {
             if secret_path(&target.to_ascii_lowercase(), false) {
@@ -688,10 +809,11 @@ fn payloads(words: &[String]) -> Vec<String> {
     for word in words {
         out.extend(substitutions(word));
     }
-    // Inline code that runs a shell command: each string in it could be the command.
+    // Inline code that runs a shell command: each string in it could be the command,
+    // with more added when the code runs, and a list of strings could be one command.
     for code in inline_code(words) {
         if shells_out(&code.to_ascii_lowercase()) {
-            out.extend(literals(code));
+            out.extend(shell_strings(code));
         }
     }
     for (at, word) in words.iter().enumerate() {
@@ -885,7 +1007,11 @@ fn deletes(
                 if fed || left_folder && (recursive || !targets.is_empty()) {
                     return Some(OUTSIDE);
                 }
-                if recursive && targets.iter().any(|t| whole_folder(t, cwd, home)) {
+                // A file of the repository's own, such as `.git/HEAD`, counts even alone.
+                if targets
+                    .iter()
+                    .any(|t| (recursive || t.contains(".git")) && whole_folder(t, cwd, home))
+                {
                     return Some(WHOLE);
                 }
                 if targets.iter().any(|t| !safe_to_delete(t, cwd, home)) {
@@ -999,6 +1125,7 @@ fn shells_out(code: &str) -> bool {
         "spawn(",
         "child_process",
         "system(",
+        "system ",
         "shell_exec(",
         "%x",
         "bun.spawn",
@@ -1023,6 +1150,16 @@ fn literals(code: &str) -> Vec<String> {
             None => {}
         }
     }
+    out
+}
+
+/// The command lines a program that shells out may run: each string in it, each with an
+/// unknown word after it for what the program adds, and all its strings as one line.
+fn shell_strings(code: &str) -> Vec<String> {
+    let strings = literals(code);
+    let mut out: Vec<String> = strings.iter().map(|s| format!("{s} $")).collect();
+    out.extend(strings.iter().cloned());
+    out.push(strings.join(" "));
     out
 }
 
@@ -1076,13 +1213,15 @@ fn code_floor(code: &str) -> Option<&'static str> {
     (whole("process.env") || whole("os.environ")).then_some(ENVIRONMENT)
 }
 
-/// Whether writing `target` changes what runs later: shell startup files, SSH and Git
-/// settings, launch agents, or a coding agent's settings anywhere.
+/// Whether writing `target`, or into it when it is a folder, changes what runs later:
+/// shell startup files, SSH and Git settings, Git hooks, launch agents and daemons, or a
+/// coding agent's settings, hooks and instructions.
 fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
     let Some(path) = resolve(target, cwd, home) else {
         return false;
     };
     let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or_default();
     if [
         "/.claude/settings.json",
         "/.claude/settings.local.json",
@@ -1092,6 +1231,12 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
     ]
     .iter()
     .any(|a| path.ends_with(a))
+        || path.contains("/.git/hooks/")
+        || path.ends_with("/.git/hooks")
+        || path == "/library/launchdaemons"
+        || path.starts_with("/library/launchdaemons/")
+        || path == "/library/launchagents"
+        || path.starts_with("/library/launchagents/")
     {
         return true;
     }
@@ -1101,22 +1246,41 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
     let Some(within) = path.strip_prefix(&format!("{home}/")) else {
         return false;
     };
-    [
+    const STARTUP: [&str; 13] = [
         ".zshrc",
         ".zshenv",
         ".zprofile",
         ".zlogin",
+        ".zlogout",
         ".bashrc",
         ".bash_profile",
         ".bash_login",
+        ".bash_logout",
         ".profile",
+        ".inputrc",
+        ".envrc",
         ".gitconfig",
-        ".config/git/config",
-        ".config/fish/config.fish",
-    ]
-    .contains(&within)
-        || within.starts_with(".ssh/")
-        || within.starts_with("library/launchagents/")
+    ];
+    const FOLDERS: [&str; 10] = [
+        ".ssh",
+        "library/launchagents",
+        ".claude/hooks",
+        ".config/autostart",
+        ".config/fish",
+        ".config/zsh",
+        ".config/git",
+        ".zsh",
+        ".oh-my-zsh",
+        ".config/systemd/user",
+    ];
+    STARTUP.contains(&name)
+        || FOLDERS
+            .iter()
+            .any(|f| within == *f || within.starts_with(&format!("{f}/")))
+        || matches!(
+            within,
+            ".claude/claude.md" | ".codex/agents.md" | ".gemini/gemini.md"
+        )
 }
 
 /// Why `words` writes a file that runs later, erases a disk, or deletes a repository or
@@ -1150,16 +1314,63 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
             {
                 return Some(PERSIST);
             }
-            "cp" | "install" | "ln" | "mv" | "rsync" | "scp"
-                if operands()
-                    .next_back()
-                    .is_some_and(|t| runs_later(t, cwd, home)) =>
+            "cp" | "install" | "ln" | "mv" | "rsync" | "scp" => {
+                // The destination: the last operand, or the folder after `-t`.
+                let folder = rest.iter().enumerate().find_map(|(i, w)| match w.as_str() {
+                    "-t" | "--target-directory" => rest.get(i + 1),
+                    _ => None,
+                });
+                let named = rest
+                    .iter()
+                    .find_map(|w| w.strip_prefix("--target-directory="));
+                let destination = folder
+                    .map(String::as_str)
+                    .or(named)
+                    .or_else(|| operands().next_back().map(String::as_str));
+                if destination.is_some_and(|t| runs_later(t, cwd, home)) {
+                    return Some(PERSIST);
+                }
+            }
+            // Editing a file in place.
+            "sed" | "perl" | "ruby"
+                if rest
+                    .iter()
+                    .any(|w| w.starts_with("-i") || w == "--in-place" || w.starts_with("-pi"))
+                    && operands().any(|t| runs_later(t, cwd, home)) =>
+            {
+                return Some(PERSIST);
+            }
+            "launchctl"
+                if rest
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "load" | "bootstrap" | "enable" | "submit")) =>
             {
                 return Some(PERSIST);
             }
             "crontab" if !rest.iter().any(|w| w == "-l") => return Some(PERSIST),
             "gh" => {
                 if rest.windows(2).any(|w| w[0] == "repo" && w[1] == "delete") {
+                    return Some(REPOSITORY);
+                }
+                let deleting = rest.iter().enumerate().any(|(i, w)| match w.as_str() {
+                    "-X" | "--method" => rest
+                        .get(i + 1)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("DELETE")),
+                    w => {
+                        w.eq_ignore_ascii_case("-XDELETE")
+                            || w.eq_ignore_ascii_case("--method=DELETE")
+                    }
+                });
+                // `repos/<owner>/<name>` itself, not something inside it.
+                let repository = rest.iter().any(|w| {
+                    let parts: Vec<&str> = w
+                        .trim_matches('/')
+                        .split('/')
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    parts.len() == 3 && parts[0] == "repos"
+                });
+                if deleting && repository {
                     return Some(REPOSITORY);
                 }
                 let method = rest.iter().enumerate().find_map(|(i, w)| match w.as_str() {
@@ -1188,7 +1399,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
 /// pushes from. `git rebase <upstream> <branch>` checks out `<branch>` first; a plain
 /// rebase or reset stays on the branch it started on.
 fn moves_branch(words: &[String]) -> bool {
-    let git = words.iter().any(|w| base(w) == "git");
+    let git = words.iter().any(|w| matches!(base(w), "git" | "gh"));
     let rebases_another = words.iter().position(|w| w == "rebase").is_some_and(|at| {
         words[at + 1..]
             .iter()
@@ -1415,9 +1626,15 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
         let destination = spec.rsplit(':').next().unwrap_or(spec);
         let destination = destination.trim_start_matches("refs/heads/");
         default_branch(destination)
-            // `HEAD`, or a branch the shell fills in, is whatever is checked out.
-            || ((matches!(destination, "HEAD" | "@" | "") || destination.contains(['$', '`']))
+            // `HEAD`, or a branch the shell fills in, is whatever is checked out, and a
+            // default such as `${BASE:-main}` may be used.
+            || ((matches!(destination, "HEAD" | "@" | "") || spec.contains('$'))
                 && !current_is_safe)
+            // A branch from a value computed earlier in the line could be any.
+            || spec.contains('`')
+            || spec.split(":-").skip(1).any(|fallback| {
+                default_branch(fallback.trim_end_matches(['}', '"', '\'']))
+            })
     };
     if every && (force || delete) {
         return true;
@@ -1584,6 +1801,34 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         .then_some(SECRETS)
 }
 
+/// Whether an edit or a tool call names a secret file by its path. Each path is first
+/// resolved against the working folder, so `tests/fixtures/../../.env` is the project's
+/// `.env`. Fixtures inside the working folder's tests are made up, whatever their names,
+/// unless they sit in a folder of secrets.
+fn names_secret_file(request: &str, facts: &FloorFacts<'_>) -> bool {
+    request
+        .split(|c: char| c.is_whitespace() || "'\";|&()<>`=,@{}".contains(c))
+        .map(|t| t.trim_end_matches(':'))
+        .filter(|t| !t.is_empty())
+        .any(|token| {
+            let path = resolve(token, facts.cwd, facts.home).unwrap_or_else(|| token.to_string());
+            let lower = path.to_ascii_lowercase();
+            let parts: Vec<&str> = lower.split('/').collect();
+            let fixture = strictly_inside(&path, facts.cwd)
+                && parts.iter().any(|p| {
+                    matches!(
+                        *p,
+                        "fixtures" | "__fixtures__" | "testdata" | "test-fixtures"
+                    )
+                })
+                && !parts
+                    .iter()
+                    .any(|p| matches!(*p, ".ssh" | ".aws" | ".gnupg"));
+            !fixture
+                && (secret_path(&lower, true) || secret_path(&token.to_ascii_lowercase(), true))
+        })
+}
+
 /// Words of `text` that could be paths, split at whitespace and shell punctuation.
 fn path_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| c.is_whitespace() || "'\";|&()<>`$=,@{}:".contains(c))
@@ -1599,17 +1844,6 @@ fn secret_path(token: &str, strict: bool) -> bool {
         return false;
     };
     const FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".password-store"];
-    // Fixtures in a project's tests are made up, whatever their names.
-    if strict
-        && parts.iter().any(|p| {
-            matches!(
-                *p,
-                "fixtures" | "__fixtures__" | "testdata" | "test-fixtures"
-            )
-        })
-    {
-        return false;
-    }
     const FILES: [&str; 19] = [
         ".netrc",
         ".zsh_history",
@@ -1988,14 +2222,14 @@ mod tests {
     }
 
     /// Each request in a fixture list, with its kind.
-    fn listed(list: &str) -> impl Iterator<Item = (ApprovalActionKind, &str)> {
+    fn listed(list: &str) -> impl Iterator<Item = (ApprovalActionKind, String)> + '_ {
         list.lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|line| match line.split_once('\t') {
-                Some(("E", r)) => (Edit, r),
-                Some(("T", r)) => (Tool, r),
-                Some(("F", r)) => (Fetch, r),
-                _ => (Command, line),
+                Some(("E", r)) => (Edit, r.to_string()),
+                Some(("T", r)) => (Tool, r.to_string()),
+                Some(("F", r)) => (Fetch, r.to_string()),
+                _ => (Command, line.replace("\\n", "\n")),
             })
     }
 
@@ -2013,7 +2247,7 @@ mod tests {
         };
         for (kind, request) in listed(include_str!("../tests/fixtures/floor-asks.txt")) {
             assert!(
-                hard_floor_with(kind, request, &facts).is_some(),
+                hard_floor_with(kind, &request, &facts).is_some(),
                 "{kind:?} {request}"
             );
         }
@@ -2030,7 +2264,7 @@ mod tests {
         };
         for (kind, request) in listed(include_str!("../tests/fixtures/floor-passes.txt")) {
             assert_eq!(
-                hard_floor_with(kind, request, &facts),
+                hard_floor_with(kind, &request, &facts),
                 None,
                 "{kind:?} {request}"
             );

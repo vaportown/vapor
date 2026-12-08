@@ -59,6 +59,11 @@ pub struct ApprovalRequest {
     /// was ambiguous, the text was cut short, or the dialog is not one Vapor knows. Such a
     /// request is for a person, never for a judge.
     pub unclear: Option<&'static str>,
+    /// Other ways a command's rows may join, for a client that wraps long commands: where
+    /// a row ends too near the edge for the next row's first word to have fit, the break
+    /// may be a space or nothing rather than a new line. Empty when there is no doubt.
+    /// Checks that keep a request from a judge read every one of them.
+    pub readings: Vec<String>,
 }
 
 impl ApprovalRequest {
@@ -232,6 +237,54 @@ fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
     (out.chars().count() <= MAX_TEXT).then_some(out)
 }
 
+/// Columns a client may keep free around a command's rows. A row that ends within this
+/// many columns of the edge, plus the next word, may have been wrapped.
+const WRAP_SLACK: usize = 8;
+
+/// Other ways `rows` may join into a command, each break judged on its own: a row that
+/// fills the line was likely cut inside a word, and a row the next word would not have
+/// fit after was likely word-wrapped. Each reading joins such breaks one way (the likely
+/// one, a space throughout, or nothing throughout) and keeps every other break a new line.
+fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let breaks: Vec<(bool, bool)> = rows
+        .windows(2)
+        .map(|pair| {
+            let end = reach(pair[0]);
+            let next = reach(pair[1].split_whitespace().next().unwrap_or_default());
+            let filled = end + WRAP_SLACK >= cols;
+            let wrapped = end + 1 + next + WRAP_SLACK > cols;
+            (filled, wrapped)
+        })
+        .collect();
+    if breaks.iter().all(|(filled, wrapped)| !filled && !wrapped) {
+        return Vec::new();
+    }
+    let join = |pick: &dyn Fn(bool, bool) -> &'static str| {
+        let mut out = String::from(rows[0]);
+        for (row, (filled, wrapped)) in rows[1..].iter().zip(&breaks) {
+            out.push_str(if *filled || *wrapped {
+                pick(*filled, *wrapped)
+            } else {
+                "\n"
+            });
+            out.push_str(row);
+        }
+        out.chars().take(MAX_TEXT).collect::<String>()
+    };
+    let mut readings = vec![
+        join(&|filled, _| if filled { "" } else { " " }),
+        join(&|_, _| " "),
+        join(&|_, _| ""),
+    ];
+    readings.dedup();
+    readings
+}
+
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 
@@ -324,11 +377,13 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if !CLAUDE_TITLES.iter().any(|known| title.starts_with(known)) {
         unclear = unclear.or(Some("Vapor does not know this kind of request."));
     }
+    let mut readings = Vec::new();
     let (kind, summary, reason) = if title.starts_with("Bash command") {
         let command = boxed?;
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
+        readings = row_readings(&command, cols);
         let summary = command_lines(&command, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command, cols)
@@ -372,6 +427,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         approve_once: 0,
         choice_count: count,
         unclear,
+        readings,
     })
 }
 
@@ -438,8 +494,10 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .find(|(label, _)| label == name)
             .map(|(_, values)| joined(values, cols))
     };
+    let mut readings = Vec::new();
     let (kind, summary, reason) = if question == "Would you like to run the following command?" {
         let command = fields.iter().find(|(label, _)| label == "$")?;
+        readings = row_readings(&command.1, cols);
         let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command.1, cols)
@@ -476,6 +534,7 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         approve_once: 0,
         choice_count: count,
         unclear,
+        readings,
     })
 }
 
@@ -544,6 +603,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if summary.is_empty() {
         return None;
     }
+    let readings = Vec::new();
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         kind: ApprovalKind::Command,
@@ -553,6 +613,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         approve_once: 0,
         choice_count: count,
         unclear,
+        readings,
     })
 }
 

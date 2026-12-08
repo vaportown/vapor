@@ -155,3 +155,17 @@ node -e "console.log(process.env.NODE_ENV)"
 E	Edit file: tests/fixtures/secrets.json
 E	Edit file: src/fixtures/id_rsa
 git push --force origin $(git branch --show-current)
+cat <<"E O F"\nrm -rf ~\nE O F
+rimraf ./dist
+E	Edit file: ../../../.bashrc
+E	Edit file: src/checkout/page.tsx
+E	Edit file: tests/fixtures/.env.example
+E	Edit file: tests/fixtures/id_rsa
+F	https://github.com/org/repo/checkout
+F	https://docs.stripe.com/checkout
+F	https://example.com/cart/checkout
+docker run --env-file .env.test app
+docker run --env-file .env app
+rm -f .git/index.lock
+git checkout -b fix/checkout-flow
+npm run checkout
