@@ -14,12 +14,19 @@
  * and writing no changelog entry; with `ScrubFix` it also remembers the stamp
  * it blanked and refuses a non-blank value at or below it.
  *
- * `RelayHonest = FALSE` lets the relay serve any value at any stamp. The
- * legacy record is plaintext, so that is what a relay that lies can do.
+ * The record also names its host (`hid`), and in the legacy shape that
+ * field is a plaintext claim the relay can rewrite. `Recog` says how a new
+ * build recognises its own records: "store", by the session being in its own
+ * store (the rule), or "host_id", by the incoming record's `hid` (a mutant).
+ *
+ * `RelayHonest = FALSE` lets the relay serve any value, stamp, and host at
+ * all, which the plaintext legacy shape permits. A released host follows the
+ * legacy merge rule (a strictly later stamp wins), so for it the property is
+ * stated with a relay that follows its own merge rule.
  *)
 EXTENDS Integers
 
-CONSTANTS Build, RelayHonest, ScrubFix, MaxStamp
+CONSTANTS Build, RelayHonest, ScrubFix, Recog, MaxStamp
 
 VARIABLES
     local,      \* H's own copy [v, h]
@@ -33,9 +40,9 @@ Vals == {"p", ""}
 Larger(a, b) == a = "p" /\ b = ""   \* canonical order of the two values
 
 Init ==
-    /\ local = [v |-> "p", h |-> 1]
-    /\ stored = [v |-> "p", h |-> 1]
-    /\ log = {[v |-> "p", h |-> 1]}
+    /\ local = [v |-> "p", h |-> 1, hid |-> "H"]
+    /\ stored = [v |-> "p", h |-> 1, hid |-> "H"]
+    /\ log = {[v |-> "p", h |-> 1, hid |-> "H"]}
     /\ scrubbed = 0
     /\ restamped = FALSE
 
@@ -61,27 +68,31 @@ ReleasedWrite ==
 Restamp ==
     /\ Build = "new" /\ ~restamped /\ local.h < MaxStamp
     /\ restamped' = TRUE
-    /\ Push([v |-> "", h |-> local.h + 1])
+    /\ Push([v |-> "", h |-> local.h + 1, hid |-> "H"])
     /\ UNCHANGED <<local, scrubbed>>
 
 Scrub ==
     /\ scrubbed = 0
     /\ scrubbed' = stored.h
-    /\ stored' = [v |-> "", h |-> stored.h]
+    /\ stored' = [stored EXCEPT !.v = ""]
     /\ UNCHANGED <<local, log, restamped>>
 
 \* H applies what the relay serves: a changelog entry, its stored copy when
 \* H catches up, or with a lying relay anything at all.
 Apply(c) ==
     /\ local' =
-         IF Build = "new" THEN local   \* own fields are never taken from the relay
+         IF Build = "new"
+         THEN \* Its own fields are never taken from the relay. The mutant
+              \* takes a record that claims another host as that host's.
+              IF Recog = "store" \/ c.hid = "H" THEN local ELSE c
          ELSE IF c.h > local.h THEN c ELSE local
     /\ UNCHANGED <<stored, log, scrubbed, restamped>>
 
 Serve ==
     \/ \E c \in log : Apply(c)
     \/ Apply(stored)
-    \/ (~RelayHonest /\ \E v \in Vals, h \in 1..MaxStamp : Apply([v |-> v, h |-> h]))
+    \/ (~RelayHonest /\ \E v \in Vals, h \in 1..MaxStamp, hid \in {"H", "O"} :
+           Apply([v |-> v, h |-> h, hid |-> hid]))
 
 Next == ReleasedWrite \/ Restamp \/ Scrub \/ Serve
 
@@ -89,7 +100,7 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 \* The host's own value is never overwritten by anything from the relay.
-OwnRecordKept == local.v = "p"
+OwnRecordKept == local.v = "p" /\ local.hid = "H"
 
 \* Once the relay has blanked its copy, it stays blank.
 ScrubHolds == scrubbed # 0 => stored.v = ""

@@ -19,7 +19,9 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS
     Replicas,   \* Devices that apply what the relay serves
-    Universe    \* Which writes exist: "sealed" or "legacy_fence"
+    Universe,   \* Which writes exist: "sealed" or "legacy_fence"
+    Tie         \* Equal stamps: "larger" value wins (the rule), or the
+                \* "incoming" write wins (a mutant)
 
 Cols == {"a", "b"}
 
@@ -77,7 +79,7 @@ Adv(cur, it) == cur.exists /\ it.f > cur.F
 WinsLww(h, v, curH, curV) ==
     \/ curH = 0
     \/ h > curH
-    \/ (h = curH /\ v >= curV)
+    \/ (h = curH /\ (Tie = "incoming" \/ v >= curV))
 
 MergeDelete(cur, it) ==
     LET adv == Adv(cur, it)

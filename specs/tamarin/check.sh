@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Proves every lemma of the Tamarin models of the device join and the group
-# chain. Fails on a falsified lemma, an incomplete analysis, or a
-# wellformedness warning.
+# chain, then proves that each mutant of a rule falsifies the lemma it is
+# kept for. Fails on a falsified lemma, an incomplete analysis, a
+# wellformedness warning, or a mutant that is not falsified.
 #
 # Tools: Tamarin 1.12.0 and Maude 3.5.1, pinned by version and SHA-256. Set
 # TAMARIN and MAUDE_DIR to use copies you already have; otherwise, on Linux
-# x86_64, the script downloads them into TOOLS_DIR (default
-# ~/.cache/vapor-tamarin) and checks their digests first.
+# x86_64, the script keeps the release archives in TOOLS_DIR (default
+# ~/.cache/vapor-tamarin), checks their digests on every run, whether
+# downloaded or cached, and unpacks them afresh into a temporary directory.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,19 +29,26 @@ sha256_of() {
     fi
 }
 
+# Ensures the archive at dest has the pinned digest, downloading it when
+# missing. A cached archive is verified like a downloaded one.
 fetch() { # url sha256 dest
-    local tmp
-    tmp="$(mktemp)"
-    curl -fsSL -o "$tmp" "$1"
+    if [[ ! -f "$3" ]]; then
+        local tmp
+        tmp="$(mktemp "$3.XXXXXX")"
+        curl -fsSL -o "$tmp" "$1"
+        mv "$tmp" "$3"
+    fi
     local got
-    got="$(sha256_of "$tmp")"
+    got="$(sha256_of "$3")"
     if [[ "$got" != "$2" ]]; then
-        echo "SHA-256 mismatch for $1: expected $2, got $got" >&2
-        rm -f "$tmp"
+        echo "SHA-256 mismatch for $3 ($1): expected $2, got $got" >&2
+        rm -f "$3"
         exit 1
     fi
-    mv "$tmp" "$3"
 }
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 
 if [[ -z "${TAMARIN:-}" || -z "${MAUDE_DIR:-}" ]]; then
     if [[ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]]; then
@@ -47,38 +56,114 @@ if [[ -z "${TAMARIN:-}" || -z "${MAUDE_DIR:-}" ]]; then
         exit 1
     fi
     mkdir -p "$TOOLS_DIR"
-    if [[ ! -x "$TOOLS_DIR/tamarin-${TAMARIN_VERSION}/tamarin-prover" ]]; then
-        fetch "$TAMARIN_URL" "$TAMARIN_SHA256" "$TOOLS_DIR/tamarin.tar.gz"
-        mkdir -p "$TOOLS_DIR/tamarin-${TAMARIN_VERSION}"
-        tar -xzf "$TOOLS_DIR/tamarin.tar.gz" -C "$TOOLS_DIR/tamarin-${TAMARIN_VERSION}"
-        rm -f "$TOOLS_DIR/tamarin.tar.gz"
-    fi
-    if [[ ! -x "$TOOLS_DIR/maude-${MAUDE_VERSION}/maude" ]]; then
-        fetch "$MAUDE_URL" "$MAUDE_SHA256" "$TOOLS_DIR/maude.zip"
-        mkdir -p "$TOOLS_DIR/maude-${MAUDE_VERSION}"
-        unzip -q -o "$TOOLS_DIR/maude.zip" -d "$TOOLS_DIR/maude-${MAUDE_VERSION}"
-        chmod +x "$TOOLS_DIR/maude-${MAUDE_VERSION}/maude"
-        rm -f "$TOOLS_DIR/maude.zip"
-    fi
-    TAMARIN="$TOOLS_DIR/tamarin-${TAMARIN_VERSION}/tamarin-prover"
-    MAUDE_DIR="$TOOLS_DIR/maude-${MAUDE_VERSION}"
+    fetch "$TAMARIN_URL" "$TAMARIN_SHA256" "$TOOLS_DIR/tamarin-${TAMARIN_VERSION}.tar.gz"
+    fetch "$MAUDE_URL" "$MAUDE_SHA256" "$TOOLS_DIR/maude-${MAUDE_VERSION}.zip"
+    mkdir -p "$WORK/tamarin" "$WORK/maude"
+    tar -xzf "$TOOLS_DIR/tamarin-${TAMARIN_VERSION}.tar.gz" -C "$WORK/tamarin"
+    unzip -q -o "$TOOLS_DIR/maude-${MAUDE_VERSION}.zip" -d "$WORK/maude"
+    chmod +x "$WORK/maude/maude"
+    TAMARIN="$WORK/tamarin/tamarin-prover"
+    MAUDE_DIR="$WORK/maude"
 fi
 
 export PATH="$MAUDE_DIR:$PATH"
 "$TAMARIN" --version | head -2
 
+# mutate theory out old new: copies a theory with one exact text replaced,
+# and fails if the text is not there exactly once.
+mutate() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import sys
+src, out, old, new = sys.argv[1:]
+text = open(src).read()
+if text.count(old) != 1:
+    sys.exit(f"mutant text found {text.count(old)} times in {src}: {old!r}")
+open(out, "w").write(text.replace(old, new))
+PY
+}
+
 status=0
-for theory in join group; do
-    echo "==> Proving $theory.spthy..."
-    out="$(mktemp)"
-    "$TAMARIN" --prove "$SCRIPT_DIR/$theory.spthy" >"$out" 2>&1 || true
+
+# prove label theory lemma...: every named lemma (all when none) must be
+# verified.
+prove() {
+    local label="$1" theory="$2"
+    shift 2
+    local args=(--prove)
+    if [[ $# -gt 0 ]]; then
+        args=()
+        for l in "$@"; do args+=("--prove=$l"); done
+    fi
+    echo "==> Proving $label..."
+    local out="$WORK/out"
+    "$TAMARIN" "${args[@]}" "$theory" >"$out" 2>&1 || true
     sed -n '/summary of summaries/,$p' "$out"
     if ! grep -q "summary of summaries" "$out" \
         || grep -Eq "falsified|analysis incomplete|wellformedness check failed" "$out"; then
-        echo "==> $theory.spthy: not every lemma was proved." >&2
+        echo "==> $label: not every lemma was proved." >&2
         tail -40 "$out" >&2
         status=1
     fi
-    rm -f "$out"
-done
+}
+
+# falsify label theory lemma: the lemma must be falsified.
+falsify() {
+    echo "==> Expecting $1 to falsify $3..."
+    local out="$WORK/out"
+    "$TAMARIN" "--prove=$3" "$2" >"$out" 2>&1 || true
+    sed -n '/summary of summaries/,$p' "$out"
+    if ! grep -Eq "^ *$3 \(all-traces\): falsified" "$out"; then
+        echo "==> $1: $3 was not falsified." >&2
+        tail -40 "$out" >&2
+        status=1
+    fi
+}
+
+J="$SCRIPT_DIR/join.spthy"
+G="$SCRIPT_DIR/group.spthy"
+
+# The join's security lemmas, with the short-code equations.
+prove "join.spthy" "$J" relay_key_never_added add_needs_both_confirmations \
+    joined_agrees_with_approver epoch_key_secret
+
+# The join's runs complete. Proved on a copy without the short-code
+# equations: they only add to what the relay can do, so a run that completes
+# without them completes with them, and Tamarin does not end the search for
+# a run with them.
+mutate "$J" "$WORK/join-runs.spthy" \
+    "equations: short(code(pN, pA, rN, grind(<pN, pA, rN, hd, t>), hd)) = t,
+           short(code(pN, pA, grind(<pN, pA, rA, hd, t>), rA, hd)) = t" ""
+prove "join.spthy runs" "$WORK/join-runs.spthy" join_possible join_possible_qr
+
+prove "group.spthy" "$G"
+
+# Mutants: each must falsify the lemma it is kept for (see sync-models.md).
+mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
+falsify "join without the commitment check" "$WORK/join-no-commit.spthy" relay_key_never_added
+falsify "join without the commitment check" "$WORK/join-no-commit.spthy" add_needs_both_confirmations
+mutate "$J" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
+falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
+mutate "$J" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
+falsify "join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
+mutate "$J" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
+    "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
+falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
+mutate "$G" "$WORK/group-seal-puppet.spthy" \
+    "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
+
+restriction Only_A_or_B_remove" \
+    "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)), Out(aenc(~e2, x)) ]
+
+restriction Only_A_or_B_remove"
+falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
+mutate "$G" "$WORK/group-no-verify.spthy" \
+    "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
+falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
+mutate "$G" "$WORK/group-rotate-member.spthy" \
+    "[ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
+  --[ NIn(D, x, by), Eq(verify(sig, v, rpk), true), AcceptRotate" \
+    "[ View(D, hd, sR, x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
+  --[ NIn(D, x, by), Eq(verify(sig, v, spk), true), AcceptRotate"
+falsify "group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
+
 exit "$status"
