@@ -12,7 +12,7 @@ safety invariants:
   - MonotonicSwapEpoch
 
 Usage:
-  python3 specs/validate_trace.py path/to/trace.jsonl
+  python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
   python3 specs/validate_trace.py --self-test
 """
 
@@ -890,10 +890,10 @@ def main(argv: list[str]) -> int:
         description="Validate Vapor RotationPhase TraceEvent JSONL files against InPlaceRotation.tla."
     )
     parser.add_argument(
-        "trace_file",
-        nargs="?",
+        "trace_files",
+        nargs="*",
         type=Path,
-        help="Path to JSONL file of TraceEvent records",
+        help="Paths to JSONL files of TraceEvent records, each validated on its own",
     )
     parser.add_argument(
         "--self-test",
@@ -910,20 +910,25 @@ def main(argv: list[str]) -> int:
             return 1
         return 0
 
-    if args.trace_file is None:
+    if not args.trace_files:
         parser.error("provide a trace_file path or --self-test")
 
-    try:
-        n = validate_file(args.trace_file)
-    except TraceViolation as exc:
-        print(f"TRACE VALIDATION FAILED: {exc}", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"ERROR reading {args.trace_file}: {exc}", file=sys.stderr)
-        return 2
-
-    print(f"OK: {args.trace_file} ({n} steps validated against InPlaceRotation.tla)")
-    return 0
+    # One interpreter checks every file, so a caller with many traces pays for one
+    # start. Each file starts from a fresh state and fails on its own.
+    status = 0
+    for trace_file in args.trace_files:
+        try:
+            n = validate_file(trace_file)
+        except TraceViolation as exc:
+            print(f"TRACE VALIDATION FAILED: {trace_file}: {exc}", file=sys.stderr)
+            status = max(status, 1)
+            continue
+        except OSError as exc:
+            print(f"ERROR reading {trace_file}: {exc}", file=sys.stderr)
+            status = 2
+            continue
+        print(f"OK: {trace_file} ({n} steps validated against InPlaceRotation.tla)")
+    return status
 
 
 if __name__ == "__main__":

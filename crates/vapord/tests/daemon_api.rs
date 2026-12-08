@@ -4069,9 +4069,11 @@ async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
 // This lives in the daemon_api binary, not a binary of its own, so it runs in
 // parallel with the API tests: cargo runs test binaries one after another, and
 // this one test took about a quarter of the workspace suite's wall time alone.
+// It is the binary's longest test, and libtest starts tests in name order, so its
+// name sorts first: started 31st of 68, it ran on after every other test ended.
 #[cfg(unix)]
 #[test]
-fn installer_replaces_paths_without_rewriting_a_running_daemon() {
+fn a_black_box_installer_replaces_paths_without_rewriting_a_running_daemon() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = std::process::Command::new("python3")
         .arg(root.join("scripts/test-install.py"))

@@ -98,37 +98,38 @@ mod tests {
     use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 
     /// A disposable Codex app-server. Control files beside it choose the meter and the
-    /// consume result, and every consume request appends one line to `consumed`.
-    const MOCK: &str = r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
-root = pathlib.Path(sys.argv[0]).parent
-def read(name, default):
-    path = root / name
-    return path.read_text() if path.exists() else default
-for line in sys.stdin:
-    msg = json.loads(line)
-    if 'id' not in msg: continue
-    kind = msg.get('method')
-    reply = {'id': msg['id']}
-    if kind == 'initialize': reply['result'] = {}
-    elif kind == 'account/read':
-        reply['result'] = {'account': {'type': 'chatgpt', 'email': 'seat@example.test', 'planType': 'pro'}}
-    elif kind == 'account/rateLimits/read':
-        used = 0 if (root / 'restored').exists() else float(read('used', '100'))
-        window = {'usedPercent': used, 'windowDurationMins': 10080,
-                  'resetsAt': int(time.time()) + int(read('reset_in', '86400'))}
-        credits = [{'creditId': 'credit', 'status': 'available', 'resetType': 'codexRateLimits'}]
-        reply['result'] = {'rateLimits': {'secondary': window},
-                           'ordinaryUsageAllowed': used < 100,
-                           'rateLimitResetCredits': {'credits': [] if (root / 'no_credit').exists() else credits}}
-    elif kind == 'account/rateLimitResetCredit/consume':
-        with open(root / 'consumed', 'a') as log: log.write('1\n')
-        mode = read('mode', 'ok')
-        if mode == 'error': reply['error'] = {'code': 1, 'message': 'lost'}
-        else:
-            if mode == 'ok': (root / 'restored').write_text('')
-            reply['result'] = {'outcome': 'reset'}
-    print(json.dumps(reply), flush=True)
+    /// consume result, and every consume request appends one line to `consumed`. It is a
+    /// shell script because each probe starts it: a Python one cost an interpreter start
+    /// per probe. Requests arrive as compact JSON with sorted keys, so `id` comes first.
+    const MOCK: &str = r#"#!/bin/sh
+root=${0%/*}
+now=$(date +%s)
+setting() { value=$2; [ -f "$root/$1" ] && IFS= read -r value < "$root/$1"; }
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) reply='"result":{}' ;;
+    *'"method":"account/read"'*)
+        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
+        setting reset_in 86400
+        if [ "$used" -lt 100 ]; then allowed=true; else allowed=false; fi
+        credits='{"creditId":"credit","status":"available","resetType":"codexRateLimits"}'
+        [ -f "$root/no_credit" ] && credits=''
+        reply="\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":$((now + value))}},\"ordinaryUsageAllowed\":$allowed,\"rateLimitResetCredits\":{\"credits\":[$credits]}}" ;;
+    *'"method":"account/rateLimitResetCredit/consume"'*)
+        echo 1 >> "$root/consumed"
+        setting mode ok
+        reply='"result":{"outcome":"reset"}'
+        [ "$value" = ok ] && : > "$root/restored"
+        [ "$value" = error ] && reply='"error":{"code":1,"message":"lost"}' ;;
+    *) printf '{"id":%s}\n' "$id"; continue ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
 "#;
 
     struct Fixture {
