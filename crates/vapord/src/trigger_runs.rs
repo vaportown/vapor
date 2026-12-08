@@ -136,7 +136,7 @@ impl RunNotes {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many commands this process runs now.
+    /// How many commands this process runs at this moment.
     pub(crate) fn running(&self) -> usize {
         self.live().firings.len()
     }
@@ -155,6 +155,54 @@ impl RunNotes {
     }
 }
 
+/// How much of each stream a command's firing keeps.
+const KEEP: crate::plugins::Keep = crate::plugins::Keep::Truncate(KEEP_OUTPUT);
+
+/// Makes the trigger's folder, readable only by the daemon's user, and checks that
+/// it and `triggers/` are real folders that user owns. The helper takes the folder
+/// as the sandbox's root, so a link placed there would move the root elsewhere.
+fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
+    // `triggers/` and then the folder, each made and checked before anything is
+    // made inside it, so nothing is ever made through a link.
+    for (path, recursive) in dir
+        .parent()
+        .map(|p| (p, true))
+        .into_iter()
+        .chain([(dir, false)])
+    {
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(recursive);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        match folder.create(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("could not make the trigger's folder: {err}"));
+            }
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|err| format!("could not check the trigger's folder: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "{} is a link or a file, not a folder, so the command did not run",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() != unsafe { nix::libc::geteuid() } {
+                return Err(format!(
+                    "{} belongs to another user, so the command did not run",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs a command through the plugin sandbox helper, as a sandboxed plugin runs:
 /// `vapor-plugin-host --native-helper` enters the platform's sandbox with the
 /// trigger's folder as its root, then executes the program. The environment holds
@@ -168,15 +216,9 @@ async fn run_in_sandbox(job: Job) -> Ran {
             "this daemon keeps no state folder, so it has no folder to run the command in".into(),
         ));
     };
-    // One mkdir, made once per trigger: quick enough for an async thread.
-    let mut folder = std::fs::DirBuilder::new();
-    folder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-    if let Err(err) = folder.create(&dir) {
-        return Ran::ended(Ended::Failed(format!(
-            "could not make the trigger's folder: {err}"
-        )));
+    // A mkdir and two stats, once per command: quick enough for an async thread.
+    if let Err(err) = prepare_folder(&dir) {
+        return Ran::ended(Ended::Failed(err));
     }
     let mut command = match crate::plugin_host::helper_command() {
         Ok(command) => command,
@@ -198,7 +240,7 @@ async fn run_in_sandbox(job: Job) -> Ran {
         Err(err) => return Ran::ended(Ended::Failed(format!("could not start: {err}"))),
     };
     let deadline = tokio::time::Instant::now() + job.timeout;
-    let keep = crate::plugins::Keep::Truncate(KEEP_OUTPUT);
+    let keep = KEEP;
     match crate::plugins::collect_output(&mut child, &job.stdin, deadline, "trigger command", keep)
         .await
     {
@@ -422,7 +464,7 @@ fn admit(state: &DaemonState) -> Result<Vec<(String, watch::Receiver<bool>)>, St
         }
         // Claimed in the store as it is admitted, so no event folds into a firing
         // whose command has read its count. One changed since it was recorded is
-        // still started: its task finishes it with the reason.
+        // started all the same: its task finishes it with the reason.
         db.begin_run(&firing.id, &[], &json!([]), now())?;
         *count += 1;
         let (stop, stopped) = watch::channel(false);
@@ -480,7 +522,7 @@ impl DaemonState {
         }
     }
 
-    /// [`Self::start_runs`] on a task of its own, for a command that just ended.
+    /// [`Self::start_runs`] on a task of its own, for a command that ended.
     fn spawn_runs(&self) {
         let state = self.clone();
         crate::spawn_background(async move {
@@ -810,7 +852,7 @@ mod tests {
     // log serves it, and the firing's id, and nothing that is a token. Each action
     // runs in order: the emit before the command is recorded when it starts, and
     // the one after only once it ends. The output stays on the firing.
-    // spec[verify trigger.action.kinds]
+    // spec[ref trigger.action.kinds]
     // spec[verify trigger.action.chain]
     #[tokio::test]
     async fn a_command_gets_its_event_and_its_end_is_recorded_on_the_firing() {
@@ -1105,6 +1147,58 @@ mod tests {
         assert!(
             crate::triggers_v2::tests::command_as(&state, &Writer::Person, &create("mine")).is_ok()
         );
+    }
+
+    // The cap applies where a command's output is read: 2048 bytes of each stream
+    // are kept and the rest is counted and dropped.
+    #[tokio::test]
+    async fn a_command_keeps_at_most_2048_bytes_of_each_stream() {
+        let sent = vec![b'x'; 5000];
+        let (kept, dropped) = crate::plugins::read_stream(Some(&sent[..]), KEEP, 0, "stdout")
+            .await
+            .unwrap();
+        assert_eq!((kept.len(), dropped), (2048, 2952));
+        let (kept, dropped) = crate::plugins::read_stream(Some(&sent[..2048]), KEEP, 0, "stdout")
+            .await
+            .unwrap();
+        assert_eq!((kept.len(), dropped), (2048, 0));
+    }
+
+    // A link, or a folder of another user, at the trigger's folder or at `triggers/`
+    // would move the sandbox's root: the command does not run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_at_the_trigger_folder_fails_the_firing_and_runs_nothing() {
+        let base = temp_dir("folder-link");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(base.join("triggers")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, base.join("triggers/r")).unwrap();
+        let job = |dir: PathBuf| Job {
+            argv: vec!["./never.sh".into()],
+            dir: Some(dir),
+            env: vec![],
+            stdin: "null".into(),
+            timeout: Duration::from_secs(5),
+        };
+        let ran = run_in_sandbox(job(base.join("triggers/r"))).await;
+        let Ended::Failed(reason) = ran.ended else {
+            panic!("{:?}", ran.ended)
+        };
+        assert!(reason.contains("a link or a file"), "{reason}");
+        // The same for a link at `triggers/` itself.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, other.join("triggers")).unwrap();
+        let ran = run_in_sandbox(job(other.join("triggers/r"))).await;
+        assert!(matches!(&ran.ended, Ended::Failed(r) if r.contains("a link or a file")));
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).unwrap().count(),
+            0,
+            "made through a link"
+        );
+        assert!(prepare_folder(&base.join("triggers/fresh")).is_ok());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

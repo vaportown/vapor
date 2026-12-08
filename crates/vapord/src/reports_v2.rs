@@ -477,7 +477,7 @@ mod tests {
             assert_eq!(
                 state.event_log().lost().0,
                 lost - n,
-                "{event_type}: still counted"
+                "{event_type}: counted after it was recorded"
             );
             assert_eq!(broadcasts(&mut rx), 0, "{event_type}: applied again");
             accepted(&state, &Writer::Person, &report);

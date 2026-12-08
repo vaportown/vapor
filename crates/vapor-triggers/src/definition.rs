@@ -338,6 +338,14 @@ fn parse_argv(value: &Value, at: &str) -> Result<Vec<String>, String> {
     if argv[0].is_empty() {
         return Err(fail(at, "run names a program first"));
     }
+    // A program name read as an option by whatever starts it could change how it
+    // starts, the sandbox included: name a program in the folder as `./-x`.
+    if argv[0].starts_with('-') {
+        return Err(fail(
+            at,
+            "run's program does not begin with '-'; name one in the trigger's folder as ./-name",
+        ));
+    }
     if argv.iter().map(String::len).sum::<usize>() > MAX_ARGV_BYTES {
         return Err(fail(at, "a run command is at most 4096 bytes of arguments"));
     }
@@ -805,7 +813,7 @@ mod tests {
         def(json!({"name": "r", "on": [{"event": "session.ended"}], "do": [action]}))
     }
 
-    // spec[verify trigger.action.kinds]
+    // spec[ref trigger.action.kinds]
     #[test]
     fn a_run_action_is_an_argument_list_within_its_limits() {
         let parsed = run_action(json!({"run": ["./notify.sh", "--quiet"]})).unwrap();
@@ -845,6 +853,8 @@ mod tests {
             (json!({"run": []}), "1 to 32 arguments"),
             (json!({"run": vec!["a"; MAX_ARGS + 1]}), "1 to 32 arguments"),
             (json!({"run": [""]}), "names a program first"),
+            (json!({"run": ["-D", "x"]}), "does not begin with '-'"),
+            (json!({"run": ["-p"]}), "does not begin with '-'"),
             (json!({"run": ["a", 1]}), "no control characters"),
             (json!({"run": ["a\u{1b}[2J"]}), "no control characters"),
             (json!({"run": ["a\nb"]}), "no control characters"),

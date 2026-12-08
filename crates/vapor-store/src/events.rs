@@ -476,7 +476,7 @@ impl VaporStore {
             .ok_or("a producer id prefix ends in a character with no successor")?;
         let mut removed = 0;
         // Each batch visits the next PRUNE_BATCH ids after the last one it visited,
-        // so ids it keeps (fresh ones, or ones the log still holds) are read once per
+        // so ids it keeps (fresh ones, or ones the log holds) are read once per
         // run, never again by each later batch.
         let mut after: Option<String> = None;
         loop {
@@ -799,7 +799,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             removed, 4,
-            "the newest event, still in the log, keeps its id"
+            "the newest event, kept in the log, keeps its id"
         );
         let visited = VISITED.with(|v| v.borrow().clone());
         assert!(visited.iter().all(|n| *n <= PRUNE_BATCH), "{visited:?}");

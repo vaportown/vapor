@@ -30,7 +30,7 @@ const UNKNOWN: &str = "unknown";
 
 /// Adds what this build keeps beside the tables `triggers.sql` makes, to a database
 /// any build wrote. Additive and idempotent: an older build ignores the column, and
-/// its states stay within the table's `CHECK`, so that build still opens the file.
+/// its states stay within the table's `CHECK`, so that build opens the file.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     let has_phase = !conn
         .query(
@@ -176,7 +176,7 @@ pub struct NewFiring {
     /// The position of the earliest event in its cause chain, or `None` for a
     /// firing by hand. Firings are counted per root against [`MAX_ROOT_FIRINGS`].
     pub root: Option<u64>,
-    /// Folds the event into the trigger's oldest firing still `starting` whose
+    /// Folds the event into the trigger's oldest firing left `starting` whose
     /// command has not started, raising its count, in the same transaction as the
     /// cursor. When there is none, the firing is recorded as a new one, which waits
     /// for the running ones, so a matched event always leaves a record.
@@ -629,11 +629,11 @@ impl VaporStore {
         )? > 0)
     }
 
-    /// Finishes a firing that is still `starting` or `running`: appends its actions'
+    /// Finishes a firing that is `starting` or `running`: appends its actions'
     /// events and writes its state and result, in one transaction. Each event carries
     /// an id derived from the firing, so it is recorded at most once whatever happens
     /// around it. `unknown` records a failure whose command may or may not have
-    /// finished. Returns `None` when the firing is no longer open (another caller
+    /// finished. Returns `None` when the firing is not open (another caller
     /// finished it, or its trigger was removed).
     // spec[impl trigger.fire.effect-once]
     pub fn finish_firing(
@@ -1985,7 +1985,7 @@ mod tests {
 
     // The firing table as an earlier build made it has no phase column: opening the
     // file adds it, once, and keeps every row; and what this build stores stays
-    // within that build's states, so the earlier build still opens the file.
+    // within that build's states, so the earlier build opens the file.
     #[test]
     fn a_database_an_earlier_build_wrote_gains_the_phase_column_and_stays_readable() {
         let dir = std::env::temp_dir().join(format!("vapor-store-phase-{}", std::process::id()));

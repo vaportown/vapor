@@ -214,7 +214,7 @@ fn evaluate(
         for (index, trigger) in triggers.iter().enumerate() {
             let (source, suppressed, merge) = match decide(trigger, event, &chain, open[index]) {
                 Outcome::NoMatch(_) => continue,
-                // The event joins the firing still starting and raises its count,
+                // The event joins the firing left starting and raises its count,
                 // in the transaction that moves the cursor.
                 Outcome::Merge { source } => (source, None, true),
                 Outcome::Fire { source } => {

@@ -254,10 +254,16 @@ async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Resu
         }
         None => client.v2_get(path, wait).await?,
     };
+    answer(status, &reply)
+}
+
+/// What `vapor trigger` prints for the daemon's answer: the body on success, the
+/// refusal's reason otherwise, both through [`terminal_safe`].
+fn answer(status: u16, reply: &[u8]) -> Result<String, String> {
     if (200..300).contains(&status) {
-        return Ok(terminal_safe(&String::from_utf8_lossy(&reply)));
+        return Ok(terminal_safe(&String::from_utf8_lossy(reply)));
     }
-    let value = serde_json::from_slice::<Value>(&reply).unwrap_or(Value::Null);
+    let value = serde_json::from_slice::<Value>(reply).unwrap_or(Value::Null);
     let message = value["error"]
         .as_str()
         .map_or_else(|| format!("status {status}"), terminal_safe);
@@ -391,6 +397,20 @@ mod tests {
 
     // A command's output reaches `firings` through the daemon's JSON; whatever the
     // daemon sends, no control sequence reaches the terminal.
+    // What is printed for an answer, success or refusal, carries no escape byte,
+    // whether the daemon sent it raw or as a JSON escape that decodes to one.
+    #[test]
+    fn an_answer_is_printed_without_control_characters() {
+        let ok = answer(200, b"{\"stdout\": \"a\x1b[2Jb\xc2\x9b\"}").unwrap();
+        assert_eq!(ok, "{\"stdout\": \"a[2Jb\"}");
+        let refused = answer(400, br#"{"error": "bad \u001b]52;c;eA==\u0007 name"}"#).unwrap_err();
+        assert_eq!(
+            refused,
+            "The daemon refused the request: bad ]52;c;eA== name."
+        );
+        assert!(!ok.contains('\u{1b}') && !refused.contains('\u{1b}'));
+    }
+
     #[test]
     fn daemon_text_loses_its_control_characters() {
         let sent = "{\"stdout\": \"a\u{1b}]52;c;eA==\u{7}b\u{9b}2J\u{7f}\"}\n\tok\r";

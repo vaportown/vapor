@@ -1482,7 +1482,7 @@ impl Stopped {
 }
 
 /// Reads one stream within `keep`: the bytes kept and how many were dropped.
-async fn read_stream(
+pub(crate) async fn read_stream(
     stream: Option<impl tokio::io::AsyncRead + Unpin>,
     keep: Keep,
     max: u64,
