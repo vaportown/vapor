@@ -122,7 +122,8 @@ A started session runs with nobody at its terminal, as `vapor dispatch` runs one
 - Its client runs with the approval settings you gave it for the harness routing picks. Vapor adds no permission flags, so a client you set to approve its own tool calls does so here too.
 - The wrapper answers yes to the client's launch question about trusting the session's own folder, and types a turn again when it ended in a transient API failure. A client you type into turns both off, and nobody types into a started session. `VAPOR_AUTO_APPROVE=0` and `VAPOR_AUTO_CONTINUE=0` in the environment Rex gives its panes turn them off for every wrapped session.
 - The client remembers that answer after the session ends. Trusting a folder turns on the folder's own settings for the client, such as a project's hooks, allow rules, MCP servers, or approval mode, and these then run with nobody watching.
-- The wrapper never answers a prompt asking to allow a tool or a command. A session that stops at one waits there for you, and keeps its trigger busy until you answer it or end it.
+- When the client asks permission to run a command, edit a file, or fetch a page, the wrapper handles the request by your approvals mode, as in any wrapped session. Under `auto`, the default, a judge on another of your harnesses decides, and the wrapper allows the request once when the judge approves it; nobody watches a started session, so the judge's verdict is the only check. A request on the fixed floor is never judged. Set `review` or `off` in `~/.config/vapor/approvals.json`, or `VAPOR_APPROVALS` in the environment Rex gives its panes, to have every request wait for you.
+- A request the wrapper leaves to you waits on screen, and its session keeps its trigger busy until you answer it or end it.
 
 Read a definition's prompt and folder before you add it. Point it only at a folder whose files and client settings you trust, since the session trusts them for you.
 
