@@ -1205,3 +1205,85 @@ fn removing_spare_gate_reconsiders_reserved_but_unlaunched_pass() {
     assert!(!db.mission_claim_launch(HOST, &first.id).unwrap());
     assert!(db.mission_claim_launch(HOST, &next.id).unwrap());
 }
+
+#[test]
+fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
+    // Pass ids are random, so in the same second only insertion order says which is newer.
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let first = db.mission_admit(HOST, 100).unwrap().unwrap();
+    // A second pass inserted later in the same second, whose id sorts lower.
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(&format!(
+            "UPDATE mission_runs SET id='mission-ff', settled=1 WHERE id='{}';
+             INSERT INTO mission_runs(id,host,mission_id,reserve,started,brief_generation,admission)
+             SELECT 'mission-00',host,mission_id,reserve,started,brief_generation,admission
+             FROM mission_runs WHERE id='mission-ff';",
+            first.id
+        ))
+        .unwrap();
+    let ids =
+        |page: Vec<StoredMissionRun>| page.into_iter().map(|run| run.run.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(db.mission_passes(HOST, "m", None, 16).unwrap()),
+        ["mission-00", "mission-ff"]
+    );
+    assert_eq!(
+        ids(db.mission_passes(HOST, "m", None, 1).unwrap()),
+        ["mission-00"]
+    );
+    assert_eq!(
+        ids(db.mission_passes(HOST, "m", Some("mission-00"), 1).unwrap()),
+        ["mission-ff"]
+    );
+    assert!(
+        db.mission_passes(HOST, "m", Some("mission-ff"), 1)
+            .unwrap()
+            .is_empty()
+    );
+    let plan = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query(
+            &format!(
+                "EXPLAIN QUERY PLAN SELECT {RUN_COLS} FROM mission_runs WHERE host='{HOST}' AND mission_id='m'
+                 ORDER BY started DESC,rowid DESC LIMIT 16"
+            ),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get_string(3))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("mission_pass_order") && !plan.contains("TEMP B-TREE"),
+        "{plan}"
+    );
+    let cursor_plan = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query(
+            &format!(
+                "EXPLAIN QUERY PLAN SELECT {RUN_COLS} FROM mission_runs WHERE host='{HOST}' AND mission_id='m'
+                 AND (started,rowid)<(200,2) ORDER BY started DESC,rowid DESC LIMIT 16"
+            ),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get_string(3))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        cursor_plan.contains("mission_pass_order") && !cursor_plan.contains("TEMP B-TREE"),
+        "{cursor_plan}"
+    );
+}

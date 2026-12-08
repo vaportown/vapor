@@ -837,6 +837,8 @@ impl VaporStore {
             .transpose()
     }
     /// Newest first. An opaque run ID resumes the same host and Mission in strict order.
+    /// `started` is in whole seconds and run ids are random, so passes that start in the
+    /// same second are ordered by insertion (`rowid`), never by id.
     pub fn mission_passes(
         &self,
         host: &str,
@@ -848,13 +850,13 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let rows = if let Some(id) = after {
             let cursor = guard.conn.query(
-                "SELECT started FROM mission_runs WHERE id=?1 AND mission_id=?2 AND host=?3",
+                "SELECT started,rowid FROM mission_runs WHERE id=?1 AND mission_id=?2 AND host=?3",
                 &[id.into(), mission_id.into(), host.into()],
             )?;
             let cursor = cursor.first().ok_or("invalid Mission run cursor")?;
             let sql = format!(
                 "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND mission_id=?2
-                AND (started,id)<(?3,?4) ORDER BY started DESC,id DESC LIMIT ?5"
+                AND (started,rowid)<(?3,?4) ORDER BY started DESC,rowid DESC LIMIT ?5"
             );
             guard.conn.query(
                 &sql,
@@ -862,14 +864,14 @@ impl VaporStore {
                     host.into(),
                     mission_id.into(),
                     cursor.get_i64(0).into(),
-                    id.into(),
+                    cursor.get_i64(1).into(),
                     limit,
                 ],
             )?
         } else {
             let sql = format!(
                 "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND mission_id=?2
-                ORDER BY started DESC,id DESC LIMIT ?3"
+                ORDER BY started DESC,rowid DESC LIMIT ?3"
             );
             guard
                 .conn
