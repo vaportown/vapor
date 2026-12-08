@@ -91,6 +91,7 @@ impl DaemonState {
 #[cfg(all(test, unix))]
 mod tests {
     use crate::state::DaemonState;
+    use futures_util::future::join_all;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -214,31 +215,38 @@ for line in sys.stdin:
         assert_eq!(fixture.consumed(), 1);
     }
 
+    // Each case has its own home, mock, and daemon state, so the cases run at once.
     #[tokio::test]
     async fn probe_keeps_the_credit_when_a_condition_is_missing() {
-        for (file, value) in [("used", "99"), ("reset_in", "3500"), ("no_credit", "")] {
+        let missing = [("used", "99"), ("reset_in", "3500"), ("no_credit", "")].map(
+            |(file, value)| async move {
+                let fixture = Fixture::new();
+                fixture.set(file, value);
+                fixture.probe(&fixture.state().await).await;
+                assert_eq!(fixture.consumed(), 0, "{file}={value}");
+            },
+        );
+        let held = async {
             let fixture = Fixture::new();
-            fixture.set(file, value);
-            fixture.probe(&fixture.state().await).await;
-            assert_eq!(fixture.consumed(), 0, "{file}={value}");
-        }
-        let fixture = Fixture::new();
-        let state = fixture.state().await;
-        let id = fixture.account().id;
-        state.hold_account(&id, "maintenance".into()).await.unwrap();
-        fixture.probe(&state).await;
-        assert_eq!(fixture.consumed(), 0, "held");
-
-        let fixture = Fixture::new();
-        let state = fixture.state().await;
-        state.set_auto_claim_reset(false);
-        fixture.probe(&state).await;
-        assert_eq!(fixture.consumed(), 0, "opted out");
+            let state = fixture.state().await;
+            let id = fixture.account().id;
+            state.hold_account(&id, "maintenance".into()).await.unwrap();
+            fixture.probe(&state).await;
+            assert_eq!(fixture.consumed(), 0, "held");
+        };
+        let opted_out = async {
+            let fixture = Fixture::new();
+            let state = fixture.state().await;
+            state.set_auto_claim_reset(false);
+            fixture.probe(&state).await;
+            assert_eq!(fixture.consumed(), 0, "opted out");
+        };
+        tokio::join!(join_all(missing), held, opted_out);
     }
 
     #[tokio::test]
     async fn uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown() {
-        for mode in ["error", "unconfirmed"] {
+        join_all(["error", "unconfirmed"].map(|mode| async move {
             let fixture = Fixture::new();
             fixture.set("mode", mode);
             fixture.probe(&fixture.state().await).await;
@@ -253,7 +261,8 @@ for line in sys.stdin:
             fs::write(&path, journal.to_string()).unwrap();
             fixture.probe(&fixture.state().await).await;
             assert_eq!(fixture.consumed(), 1, "{mode}");
-        }
+        }))
+        .await;
     }
 
     #[tokio::test]
