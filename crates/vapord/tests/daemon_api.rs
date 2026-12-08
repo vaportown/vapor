@@ -1948,8 +1948,21 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
         attention: None,
         detail: None,
     });
-    let (status, body) =
-        http_request(addr, "POST", "/v1/tasks/session-sess-idle/close", None).await;
+    // A client that saw an older version of the session (it may have started working
+    // again since) is refused rather than closing on a stale view.
+    let idle = state.get_task("session-sess-idle").unwrap();
+    let stale = format!(
+        "/v1/tasks/session-sess-idle/close?updated_at={}",
+        idle.updated_at_secs.saturating_sub(1)
+    );
+    let (status, _) = http_request(addr, "POST", &stale, None).await;
+    assert_eq!(status, 409);
+    assert!(mock_rex.inner.lock().unwrap().closed.is_empty());
+    let current = format!(
+        "/v1/tasks/session-sess-idle/close?updated_at={}",
+        idle.updated_at_secs
+    );
+    let (status, body) = http_request(addr, "POST", &current, None).await;
     assert_eq!(status, 200, "{body}");
     let task: TaskRecord = serde_json::from_str(&body).expect("parse closed");
     assert_eq!(task.state, TaskState::Exited);

@@ -654,11 +654,23 @@ fn task_control_error(err: crate::state::TaskControlError) -> (StatusCode, Strin
     }
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct CloseTaskQuery {
+    /// When the task last changed as the client saw it; a changed task is refused.
+    #[serde(default)]
+    updated_at: Option<u64>,
+}
+
 async fn close_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CloseTaskQuery>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state.close_task(&id).await.map_err(task_control_error)? {
+    match state
+        .close_task(&id, query.updated_at)
+        .await
+        .map_err(task_control_error)?
+    {
         Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
     }

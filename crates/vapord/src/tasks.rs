@@ -360,9 +360,10 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                // Already settled (closed from Vapor, then the wrapper reported the hangup
-                // that closing sent it): keep what the person did, not the signal's status.
-                if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+                // Closed (from Vapor or in Rex), then the wrapper reported the hangup that
+                // closing sent it: keep what the person did, not the signal's status. Any
+                // other settled state may still be corrected by the real exit.
+                if is_closed(task) {
                     return None;
                 }
                 task.state = if *exit_code == 0 {
@@ -379,6 +380,16 @@ impl TaskStore {
             _ => None,
         }
     }
+}
+
+/// The lines a closed session shows, from `DaemonState`.
+pub const CLOSED_IN_REX: &str = "Closed in Rex";
+pub const CLOSED_FROM_VAPOR: &str = "Closed from Vapor";
+
+/// Whether a person closed this session's pane (in Rex or from Vapor).
+pub fn is_closed(task: &TaskRecord) -> bool {
+    task.state == TaskState::Exited
+        && (task.headline == CLOSED_IN_REX || task.headline == CLOSED_FROM_VAPOR)
 }
 
 /// The pid to watch for a registering wrapper: its own, when it says it runs on this

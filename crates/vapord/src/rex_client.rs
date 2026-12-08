@@ -167,8 +167,13 @@ impl CliRexClient {
 
     fn run_rex(&self, args: &[String]) -> Result<String, String> {
         let bin = self.resolve_binary()?;
+        // A daemon started from inside a Rex pane inherits that pane's identity, which
+        // scopes lookups to it: Rex would then answer "not found" for blocks elsewhere.
         let output = Command::new(&bin)
             .args(args)
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_WINDOW")
             .output()
             .map_err(|e| format!("failed to run `{}`: {e}", bin.display()))?;
         if !output.status.success() {
