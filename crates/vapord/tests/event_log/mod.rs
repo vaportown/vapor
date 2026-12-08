@@ -3,6 +3,9 @@
 //! readers resume by cursor across a restart and learn of retention through a gap,
 //! start-up reconciliation corrects a lost pool write and nothing else, a locked
 //! database never holds up a broadcast, and shutdown never waits on a reader.
+//!
+//! These run inside the `daemon_api` test binary: cargo runs test binaries one after
+//! another, so a binary of their own would add its start-up to the suite's wall time.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -21,7 +24,7 @@ use vapor_proto::{
 use vapord::http::{serve_tcp, serve_tcp_with_shutdown};
 use vapord::state::DaemonState;
 
-const V1: &str = include_str!("../../vapor-proto/fixtures/v1.json");
+const V1: &str = include_str!("../../../vapor-proto/fixtures/v1.json");
 static DIRS: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {

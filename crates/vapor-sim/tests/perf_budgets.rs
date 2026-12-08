@@ -132,11 +132,18 @@ fn event_record_us() -> (f64, f64) {
                 .unwrap(),
         );
     };
-    for i in 0..100 {
+    // The workspace suite runs this test unoptimized, where only the release run's
+    // figures are judged; there a short run checks the path and saves suite time.
+    let (warm, samples) = if cfg!(debug_assertions) {
+        (5, 50)
+    } else {
+        (100, 2000)
+    };
+    for i in 0..warm {
         record(i);
     }
-    let mut samples_us = Vec::with_capacity(2000);
-    for i in 100..2100 {
+    let mut samples_us = Vec::with_capacity(samples as usize);
+    for i in warm..warm + samples {
         let t0 = Instant::now();
         record(i);
         samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);

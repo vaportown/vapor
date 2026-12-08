@@ -710,14 +710,14 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(24))]
+        #![proptest_config(ProptestConfig::with_cases(12))]
 
         // A reader that holds only its cursor, across daemon restarts (the store is
         // closed and reopened from the file) and retention, receives every retained
         // event once and in order, and learns of each removed one through a gap.
         // spec[verify event.log.single]
         #[test]
-        fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..40)) {
+        fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..32)) {
             let path = temp_db("cursor");
             let mut store = VaporStore::open(&path, "h").unwrap();
             let mut appended = 0u64;

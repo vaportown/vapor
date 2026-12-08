@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod support;
 
+mod event_log;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
