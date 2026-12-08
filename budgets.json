@@ -17,10 +17,10 @@
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
     "event_append_us_p95": {
-      "max": 500,
+      "max": 156,
       "unit": "us",
       "goal": 150,
-      "note": "p95 latency of recording one session.updated event in a file-backed event log (release; measured 80 us on Apple silicon). WAL checkpoints put p99 near 1.5 ms, which tracks the disk rather than the code."
+      "note": "p95 time a publish caller waits to record one broadcast: mapping a TaskUpdated to session.updated, the envelope check, and the append under the store lock with the daemon's 50 ms busy limit, on a file-backed log (release). Measured 72 us on Linux CI and 120-125 us on Apple silicon; the limit is 1.25 times the higher. p99 is printed as event_append_us_p99 (1.7 ms on Apple silicon, 5.4 ms on Linux CI) and tracks WAL checkpoint syncs, not the code."
     },
     "vt_parse_mb_per_sec": {
       "min": 130,
@@ -35,10 +35,10 @@
       "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
-      "max": 4.0,
+      "max": 4.19,
       "unit": "MiB",
       "goal": 3.0,
-      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB)."
     },
     "runtime_image_mb": {
       "max": 7.26,
