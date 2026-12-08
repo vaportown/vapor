@@ -1238,6 +1238,11 @@ fn user_names_prompts_and_payloads_in_free_text_go() {
     }
 }
 
+#[test]
+fn a_name_glued_to_a_value_ending_in_two_separators_ends() {
+    assert_eq!(shorten_message("password=x=pw:: ok"), "password=••• ok");
+}
+
 // spec[verify session.activity.redacted]
 #[test]
 fn email_addresses_never_show() {

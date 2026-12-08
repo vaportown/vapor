@@ -2364,6 +2364,7 @@ fn redact_named(text: &str) -> String {
             // A value that ends in another credential name hands on to its value.
             while let Some((next, flag)) = glued_name_end(&text[start..stop])
                 && let Some((_, after)) = value_after(text, start + next, flag)
+                && after > stop
             {
                 stop = after;
             }
