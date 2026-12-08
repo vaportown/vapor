@@ -138,6 +138,7 @@ mod unix_e2e {
             &script_b,
             &format!(
                 "#!/bin/sh\n\
+                 stty -echo\n\
                  cat '{}'\n\
                  IFS= read -r line\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -157,6 +158,7 @@ mod unix_e2e {
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-1".to_string());
+        config.pace = fast_pace();
         config.handoff_dir = handoff_dir.clone();
         config.admission_timeout = Duration::from_secs(10);
 
@@ -288,6 +290,7 @@ mod unix_e2e {
             "idle",
             &format!("\x1b[?2004h{}", samples::CLAUDE_IDLE),
         );
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         let draft = frame_file(
             &dir,
             "draft",
@@ -296,27 +299,28 @@ mod unix_e2e {
             ),
         );
         let script_b = dir.join("mock_claude_b.sh");
-        // The sleep lets everything the wrapper writes at once arrive in one read.
+        // Consume the first Enter before painting the draft. Only a later Enter on its
+        // own submits the late-painted draft.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
-                 cat '{idle}'\n\
                  stty raw -echo\n\
-                 sleep 0.4\n\
-                 n=0\n\
+                 cat '{idle}'\n\
                  first=''\n\
                  while :; do\n\
                    c=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                    [ -z \"$c\" ] && exit 3\n\
-                   [ \"$c\" = 0d ] && break\n\
                    [ -z \"$first\" ] && first=$(printf %.12s \"$c\")\n\
-                   n=$((n+1))\n\
-                   cat '{draft}'\n\
+                   case $c in *0d) break;; esac\n\
                  done\n\
+                 cat '{draft}'\n\
+                 retry=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 [ \"$retry\" = 0d ] || exit 4\n\
                  stty sane\n\
-                 printf \"\\033[2J\\033[HSENT_HANDOFF reads=%s first=%s\\r\\n\" \"$n\" \"$first\"\n\
+                 printf \"\\033[2J\\033[HSENT_HANDOFF first=%s\\r\\n\" \"$first\"\n\
+                 cat '{working}'\n\
                  exit 0\n"
             ),
         );
@@ -373,6 +377,10 @@ mod unix_e2e {
             "expected the replacement's screen to be repainted after the swap:\n{captured}"
         );
 
+        assert!(
+            !captured[swap_at..].contains("\x1b]7501;state=blocked"),
+            "successful handoff reported as blocked: {captured}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -381,64 +389,59 @@ mod unix_e2e {
     /// send nothing more once it is on screen.
     #[test]
     fn real_pty_rotation_sends_no_key_into_a_paid_usage_menu() {
-        let dir = unique_temp_dir("rotation-credits");
-        let cfg_a = dir.join("cfg-a");
-        let cfg_b = dir.join("cfg-b");
-        fs::create_dir_all(&cfg_a).unwrap();
-        fs::create_dir_all(&cfg_b).unwrap();
-        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        check_paid_handoff(false);
+    }
 
-        let script_a = dir.join("mock_claude_a.sh");
-        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+    #[test]
+    fn real_pty_rotation_reports_the_paid_choice_returned_after_enter() {
+        check_paid_handoff(true);
+    }
+
+    fn check_paid_handoff(after_enter: bool) {
+        let dir = unique_temp_dir("rotation-credits");
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let enter = if after_enter { READ_ENTER } else { "" };
         let script_b = dir.join("mock_claude_b.sh");
-        // After the first read (the typed handoff) the menu comes up; whatever arrives in
-        // the next second is reported.
+        // Inspect all queued keys after Vapor reports the paid menu to the person.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
-                 cat '{idle}'\n\
                  stty raw -echo\n\
-                 dd bs=65536 count=1 >/dev/null 2>&1\n\
+                 cat '{idle}'\n\
+                 {READ_HANDOFF}\n\
+                 {enter}\n\
                  cat '{limit}'\n\
-                 stty raw -echo min 0 time 10\n\
-                 more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 {KEYS_AFTER_HOLD}\n\
                  stty sane\n\
                  printf \"\\r\\nAFTER_MENU=[%s]\\r\\n\" \"$more\"\n\
                  exit 0\n"
             ),
         );
 
-        let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
-            .unwrap();
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
-        config.session_id = SessionId("e2e-session-credits".to_string());
-        config.pace = fast_pace();
-        config.handoff_dir = dir.join("handoffs");
-        config.admission_timeout = Duration::from_secs(10);
-        let script_a_str = script_a.to_string_lossy().into_owned();
-        let script_b_str = script_b.to_string_lossy().into_owned();
-        let host_out = SharedBuf::default();
-        let runner =
-            PtySessionRunner::new(config, store).with_spawn_customizer(move |account, mut spec| {
-                spec.program = if account.id.0 == "claude:a" {
-                    script_a_str.clone()
-                } else {
-                    script_b_str.clone()
-                };
-                spec
-            });
-        runner
-            .run_with_writer(host_out.clone(), None)
-            .expect("PtySessionRunner should complete cleanly");
-        let captured = host_out.as_string();
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let events = events.lock().unwrap();
+        let statuses = handoff_statuses(&events);
+        assert!(
+            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message))] if message.contains("paid usage")),
+            "status after the swap: {statuses:?}"
+        );
+        let bundle = fs::read_dir(dir.join("handoffs"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("saved handoff file");
+        assert!(captured.contains(&format!(
+            "Resume from the handoff file at {}",
+            bundle.display()
+        )));
+        assert!(statuses.iter().all(|(_, message)| {
+            !message.is_some_and(|text| text.contains(&*bundle.to_string_lossy()))
+        }));
         let after = captured
             .lines()
             .find(|line| line.contains("AFTER_MENU="))
@@ -447,14 +450,383 @@ mod unix_e2e {
             after.contains("AFTER_MENU=[]"),
             "a key reached the usage-credits menu: {after}"
         );
+        let blocked =
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Blocked, statuses[0].1.unwrap());
+        assert!(captured.contains(&blocked));
+        let before_exit = captured.split("AFTER_MENU=").next().unwrap();
+        let last_status = before_exit.rsplit("\x1b]7501;").next().unwrap();
         assert!(
-            captured.contains(&vapor_vt::encode_osc_7501(
-                vapor_vt::ProgramStatus::Blocked,
-                "Continued on Account B: it offers paid usage; handoff typed, Enter held back",
-            )),
-            "expected the session to say why it stopped:\n{captured}"
+            last_status.starts_with("state=blocked"),
+            "terminal status before exit: {last_status:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
+        let dir = unique_temp_dir("rotation-draft");
+        let idle = frame_file(
+            &dir,
+            "idle",
+            &format!(
+                "{}{}",
+                samples::CLAUDE_IDLE,
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+            ),
+        );
+        let draft = frame_file(
+            &dir,
+            "draft",
+            &samples::CLAUDE_IDLE.replace("❯ ", "❯ You are continuing an active coding session"),
+        );
+        let working = frame_file(
+            &dir,
+            "working",
+            &format!(
+                "{}{}",
+                samples::CLAUDE_WORKING,
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+            ),
+        );
+        let script = dir.join("mock_claude_b.sh");
+        // Every automatic Enter leaves the draft in place. Once Vapor reports it to the
+        // menu, the test sends a person's key and the client starts working.
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo\n\
+             cat '{idle}'\n\
+             {READ_HANDOFF}\n\
+             cat '{draft}'\n\
+             editing=0\n\
+             enters=0\n\
+             while :; do\n\
+               c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+               case $c in\n\
+                 0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; enters=$((enters+1)); cat '{draft}';;\n\
+                 72) [ $enters = 3 ] || exit 3; editing=1;;\n\
+                 *) exit 2;;\n\
+               esac\n\
+             done\n\
+             dd bs=1 count=1 >/dev/null 2>&1\n"
+            ),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (events, sink) = event_log();
+        run_blocked_handoff(&dir, ProviderKind::Claude, Some(rx), move |event| {
+            if let PoolEvent::SessionStatus { activity, .. } = &event {
+                match activity {
+                    SessionActivity::NeedsYou => {
+                        let _ = tx.send(vec![b'r', b'\r']);
+                    }
+                    SessionActivity::Working => {
+                        let _ = tx.send(vec![b'x']);
+                    }
+                    SessionActivity::Idle => {}
+                }
+            }
+            sink(event);
+        });
+        let events = events.lock().unwrap();
+        let statuses = handoff_statuses(&events);
+        assert!(
+            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("Enter")),
+            "status after the swap: {statuses:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing() {
+        let dir = unique_temp_dir("rotation-redraw");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script = dir.join("mock_claude_b.sh");
+        // Pause inside a synchronized update after the handoff text arrives. Vapor can
+        // neither read a choice nor tell the person that Enter would submit the draft.
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo\n\
+             cat '{idle}'\n\
+             {READ_HANDOFF}\n\
+             printf '\\033[?2026h'\n\
+             {KEYS_AFTER_HOLD}\n\
+             printf '\\033[?2026lAFTER_REDRAW=[%s]\\r\\n' \"$more\"\n"
+            ),
+        );
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let events = events.lock().unwrap();
+        let statuses = handoff_statuses(&events);
+        assert!(
+            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message))] if message.contains("redrawing")),
+            "{statuses:?}"
+        );
+        assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_rotation_reports_a_limit_after_enter_without_another_redraw() {
+        check_handoff_response(
+            ProviderKind::Claude,
+            samples::CLAUDE_LIMIT_WAIT,
+            "usage reset",
+        );
+    }
+
+    #[test]
+    fn real_pty_rotation_reports_a_codex_refusal_after_enter() {
+        check_handoff_response(
+            ProviderKind::Codex,
+            samples::CODEX_USAGE_LIMIT,
+            "usage limit",
+        );
+    }
+
+    #[test]
+    fn real_pty_rotation_keeps_an_unknown_response_unconfirmed() {
+        check_handoff_response(
+            ProviderKind::Claude,
+            "\x1b[2J\x1b[Hprovider refused the request",
+            "submitted",
+        );
+    }
+
+    #[test]
+    fn real_pty_rotation_leaves_a_new_question_alone_before_first_enter() {
+        check_handoff_response(
+            ProviderKind::Claude,
+            samples::CLAUDE_FOLDER_QUESTION,
+            "editor changed",
+        );
+    }
+
+    #[test]
+    fn real_pty_rotation_sends_no_more_keys_into_a_different_draft() {
+        let other = samples::CLAUDE_IDLE.replace(
+            "❯ ",
+            "❯ You are continuing an active coding session\r\n  but this is a different draft",
+        );
+        check_handoff_response(ProviderKind::Claude, &other, "submitted");
+    }
+
+    fn check_handoff_response(provider: ProviderKind, response: &str, reason: &str) {
+        let dir = unique_temp_dir("rotation-response");
+        let idle = frame_file(
+            &dir,
+            "idle",
+            if provider == ProviderKind::Codex {
+                samples::CODEX_IDLE
+            } else {
+                samples::CLAUDE_IDLE
+            },
+        );
+        let enter = if response == samples::CLAUDE_FOLDER_QUESTION {
+            ""
+        } else {
+            READ_ENTER
+        };
+        let response = frame_file(&dir, "response", response);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo\n\
+             cat '{idle}'\n\
+             {READ_HANDOFF}\n\
+             {enter}\n\
+             cat '{response}'\n\
+             {KEYS_AFTER_HOLD}\n\
+             stty raw -echo min 1 time 0\n\
+             printf '\\033]0;waiting\\007\\033]7501;?\\007'\n\
+             reply=$(dd bs=1 count={reply_len} 2>/dev/null)\n\
+             [ \"$reply\" = '{expected_reply}' ] || exit 5\n\
+             printf '\\033[2J\\033[HAFTER_RESPONSE=[%s]\\r\\n' \"$more\"\n",
+                reply_len = vapor_vt::CAPABILITY_REPLY.len(),
+                expected_reply = vapor_vt::CAPABILITY_REPLY,
+            ),
+        );
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, provider, None, sink);
+        let events = events.lock().unwrap();
+        let statuses = handoff_statuses(&events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, PoolEvent::LimitHit { .. }))
+                .count(),
+            1,
+            "repeated rotation while the handoff was blocked"
+        );
+        assert!(
+            matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains(reason)),
+            "{statuses:?}"
+        );
+        assert!(
+            captured.contains("AFTER_RESPONSE=[]"),
+            "unexpected input: {captured}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes() {
+        let dir = unique_temp_dir("rotation-before-typing");
+        let idle = frame_file(
+            &dir,
+            "idle",
+            &format!("{}\x1b]7501;?\x07", samples::CLAUDE_IDLE),
+        );
+        let other = frame_file(
+            &dir,
+            "other",
+            &samples::CLAUDE_IDLE.replace("❯ ", "❯ Keep this draft"),
+        );
+        // Admission answers the client's capability query. Use that response to draw the
+        // second screen during settling, before Vapor writes the handoff.
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo\n\
+             cat '{idle}'\n\
+             dd bs=65536 count=1 >/dev/null 2>&1\n\
+             cat '{other}'\n\
+             {KEYS_AFTER_HOLD}\n\
+             printf '\\033[2J\\033[HBEFORE_TYPING=[%s]\\r\\n' \"$more\"\n"
+            ),
+        );
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        assert!(captured.contains("BEFORE_TYPING=[]"), "{captured}");
+        assert!(
+            captured.contains(&format!(
+                "Resume from the handoff file at {}/handoffs/",
+                dir.display()
+            )),
+            "{captured}"
+        );
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("empty prompt"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn handoff_statuses(events: &[PoolEvent]) -> Vec<(SessionActivity, Option<&str>)> {
+        let commit = events
+            .iter()
+            .position(|event| matches!(event, PoolEvent::HandoffCommitted(_)))
+            .expect("handoff committed");
+        events[commit + 1..]
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionStatus {
+                    activity,
+                    attention,
+                    ..
+                } => Some((*activity, attention.as_ref().map(|a| a.message.as_str()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_blocked_handoff(
+        dir: &Path,
+        provider: ProviderKind,
+        input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        sink: impl Fn(PoolEvent) + Send + Sync + 'static,
+    ) -> String {
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let limit = frame_file(
+            dir,
+            "initial-limit",
+            if provider == ProviderKind::Codex {
+                samples::CODEX_USAGE_LIMIT
+            } else {
+                samples::CLAUDE_LIMIT_MENU
+            },
+        );
+
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+        let script_b = dir.join("mock_claude_b.sh");
+        let store = LocalPoolStore::in_memory();
+        for (key, label, path) in [("a", "Account A", &cfg_a), ("b", "Account B", &cfg_b)] {
+            let mut account =
+                make_claude_account(&format!("{}:{key}", provider.as_str()), label, path);
+            account.provider = provider;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-session-credits".to_string());
+        config.pace = fast_pace();
+        config.pace.enter_delay = Duration::from_millis(12);
+        config.pace.needs_you_hold = Duration::from_millis(20);
+        config.answer_status_query = true;
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0.ends_with(":a") {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec
+            });
+        // An acknowledgement outside the PTY lets the client inspect queued keys
+        // without simulating a person taking over the keyboard.
+        let fifo = dir.join("hold.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        let committed = std::sync::atomic::AtomicBool::new(false);
+        let outcome = runner
+            .with_event_callback(move |event| {
+                match &event {
+                    PoolEvent::HandoffCommitted(_) => committed.store(true, Ordering::Relaxed),
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    } if committed.swap(false, Ordering::Relaxed) => {
+                        (&ack).write_all(b"blocked\n").unwrap();
+                    }
+                    _ => {}
+                }
+                sink(event);
+            })
+            .run_with_writer(host_out.clone(), input)
+            .expect("PtySessionRunner should complete cleanly");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "fixture output: {}",
+            host_out.as_string()
+        );
+        host_out.as_string()
     }
 
     /// Mock clients redraw at once, so supervision can run at a fifth of its real waits.
@@ -463,6 +835,16 @@ mod unix_e2e {
     fn fast_pace() -> Pace {
         Pace::default().faster(5)
     }
+
+    const READ_HANDOFF: &str = "handoff=$(dd bs=65536 count=1 2>/dev/null)\n\
+        case \"$handoff\" in *\"$(printf '\\r')\"*) exit 3;; 'You are continuing '*) ;; *) exit 4;; esac";
+
+    const READ_ENTER: &str = "key=$(dd bs=1 count=1 2>/dev/null)\n\
+        [ \"$key\" = \"$(printf '\\r')\" ] || exit 4";
+
+    const KEYS_AFTER_HOLD: &str = "IFS= read -r ack < hold.fifo || exit 2\n\
+        stty raw -echo min 0 time 0\n\
+        more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')";
 
     /// Shell that ends a mock client stuck on a read, so a test that goes wrong fails on
     /// its assertions instead of hanging.

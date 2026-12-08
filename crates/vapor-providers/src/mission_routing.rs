@@ -605,6 +605,7 @@ fn resolve_using(
     for a in vapor_core::rank_accounts(accounts, now) {
         if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
             || a.readiness != AccountReadiness::Ready
+            || claude_usage::account_limit(a, now)
             || !order.iter().any(|f| f.provider() == a.provider)
         {
             continue;
@@ -652,7 +653,12 @@ fn resolve_using(
         });
         let mut seen = BTreeSet::new();
         for o in offers {
-            if order.contains(&o.family) && seen.insert(o.family) {
+            let limited = match o.family {
+                ModelFamily::Fable => claude_usage::model_limit(a, Some("fable"), now),
+                ModelFamily::Opus => claude_usage::model_limit(a, Some("opus"), now),
+                _ => false,
+            };
+            if order.contains(&o.family) && !limited && seen.insert(o.family) {
                 routes.push((
                     o.version,
                     ModelRoute {

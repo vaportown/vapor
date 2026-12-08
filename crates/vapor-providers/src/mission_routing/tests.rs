@@ -46,9 +46,7 @@ impl Installation {
     }
 }
 
-#[test]
-fn native_cli_catalogs_choose_releases_effort_and_launch_arguments() {
-    let env = Installation::new();
+fn install_claude(env: &Installation) {
     env.script("claude",r#"#!/bin/sh
 case "$1" in
 auth) printf '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","configDirectory":"%s","orgId":"test-org","email":"fixture@example.test"}\n' "$CLAUDE_CONFIG_DIR";;
@@ -56,6 +54,117 @@ auth) printf '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.a
    case "$msg" in *vapor-models*) printf '%s\n' '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"fable","resolvedModel":"claude-fable-13-7[1m]","supportedEffortLevels":["low","max"]},{"value":"opus","resolvedModel":"claude-opus-21","supportedEffortLevels":["max","low"]}]}}}';; *) exit 1;; esac;;
 esac
 "#);
+}
+
+#[test]
+fn model_limit_skips_only_the_exhausted_family_on_its_account() {
+    use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
+
+    let env = Installation::new();
+    install_claude(&env);
+    let mut limited = env.account(ProviderKind::Claude);
+    let mut other = limited.clone();
+    let other_dir = env.0.join("other-profile");
+    fs::create_dir(&other_dir).unwrap();
+    other.config_dir = Some(other_dir.to_string_lossy().into_owned());
+    other.id = AccountId("other".into());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    limited.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        groups: vec![QuotaGroup {
+            name: "fable".into(),
+            models: vec!["fable".into()],
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 3600),
+                window_secs: 7 * 86400,
+            }),
+        }],
+        ..Default::default()
+    });
+    let choices = |limited: &AccountRecord| {
+        resolve_using(
+            &env.0,
+            &env.0,
+            WorkClass::Taste,
+            &[limited.clone(), other.clone()],
+            false,
+            |name| Some(env.0.join(name)),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.family, r.account_id))
+        .collect::<Vec<_>>()
+    };
+    use ModelFamily::{Fable, Opus};
+    assert_eq!(
+        choices(&limited),
+        [
+            (Fable, other.id.clone()),
+            (Opus, limited.id.clone()),
+            (Opus, other.id.clone()),
+        ]
+    );
+
+    limited.usage.as_mut().unwrap().groups[0].models.clear();
+    assert!(claude_usage::model_limit(&limited, None, now));
+    assert_eq!(choices(&limited)[0], (Fable, limited.id));
+}
+
+#[test]
+fn account_limit_excludes_both_claude_families_until_reset() {
+    use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+    let env = Installation::new();
+    install_claude(&env);
+    let mut account = env.account(ProviderKind::Claude);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let window = QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(now + 3600),
+        window_secs: 5 * 3600,
+    };
+    account.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        five_hour: Some(window),
+        ..Default::default()
+    });
+    let routes = |account| {
+        resolve_using(
+            &env.0,
+            &env.0,
+            WorkClass::Taste,
+            &[account],
+            false,
+            |name| Some(env.0.join(name)),
+        )
+        .unwrap()
+    };
+    assert!(routes(account.clone()).is_empty());
+    let usage = account.usage.as_mut().unwrap();
+    usage.weekly = usage.five_hour.take();
+    assert!(routes(account.clone()).is_empty());
+    account
+        .usage
+        .as_mut()
+        .unwrap()
+        .weekly
+        .as_mut()
+        .unwrap()
+        .resets_at_secs = Some(now);
+    assert_eq!(routes(account).len(), 2);
+}
+
+#[test]
+fn native_cli_catalogs_choose_releases_effort_and_launch_arguments() {
+    let env = Installation::new();
+    install_claude(&env);
     env.script("codex",r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
