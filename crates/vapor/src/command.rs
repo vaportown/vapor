@@ -2794,8 +2794,6 @@ mod tests {
     }
 
     // spec[verify naming.compat.help]
-    // spec[verify naming.harness.sense]
-    // spec[verify naming.session.sense]
     #[test]
     fn help_and_table_headers_show_only_glossary_names() {
         let help = help_text();
