@@ -1799,6 +1799,27 @@ mod tests {
                 session_id: SessionId("sess-01".to_string()),
                 title: "Fix CI lint failure".to_string(),
             },
+            PoolEvent::ApprovalUpdated(ApprovalRecord {
+                approval_id: "sess-01/1".to_string(),
+                session_id: SessionId("sess-01".to_string()),
+                provider: ProviderKind::Claude,
+                account_id: AccountId("claude:work".to_string()),
+                kind: ApprovalActionKind::Command,
+                summary: "cargo test --workspace".to_string(),
+                client_reason: Some("Run the tests after the lint fix".to_string()),
+                cwd: "/Users/dev/src/vapor".to_string(),
+                state: ApprovalState::Approved,
+                judge: Some(ApprovalJudge {
+                    provider: ProviderKind::Codex,
+                    model: "sol".to_string(),
+                    account_id: AccountId("codex:team".to_string()),
+                }),
+                rationale: Some(
+                    "Running the tests is part of the lint fix the person asked for.".to_string(),
+                ),
+                requested_at_secs: 1_765_000_116,
+                decided_at_secs: Some(1_765_000_119),
+            }),
         ];
 
         let mut pool_events = BTreeMap::new();
@@ -1809,7 +1830,7 @@ mod tests {
         }
         assert_eq!(
             pool_events.len(),
-            14,
+            15,
             "all 14 PoolEvent variants must be covered"
         );
 

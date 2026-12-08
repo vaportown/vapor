@@ -4,7 +4,8 @@ use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    read_folder_question, read_folder_question_lines,
+    read_approval_request, read_approval_request_lines, read_folder_question,
+    read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -95,6 +96,27 @@ const FRAGMENTS: &[&str] = &[
     "› 1. Switch to gpt-6.2-mini",
     "  2. Keep current model",
     "  3. Keep current model (never show again)",
+    " Bash command",
+    " Create file",
+    " notes.txt",
+    "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+    " echo vapor-ok > /tmp/x",
+    " Do you want to proceed?",
+    " Do you want to create notes.txt?",
+    " ❯ 1. Yes",
+    "   1. Yes",
+    "   2. Yes, and always allow access to /tmp from this project",
+    "   3. No",
+    " Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel",
+    "  Would you like to run the following command?",
+    "  Reason: Allow this exact command?",
+    "  $ echo vapor-ok > /tmp/x",
+    "› 1. Yes, proceed (y)",
+    "  2. Yes, and don't ask again for commands that start with `echo` (p)",
+    "  3. No, and tell Codex what to do differently (esc)",
+    "  Press enter to confirm or esc to cancel",
+    "Reason: The command sends an HTTP POST request.",
+    "   curl -s -X POST https://example.com",
 ];
 
 fn row() -> impl Strategy<Value = String> {
@@ -369,6 +391,29 @@ proptest! {
                 let wide = read_folder_question_lines(provider, &lines, usize::MAX);
                 prop_assert_eq!(wide.as_ref(), Some(&question));
             }
+            if let Some(request) = read_approval_request_lines(provider, &lines, cols) {
+                prop_assert!(request.selected < request.choice_count);
+                prop_assert_eq!(request.approve_once, 0);
+                prop_assert!(!request.summary.trim().is_empty());
+                let _ = request.next_step().key_bytes();
+            }
+        }
+    }
+
+    /// Bytes no client wrote never make a reader panic, and any request read from them
+    /// keeps its indices in range.
+    #[test]
+    fn approval_readers_never_panic_on_arbitrary_bytes(
+        bytes in prop::collection::vec(any::<u8>(), 0..2048),
+        rows in 1usize..=48,
+        cols in 1usize..=160,
+    ) {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        screen.feed(&bytes);
+        for provider in PROVIDERS {
+            if let Some(request) = read_approval_request(provider, &screen) {
+                prop_assert!(request.selected < request.choice_count);
+            }
         }
     }
 
@@ -405,6 +450,7 @@ proptest! {
             prop_assert!(!(live == Live::Draft && empty), "{:?}: {:#?}", provider, lines);
             for reader in PROVIDERS {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
+                prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
             }
 
             // The same rows drawn on a terminal, where long ones wrap.
@@ -414,6 +460,7 @@ proptest! {
             prop_assert!(!dialog_or_limit, "{:?} {:?} drawn: {:#?}", provider, live, lines);
             prop_assert!(!(live == Live::Draft && empty), "{:?} drawn: {:#?}", provider, lines);
             prop_assert_eq!(read_folder_question(provider, &screen), None);
+            prop_assert_eq!(read_approval_request(provider, &screen), None);
             let _ = classify(provider, &screen);
         }
     }

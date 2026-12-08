@@ -1,6 +1,7 @@
 //! Minimal 2D VT screen, provider screen classifiers, and the OSC 7501 status protocol codec.
 
 mod antigravity_screen;
+pub mod approval;
 pub mod classify;
 mod claude_screen;
 mod codex_screen;
@@ -10,6 +11,9 @@ mod rows;
 pub mod samples;
 pub mod screen;
 
+pub use approval::{
+    ApprovalKind, ApprovalRequest, read_approval_request, read_approval_request_lines,
+};
 pub use classify::{
     AntigravityState, ClaudeCodeState, CodexState, ProviderKind, ScreenClassification, classify,
     classify_antigravity, classify_antigravity_lines, classify_claude_code,

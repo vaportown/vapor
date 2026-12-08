@@ -1,0 +1,567 @@
+//! The request a client stops to ask before it runs a command, changes a file, fetches a
+//! URL or uses a tool.
+//!
+//! Claude Code, Codex and Antigravity each draw the request in a layout of their own, and
+//! each layout has its own reader here. What answering needs is the same for all three:
+//! what is being asked for, the reason the client gave, the choice that allows it this
+//! once, and the choice the pointer is on.
+//!
+//! A reading is structural, like [`crate::folder_question`]. The request must be the last
+//! block on the screen, ending in the client's own key row, with its choices numbered from
+//! one, exactly one pointer, a first choice that allows the request once and a last choice
+//! that refuses it. A request that is only quoted in a conversation has the client's editor
+//! or its scrollback below it, and reads as `None`.
+//!
+//! # Answering
+//!
+//! [`ApprovalRequest::next_step`] names one key toward the choice that allows the request
+//! once, never a choice that allows it again later. The caller sends that one key, waits
+//! for the screen to change, and reads again: Enter is only ever offered while the pointer
+//! is drawn on that choice. A digit is never offered, since a client may act on a digit
+//! without Enter and a stale reading would then pick the wrong choice.
+
+use crate::classify::ProviderKind;
+use crate::folder_question::FolderStep;
+use crate::rows::{indent, reach};
+use crate::screen::VtScreen;
+
+/// What a client asked permission to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalKind {
+    /// Run a shell command.
+    Command,
+    /// Create, change or delete a file.
+    Edit,
+    /// Fetch a URL.
+    Fetch,
+    /// Use any other tool, including an MCP tool.
+    Tool,
+}
+
+/// A client's request for permission, as currently displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The client whose layout was read.
+    pub provider: ProviderKind,
+    pub kind: ApprovalKind,
+    /// The command line, file path, URL or tool call, on one line.
+    pub summary: String,
+    /// The reason or description the client showed with the request.
+    pub reason: Option<String>,
+    /// Index of the choice the pointer is on.
+    pub selected: usize,
+    /// Index of the choice that allows the request this once. Always the first.
+    pub approve_once: usize,
+    /// How many choices the request offers.
+    pub choice_count: usize,
+}
+
+impl ApprovalRequest {
+    /// The next key toward allowing the request once. One key at a time: read the redrawn
+    /// screen before asking again.
+    #[must_use]
+    pub fn next_step(&self) -> FolderStep {
+        match self.selected.cmp(&self.approve_once) {
+            std::cmp::Ordering::Equal => FolderStep::Confirm,
+            std::cmp::Ordering::Less => FolderStep::MoveDown,
+            std::cmp::Ordering::Greater => FolderStep::MoveUp,
+        }
+    }
+
+    /// Whether `other` asks for the same thing in the same way, wherever its pointer is.
+    #[must_use]
+    pub fn same_request(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.kind == other.kind
+            && self.summary == other.summary
+            && self.reason == other.reason
+            && self.choice_count == other.choice_count
+    }
+}
+
+/// The approval request `screen` is waiting on, in `provider`'s layout. `None` while a frame
+/// is still being drawn or the screen has not been redrawn since a resize.
+#[must_use]
+pub fn read_approval_request(provider: ProviderKind, screen: &VtScreen) -> Option<ApprovalRequest> {
+    if !screen.frame_complete() || !screen.drawn_since_resize() {
+        return None;
+    }
+    read_approval_request_lines(provider, &screen.visible_lines(), screen.cols())
+}
+
+/// The approval request that `lines`, the whole of a terminal `cols` wide, are waiting on.
+#[must_use]
+pub fn read_approval_request_lines(
+    provider: ProviderKind,
+    lines: &[String],
+    cols: usize,
+) -> Option<ApprovalRequest> {
+    let rows: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim_end())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match provider {
+        ProviderKind::ClaudeCode => claude(&rows, cols),
+        ProviderKind::Codex => codex(&rows, cols),
+        ProviderKind::Antigravity => antigravity(&rows, cols),
+    }
+}
+
+/// Longest summary or reason kept, in characters.
+const MAX_TEXT: usize = 2_000;
+/// Most choices a request offers.
+const MAX_CHOICES: usize = 6;
+/// Most rows one choice's label may wrap onto.
+const MAX_WRAPPED_ROWS: usize = 3;
+
+/// Choices read upward from just above the key row: `(selected, count, first row)`.
+/// Each choice is `<pointer?><n>. <label>`; rows indented deeper than the choices continue
+/// the label above them. Choices must be numbered 1..=count from the top, with exactly one
+/// pointer. `first` checks the first label and `last` the last.
+fn choices(
+    rows: &[&str],
+    end: usize,
+    pointer: char,
+    first: impl Fn(&str) -> bool,
+    last: impl Fn(&str) -> bool,
+) -> Option<(usize, usize, usize)> {
+    // Walk up collecting choice rows; continuation rows are skipped.
+    let mut found: Vec<(usize, bool, usize, &str)> = Vec::new(); // (digit, pointed, row, label)
+    let mut at = end;
+    let mut continuation_rows = 0;
+    while at > 0 {
+        at -= 1;
+        let raw = rows[at];
+        let trimmed = raw.trim_start();
+        let (pointed, rest) = match trimmed.strip_prefix(pointer) {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, trimmed),
+        };
+        let parsed = rest.split_once(". ").and_then(|(n, label)| {
+            let digit = n
+                .parse::<usize>()
+                .ok()
+                .filter(|d| (1..=MAX_CHOICES).contains(d))?;
+            (n.len() == 1).then_some((digit, label.trim()))
+        });
+        match parsed {
+            Some((digit, label)) => {
+                found.push((digit, pointed, at, label));
+                continuation_rows = 0;
+                if digit == 1 {
+                    break;
+                }
+            }
+            None => {
+                // The rest of a wrapped label: only under a choice already read upward
+                // from here, never directly above the key row, and never pointed at.
+                continuation_rows += 1;
+                if found.is_empty() || pointed || continuation_rows > MAX_WRAPPED_ROWS {
+                    return None;
+                }
+            }
+        }
+        if found.len() > MAX_CHOICES {
+            return None;
+        }
+    }
+    found.reverse();
+    let count = found.len();
+    if !(2..=MAX_CHOICES).contains(&count) {
+        return None;
+    }
+    let mut selected = None;
+    for (index, (digit, pointed, _, _)) in found.iter().enumerate() {
+        if *digit != index + 1 {
+            return None;
+        }
+        if *pointed && selected.replace(index).is_some() {
+            return None;
+        }
+    }
+    let selected = selected?;
+    if !first(found[0].3) || !last(found[count - 1].3) {
+        return None;
+    }
+    Some((selected, count, found[0].2))
+}
+
+/// Rows joined into one line: a row that reached the terminal's edge was wrapped and joins
+/// the next without a space.
+fn joined(rows: &[&str], cols: usize) -> String {
+    let mut out = String::new();
+    let mut wrapped = false;
+    for row in rows {
+        let text = row.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !wrapped {
+            out.push(' ');
+        }
+        out.push_str(text);
+        wrapped = reach(row) >= cols;
+    }
+    out.chars().take(MAX_TEXT).collect()
+}
+
+fn is_rule(row: &str, ch: char) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 8 && row.chars().all(|c| c == ch)
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code
+// ---------------------------------------------------------------------------
+
+/// Claude Code draws a request under a full rule: a title row, what is asked for (a
+/// command or a file's content between two dashed rules), the question "Do you want to …?",
+/// its numbered choices with "Yes" first and a refusal last, and a key row that ends in
+/// "Esc to cancel".
+fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+    let (&hint, above) = rows.split_last()?;
+    let hint = hint.trim();
+    if !hint.ends_with("Esc to cancel")
+        || !(hint.starts_with("Enter to confirm") || hint.starts_with("Tab to amend"))
+    {
+        return None;
+    }
+    let (selected, count, first_row) = choices(
+        rows,
+        above.len(),
+        '❯',
+        |label| label == "Yes",
+        |label| label == "No" || label.starts_with("No,"),
+    )?;
+    let question_row = first_row.checked_sub(1)?;
+    let question = rows[question_row].trim();
+    if !question.starts_with("Do you want to") || !question.ends_with('?') {
+        return None;
+    }
+    let rule = rows[..question_row]
+        .iter()
+        .rposition(|row| is_rule(row, '─'))?;
+    let body = &rows[rule + 1..question_row];
+    let (&title_row, rest) = body.split_first()?;
+    // A title may carry a hint right-aligned on the same row.
+    let title = title_row
+        .trim()
+        .split("   ")
+        .next()
+        .unwrap_or_default()
+        .trim();
+
+    let dashed: Vec<usize> = rest
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_rule(row, '╌'))
+        .map(|(i, _)| i)
+        .collect();
+    let (before_box, boxed) = match dashed.as_slice() {
+        [open, close, ..] if close > open => (&rest[..*open], Some(&rest[open + 1..*close])),
+        _ => (rest, None),
+    };
+    let unframe = |rows: &[&str]| -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let row = row.trim();
+                row.strip_prefix('│')
+                    .map_or(row, str::trim_start)
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let (kind, summary, reason) = if title.starts_with("Bash command") {
+        let command = boxed?;
+        let command: Vec<String> = unframe(command);
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
+        (ApprovalKind::Command, joined(&command, cols), reason)
+    } else if title.starts_with("Fetch") {
+        let url = boxed
+            .and_then(|rows| {
+                rows.iter()
+                    .find_map(|row| row.trim().strip_prefix("url:").map(str::trim))
+            })
+            .map(str::to_string);
+        let host = before_box.first().map(|row| row.trim().to_string());
+        (ApprovalKind::Fetch, url.or(host.clone())?, host)
+    } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
+        let path = before_box.first()?.trim();
+        (ApprovalKind::Edit, format!("{title}: {path}"), None)
+    } else {
+        let detail = before_box.first().map(|row| row.trim()).unwrap_or_default();
+        let summary = if detail.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}: {detail}")
+        };
+        let reason = (before_box.len() > 1).then(|| joined(&before_box[1..], cols));
+        (ApprovalKind::Tool, summary, reason)
+    };
+    if summary.trim().is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(ApprovalRequest {
+        provider: ProviderKind::ClaudeCode,
+        kind,
+        summary: summary.chars().take(MAX_TEXT).collect(),
+        reason: reason.filter(|r| !r.is_empty()),
+        selected,
+        approve_once: 0,
+        choice_count: count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Codex
+// ---------------------------------------------------------------------------
+
+/// Codex draws a request as "Would you like to …?", labelled detail rows (`Reason:`,
+/// `Destination:`, a `$ command`), numbered choices with "Yes, proceed" first and a
+/// refusal last, and the key row "Press enter to confirm or esc to cancel".
+fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+    let (&hint, above) = rows.split_last()?;
+    if hint.trim() != "Press enter to confirm or esc to cancel" {
+        return None;
+    }
+    let (selected, count, first_row) = choices(
+        rows,
+        above.len(),
+        '›',
+        |label| label.starts_with("Yes, proceed"),
+        |label| label.starts_with("No"),
+    )?;
+    let question_row = rows[..first_row].iter().rposition(|row| {
+        row.trim().starts_with("Would you like to") && row.trim().ends_with('?')
+    })?;
+    let question = rows[question_row].trim();
+    let details = &rows[question_row + 1..first_row];
+    // Labelled detail rows; a row without a label continues the one above.
+    let mut fields: Vec<(String, Vec<&str>)> = Vec::new();
+    for row in details {
+        let text = row.trim();
+        if let Some(command) = text.strip_prefix("$ ") {
+            fields.push(("$".into(), vec![command]));
+        } else if let Some((label, value)) = text.split_once(": ")
+            && !label.is_empty()
+            && label.len() <= 20
+            && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+            && label.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            fields.push((label.to_string(), vec![value]));
+        } else if let Some((_, values)) = fields.last_mut() {
+            values.push(text);
+        } else {
+            return None;
+        }
+    }
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(label, _)| label == name)
+            .map(|(_, values)| joined(values, cols))
+    };
+    let (kind, summary, reason) = if question == "Would you like to run the following command?" {
+        (ApprovalKind::Command, field("$")?, field("Reason"))
+    } else if question == "Would you like to make the following edits?" {
+        (
+            ApprovalKind::Edit,
+            field("Destination")?,
+            field("Reason").or_else(|| field("Description")),
+        )
+    } else {
+        let detail = field("$")
+            .or_else(|| field("Destination"))
+            .or_else(|| field("Tool"))
+            .unwrap_or_else(|| question.to_string());
+        (ApprovalKind::Tool, detail, field("Reason"))
+    };
+    if summary.is_empty() {
+        return None;
+    }
+    Some(ApprovalRequest {
+        provider: ProviderKind::Codex,
+        kind,
+        summary,
+        reason,
+        selected,
+        approve_once: 0,
+        choice_count: count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity
+// ---------------------------------------------------------------------------
+
+/// Antigravity draws an optional `Reason:` paragraph, "Requesting permission for:" over
+/// the indented command, "Run this command?", four numbered choices with "Yes, run command"
+/// first and "No, cancel" last, its navigation row and the working footer.
+fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+    let [.., keys, footer] = rows else {
+        return None;
+    };
+    if !keys.trim().starts_with("↑/↓ Navigate · tab Amend") || !footer.starts_with("esc to cancel")
+    {
+        return None;
+    }
+    let end = rows.len() - 2;
+    let (selected, count, first_row) = choices(
+        rows,
+        end,
+        '>',
+        |label| label == "Yes, run command",
+        |label| label == "No, cancel",
+    )?;
+    let question_row = first_row.checked_sub(1)?;
+    if rows[question_row].trim() != "Run this command?" {
+        return None;
+    }
+    let asking = rows[..question_row]
+        .iter()
+        .rposition(|row| row.trim() == "Requesting permission for:")?;
+    let command = &rows[asking + 1..question_row];
+    if command.is_empty() || command.iter().any(|row| indent(row) == 0) {
+        return None;
+    }
+    let reason_start = rows[..asking]
+        .iter()
+        .rposition(|row| row.starts_with("Reason: "));
+    let reason = reason_start.map(|start| {
+        let mut parts: Vec<&str> = rows[start..asking].to_vec();
+        parts[0] = parts[0].trim_start_matches("Reason: ");
+        joined(&parts, cols)
+    });
+    let summary = joined(command, cols);
+    if summary.is_empty() {
+        return None;
+    }
+    Some(ApprovalRequest {
+        provider: ProviderKind::Antigravity,
+        kind: ApprovalKind::Command,
+        summary,
+        reason,
+        selected,
+        approve_once: 0,
+        choice_count: count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    const CLAUDE_BASH: [&str; 14] = [
+        "⏺ Writing a marker",
+        "────────────────────────────────────────",
+        " Bash command",
+        " Write vapor-ok marker to /tmp/x",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " echo vapor-ok > /tmp/x",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and always allow access to /tmp from this project",
+        "   3. No",
+        " Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel",
+    ];
+
+    #[test]
+    fn claude_command_reads_command_reason_and_choice() {
+        let request =
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&CLAUDE_BASH), 120)
+                .expect("request");
+        assert_eq!(request.kind, ApprovalKind::Command);
+        assert_eq!(request.summary, "echo vapor-ok > /tmp/x");
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("Write vapor-ok marker to /tmp/x")
+        );
+        assert_eq!((request.selected, request.choice_count), (0, 3));
+        assert_eq!(request.next_step(), FolderStep::Confirm);
+    }
+
+    #[test]
+    fn anything_under_the_key_row_means_nobody_is_being_asked() {
+        let mut rows = CLAUDE_BASH.to_vec();
+        rows.push("❯ ");
+        assert!(
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).is_none()
+        );
+    }
+
+    #[test]
+    fn a_pointer_on_another_choice_moves_up_and_never_confirms() {
+        let mut rows = CLAUDE_BASH.to_vec();
+        rows[10] = "   1. Yes";
+        rows[11] = " ❯ 2. Yes, and always allow access to /tmp from this project";
+        let request =
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).unwrap();
+        assert_eq!(request.selected, 1);
+        assert_eq!(request.next_step(), FolderStep::MoveUp);
+    }
+
+    #[test]
+    fn choices_out_of_order_or_with_two_pointers_are_not_read() {
+        let mut rows = CLAUDE_BASH.to_vec();
+        rows[11] = " ❯ 2. Yes, and always allow access to /tmp from this project";
+        assert!(
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).is_none()
+        );
+        let mut rows = CLAUDE_BASH.to_vec();
+        rows[11] = "   3. Yes, and always allow access to /tmp from this project";
+        assert!(
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).is_none()
+        );
+    }
+
+    #[test]
+    fn a_first_choice_that_grants_more_than_once_is_not_read() {
+        let mut rows = CLAUDE_BASH.to_vec();
+        rows[10] = " ❯ 1. Yes, and always allow";
+        assert!(
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).is_none()
+        );
+    }
+
+    #[test]
+    fn codex_command_reads_dollar_row_and_reason() {
+        let rows = [
+            "  Would you like to run the following command?",
+            "  Environment: local",
+            "  Reason: Allow this exact command to write /tmp/x?",
+            "  $ echo vapor-ok > /tmp/x",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for commands that start with `echo` (p)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ];
+        let request = read_approval_request_lines(ProviderKind::Codex, &lines(&rows), 120).unwrap();
+        assert_eq!(request.kind, ApprovalKind::Command);
+        assert_eq!(request.summary, "echo vapor-ok > /tmp/x");
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("Allow this exact command to write /tmp/x?")
+        );
+    }
+
+    #[test]
+    fn same_request_ignores_the_pointer_only() {
+        let a = read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&CLAUDE_BASH), 120)
+            .unwrap();
+        let mut b = a.clone();
+        b.selected = 1;
+        assert!(a.same_request(&b));
+        b.summary.push('x');
+        assert!(!a.same_request(&b));
+    }
+}
