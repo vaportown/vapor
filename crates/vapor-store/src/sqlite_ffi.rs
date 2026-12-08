@@ -202,35 +202,58 @@ impl SqliteConn {
     pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<(), String> {
         self.0.busy_timeout(timeout).map_err(|e| e.to_string())
     }
+    /// Runs a write; when it fails only because the search log's table was dropped
+    /// under the open store, puts the table back (or drops its triggers) and runs it
+    /// once more. Nothing has run when that error comes: it is raised as the
+    /// statement, with its triggers, is prepared.
+    fn write<T>(&self, run: impl Fn() -> rusqlite::Result<T>) -> Result<T, String> {
+        match run() {
+            Err(e) if crate::search_source::is_missing_log(&e.to_string()) => {
+                if crate::search_source::restore(self) {
+                    run().map_err(|e| e.to_string())
+                } else {
+                    Err(e.to_string())
+                }
+            }
+            other => other.map_err(|e| e.to_string()),
+        }
+    }
+    /// Runs a batch as it is: a batch may have run some of its statements before one
+    /// fails, so it is never run again.
     pub fn exec_batch(&self, sql: &str) -> Result<(), String> {
         self.0.execute_batch(sql).map_err(|e| e.to_string())
     }
     pub fn execute(&self, sql: &str, params: &[SqlVal]) -> Result<usize, String> {
-        self.0
-            .execute(sql, params_from_iter(params))
-            .map_err(|e| e.to_string())
+        self.write(|| self.0.execute(sql, params_from_iter(params)))
+    }
+    /// `execute` through the connection's statement cache, for a statement a hot path
+    /// runs again and again: one with triggers is costly to prepare.
+    pub fn execute_cached(&self, sql: &str, params: &[SqlVal]) -> Result<usize, String> {
+        self.write(|| {
+            self.0
+                .prepare_cached(sql)
+                .and_then(|mut stmt| stmt.execute(params_from_iter(params)))
+        })
     }
     pub fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>, String> {
+        self.query_with(sql, params, false)
+    }
+    /// `query` through the connection's statement cache.
+    pub fn query_cached(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>, String> {
+        self.query_with(sql, params, true)
+    }
+    fn query_with(
+        &self,
+        sql: &str,
+        params: &[SqlVal],
+        cached: bool,
+    ) -> Result<Vec<SqlRow>, String> {
+        if cached {
+            let mut stmt = self.0.prepare_cached(sql).map_err(|e| e.to_string())?;
+            return rows_of(&mut stmt, params);
+        }
         let mut stmt = self.0.prepare(sql).map_err(|e| e.to_string())?;
-        let n = stmt.column_count();
-        let rows = stmt
-            .query_map(params_from_iter(params), |row| {
-                (0..n)
-                    .map(|i| {
-                        Ok(match row.get_ref(i)? {
-                            ValueRef::Null => SqlVal::Null,
-                            ValueRef::Integer(v) => SqlVal::Int(v),
-                            ValueRef::Real(v) => SqlVal::Real(v),
-                            ValueRef::Text(_) => SqlVal::Text(row.get(i)?),
-                            ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
-                        })
-                    })
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map(SqlRow)
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())
+        rows_of(&mut stmt, params)
     }
     pub fn with_tx<T>(&self, apply: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
         let tx =
@@ -240,4 +263,26 @@ impl SqliteConn {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
+}
+
+fn rows_of(stmt: &mut rusqlite::Statement<'_>, params: &[SqlVal]) -> Result<Vec<SqlRow>, String> {
+    let n = stmt.column_count();
+    let rows = stmt
+        .query_map(params_from_iter(params), |row| {
+            (0..n)
+                .map(|i| {
+                    Ok(match row.get_ref(i)? {
+                        ValueRef::Null => SqlVal::Null,
+                        ValueRef::Integer(v) => SqlVal::Int(v),
+                        ValueRef::Real(v) => SqlVal::Real(v),
+                        ValueRef::Text(_) => SqlVal::Text(row.get(i)?),
+                        ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(SqlRow)
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
 }

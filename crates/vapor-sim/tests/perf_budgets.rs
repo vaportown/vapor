@@ -97,6 +97,9 @@ fn measure_hot_path_budgets() {
     if cfg!(debug_assertions) {
         event_record_us(1, 5);
         trigger_eval_us(10, 2, 4);
+        search_us(40, 4);
+        // The log's cost on a file is judged only optimized; unoptimized it would
+        // add two file stores to the workspace run and check nothing.
     } else {
         // The best of three runs, as for the parse above: one busy moment on a
         // hosted runner should not decide the figure.
@@ -109,7 +112,121 @@ fn measure_hot_path_budgets() {
             .map(|_| trigger_eval_us(1000, 20, 400))
             .fold(f64::INFINITY, f64::min);
         println!("PERF_METRIC trigger_eval_us_p95={eval:.2}");
+        // Best of three, like the other p95 budgets: one run on a shared runner can
+        // land on a slow stretch.
+        let (index_us, query_us) = (0..3)
+            .map(|_| search_us(20_000, 200))
+            .fold((f64::INFINITY, f64::INFINITY), |(i, q), (ri, rq)| {
+                (i.min(ri), q.min(rq))
+            });
+        println!("PERF_METRIC search_index_turn_us_p95={index_us:.2}");
+        println!(
+            "PERF_METRIC search_query_small_ms_p95={:.2}",
+            query_us / 1000.0
+        );
+        let added = (0..3)
+            .map(|_| search_log_write_us(2_000))
+            .fold(f64::INFINITY, f64::min);
+        println!("PERF_METRIC search_log_write_added_us_p50={added:.2}");
     }
+}
+
+/// Writes `docs` synthetic turn documents, each with 12 facts, its FTS rows, and its
+/// identifier trigrams and no embedding, 20 to a transaction, into an in-memory
+/// `search.db`, then runs `queries` two-word searches with the lexical and fact lists.
+/// The budget covers SQLite's and the indexer's work: disk speed on shared runners
+/// varies too much to hold a 200 µs line. Document words follow a Zipf distribution
+/// over 4,000 words, so a few words appear in most documents; query words are drawn
+/// evenly from below the 50 most common. Returns the p95 of one document's share of
+/// its batch's write and the p95 of one query, in microseconds.
+fn search_us(docs: usize, queries: usize) -> (f64, f64) {
+    use vapor_proto::search::SearchQuery;
+    const VOCABULARY: u64 = 4_000;
+    // Documents arrive in batches, one transaction each, as upkeep writes them.
+    const BATCH: usize = 20;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Rank r has weight 1/r: invert the cumulative sum, ln(r) ~ u * ln(V).
+    let zipf = |u: u64| -> u64 {
+        let unit = (u >> 11) as f64 / (1u64 << 53) as f64;
+        ((VOCABULARY as f64).powf(unit) as u64).clamp(1, VOCABULARY)
+    };
+    let word = |rank: u64| format!("w{rank}x");
+    let index = vapor_search::SearchIndex::open_in_memory().unwrap();
+    let local = "00000000000000aa";
+    let mut write_us = Vec::with_capacity(docs / BATCH);
+    let mut batch = Vec::with_capacity(BATCH);
+    for i in 0..docs {
+        let mut body = String::new();
+        for _ in 0..40 {
+            body.push_str(&word(zipf(next())));
+            body.push(' ');
+        }
+        body.push_str(&format!("crates/vapord/src/file{}.rs", i % 97));
+        let project = format!("project/p{}", i % 12);
+        let facts: Vec<(String, String)> = [
+            ("project", project.clone()),
+            ("secondary", format!("crates/c{}", i % 9)),
+            (
+                "forge",
+                format!("github.com/vaportown/vapor/pull/{}", i % 400),
+            ),
+            ("link", format!("lk_{:08x}", next() as u32)),
+            ("path", format!("crates/c{}/src/a.rs", i % 9)),
+            ("path", format!("crates/c{}/src/b.rs", i % 9)),
+            ("path", format!("crates/c{}/src/file{}.rs", i % 9, i % 97)),
+            ("model", "opus".into()),
+            ("effort", "high".into()),
+            ("harness", "claude".into()),
+            ("host", local.into()),
+            ("status", "end_turn".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let doc = vapor_search::Document {
+            doc: format!("trail/tr_{:08}#ev_{i}@{local}", i / 20),
+            kind: "turn".into(),
+            parent: Some(format!("trail/tr_{:08}@{local}", i / 20)),
+            host: local.into(),
+            class: vapor_proto::search::DataClass::Derived,
+            project,
+            at_ms: 1_765_000_000_000 + i as u64 * 1000,
+            title: format!("{} {}", word(zipf(next())), word(zipf(next()))),
+            text: body,
+            facts,
+            vector: None,
+        };
+        batch.push(doc);
+        if batch.len() == BATCH {
+            let t0 = Instant::now();
+            index.index_documents(&batch).unwrap();
+            write_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0 / BATCH as f64);
+            batch.clear();
+        }
+    }
+    let mut query_us = Vec::with_capacity(queries);
+    for i in 0..queries {
+        let query = SearchQuery::new(format!(
+            "{} {}",
+            word(50 + next() % (VOCABULARY - 50)),
+            word(50 + next() % (VOCABULARY - 50))
+        ));
+        let t0 = Instant::now();
+        let page = black_box(index.query(&query, None, 1_766_000_000_000, local).unwrap());
+        query_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        assert!(i > 0 || page.hits.len() <= 8);
+    }
+    let p95 = |mut samples: Vec<f64>| {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[(samples.len() * 95) / 100]
+    };
+    (p95(write_us), p95(query_us))
 }
 
 /// Time to decide one recorded event against `count` triggers: the evaluator's
@@ -217,4 +334,46 @@ fn event_record_us(warm: u64, samples: u64) -> (f64, f64) {
     samples_us.sort_by(|a, b| a.total_cmp(b));
     let at = |q: usize| samples_us[(samples_us.len() * q) / 100];
     (at(95), at(99))
+}
+
+/// What the search log adds to every search document write: the median time of
+/// `index_document` on a file-backed `vapor.db` that keeps the log, less the median on
+/// one that does not, over `writes` new documents each, written alternately. Each
+/// write logs two entries (the old row's removal and the new row), as a rewrite does.
+fn search_log_write_us(writes: usize) -> f64 {
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-perf-search-log-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plain = vapor_store::VaporStore::open(&dir.join("plain").join("vapor.db"), "perf").unwrap();
+    let logged =
+        vapor_store::VaporStore::open(&dir.join("logged").join("vapor.db"), "perf").unwrap();
+    logged.enable_search_log().unwrap();
+    let mut times = [Vec::with_capacity(writes), Vec::with_capacity(writes)];
+    for i in 0..writes {
+        for (slot, db) in [&plain, &logged].into_iter().enumerate() {
+            let body = format!("Relay scrub {i} removes source_path at every depth.");
+            let t0 = Instant::now();
+            db.index_document(
+                &format!("forum_post:p{i}"),
+                "forum_post",
+                "vapor",
+                "Relay",
+                &body,
+                false,
+            )
+            .unwrap();
+            times[slot].push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+    }
+    drop((plain, logged));
+    let _ = std::fs::remove_dir_all(&dir);
+    let median = |samples: &mut Vec<f64>| {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    };
+    let [mut plain, mut logged] = times;
+    (median(&mut logged) - median(&mut plain)).max(0.0)
 }

@@ -1,0 +1,122 @@
+{
+  "page": {
+    "answered_by": "h_3c",
+    "class": "derived",
+    "coverage": {
+      "content": "none",
+      "missing_hosts": [
+        "h_9a"
+      ],
+      "scanned_bytes": 0,
+      "vector": "warming"
+    },
+    "hits": [
+      {
+        "at_ms": 1765229400000,
+        "class": "derived",
+        "doc": "trail/tr_01j9#ev_7a@h_3c",
+        "facts": {
+          "forge": [
+            "github.com/vaportown/vapor/pull/108"
+          ],
+          "model": [
+            "opus"
+          ]
+        },
+        "fetch": "vapor trail read tr_01j9 --turn 17",
+        "host": "h_3c",
+        "kind": "turn",
+        "line": "Fixed the relay scrub so source_path is removed at any depth.",
+        "more_in_session": 3,
+        "post": null,
+        "project": "project/p_01",
+        "project_name": "vapor",
+        "ref": "trail/tr_01j9#ev_7a",
+        "score": {
+          "bm25": -7.1,
+          "cosine": 0.62,
+          "embed_model": "embeddinggemma-2-text/256",
+          "fused": 0.0325,
+          "ranking": "ranking.v1",
+          "ranks": {
+            "facts": null,
+            "lexical": 1,
+            "vector": 4
+          }
+        },
+        "title": "Relay redaction for trail routes",
+        "trail": "tr_01j9",
+        "turn": 17,
+        "why": [
+          "text",
+          "ident:source_path"
+        ]
+      }
+    ],
+    "next": null,
+    "partial": true
+  },
+  "query": {
+    "class": "derived",
+    "cursor": null,
+    "explain": false,
+    "filters": {
+      "author": [],
+      "error": [],
+      "forge": [],
+      "host": [],
+      "kind": [
+        "turn",
+        "post"
+      ],
+      "model": [],
+      "path": [
+        "crates/vapord/"
+      ],
+      "project": [
+        "project/p_01"
+      ],
+      "since_ms": 1765000000000,
+      "state": [],
+      "until_ms": null
+    },
+    "group": true,
+    "limit": 8,
+    "near": "trail/tr_01j9#ev_7a",
+    "retrievers": [
+      "lexical",
+      "facts",
+      "vector"
+    ],
+    "text": "relay strips source_path",
+    "v": 1
+  },
+  "query_minimal": {
+    "class": "derived",
+    "cursor": null,
+    "explain": false,
+    "filters": {
+      "author": [],
+      "error": [],
+      "forge": [],
+      "host": [],
+      "kind": [],
+      "model": [],
+      "path": [],
+      "project": [],
+      "since_ms": null,
+      "state": [],
+      "until_ms": null
+    },
+    "group": true,
+    "limit": 8,
+    "near": null,
+    "retrievers": [
+      "lexical",
+      "facts",
+      "vector"
+    ],
+    "text": "envelope",
+    "v": 1
+  }
+}
