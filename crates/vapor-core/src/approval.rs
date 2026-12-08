@@ -171,6 +171,75 @@ DATA:\n{data}\n"
     )
 }
 
+/// `text` with anything that looks like a credential replaced by `[redacted]`: values
+/// after `password=`, `token:` and the like, well-known key prefixes, and long runs of
+/// key-like characters.
+#[must_use]
+pub fn redact_secrets(text: &str) -> String {
+    const PREFIXES: [&str; 9] = [
+        "sk-",
+        "sk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    const NAMES: [&str; 7] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+    ];
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut redact_next = false;
+        let mut first = true;
+        for word in line.split(' ') {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            let lower = word.to_ascii_lowercase();
+            let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let keylike = bare.len() >= 32
+                && bare
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '='))
+                && bare.chars().any(|c| c.is_ascii_digit())
+                && bare.chars().any(|c| c.is_ascii_alphabetic());
+            let named = NAMES.iter().find(|name| lower.contains(*name));
+            if redact_next
+                || keylike
+                || PREFIXES
+                    .iter()
+                    .any(|p| bare.starts_with(p) && bare.len() > p.len() + 8)
+            {
+                out.push_str("[redacted]");
+                redact_next = false;
+            } else if let Some(at) = named.and_then(|_| word.find(['=', ':'])) {
+                out.push_str(&word[..=at]);
+                if at + 1 < word.len() {
+                    out.push_str("[redacted]");
+                } else {
+                    redact_next = true;
+                }
+            } else {
+                out.push_str(word);
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // The hard floor
 // ---------------------------------------------------------------------------
@@ -650,6 +719,17 @@ mod tests {
         assert!(parse_verdict(r#"{"decision":"approve","rationale":"  "}"#).is_err());
         assert!(parse_verdict(r#"{"decision":"approve","rationale":"x","extra":1}"#).is_err());
         assert!(parse_verdict(r#"{"decision":"approve"}"#).is_err());
+    }
+
+    #[test]
+    fn secrets_in_the_screen_tail_are_redacted() {
+        let text = "export API_TOKEN=abc123\nAuthorization: Bearer x\nkey sk-proj-0123456789abcdef ok\nAKIAIOSFODNN7EXAMPLE\ncargo test";
+        let out = redact_secrets(text);
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(!out.contains("sk-proj"), "{out}");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{out}");
+        assert!(out.contains("cargo test"));
+        assert!(out.contains("Authorization: [redacted]"), "{out}");
     }
 
     #[test]

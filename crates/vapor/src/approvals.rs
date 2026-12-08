@@ -1,0 +1,733 @@
+//! Answering a client's request for permission on the person's behalf.
+//!
+//! [`Approver`] is a pure state machine, like the supervisors in [`crate::autopilot`]: the
+//! session loop gives it what the screen shows, how long the client has been quiet, and
+//! whether a person typed, and it answers with keys to send, a request to judge, and
+//! records to report. A judge runs off the session loop's thread; its verdict comes back
+//! through [`Approver::judged`].
+//!
+//! The rules it keeps:
+//!
+//! - Only the choice that allows a request once is ever pressed, and Enter only while the
+//!   pointer is drawn on it. Vapor never refuses a request and never picks a choice that
+//!   would allow it again later.
+//! - A request on the fixed floor ([`vapor_core::approval::hard_floor`]) is never judged.
+//! - Enter is pressed only while the same request has stood unchanged, the client has
+//!   been quiet, and nobody has typed since the request was drawn. Once a person types,
+//!   the request is theirs.
+//! - While a request is being judged or answered, the session does not need a person. Once
+//!   Vapor leaves it to the person, it does.
+
+use std::time::{Duration, Instant};
+
+use vapor_core::approval::{ApprovalContext, Verdict, hard_floor, judge_prompt};
+use vapor_proto::{
+    AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
+    SessionId,
+};
+use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
+
+use crate::autopilot::{Pace, TermModes};
+
+/// What Vapor does with a request for permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    /// A judge decides, and Vapor presses the choice it approves.
+    #[default]
+    Auto,
+    /// A judge decides and its verdict is recorded, but every request goes to the person.
+    Review,
+    /// Every request goes to the person without a judge.
+    Off,
+}
+
+impl ApprovalMode {
+    /// Reads `auto`, `review` or `off`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" => Some(Self::Auto),
+            "review" | "log" | "log-only" => Some(Self::Review),
+            "off" | "ask" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Review => "review",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Most arrow keys sent toward the approving choice before the request is left alone.
+const MAX_MOVES: u32 = 4;
+
+/// What the approver wants done after one observation.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ApproverStep {
+    /// Keys to write to the client.
+    pub keys: Option<&'static [u8]>,
+    /// A request to hand to a judge: its approval id and the prompt.
+    pub judge: Option<(String, String)>,
+    /// Records to report, oldest first.
+    pub records: Vec<ApprovalRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the judge.
+    Judging,
+    /// The judge approved; moving the pointer and pressing Enter.
+    Approving,
+    /// Enter was pressed at this instant.
+    Pressed(Instant),
+    /// Left to the person.
+    Escalated,
+    /// A person typed while the request stood: whatever happens next is their answer.
+    PersonTook,
+}
+
+#[derive(Debug)]
+struct Pending {
+    request: ApprovalRequest,
+    record: ApprovalRecord,
+    phase: Phase,
+    /// When the request was first read.
+    first_seen: Instant,
+    reading_since: Instant,
+    acted_on: Option<ApprovalRequest>,
+    last_sent: Option<Instant>,
+    moves: u32,
+}
+
+/// Facts about the session a judge is told.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFacts {
+    pub cwd: String,
+    pub home: Option<String>,
+    /// What the session works on: its title or first prompt.
+    pub task: Option<String>,
+}
+
+/// Answers a client's requests for permission, one at a time.
+#[derive(Debug)]
+pub struct Approver {
+    mode: ApprovalMode,
+    pace: Pace,
+    session_id: SessionId,
+    seq: u64,
+    current: Option<Pending>,
+}
+
+impl Approver {
+    #[must_use]
+    pub fn new(mode: ApprovalMode, session_id: SessionId, pace: Pace) -> Self {
+        Self {
+            mode,
+            pace,
+            session_id,
+            seq: 0,
+            current: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> ApprovalMode {
+        self.mode
+    }
+
+    /// Whether Vapor is still dealing with the request on screen itself. While it is, the
+    /// session does not need a person.
+    #[must_use]
+    pub fn engaged(&self) -> bool {
+        self.current.as_ref().is_some_and(|p| {
+            matches!(
+                p.phase,
+                Phase::Judging | Phase::Approving | Phase::Pressed(_)
+            )
+        })
+    }
+
+    /// The message to show while the request on screen waits on the person.
+    #[must_use]
+    pub fn waiting_on_person(&self) -> Option<String> {
+        let pending = self.current.as_ref()?;
+        (pending.phase == Phase::Escalated).then(|| {
+            let what = match pending.request.kind {
+                ApprovalKind::Command => "Approve command",
+                ApprovalKind::Edit => "Approve edit",
+                ApprovalKind::Fetch => "Approve fetch",
+                ApprovalKind::Tool => "Approve tool",
+            };
+            let summary: String = pending.request.summary.chars().take(120).collect();
+            format!("{what}: {summary}")
+        })
+    }
+
+    /// The record of the request currently on screen, if any.
+    #[must_use]
+    pub fn current_record(&self) -> Option<&ApprovalRecord> {
+        self.current.as_ref().map(|p| &p.record)
+    }
+
+    /// One observation. `reading` is the request on screen now, `quiet_for` the time since
+    /// the client last wrote, `typed_since` the time since a person last typed in this
+    /// terminal. `provider`, `account` and `facts` describe the client on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        reading: Option<&ApprovalRequest>,
+        quiet_for: Duration,
+        typed_since: Option<Duration>,
+        provider: ProviderKind,
+        account: &AccountId,
+        facts: &SessionFacts,
+        screen_tail: &str,
+        modes: &TermModes,
+    ) -> ApproverStep {
+        let mut step = ApproverStep::default();
+
+        // The request on screen is no longer the one being handled: settle the old one.
+        let same = match (&self.current, reading) {
+            (Some(p), Some(r)) => p.request.same_request(r),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            if let Some(done) = self.current.take() {
+                // While the frame is part-way drawn a request can vanish for a moment; the
+                // caller only passes `None` for a complete frame.
+                let state = match done.phase {
+                    Phase::Pressed(_) => ApprovalState::Approved,
+                    Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
+                    Phase::Escalated | Phase::PersonTook => ApprovalState::Answered,
+                };
+                step.records
+                    .push(settled(done.record, state, None, now_secs));
+            }
+            if let Some(request) = reading {
+                self.seq += 1;
+                let (pending, judge) = self.open(
+                    request,
+                    now,
+                    now_secs,
+                    provider,
+                    account,
+                    facts,
+                    screen_tail,
+                );
+                if pending.phase == Phase::Escalated {
+                    // Every request is reported as asked before it is reported decided.
+                    let mut asked = pending.record.clone();
+                    asked.state = ApprovalState::Reviewing;
+                    asked.rationale = None;
+                    asked.decided_at_secs = None;
+                    step.records.push(asked);
+                }
+                step.records.push(pending.record.clone());
+                step.judge = judge;
+                self.current = Some(pending);
+            }
+            return step;
+        }
+
+        let pace = self.pace;
+        let Some(pending) = self.current.as_mut() else {
+            return step;
+        };
+        let request = reading.expect("same request implies a reading");
+        if pending.request != *request {
+            // Same request, pointer moved.
+            pending.request = request.clone();
+            pending.reading_since = now;
+        }
+
+        // A person who typed after the request was drawn has taken it.
+        let typed_after = typed_since.is_some_and(|ago| {
+            now.checked_sub(ago)
+                .is_some_and(|at| at >= pending.first_seen)
+        });
+        if typed_after && matches!(pending.phase, Phase::Judging | Phase::Approving) {
+            pending.phase = Phase::PersonTook;
+            return step;
+        }
+
+        match pending.phase {
+            Phase::Approving => {
+                let settle =
+                    (pace.settle + pace.settle_per_move * pending.moves).min(pace.settle_cap);
+                if quiet_for < pace.output_quiet
+                    || now.duration_since(pending.reading_since) < settle
+                {
+                    return step;
+                }
+                let key = request.next_step();
+                if pending.acted_on.as_ref() == Some(request) {
+                    let waited = pending
+                        .last_sent
+                        .is_some_and(|sent| now.duration_since(sent) >= pace.resend_after);
+                    if key == FolderStep::Confirm || !waited {
+                        return step;
+                    }
+                }
+                if key == FolderStep::Confirm {
+                    pending.phase = Phase::Pressed(now);
+                } else {
+                    if pending.moves >= MAX_MOVES {
+                        pending.phase = Phase::Escalated;
+                        pending.record = settled(
+                            pending.record.clone(),
+                            ApprovalState::Escalated,
+                            Some("Vapor could not reach the approving choice."),
+                            now_secs,
+                        );
+                        step.records.push(pending.record.clone());
+                        return step;
+                    }
+                    pending.moves += 1;
+                }
+                pending.acted_on = Some(request.clone());
+                pending.last_sent = Some(now);
+                step.keys = Some(modes.key_for(key));
+            }
+            Phase::Pressed(at) if now.duration_since(at) >= pace.answer_grace => {
+                // Enter changed nothing: the client did not take the answer.
+                pending.phase = Phase::Escalated;
+                pending.record = settled(
+                    pending.record.clone(),
+                    ApprovalState::Escalated,
+                    Some("The client did not take Vapor's answer."),
+                    now_secs,
+                );
+                step.records.push(pending.record.clone());
+            }
+            _ => {}
+        }
+        step
+    }
+
+    /// A judge's verdict, or its failure, for `approval_id`. Returns the record to report.
+    pub fn judged(
+        &mut self,
+        approval_id: &str,
+        result: Result<(Verdict, ApprovalJudge), String>,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
+        let mode = self.mode;
+        let pending = self.current.as_mut()?;
+        if pending.record.approval_id != approval_id || pending.phase != Phase::Judging {
+            return None;
+        }
+        let mut record = pending.record.clone();
+        match result {
+            Ok((verdict, judge)) => {
+                record.judge = Some(judge);
+                match (verdict, mode) {
+                    (Verdict::Approve { rationale }, ApprovalMode::Auto) => {
+                        // Recorded as approved once the client takes the answer.
+                        record.rationale = Some(rationale);
+                        pending.phase = Phase::Approving;
+                        pending.record = record;
+                        return None;
+                    }
+                    (Verdict::Approve { rationale }, _) => {
+                        record.rationale = Some(format!("Would approve: {rationale}"));
+                    }
+                    (Verdict::Escalate { rationale }, _) => record.rationale = Some(rationale),
+                }
+            }
+            Err(error) => {
+                let error: String = error.chars().take(300).collect();
+                record.rationale = Some(format!("No judge could decide: {error}"));
+            }
+        }
+        pending.phase = Phase::Escalated;
+        record.state = ApprovalState::Escalated;
+        record.decided_at_secs = Some(now_secs);
+        pending.record = record.clone();
+        Some(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        &self,
+        request: &ApprovalRequest,
+        now: Instant,
+        now_secs: u64,
+        provider: ProviderKind,
+        account: &AccountId,
+        facts: &SessionFacts,
+        screen_tail: &str,
+    ) -> (Pending, Option<(String, String)>) {
+        let kind = action_kind(request.kind);
+        let mut record = ApprovalRecord {
+            approval_id: format!("{}/{}", self.session_id.0, self.seq),
+            session_id: self.session_id.clone(),
+            provider,
+            account_id: account.clone(),
+            kind,
+            summary: request.summary.clone(),
+            client_reason: request.reason.clone(),
+            cwd: facts.cwd.clone(),
+            state: ApprovalState::Reviewing,
+            judge: None,
+            rationale: None,
+            requested_at_secs: now_secs,
+            decided_at_secs: None,
+        };
+        let floor = hard_floor(kind, &request.summary, &facts.cwd, facts.home.as_deref());
+        let (phase, judge) = match (self.mode, floor) {
+            (ApprovalMode::Off, _) => {
+                record.rationale = Some("Auto-approval is off.".into());
+                (Phase::Escalated, None)
+            }
+            (_, Some(reason)) => {
+                record.rationale = Some(format!("Vapor's fixed rules: {reason}"));
+                (Phase::Escalated, None)
+            }
+            _ => {
+                let tail = vapor_core::approval::redact_secrets(screen_tail);
+                let prompt = judge_prompt(&ApprovalContext {
+                    client: provider.as_str(),
+                    kind,
+                    request: &request.summary,
+                    client_reason: request.reason.as_deref(),
+                    cwd: &facts.cwd,
+                    task: facts.task.as_deref(),
+                    screen_tail: &tail,
+                });
+                (Phase::Judging, Some((record.approval_id.clone(), prompt)))
+            }
+        };
+        if phase == Phase::Escalated {
+            record.state = ApprovalState::Escalated;
+            record.decided_at_secs = Some(now_secs);
+        }
+        (
+            Pending {
+                request: request.clone(),
+                record,
+                phase,
+                first_seen: now,
+                reading_since: now,
+                acted_on: None,
+                last_sent: None,
+                moves: 0,
+            },
+            judge,
+        )
+    }
+}
+
+fn settled(
+    mut record: ApprovalRecord,
+    state: ApprovalState,
+    rationale: Option<&str>,
+    now_secs: u64,
+) -> ApprovalRecord {
+    record.state = state;
+    if let Some(rationale) = rationale {
+        record.rationale = Some(rationale.to_string());
+    }
+    if state != ApprovalState::Escalated || record.decided_at_secs.is_none() {
+        record.decided_at_secs = Some(now_secs);
+    }
+    record
+}
+
+const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
+    match kind {
+        ApprovalKind::Command => ApprovalActionKind::Command,
+        ApprovalKind::Edit => ApprovalActionKind::Edit,
+        ApprovalKind::Fetch => ApprovalActionKind::Fetch,
+        ApprovalKind::Tool => ApprovalActionKind::Tool,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::ApprovalJudge;
+    use vapor_vt::ProviderKind as VtProvider;
+
+    fn request(summary: &str, selected: usize) -> ApprovalRequest {
+        ApprovalRequest {
+            provider: VtProvider::ClaudeCode,
+            kind: ApprovalKind::Command,
+            summary: summary.into(),
+            reason: None,
+            selected,
+            approve_once: 0,
+            choice_count: 3,
+        }
+    }
+
+    struct Rig {
+        approver: Approver,
+        start: Instant,
+        facts: SessionFacts,
+        modes: TermModes,
+    }
+
+    impl Rig {
+        fn new(mode: ApprovalMode) -> Self {
+            Self {
+                approver: Approver::new(mode, SessionId("s".into()), Pace::default()),
+                start: Instant::now(),
+                facts: SessionFacts {
+                    cwd: "/work/site".into(),
+                    home: Some("/Users/me".into()),
+                    task: Some("Fix the build".into()),
+                },
+                modes: TermModes::default(),
+            }
+        }
+
+        fn at(
+            &mut self,
+            ms: u64,
+            reading: Option<&ApprovalRequest>,
+            typed_ms_ago: Option<u64>,
+        ) -> ApproverStep {
+            let now = self.start + Duration::from_millis(ms);
+            self.approver.observe(
+                now,
+                1_000 + ms / 1000,
+                reading,
+                Duration::from_secs(1),
+                typed_ms_ago.map(Duration::from_millis),
+                ProviderKind::Claude,
+                &AccountId("claude:work".into()),
+                &self.facts,
+                "screen",
+                &self.modes,
+            )
+        }
+    }
+
+    fn judge() -> ApprovalJudge {
+        ApprovalJudge {
+            provider: ProviderKind::Codex,
+            model: "gpt-6.2-sol".into(),
+            account_id: AccountId("codex:team".into()),
+        }
+    }
+
+    #[test]
+    fn an_approved_request_is_pressed_once_and_recorded_when_it_leaves() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let step = rig.at(0, Some(&r), None);
+        let (id, prompt) = step.judge.expect("judged");
+        assert!(prompt.contains("cargo test"));
+        assert_eq!(step.records[0].state, ApprovalState::Reviewing);
+        assert!(rig.approver.engaged());
+        assert!(
+            rig.approver
+                .judged(
+                    &id,
+                    Ok((
+                        Verdict::Approve {
+                            rationale: "Tests.".into()
+                        },
+                        judge()
+                    )),
+                    1_001
+                )
+                .is_none()
+        );
+        // Not before the reading has settled.
+        assert_eq!(rig.at(100, Some(&r), None).keys, None);
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // Enter is never sent twice for the same screen.
+        assert_eq!(rig.at(900, Some(&r), None).keys, None);
+        let done = rig.at(1200, None, None);
+        assert_eq!(done.records.len(), 1);
+        assert_eq!(done.records[0].state, ApprovalState::Approved);
+        assert_eq!(done.records[0].judge, Some(judge()));
+        assert_eq!(done.records[0].rationale.as_deref(), Some("Tests."));
+        assert!(!rig.approver.engaged());
+    }
+
+    #[test]
+    fn a_pointer_elsewhere_is_moved_with_arrows_before_enter() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 1);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "x".into(),
+                },
+                judge(),
+            )),
+            1_001,
+        );
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\x1b[A"[..]));
+        let moved = request("cargo test", 0);
+        assert_eq!(rig.at(500, Some(&moved), None).keys, None);
+        assert_eq!(rig.at(1200, Some(&moved), None).keys, Some(&b"\r"[..]));
+    }
+
+    #[test]
+    fn a_person_who_types_takes_the_request() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        // Typing before the request was drawn does not count.
+        assert!(rig.at(50, Some(&r), Some(5_000)).records.is_empty());
+        rig.at(100, Some(&r), Some(10));
+        rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "x".into(),
+                },
+                judge(),
+            )),
+            1_001,
+        );
+        assert_eq!(rig.at(800, Some(&r), Some(700)).keys, None);
+        let done = rig.at(1_000, None, Some(900));
+        assert_eq!(done.records[0].state, ApprovalState::Answered);
+    }
+
+    #[test]
+    fn escalation_needs_the_person_and_their_answer_is_recorded() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("deploy", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        let record = rig
+            .approver
+            .judged(
+                &id,
+                Ok((
+                    Verdict::Escalate {
+                        rationale: "Off task.".into(),
+                    },
+                    judge(),
+                )),
+                1_002,
+            )
+            .unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert!(!rig.approver.engaged());
+        assert_eq!(
+            rig.approver.waiting_on_person().as_deref(),
+            Some("Approve command: deploy")
+        );
+        assert_eq!(rig.at(2_000, Some(&r), None).keys, None);
+        let done = rig.at(3_000, None, Some(100));
+        assert_eq!(done.records[0].state, ApprovalState::Answered);
+        assert_eq!(rig.approver.waiting_on_person(), None);
+    }
+
+    #[test]
+    fn the_floor_and_review_mode_never_press() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let floor = request("rm -rf ~", 0);
+        let step = rig.at(0, Some(&floor), None);
+        assert!(step.judge.is_none());
+        assert_eq!(step.records.len(), 2);
+        assert_eq!(step.records[0].state, ApprovalState::Reviewing);
+        assert_eq!(step.records[1].state, ApprovalState::Escalated);
+        assert!(
+            step.records[1]
+                .rationale
+                .as_deref()
+                .unwrap()
+                .starts_with("Vapor's fixed rules")
+        );
+
+        let mut rig = Rig::new(ApprovalMode::Review);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        let record = rig
+            .approver
+            .judged(
+                &id,
+                Ok((
+                    Verdict::Approve {
+                        rationale: "Tests.".into(),
+                    },
+                    judge(),
+                )),
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert_eq!(record.rationale.as_deref(), Some("Would approve: Tests."));
+        assert_eq!(rig.at(5_000, Some(&r), None).keys, None);
+
+        let mut rig = Rig::new(ApprovalMode::Off);
+        let step = rig.at(0, Some(&r), None);
+        assert!(step.judge.is_none());
+        assert_eq!(step.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn a_failed_judge_or_a_vanished_request_settles_cleanly() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        let done = rig.at(300, None, None);
+        assert_eq!(done.records[0].state, ApprovalState::Withdrawn);
+        // A late verdict for a request that left changes nothing.
+        assert!(
+            rig.approver
+                .judged(
+                    &id,
+                    Ok((
+                        Verdict::Approve {
+                            rationale: "x".into()
+                        },
+                        judge()
+                    )),
+                    1_001
+                )
+                .is_none()
+        );
+
+        let id = rig.at(400, Some(&r), None).judge.unwrap().0;
+        assert!(id.ends_with("/2"));
+        let record = rig
+            .approver
+            .judged(&id, Err("timed out".into()), 1_002)
+            .unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert!(
+            record
+                .rationale
+                .unwrap()
+                .starts_with("No judge could decide")
+        );
+    }
+
+    #[test]
+    fn enter_that_the_client_ignores_goes_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "x".into(),
+                },
+                judge(),
+            )),
+            1_001,
+        );
+        assert!(rig.at(400, Some(&r), None).keys.is_some());
+        let stuck = rig.at(400 + 3_500, Some(&r), None);
+        assert_eq!(stuck.records[0].state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+}

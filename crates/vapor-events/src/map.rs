@@ -15,8 +15,8 @@ use crate::Draft;
 use crate::envelope::{Refs, Subject, Timestamp};
 use serde_json::{Value, json};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, PoolEvent, QuotaWindow, SessionActivity, TaskRecord,
-    UsageSnapshot,
+    AccountReadiness, AccountRecord, ApprovalState, PoolEvent, QuotaWindow, SessionActivity,
+    TaskRecord, UsageSnapshot,
 };
 
 fn subject(kind: &str, id: &str) -> Option<Subject> {
@@ -135,6 +135,7 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         | PoolEvent::SessionStatus { session_id, .. }
         | PoolEvent::SessionTitle { session_id, .. } => Some(&session_id.0),
         PoolEvent::HandoffCommitted(receipt) => Some(&receipt.session_id.0),
+        PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
         _ => None,
     }
 }
@@ -353,6 +354,38 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
             None,
             with_wrapper(json!({}), &session_id.0),
         ),
+        // What was asked for, the client's reason and the judge's rationale are text from
+        // the client and a model; the event keeps ids, the kind, the state and who decided.
+        PoolEvent::ApprovalUpdated(approval) => draft(
+            if approval.state == ApprovalState::Reviewing {
+                "approval.requested"
+            } else {
+                "approval.decided"
+            },
+            subject("approval", &approval.approval_id),
+            session_refs(Some(&approval.account_id.0)),
+            Some(Timestamp::from_secs(
+                approval
+                    .decided_at_secs
+                    .unwrap_or(approval.requested_at_secs),
+            )),
+            with_wrapper(
+                json!({
+                    "approval_id": approval.approval_id,
+                    "kind": snake(&approval.kind),
+                    "state": snake(&approval.state),
+                    "provider": approval.provider.as_str(),
+                    "judge": approval.judge.as_ref().map(|j| json!({
+                        "provider": j.provider.as_str(),
+                        "model": j.model,
+                        "harness": j.account_id.0,
+                    })),
+                    "requested_at": approval.requested_at_secs,
+                    "decided_at": approval.decided_at_secs,
+                }),
+                &approval.session_id.0,
+            ),
+        ),
     };
     out.into_iter().collect()
 }
@@ -378,8 +411,9 @@ mod tests {
     #[test]
     fn every_fixture_pool_event_maps_to_registered_events() {
         let events = fixture_events();
-        assert_eq!(events.len(), 14, "the v1 fixture lists 14 variants");
+        assert_eq!(events.len(), 15, "the v1 fixture lists 15 variants");
         let expected = [
+            ("approval_updated", "approval.decided", "approval/sess-01/1"),
             (
                 "account_updated",
                 "harness.updated",
