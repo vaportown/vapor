@@ -1622,66 +1622,65 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A message the daemon holds for the session is typed and submitted once the prompt
-    /// is empty, not into the approval menu that stood before it, and not a second time
-    /// when the daemon offers it again.
-    fn real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu() {
-        let dir = unique_temp_dir("inbox");
+    const INBOX_E2E_ID: &str = "landing/7/failed/abc1234/1";
+    /// What the session types for the message [`run_inbox`] queues.
+    const INBOX_E2E_TYPED: &str = "Vapor: Check lint failed on abc1234. Log: /tmp/lint.log";
+
+    /// The frames an inbox mock draws: the empty prompt, the prompt holding the typed
+    /// message, a turn, and a dialog the screen reader does not know, which Enter
+    /// would answer.
+    struct InboxFrames {
+        idle: String,
+        draft: String,
+        working: String,
+        draft_then_dialog: String,
+    }
+
+    fn inbox_frames(dir: &Path) -> InboxFrames {
+        let rule = "────────────────────────────────────────";
+        let draft = format!(
+            "\x1b[2J\x1b[H⏺ Done.\r\n\r\n{rule}\r\n❯ {INBOX_E2E_TYPED}\r\n{rule}\r\n  ? for shortcuts"
+        );
+        let dialog = "\x1b[2J\x1b[H Rate this session before it is cleared?\r\n\r\n ❯ 1. Good, and clear it\r\n   2. Bad, and clear it\r\n   3. Keep it\r\n\r\n Enter to choose";
+        InboxFrames {
+            idle: frame_file(dir, "idle", samples::CLAUDE_IDLE),
+            working: frame_file(dir, "working", samples::CLAUDE_WORKING),
+            // One file, so the dialog arrives in the same write as the draft it covers.
+            draft_then_dialog: frame_file(dir, "draft-then-dialog", &format!("{draft}{dialog}")),
+            draft: frame_file(dir, "draft", &draft),
+        }
+    }
+
+    /// Shell that reads one burst of typed bytes into `$text`, and one that reads a
+    /// single key into the named variable as hex. The terminal is raw: Enter is `0d`.
+    const READ_TEXT: &str = "text=$(dd bs=65536 count=1 2>/dev/null)";
+    fn read_key(var: &str) -> String {
+        format!("{var}=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')")
+    }
+
+    /// Runs a session over the mock client `script` with one message waiting in its
+    /// inbox, offered twice, and once more when its outcome is first reported, as the
+    /// daemon does when a report is lost. Returns what the client printed and every
+    /// outcome the session reported.
+    fn run_inbox(dir: &Path, script: &str) -> (String, Vec<(String, &'static str)>) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        let cwd = dir.to_string_lossy().into_owned();
-
-        // Shows an approval menu for 0.5 s and records every key sent into it. Then an
-        // empty prompt, where the first line typed is read. Then a turn, and the prompt
-        // again, where anything typed in the next 0.4 s is recorded. A message goes in
-        // within 0.1 s of a prompt it may be typed at.
-        let frame =
-            samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
-        let script = dir.join("mock_claude.sh");
-        write_executable_script(
-            &script,
-            &format!(
-                "#!/bin/sh\n\
-                 {WATCHDOG}\n\
-                 stty -icanon -echo min 0 time 1\n\
-                 cat '{menu}'\n\
-                 keys=''\n\
-                 left=5\n\
-                 while [ \"$left\" -gt 0 ]; do\n\
-                   keys=\"$keys$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"\n\
-                   left=$((left - 1))\n\
-                 done\n\
-                 stty icanon\n\
-                 cat '{idle}'\n\
-                 IFS= read -r line\n\
-                 cat '{working}'\n\
-                 sleep 0.1\n\
-                 stty -icanon -echo min 0 time 4\n\
-                 cat '{idle}'\n\
-                 more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 printf \"\\033[2J\\033[HMENU keys=[%s]\\r\\nTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$keys\" \"$line\" \"$more\"\n\
-                 exit 0\n",
-                menu = frame_file(&dir, "menu", &frame),
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
-                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
-            ),
-        );
+        let path = dir.join("mock_claude.sh");
+        write_executable_script(&path, script);
 
         let store = LocalPoolStore::in_memory();
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
             .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-inbox".to_string());
         config.cols = 200;
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(60);
         config.approvals.mode = ApprovalMode::Auto;
 
-        // The daemon hands the message over before the session starts, twice, and once
-        // more after it hears the outcome, as it does when a report gets lost.
         let message = InboxMessage {
-            id: "landing/7/failed/abc1234/1".to_string(),
+            id: INBOX_E2E_ID.to_string(),
             text: "Check lint failed on abc1234.\n  Log: /tmp/lint.log".to_string(),
         };
         let (tx, rx) = mpsc::channel();
@@ -1699,7 +1698,7 @@ mod unix_e2e {
         };
         let idle = Arc::new(AtomicBool::new(false));
 
-        let script_str = script.to_string_lossy().into_owned();
+        let script_str = path.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -1711,29 +1710,169 @@ mod unix_e2e {
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
-
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            !idle.load(Ordering::Relaxed),
+            "a session that ended takes no more messages"
+        );
+        let settled = settled.lock().unwrap().clone();
+        (captured, settled)
+    }
+
+    /// A message the daemon holds for the session is typed and submitted once the prompt
+    /// is empty, not into the approval menu that stood before it, and not a second time
+    /// when the daemon offers it again.
+    fn real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu() {
+        let dir = unique_temp_dir("inbox");
+        let frames = inbox_frames(&dir);
+        // Shows an approval menu for 0.5 s and records every key sent into it. Then an
+        // empty prompt, where the typed text is read and drawn in the composer, and one
+        // key is read. Then a turn, and the prompt again, where anything typed in the
+        // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
+        // typed at.
+        let menu =
+            samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 1\n\
+             cat '{menu}'\n\
+             keys=''\n\
+             left=5\n\
+             while [ \"$left\" -gt 0 ]; do\n\
+               keys=\"$keys$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"\n\
+               left=$((left - 1))\n\
+             done\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             cat '{draft}'\n\
+             {read_enter}\n\
+             cat '{working}'\n\
+             sleep 0.1\n\
+             stty raw -echo min 0 time 4\n\
+             cat '{idle}'\n\
+             more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             printf \"\\033[2J\\033[HMENU keys=[%s]\\r\\nTYPED: %s|\\r\\nENTER=[%s]\\r\\nAFTER more=[%s]\\r\\n\" \"$keys\" \"$text\" \"$enter\" \"$more\"\n\
+             exit 0\n",
+            menu = frame_file(&dir, "menu", &menu),
+            idle = frames.idle,
+            draft = frames.draft,
+            working = frames.working,
+            read_enter = read_key("enter"),
+        );
+        let (captured, settled) = run_inbox(&dir, &script);
+
         assert!(
             captured.contains("MENU keys=[]"),
             "nothing may be typed into the menu:\n{captured}"
         );
         assert!(
-            captured.contains("TYPED: Check lint failed on abc1234. Log: /tmp/lint.log\r"),
-            "the message should be typed as one line and submitted:\n{captured}"
+            captured.contains(&format!("TYPED: {INBOX_E2E_TYPED}|")),
+            "the message should be typed as one prefixed line:\n{captured}"
+        );
+        assert!(
+            captured.contains("ENTER=[0d]"),
+            "Enter follows by itself, once the composer shows the message:\n{captured}"
         );
         assert!(
             captured.contains("AFTER more=[]"),
             "one message is typed once, however often it is offered:\n{captured}"
         );
-        let id = "landing/7/failed/abc1234/1".to_string();
+        let id = INBOX_E2E_ID.to_string();
         assert_eq!(
-            *settled.lock().unwrap(),
+            settled,
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)],
             "the outcome is reported, and reported again when the message comes back"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dialog the screen reader does not know covers the composer after the message
+    /// is typed and before its Enter. Enter would answer the dialog, so no key goes in.
+    fn real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message() {
+        let dir = unique_temp_dir("inbox-dialog");
+        let frames = inbox_frames(&dir);
+        // Draws the typed message and, in the same write, the dialog over it. Then
+        // records every key of the next 0.9 s: the session waits 0.63 s for the message
+        // to show before it gives the Enter up.
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             cat '{draft_then_dialog}'\n\
+             stty raw -echo min 0 time 1\n\
+             keys=''\n\
+             left=9\n\
+             while [ \"$left\" -gt 0 ]; do\n\
+               keys=\"$keys$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"\n\
+               left=$((left - 1))\n\
+             done\n\
+             printf \"\\033[2J\\033[HTYPED: %s|\\r\\nDIALOG keys=[%s]\\r\\n\" \"$text\" \"$keys\"\n\
+             exit 0\n",
+            idle = frames.idle,
+            draft_then_dialog = frames.draft_then_dialog,
+        );
+        let (captured, settled) = run_inbox(&dir, &script);
+
         assert!(
-            !idle.load(Ordering::Relaxed),
-            "a session that ended takes no more messages"
+            captured.contains(&format!("TYPED: {INBOX_E2E_TYPED}|")),
+            "captured:\n{captured}"
+        );
+        assert!(
+            captured.contains("DIALOG keys=[]"),
+            "no key may reach the dialog:\n{captured}"
+        );
+        let id = INBOX_E2E_ID.to_string();
+        assert_eq!(
+            settled,
+            [
+                (id.clone(), InboxSettle::LEFT_IN_EDITOR),
+                (id, InboxSettle::LEFT_IN_EDITOR)
+            ],
+            "the message was typed and never submitted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A client that takes the first Enter without starting a turn, the message still in
+    /// its composer, gets a second one.
+    fn real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first() {
+        let dir = unique_temp_dir("inbox-swallow");
+        let frames = inbox_frames(&dir);
+        // Draws the typed message, reads one key and draws the same again, then reads
+        // another before it starts a turn.
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             cat '{draft}'\n\
+             {read_first}\n\
+             cat '{draft}'\n\
+             {read_second}\n\
+             cat '{working}'\n\
+             sleep 0.1\n\
+             printf \"\\033[2J\\033[HENTERS=[%s %s]\\r\\n\" \"$first\" \"$second\"\n\
+             exit 0\n",
+            idle = frames.idle,
+            draft = frames.draft,
+            working = frames.working,
+            read_first = read_key("first"),
+            read_second = read_key("second"),
+        );
+        let (captured, settled) = run_inbox(&dir, &script);
+
+        assert!(captured.contains("ENTERS=[0d 0d]"), "captured:\n{captured}");
+        let id = INBOX_E2E_ID.to_string();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1935,7 +2074,9 @@ mod unix_e2e {
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,

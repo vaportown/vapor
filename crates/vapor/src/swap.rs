@@ -1385,6 +1385,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
+                            inbox.client_replaced();
                             failures = FailureReader::new(&active, &self.config.cwd);
                             tracker = StatusTracker::new(
                                 self.config.session_id.clone(),
@@ -1631,10 +1632,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Messages the daemon holds for this session, typed under the same rules.
             if let Some(link) = inbox_link {
                 while let Ok(message) = link.messages.try_recv() {
-                    inbox.offer(InboxMessage {
-                        text: collapse_prompt_line(&message.text),
-                        ..message
-                    });
+                    inbox.offer(message);
                 }
                 // Never while the continue sentence waits for its Enter, or on the way out.
                 let seen = Observed {
@@ -1643,7 +1641,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !exit_requested,
                     ..seen
                 };
-                match inbox.tick(seen, &active.modes) {
+                // Enter goes in only while the composer shows the message and nothing
+                // else: a dialog drawn over it would take Enter as its answer.
+                let mut draft_shown =
+                    |text: &str| view.approval.is_none() && active.shows_prompt(text);
+                match inbox.tick(seen, &active.modes, &mut draft_shown) {
                     InboxAction::Type(bytes) => match active.send_keys(&bytes) {
                         Ok(true) => {}
                         Ok(false) => inbox.withheld(),
@@ -1669,8 +1671,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
+        // The daemon hears what became of every message still in hand, so none it
+        // counts as handed over is left without an outcome.
         if let Some(link) = inbox_link {
             link.idle.store(false, Ordering::Relaxed);
+            while let Ok(message) = link.messages.try_recv() {
+                inbox.offer(message);
+            }
+            for (id, outcome) in inbox.session_ended() {
+                (link.settle)(id, outcome);
+            }
         }
         drop(heartbeat);
 
@@ -3034,9 +3044,36 @@ else:
         config.admission_timeout = Duration::from_secs(3);
         // The fixture prints one complete frame, then waits for the handoff line.
         config.pace.enter_delay = Duration::from_millis(10);
+        // A Mission pass has no inbox: a message handed to it is neither typed nor
+        // reported, and the session never says it would take one.
+        let (inbox_tx, inbox_rx) = mpsc::channel();
+        inbox_tx
+            .send(InboxMessage {
+                id: "landing/1/merged".into(),
+                text: "json".into(),
+            })
+            .unwrap();
+        let inbox_settled = Arc::new(Mutex::new(Vec::new()));
+        let inbox_sink = Arc::clone(&inbox_settled);
+        let inbox_idle = Arc::new(AtomicBool::new(false));
         let outcome = PtySessionRunner::new(config, store)
+            .with_inbox(
+                inbox_rx,
+                move |id, outcome| inbox_sink.lock().unwrap().push((id, outcome)),
+                Arc::clone(&inbox_idle),
+            )
             .run_with_writer(BufWriter::default(), None)
             .unwrap();
+        assert_eq!(*inbox_settled.lock().unwrap(), []);
+        assert!(!inbox_idle.load(Ordering::Relaxed));
+        assert!(
+            inbox_tx
+                .send(InboxMessage {
+                    id: "x".into(),
+                    text: "y".into()
+                })
+                .is_err()
+        );
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.active_provider, ProviderKind::Antigravity);
