@@ -28,6 +28,7 @@ jobs:
       tla: ${{ steps.filter.outputs.tla }}
       lean: ${{ steps.filter.outputs.lean }}
       kani: ${{ steps.filter.outputs.kani }}
+      tamarin: ${{ steps.filter.outputs.tamarin }}
       macos: ${{ steps.filter.outputs.macos }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -43,6 +44,7 @@ jobs:
             echo "tla=true" >> "$GITHUB_OUTPUT"
             echo "lean=true" >> "$GITHUB_OUTPUT"
             echo "kani=true" >> "$GITHUB_OUTPUT"
+            echo "tamarin=true" >> "$GITHUB_OUTPUT"
             echo "macos=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -53,6 +55,7 @@ jobs:
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-app-core|vapor-runtime)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
 
   fast:
@@ -104,7 +107,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.local/share/tla2tools.jar
-          key: tla2tools-latest-v1
+          key: tla2tools-v1.8.0
       - name: Check TLA+ specs
         run: |
           if [ -f specs/check.sh ]; then
@@ -112,6 +115,24 @@ jobs:
           else
             echo "specs/check.sh pending"
           fi
+
+  formal-tamarin:
+    name: Formal (Tamarin join and group proofs)
+    needs: changes
+    if: needs.changes.outputs.tamarin == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Cache Tamarin and Maude
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/vapor-tamarin
+          key: tamarin-1.12.0-maude-3.5.1
+      - name: Prove the Tamarin models
+        run: bash specs/tamarin/check.sh
 
   formal-lean:
     name: Formal (Lean 4 proofs)
@@ -195,7 +216,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, formal-tla, formal-lean, formal-kani, macos-smoke]
+    needs: [changes, fast, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -204,7 +225,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
-          SCOPED: ${{ needs.formal-tla.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }}
+          SCOPED: ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"

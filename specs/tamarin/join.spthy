@@ -1,0 +1,186 @@
+theory Join
+begin
+
+/*
+ * Joining a new device N to the key group through a member A, with the relay
+ * as the network attacker: it reads, drops, replays, reorders, and
+ * substitutes every message between A and N, and may run its own devices and
+ * keys. Two modes:
+ *
+ *  Code mode, commit then reveal:
+ *    N -> A : C = h(<'commit', pkN, rN>)
+ *    A -> N : pkA, rA, head
+ *    N -> A : pkN, rN                      A checks C
+ *    both show code(pkN, pkA, rN, rA, head); a person confirms on both
+ *    A -> N : sign(<'add', pkN, head>, A), seal(epoch key, pkN)
+ *
+ *  QR mode: A shows pkA, rA, head in a QR code that N scans (a channel the
+ *  relay can neither read nor write). N answers through the relay with pkN
+ *  and mac(rA, <'qr', pkN, pkA, head>); A checks it; a person confirms on
+ *  both screens.
+ *
+ * The person is modelled as a rule that confirms a pair of screens only when
+ * they show the same code. The code is a full hash here, so two codes match
+ * only when every input matches. The code shown keeps 20 bits; the document
+ * beside this file bounds the gap (one chance in 2^20 per attempt).
+ */
+
+builtins: hashing, signing, asymmetric-encryption
+
+functions: code/5, mac/2
+
+/* Long-term device keys. pk(ltk) is both the signing and the box key. */
+rule Device_key:
+    [ Fr(~ltk) ]
+  --[ DeviceKey($D, pk(~ltk)) ]->
+    [ !Ltk($D, ~ltk), !Pk($D, pk(~ltk)), Out(pk(~ltk)) ]
+
+/* A device's key leaks: a stolen or compromised device. */
+rule Reveal_ltk:
+    [ !Ltk($D, k) ] --[ Reveal($D) ]-> [ Out(k) ]
+
+/* A member A holds a group head and the current epoch key. */
+rule Member_state:
+    [ Fr(~head), Fr(~epk) ]
+  --[ Member($A, ~head) ]->
+    [ !Head($A, ~head, ~epk), Out(~head) ]
+
+/* ---------------------------- code mode ---------------------------- */
+
+rule N_commit:
+    let pkN = pk(ltkN)
+        C = h(<'commit', pkN, ~rN>) in
+    [ !Ltk($N, ltkN), Fr(~rN), Fr(~sid) ]
+  --[ NStart($N, ~sid) ]->
+    [ NWait1($N, ~sid, ltkN, ~rN), Out(C) ]
+
+rule A_reply:
+    let pkA = pk(ltkA) in
+    [ !Ltk($A, ltkA), !Head($A, head, epk), In(C), Fr(~rA), Fr(~sid) ]
+  --[ AStart($A, ~sid) ]->
+    [ AWait1($A, ~sid, ltkA, head, epk, C, ~rA), Out(<pkA, ~rA, head>) ]
+
+rule N_reveal:
+    let pkN = pk(ltkN)
+        c = code(pkN, pkA, ~rN, rA, head) in
+    [ NWait1($N, sid, ltkN, ~rN), In(<pkA, rA, head>) ]
+  --[ NShows($N, sid, c) ]->
+    [ NShow($N, sid, ltkN, pkA, head, c), Out(<pkN, ~rN>) ]
+
+rule A_check:
+    let pkA = pk(ltkA)
+        c = code(pkN, pkA, rN, ~rA, head) in
+    [ AWait1($A, sid, ltkA, head, epk, C, ~rA), In(<pkN, rN>) ]
+  --[ Eq(C, h(<'commit', pkN, rN>)), AShows($A, sid, c) ]->
+    [ AShow($A, sid, ltkA, head, epk, pkN, c) ]
+
+/* The person looks at both screens and confirms on each only if they match. */
+rule Person_confirms_code:
+    [ AShow($A, sA, ltkA, head, epk, pkN, c), NShow($N, sN, ltkN, pkA, headN, c) ]
+  --[ ConfirmA($A, sA, pkN), ConfirmN($N, sN, pkA) ]->
+    [ AConfirmed($A, sA, ltkA, head, epk, pkN), NConfirmed($N, sN, ltkN, pkA, headN) ]
+
+rule A_add:
+    let v = <'add', pkN, head> in
+    [ AConfirmed($A, sA, ltkA, head, epk, pkN) ]
+  --[ Added($A, sA, pkN, head), Sealed(epk, pkN) ]->
+    [ Out(<v, sign(v, ltkA), aenc(epk, pkN)>) ]
+
+rule N_accept:
+    let v = <'add', pk(ltkN), head> in
+    [ NConfirmed($N, sN, ltkN, pkA, head), In(<v, sig, aenc(epk, pk(ltkN))>) ]
+  --[ Eq(verify(sig, v, pkA), true), Joined($N, sN, pk(ltkN), pkA, head), GotKey($N, epk) ]->
+    [ ]
+
+/* ----------------------------- QR mode ----------------------------- */
+
+rule A_show_qr:
+    let pkA = pk(ltkA) in
+    [ !Ltk($A, ltkA), !Head($A, head, epk), Fr(~rA), Fr(~sid) ]
+  --[ AStart($A, ~sid) ]->
+    [ QrWait($A, ~sid, ltkA, head, epk, ~rA), Qr($A, <pkA, ~rA, head>) ]
+
+/* N scans the code from A's screen: authentic and unseen by the relay. */
+rule N_scan_qr:
+    let pkN = pk(ltkN) in
+    [ !Ltk($N, ltkN), Qr($A, <pkA, rA, head>), Fr(~sid) ]
+  --[ NStart($N, ~sid), NScanned($N, ~sid, pkA) ]->
+    [ NQrShow($N, ~sid, ltkN, pkA, head), Out(<pkN, mac(rA, <'qr', pkN, pkA, head>)>) ]
+
+rule A_check_qr:
+    let pkA = pk(ltkA) in
+    [ QrWait($A, sid, ltkA, head, epk, ~rA), In(<pkN, m>) ]
+  --[ Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), AShows($A, sid, pkN) ]->
+    [ AQrShow($A, sid, ltkA, head, epk, pkN) ]
+
+/* In QR mode the two devices sit side by side: the person confirms on the
+   device that showed the QR code and on the device that scanned it, and each
+   screen names the other device. */
+rule Person_confirms_qr:
+    let pkN = pk(ltkN)
+        pkA = pk(ltkA) in
+    [ AQrShow($A, sA, ltkA, head, epk, pkN), NQrShow($N, sN, ltkN, pkA, headN) ]
+  --[ ConfirmA($A, sA, pkN), ConfirmN($N, sN, pkA) ]->
+    [ AConfirmed($A, sA, ltkA, head, epk, pkN), NConfirmed($N, sN, ltkN, pkA, headN) ]
+
+restriction One_key_per_device:
+  "All D k1 k2 #i #j. DeviceKey(D, k1) @ i & DeviceKey(D, k2) @ j ==> #i = #j"
+
+restriction Eq:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+/* ----------------------------- lemmas ------------------------------ */
+
+/* Both runs can complete (sanity: the model is not vacuous). */
+lemma join_possible:
+  exists-trace
+  "Ex N sN pkA head A sA pkN #i #j.
+     Joined(N, sN, pkN, pkA, head) @ i & Added(A, sA, pkN, head) @ j
+     & not (Ex D #r. Reveal(D) @ r)"
+
+/* The QR mode can complete too. */
+lemma join_possible_qr:
+  exists-trace
+  "Ex N sN pkN pkA head A sA #s #i #j.
+     NScanned(N, sN, pkA) @ s & Joined(N, sN, pkN, pkA, head) @ i
+     & Added(A, sA, pkN, head) @ j
+     & not (Ex D #r. Reveal(D) @ r)"
+
+/* A adds a key only after the person confirmed on A, and that key belongs to
+   a device on whose screen the person also confirmed, with A's key. */
+lemma add_needs_both_confirmations:
+  "All A sA pkN head #i.
+     Added(A, sA, pkN, head) @ i & not (Ex #r. Reveal(A) @ r)
+     ==> (Ex #c. ConfirmA(A, sA, pkN) @ c & c < i)
+       & ( (Ex N sN pkA #d #e #c2.
+              DeviceKey(N, pkN) @ d & DeviceKey(A, pkA) @ e
+              & ConfirmN(N, sN, pkA) @ c2)
+         | (Ex D #r. Reveal(D) @ r) )"
+
+/* The relay cannot get a key of its own added: every key A adds belongs to
+   a device that made it, never to the relay. */
+lemma relay_key_never_added:
+  "All A sA pkN head #i.
+     Added(A, sA, pkN, head) @ i
+     ==> (Ex N #d. DeviceKey(N, pkN) @ d)"
+
+/* N accepts a group only after the person confirmed on N, and then it is
+   A's key and head: N agrees with an A whose key did not leak on both keys
+   and the head. */
+lemma joined_agrees_with_approver:
+  "All N sN pkN pkA head #i.
+     Joined(N, sN, pkN, pkA, head) @ i
+     & not (Ex A #r. DeviceKey(A, pkA) @ r & Reveal(A) @ r)
+     ==> (Ex #c. ConfirmN(N, sN, pkA) @ c & c < i)
+       & ( (Ex A sA #j. Added(A, sA, pkN, head) @ j & j < i)
+         | (Ex A #d #r. DeviceKey(A, pkA) @ d & Reveal(A) @ r) )"
+
+/* The epoch key A seals to a joining key stays secret from the relay unless
+   the joining device's or the approver's key leaked. */
+lemma epoch_key_secret:
+  "All A sA pkN head epk #i #s.
+     Added(A, sA, pkN, head) @ i & Sealed(epk, pkN) @ s
+     ==> not (Ex #k. K(epk) @ k)
+       | (Ex D #r. Reveal(D) @ r)"
+
+end

@@ -31,6 +31,10 @@ Two controllers can admit, claim, launch, lose their volatile state, and restart
 
 The SQLite tests exercise these transitions with real connections in `mission_pause_concurrent_with_claim_respects_transaction_order` and `mission_competing_connections_claim_once_reopen_and_reconcile`. The model uses fixed fuel so that reservations and corrections have an exact conservation law. The `mission_*refund*` tests additionally exercise accrual, grants and savings caps. The packaged `mission-lifecycle` journey runs the daemon and wrapper.
 
+### 4. Sync and devices
+
+`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, and `GroupMerge.tla` model the sync merge, clock skew, a host's own record, removal, and the group fork merge. `tamarin/join.spthy` and `tamarin/group.spthy` prove the device join and the group chain against a relay that controls the network. Configurations marked `Expected to fail` keep counterexamples on purpose. See [`sync-models.md`](sync-models.md).
+
 ## Running locally
 
 ### Trace validator
@@ -49,14 +53,14 @@ python3 specs/validate_trace.py path/to/trace.jsonl
 bash specs/check.sh
 ```
 
-To run TLC locally, install a Java runtime and place `tla2tools.jar` in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
+To run TLC locally, install a Java runtime and place `tla2tools.jar` v1.8.0 in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
 ```bash
 mkdir -p ~/.local/share
 curl -fsSL -o ~/.local/share/tla2tools.jar \
-  https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+  https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 bash specs/check.sh
 ```
 
 ## Running in CI
 
-When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks `InPlaceRotation.cfg`, `PoolLease.cfg`, and `MissionPass.cfg` with TLC.
+When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, checks its SHA-256, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. The `Formal (Tamarin join and group proofs)` job runs `specs/tamarin/check.sh` when `specs/tamarin/` changes.
