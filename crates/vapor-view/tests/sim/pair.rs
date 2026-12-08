@@ -1,17 +1,17 @@
 //! A host and a viewer joined by the seeded network, for the peer tests and the
 //! loopback measurement.
 
-use super::{self as sim, Firewall, Link, Network, Packet, TurnStandIn, Wire, addr};
+use super::{self as sim, Firewall, Link, NatKind, Network, Packet, Side, TurnStandIn, Wire, addr};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use str0m::crypto::CryptoProvider;
 use vapor_view::ladder::{LadderConfig, Policy, Rung};
 use vapor_view::peer::{PeerEvent, Role};
-use vapor_view::transport::{
-    Datagram, Net, RelayRoute, TransportConfig, TransportOutput, ViewTransport,
-};
+use vapor_view::transport::{Datagram, Net, TransportConfig, TransportOutput, ViewTransport};
 
 pub const HOST_SOCKET: SocketAddr = SocketAddr::new(
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 0, 2)),
@@ -22,6 +22,24 @@ pub const VIEWER_SOCKET: SocketAddr = SocketAddr::new(
     5000,
 );
 
+/// The provider the apps ship on Apple platforms; elsewhere, the test-only one.
+#[cfg(target_vendor = "apple")]
+pub fn crypto() -> Arc<CryptoProvider> {
+    vapor_view::peer::apple_crypto()
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn crypto() -> Arc<CryptoProvider> {
+    Arc::new(str0m_rust_crypto::default_provider())
+}
+
+/// Where each device sits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Topology {
+    pub host_nat: Option<NatKind>,
+    pub viewer_nat: Option<NatKind>,
+}
+
 /// A host and a viewer joined by a seeded network and the loopback TURN stand-in.
 pub struct Pair {
     pub net: Network,
@@ -29,6 +47,7 @@ pub struct Pair {
     pub host: ViewTransport,
     pub viewer: ViewTransport,
     pub rungs: Vec<Rung>,
+    pub offers: usize,
     pub host_connected: bool,
     pub viewer_connected: bool,
     pub channel_open: bool,
@@ -43,33 +62,46 @@ pub struct Pair {
     pub sent_at: Vec<Instant>,
     /// Advance virtual time by the wall-clock time each call into the stack takes.
     pub charge_cpu: bool,
-}
-
-pub fn relay_routes() -> Vec<RelayRoute> {
-    sim::relay_servers()
-        .into_iter()
-        .enumerate()
-        .map(|(i, server)| RelayRoute {
-            server,
-            local: addr(sim::VIEWER_IP, 5001 + i as u16),
-        })
-        .collect()
+    /// Wall-clock time spent in the two transports while `charge_cpu` is set.
+    pub charged: Duration,
+    /// The next local port for a viewer's TURN socket.
+    next_port: u16,
 }
 
 impl Pair {
     pub fn new(seed: u64, link: Link, firewall: Firewall, policy: Policy) -> Self {
-        let net = Network::new(seed, link, firewall);
+        Self::with(seed, link, firewall, policy, Topology::default())
+    }
+
+    pub fn with(
+        seed: u64,
+        link: Link,
+        firewall: Firewall,
+        policy: Policy,
+        topology: Topology,
+    ) -> Self {
+        let mut net = Network::new(seed, link, firewall);
+        if let Some(kind) = topology.host_nat {
+            net.behind(Side::Host, kind);
+        }
+        if let Some(kind) = topology.viewer_nat {
+            net.behind(Side::Viewer, kind);
+        }
         let now = net.now;
+        let stun = Some(addr(sim::TURN_IP, 3478));
         let host = ViewTransport::host(
             TransportConfig {
                 role: Role::Host,
                 epoch: sim::origin(),
+                crypto: crypto(),
                 sockets: vec![HOST_SOCKET],
+                stun,
                 relays: Vec::new(),
                 credentials: None,
                 tls: None,
                 policy: Policy::Any,
                 ladder: LadderConfig::default(),
+                seed,
             },
             now,
         )
@@ -78,12 +110,15 @@ impl Pair {
             TransportConfig {
                 role: Role::Viewer,
                 epoch: sim::origin(),
+                crypto: crypto(),
                 sockets: vec![VIEWER_SOCKET],
-                relays: relay_routes(),
+                stun,
+                relays: sim::relay_servers(),
                 credentials: Some(sim::credentials()),
                 tls: Some(sim::tls_client()),
                 policy,
                 ladder: LadderConfig::default(),
+                seed,
             },
             now,
         );
@@ -93,6 +128,7 @@ impl Pair {
             host,
             viewer,
             rungs: Vec::new(),
+            offers: 0,
             host_connected: false,
             viewer_connected: false,
             channel_open: false,
@@ -103,12 +139,16 @@ impl Pair {
             schedule: VecDeque::new(),
             sent_at: Vec::new(),
             charge_cpu: false,
+            charged: Duration::ZERO,
+            next_port: 5001,
         }
     }
 
     fn charge(&mut self, started: Instant) {
         if self.charge_cpu {
-            self.net.now += started.elapsed();
+            let spent = started.elapsed();
+            self.charged += spent;
+            self.net.now += spent;
         }
     }
 
@@ -121,11 +161,17 @@ impl Pair {
                     TransportOutput::Send(d) => self.net.send(packet(d)),
                     TransportOutput::Offer(offer) => {
                         // Signalling travels out of band here; its own tests cover it.
+                        self.offers += 1;
                         let now = self.net.now;
-                        let answer = self.host.accept_offer(now, &offer).unwrap();
-                        self.viewer.accept_answer(now, &answer).unwrap();
+                        self.host.accept_offer(now, &offer).unwrap();
                     }
                     TransportOutput::Rung(rung) => self.rungs.push(rung),
+                    TransportOutput::Connect { transport, .. } => {
+                        let local = addr(sim::VIEWER_IP, self.next_port);
+                        self.next_port += 1;
+                        let now = self.net.now;
+                        self.viewer.relay_socket(now, transport, local);
+                    }
                     TransportOutput::Event(event) => match event {
                         PeerEvent::Connected => self.viewer_connected = true,
                         PeerEvent::ChannelOpen => self.viewer_channel_open = true,
@@ -133,13 +179,17 @@ impl Pair {
                         PeerEvent::Data(bytes) => self.to_viewer.extend_from_slice(&bytes),
                         _ => {}
                     },
-                    TransportOutput::Close { .. } => {}
+                    TransportOutput::Close { .. } | TransportOutput::Answer(_) => {}
                 }
             }
             while let Some(out) = self.host.poll_output() {
                 any = true;
                 match out {
                     TransportOutput::Send(d) => self.net.send(packet(d)),
+                    TransportOutput::Answer(answer) => {
+                        let now = self.net.now;
+                        self.viewer.accept_answer(now, &answer).unwrap();
+                    }
                     TransportOutput::Event(PeerEvent::Connected) => self.host_connected = true,
                     TransportOutput::Event(PeerEvent::ChannelOpen) => self.channel_open = true,
                     TransportOutput::Event(PeerEvent::Data(bytes)) => {
@@ -163,6 +213,12 @@ impl Pair {
                 return true;
             }
             let now = self.net.now;
+            if self.net.next_delivery().is_some_and(|at| at <= now) {
+                // Packets sent during the last step are due now: a link with no delay
+                // delivers them without moving time.
+                self.step();
+                continue;
+            }
             let mut next = self.net.next_delivery().unwrap_or(end);
             next = next
                 .min(self.host.poll_timeout(now))
@@ -196,13 +252,16 @@ impl Pair {
             self.charge(started);
         }
         for p in self.net.due() {
-            let started = Instant::now();
             let now = self.net.now;
             if p.to.ip() == TurnStandIn::ip() {
                 for out in self.turn.handle(now, p) {
                     self.net.send(out);
                 }
-            } else if p.to.ip() == HOST_SOCKET.ip() {
+                self.flush();
+                continue;
+            }
+            let started = Instant::now();
+            if p.to.ip() == HOST_SOCKET.ip() {
                 let _ = self.host.handle_datagram(now, datagram(p));
             } else {
                 let _ = self.viewer.handle_datagram(now, datagram(p));
@@ -210,14 +269,14 @@ impl Pair {
             self.charge(started);
             self.flush();
         }
-        let started = Instant::now();
         let now = self.net.now;
+        let started = Instant::now();
         let _ = self.host.handle_timeout(now);
         let _ = self.viewer.handle_timeout(now);
+        self.charge(started);
         for out in self.turn.drive(now) {
             self.net.send(out);
         }
-        self.charge(started);
     }
 
     pub fn connect(&mut self) -> bool {
@@ -226,7 +285,7 @@ impl Pair {
                 && p.viewer_connected
                 && p.channel_open
                 && p.viewer_channel_open
-                && !p.rungs.is_empty()
+                && p.rungs.last().is_some_and(|r| *r != Rung::Stills)
         })
     }
 

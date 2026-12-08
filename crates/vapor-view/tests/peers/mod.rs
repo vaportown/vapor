@@ -1,16 +1,28 @@
-//! Two WebRTC peers through the seeded network, on every rung of the ladder.
+//! Two WebRTC peers through the seeded network, on every rung of the ladder, behind
+//! the NATs a home network has.
 
-use crate::sim::pair::Pair;
-use crate::sim::{self, Firewall, Link};
+use crate::sim::pair::{Pair, Topology};
+use crate::sim::{self, Firewall, Link, NatKind};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::time::Duration;
 use vapor_view::flow::{Ack, Admit, FlowControl, Header};
 use vapor_view::ladder::{Policy, Rung};
-use vapor_view::turn::RelayTransport;
+use vapor_view::turn::{RelayCredentials, RelayTransport, Secret};
 
-fn connected(seed: u64, firewall: Firewall, policy: Policy) -> Pair {
-    let mut pair = Pair::new(seed, Link::clean(10), firewall, policy);
+const UDP: Rung = Rung::Relayed(RelayTransport::Udp);
+const TCP: Rung = Rung::Relayed(RelayTransport::Tcp);
+const TLS: Rung = Rung::Relayed(RelayTransport::Tls);
+
+fn nats(host: NatKind, viewer: NatKind) -> Topology {
+    Topology {
+        host_nat: Some(host),
+        viewer_nat: Some(viewer),
+    }
+}
+
+fn connected(seed: u64, firewall: Firewall, policy: Policy, topology: Topology) -> Pair {
+    let mut pair = Pair::with(seed, Link::clean(10), firewall, policy, topology);
     assert!(
         pair.connect(),
         "seed {seed}: no connection; rungs {:?}",
@@ -20,15 +32,16 @@ fn connected(seed: u64, firewall: Firewall, policy: Policy) -> Pair {
 }
 
 fn frames_arrive_intact(pair: &mut Pair, seed: u64) {
+    let before = pair.frames.len();
     let sent = pair.schedule_frames(seed, 12, 30, 200..6000);
-    let delivered = pair.run_until(Duration::from_secs(3), |p| p.frames.len() == 12);
+    let delivered = pair.run_until(Duration::from_secs(3), |p| p.frames.len() >= before + 12);
     assert!(
         delivered,
-        "seed {seed}: {} of 12 frames arrived",
-        pair.frames.len()
+        "seed {seed}: {} of 12 frames arrived; rungs {:?}",
+        pair.frames.len() - before,
+        pair.rungs
     );
-    let received: Vec<u8> = pair
-        .frames
+    let received: Vec<u8> = pair.frames[before..]
         .iter()
         .flat_map(|(_, b)| b.iter().copied())
         .collect();
@@ -45,7 +58,7 @@ fn frames_arrive_intact(pair: &mut Pair, seed: u64) {
 
 #[test]
 fn connects_directly_on_an_open_network() {
-    let mut pair = connected(31, Firewall::default(), Policy::Any);
+    let mut pair = connected(31, Firewall::default(), Policy::Any, Topology::default());
     assert_eq!(pair.rungs.last(), Some(&Rung::Direct));
     // ICE checks every pair, the relayed ones too; media stays off the relay.
     let checks = pair.turn.relayed_bytes;
@@ -57,44 +70,80 @@ fn connects_directly_on_an_open_network() {
 }
 
 #[test]
-fn relays_over_udp_without_a_direct_path() {
-    let firewall = Firewall {
-        no_direct: true,
-        ..Firewall::default()
-    };
-    let mut pair = connected(32, firewall, Policy::Any);
-    assert_eq!(pair.rungs.last(), Some(&Rung::Relayed(RelayTransport::Udp)));
-    frames_arrive_intact(&mut pair, 32);
-    assert!(pair.turn.relayed_packets > 12);
+fn both_behind_endpoint_independent_nats_connect_directly() {
+    let topology = nats(NatKind::EndpointIndependent, NatKind::EndpointIndependent);
+    let mut pair = connected(37, Firewall::default(), Policy::Any, topology);
+    assert_eq!(pair.rungs.last(), Some(&Rung::Direct), "{:?}", pair.rungs);
+    let checks = pair.turn.relayed_bytes;
+    frames_arrive_intact(&mut pair, 37);
+    assert!(
+        pair.turn.relayed_bytes - checks < 2000,
+        "media went through the relay"
+    );
 }
 
 #[test]
-fn relays_over_tcp_when_udp_is_blocked() {
+fn a_symmetric_nat_on_either_side_connects_relayed() {
+    for (seed, topology) in [
+        (32, nats(NatKind::EndpointIndependent, NatKind::Symmetric)),
+        (38, nats(NatKind::Symmetric, NatKind::EndpointIndependent)),
+        (39, nats(NatKind::Symmetric, NatKind::Symmetric)),
+    ] {
+        let mut pair = connected(seed, Firewall::default(), Policy::Any, topology);
+        assert_eq!(pair.rungs.last(), Some(&UDP), "seed {seed}: {topology:?}");
+        frames_arrive_intact(&mut pair, seed);
+        assert!(pair.turn.relayed_packets > 12, "seed {seed}");
+    }
+}
+
+#[test]
+fn udp_blocked_falls_to_tcp_then_tls_on_443() {
+    let topology = nats(NatKind::EndpointIndependent, NatKind::Symmetric);
     let firewall = Firewall {
         block_udp: true,
         ..Firewall::default()
     };
-    let mut pair = connected(33, firewall, Policy::Any);
-    assert_eq!(pair.rungs.last(), Some(&Rung::Relayed(RelayTransport::Tcp)));
+    let mut pair = connected(33, firewall, Policy::Any, topology);
+    assert_eq!(pair.rungs.last(), Some(&TCP), "{:?}", pair.rungs);
     frames_arrive_intact(&mut pair, 33);
-}
-
-#[test]
-fn relays_over_tls_on_443_when_only_443_is_open() {
     let firewall = Firewall {
         block_udp: true,
         tcp_ports: Some(vec![443]),
         ..Firewall::default()
     };
-    let mut pair = connected(34, firewall, Policy::Any);
-    assert_eq!(pair.rungs.last(), Some(&Rung::Relayed(RelayTransport::Tls)));
+    let mut pair = connected(34, firewall, Policy::Any, topology);
+    assert_eq!(pair.rungs.last(), Some(&TLS), "{:?}", pair.rungs);
     frames_arrive_intact(&mut pair, 34);
 }
 
 #[test]
+fn tls_on_443_connects_on_slow_links() {
+    let topology = nats(NatKind::EndpointIndependent, NatKind::Symmetric);
+    for (seed, rtt_ms) in [(61u64, 50u64), (62, 150), (63, 300)] {
+        let firewall = Firewall {
+            block_udp: true,
+            tcp_ports: Some(vec![443]),
+            ..Firewall::default()
+        };
+        let link = Link::clean(0).with_delay_us(rtt_ms * 500);
+        let mut pair = Pair::with(seed, link, firewall, Policy::Any, topology);
+        let connected = pair.run_until(Duration::from_secs(20), |p| {
+            p.viewer_connected && p.rungs.last() == Some(&TLS)
+        });
+        assert!(connected, "{rtt_ms} ms round trip: rungs {:?}", pair.rungs);
+        assert_eq!(pair.rungs, [TLS], "{rtt_ms} ms round trip");
+    }
+}
+
+#[test]
 fn forced_turn_relays_on_an_open_network() {
-    let mut pair = connected(35, Firewall::default(), Policy::RelayOnly);
-    assert_eq!(pair.rungs, vec![Rung::Relayed(RelayTransport::Udp)]);
+    let mut pair = connected(
+        35,
+        Firewall::default(),
+        Policy::RelayOnly,
+        Topology::default(),
+    );
+    assert_eq!(pair.rungs, vec![UDP]);
     frames_arrive_intact(&mut pair, 35);
     assert!(pair.turn.relayed_packets > 12);
 }
@@ -113,6 +162,87 @@ fn nothing_reaches_the_viewer_when_every_path_is_blocked() {
 }
 
 #[test]
+fn a_dropped_direct_path_with_turn_reachable_ends_relayed() {
+    let topology = nats(NatKind::EndpointIndependent, NatKind::EndpointIndependent);
+    let mut pair = connected(43, Firewall::default(), Policy::Any, topology);
+    assert_eq!(pair.rungs, [Rung::Direct]);
+    pair.net.firewall.no_direct = true;
+    let relayed = pair.run_until(Duration::from_secs(10), |p| p.rungs.last() == Some(&UDP));
+    assert!(relayed, "rungs {:?}", pair.rungs);
+    assert_eq!(pair.rungs, [Rung::Direct, Rung::Stills, UDP]);
+    assert_eq!(pair.offers, 2, "one first offer and one ICE restart");
+    frames_arrive_intact(&mut pair, 43);
+}
+
+#[test]
+fn a_view_on_stills_climbs_back_when_the_network_recovers() {
+    let firewall = Firewall {
+        block_udp: true,
+        tcp_ports: Some(vec![]),
+        ..Firewall::default()
+    };
+    let topology = nats(NatKind::EndpointIndependent, NatKind::EndpointIndependent);
+    let mut pair = Pair::with(44, Link::clean(10), firewall, Policy::Any, topology);
+    pair.run_until(Duration::from_secs(13), |_| false);
+    assert_eq!(pair.rungs, [Rung::Stills]);
+    pair.net.firewall = Firewall::default();
+    let climbed = pair.run_until(Duration::from_secs(40), |p| {
+        p.rungs.last() == Some(&Rung::Direct) && p.viewer_channel_open
+    });
+    assert!(climbed, "rungs {:?}", pair.rungs);
+    frames_arrive_intact(&mut pair, 44);
+}
+
+#[test]
+fn a_short_udp_outage_does_not_pin_the_view_to_tcp() {
+    let firewall = Firewall {
+        block_udp: true,
+        ..Firewall::default()
+    };
+    let topology = nats(NatKind::EndpointIndependent, NatKind::EndpointIndependent);
+    let mut pair = connected(45, firewall, Policy::Any, topology);
+    assert_eq!(pair.rungs, [TCP]);
+    pair.net.firewall.block_udp = false;
+    let climbed = pair.run_until(Duration::from_secs(40), |p| {
+        p.rungs.last() == Some(&Rung::Direct)
+    });
+    assert!(climbed, "rungs {:?}", pair.rungs);
+    frames_arrive_intact(&mut pair, 45);
+}
+
+#[test]
+fn renewed_credentials_remake_a_lost_allocation() {
+    let mut pair = connected(
+        46,
+        Firewall::default(),
+        Policy::RelayOnly,
+        Topology::default(),
+    );
+    assert_eq!(pair.rungs, [UDP]);
+    // Five minutes in, the service mints new credentials and the old ones expire.
+    pair.run_until(Duration::from_secs(300), |_| false);
+    pair.turn
+        .add_user("1700000600:viewer", "renewed-test-credential");
+    pair.viewer.renew_credentials(RelayCredentials {
+        username: "1700000600:viewer".into(),
+        credential: Secret::new("renewed-test-credential".into()),
+    });
+    pair.turn.expired.insert(sim::TURN_USER.into());
+    // The first allocation's refresh is refused near its tenth minute; it is lost and
+    // made again with the renewed credentials.
+    let remade = pair.run_until(Duration::from_secs(400), |p| {
+        p.rungs.len() >= 3 && p.rungs.last() == Some(&UDP)
+    });
+    assert!(remade, "rungs {:?}", pair.rungs);
+    assert_eq!(pair.rungs, [UDP, Rung::Stills, UDP]);
+    assert!(
+        pair.turn.refused > 0,
+        "the old credentials were never refused"
+    );
+    frames_arrive_intact(&mut pair, 46);
+}
+
+#[test]
 fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_turn() {
     for seed in [41u64, 42] {
         let link = Link {
@@ -121,16 +251,14 @@ fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_tur
             loss: 0.03,
             reorder: 0.05,
         };
-        let mut pair = Pair::new(
-            seed,
-            link,
-            Firewall {
-                no_direct: true,
-                ..Firewall::default()
-            },
-            Policy::Any,
-        );
-        assert!(pair.connect(), "seed {seed}: no connection");
+        let topology = nats(NatKind::Symmetric, NatKind::Symmetric);
+        let mut pair = Pair::with(seed, link, Firewall::default(), Policy::Any, topology);
+        // Lost handshake packets (TURN, DTLS, SCTP) retransmit on timers of a
+        // second or more, so the channel can take several seconds to open here.
+        let open = pair.run_until(Duration::from_secs(40), |p| {
+            p.channel_open && p.viewer_channel_open && p.rungs.last() == Some(&UDP)
+        });
+        assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let marker = b"PROBE-TEXT-7f3a";
         let mut sent = Vec::new();
@@ -171,7 +299,7 @@ fn take_messages(buffer: &mut Vec<u8>) -> Vec<(Header, Vec<u8>)> {
 
 #[test]
 fn flow_control_holds_deltas_while_the_viewer_stops_acknowledging() {
-    let mut pair = connected(51, Firewall::default(), Policy::Any);
+    let mut pair = connected(51, Firewall::default(), Policy::Any, Topology::default());
     let mut flow = FlowControl::new(3, 1 << 20);
     let mut rng = ChaCha8Rng::seed_from_u64(51);
     let mut want_keyframe = true;

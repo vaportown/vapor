@@ -1,16 +1,22 @@
 //! The TURN client, over UDP, TCP, or TLS to the server, without I/O.
 //!
-//! [`Relay`] wraps `turn-client-proto` (UDP and TCP) and `turn-client-rustls` (TLS
-//! over TCP, with the caller's `rustls` configuration on the workspace's `ring`
-//! provider). The relayed side is always UDP. The caller moves bytes between the
-//! relay and one socket to the server, and passes time in; the relay never reads a
-//! clock.
+//! [`Relay`] wraps `turn-client-proto`'s UDP and TCP clients. For TLS it runs the
+//! TCP client inside a `rustls` client connection built from the caller's
+//! configuration, on the workspace's `ring` provider. The relayed side is always
+//! UDP. The caller moves bytes between the relay and one socket to the server, and
+//! passes time in; the relay never reads a clock.
+//!
+//! Nothing the server sends can panic the relay: a broken TLS record, a protocol
+//! error, or a message the client did not expect ends the allocation as
+//! [`RelayState::Failed`] or [`RelayState::Lost`], or is ignored.
 
 use rustls::ClientConfig;
+use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,17 +27,17 @@ use turn_client_proto::stun::types::TransportType;
 use turn_client_proto::tcp::TurnClientTcp;
 use turn_client_proto::types::TurnCredentials;
 use turn_client_proto::udp::TurnClientUdp;
-use turn_client_rustls::TurnClientRustls;
 
-turn_client_proto::impl_client!(
-    Client,
-    (Udp, TurnClientUdp),
-    (Tcp, TurnClientTcp),
-    (Tls, TurnClientRustls)
-);
+turn_client_proto::impl_client!(Client, (Udp, TurnClientUdp), (Tcp, TurnClientTcp));
+
+/// Datagrams from peers kept for the caller before the oldest is dropped.
+pub const MAX_QUEUED: usize = 256;
+/// Plaintext the TLS layer holds for sending before the handshake ends.
+pub const TLS_BUFFER_LIMIT: usize = 64 * 1024;
 
 /// A secret string, such as a TURN credential. `Debug` never prints it and there is
-/// no `Display`; it is overwritten when dropped.
+/// no `Display`. Its own buffer is overwritten when dropped; copies the TURN client
+/// makes (its credentials and the long-term key) are not.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -72,7 +78,8 @@ impl<'de> Deserialize<'de> for Secret {
     }
 }
 
-/// TURN credentials. `Debug` prints the username only.
+/// TURN credentials. `Debug` prints neither the username, which carries a device
+/// id, nor the credential.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayCredentials {
     pub username: String,
@@ -81,10 +88,7 @@ pub struct RelayCredentials {
 
 impl fmt::Debug for RelayCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayCredentials")
-            .field("username", &self.username)
-            .field("credential", &self.credential)
-            .finish()
+        f.write_str("RelayCredentials(..)")
     }
 }
 
@@ -110,7 +114,11 @@ pub struct RelayServer {
 pub enum RelayState {
     Allocating,
     Allocated(SocketAddr),
+    /// The allocation was never made.
     Failed,
+    /// The allocation was made and is gone: a refresh failed, the server closed the
+    /// connection, or the TLS session broke. A new one needs a new [`Relay`].
+    Lost,
 }
 
 /// Why a relay could not start or send.
@@ -140,6 +148,8 @@ impl std::error::Error for RelayError {}
 /// One allocation on a TURN server.
 pub struct Relay {
     client: Client,
+    /// The TLS session the TCP client runs inside, for [`RelayTransport::Tls`].
+    tls: Option<Box<ClientConnection>>,
     server: RelayServer,
     epoch: Instant,
     state: RelayState,
@@ -171,24 +181,31 @@ impl Relay {
         let credentials =
             TurnCredentials::new(&credentials.username, credentials.credential.expose());
         let config = TurnConfig::new(credentials);
-        let client = match server.transport {
-            RelayTransport::Udp => Client::Udp(TurnClientUdp::allocate(local, server.addr, config)),
-            RelayTransport::Tcp => Client::Tcp(TurnClientTcp::allocate(local, server.addr, config)),
+        let (client, tls) = match server.transport {
+            RelayTransport::Udp => (
+                Client::Udp(TurnClientUdp::allocate(local, server.addr, config)),
+                None,
+            ),
+            RelayTransport::Tcp => (
+                Client::Tcp(TurnClientTcp::allocate(local, server.addr, config)),
+                None,
+            ),
             RelayTransport::Tls => {
                 let tls = tls.ok_or(RelayError::Tls)?;
                 let name =
                     ServerName::try_from(server.name.clone()).map_err(|_| RelayError::Tls)?;
-                Client::Tls(TurnClientRustls::allocate(
-                    local,
-                    server.addr,
-                    config,
-                    name,
-                    tls,
-                ))
+                let mut connection =
+                    ClientConnection::new(tls, name).map_err(|_| RelayError::Tls)?;
+                connection.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
+                (
+                    Client::Tcp(TurnClientTcp::allocate(local, server.addr, config)),
+                    Some(Box::new(connection)),
+                )
             }
         };
         Ok(Self {
             client,
+            tls,
             server,
             epoch,
             state: RelayState::Allocating,
@@ -226,9 +243,34 @@ impl Relay {
         self.epoch + since
     }
 
+    /// The relay can no longer carry anything.
+    fn end(&mut self) {
+        self.state = match self.state {
+            RelayState::Allocating | RelayState::Failed => RelayState::Failed,
+            RelayState::Allocated(_) | RelayState::Lost => RelayState::Lost,
+        };
+        self.pending_permissions.clear();
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(self.state, RelayState::Failed | RelayState::Lost)
+    }
+
     /// Bytes that arrived from the TURN server on the caller's socket to it.
     pub fn handle_input(&mut self, now: Instant, bytes: &[u8]) {
+        if self.is_over() {
+            return;
+        }
         let at = self.clock(now);
+        if self.tls.is_some() {
+            self.handle_tls_input(at, bytes);
+        } else {
+            self.handle_plain(at, bytes);
+        }
+        self.drain_events();
+    }
+
+    fn handle_plain(&mut self, at: TurnInstant, bytes: &[u8]) {
         let transmit = Transmit::new(
             bytes,
             self.client.transport(),
@@ -236,12 +278,74 @@ impl Relay {
             self.client.local_addr(),
         );
         if let TurnRecvRet::PeerData(data) = self.client.recv(transmit, at) {
-            self.received.push_back((data.peer, data.data().to_vec()));
+            let item = (data.peer, data.data().to_vec());
+            self.queue(item);
         }
         while let Some(data) = self.client.poll_recv(at) {
-            self.received.push_back((data.peer, data.data().to_vec()));
+            let item = (data.peer, data.data().to_vec());
+            self.queue(item);
         }
-        self.drain_events();
+    }
+
+    fn handle_tls_input(&mut self, at: TurnInstant, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut plain = Vec::new();
+            {
+                let Some(tls) = self.tls.as_mut() else {
+                    return;
+                };
+                if !matches!(tls.read_tls(&mut bytes), Ok(n) if n > 0)
+                    || tls.process_new_packets().is_err()
+                {
+                    // A broken record or session; rustls queues an alert for the
+                    // caller to send before closing.
+                    self.end();
+                    return;
+                }
+                let mut buf = [0u8; 4096];
+                loop {
+                    match tls.reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => plain.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.end();
+                            return;
+                        }
+                    }
+                }
+            }
+            // Each record's plaintext goes on as it arrives, so none piles up here.
+            if !plain.is_empty() {
+                self.handle_plain(at, &plain);
+            }
+        }
+    }
+
+    fn queue(&mut self, item: (SocketAddr, Vec<u8>)) {
+        if self.received.len() >= MAX_QUEUED {
+            self.received.pop_front();
+        }
+        self.received.push_back(item);
+    }
+
+    /// Ask the server to let `peer` reach the relayed address, before the first
+    /// datagram to it. Does nothing when a permission exists or is pending.
+    pub fn permit(&mut self, now: Instant, peer: IpAddr) {
+        if self.relayed_addr().is_none()
+            || self.client.have_permission(TransportType::Udp, peer)
+            || self.pending_permissions.contains(&peer)
+        {
+            return;
+        }
+        let at = self.clock(now);
+        if self
+            .client
+            .create_permission(TransportType::Udp, peer, at)
+            .is_ok()
+        {
+            self.pending_permissions.insert(peer);
+        }
     }
 
     /// Send a datagram from the relayed address to `peer`. The first datagram to a new
@@ -257,25 +361,69 @@ impl Relay {
         }
         let at = self.clock(now);
         if !self.client.have_permission(TransportType::Udp, peer.ip()) {
-            if self.pending_permissions.insert(peer.ip()) {
-                self.client
-                    .create_permission(TransportType::Udp, peer.ip(), at)
-                    .map_err(|_| RelayError::NotAllocated)?;
-            }
+            self.permit(now, peer.ip());
             return Err(RelayError::PermissionPending);
         }
-        match self.client.send_to(TransportType::Udp, peer, bytes, at) {
-            Ok(Some(transmit)) => Ok(Some(transmit.build().data)),
-            Ok(None) => Ok(None),
-            Err(_) => Err(RelayError::NotAllocated),
+        let wire = match self.client.send_to(TransportType::Udp, peer, bytes, at) {
+            Ok(Some(transmit)) => transmit.build().data,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(RelayError::NotAllocated),
+        };
+        if self.tls.is_none() {
+            return Ok(Some(wire));
         }
+        Ok(self.seal(&wire))
+    }
+
+    /// Encrypt plaintext for the server; `None` when the TLS session cannot take it.
+    fn seal(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
+        let tls = self.tls.as_mut()?;
+        if tls.writer().write_all(plain).is_err() {
+            self.end();
+            return None;
+        }
+        self.drain_tls()
+    }
+
+    fn drain_tls(&mut self) -> Option<Vec<u8>> {
+        let tls = self.tls.as_mut()?;
+        let mut out = Vec::new();
+        while tls.wants_write() {
+            match tls.write_tls(&mut out) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    self.end();
+                    break;
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// The next bytes to send to the TURN server on the caller's socket.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
         let at = self.clock(now);
-        let transmit = self.client.poll_transmit(at)?;
-        Some(transmit.data.to_vec())
+        if self.tls.is_none() {
+            if self.is_over() {
+                return None;
+            }
+            let transmit = self.client.poll_transmit(at)?;
+            return Some(transmit.data.to_vec());
+        }
+        if !self.is_over() {
+            while let Some(transmit) = self.client.poll_transmit(at) {
+                let Some(tls) = self.tls.as_mut() else {
+                    break;
+                };
+                if tls.writer().write_all(&transmit.data).is_err() {
+                    self.end();
+                    break;
+                }
+            }
+        }
+        // After a failure this flushes the alert rustls queued, too.
+        self.drain_tls()
     }
 
     /// The next datagram a peer sent to the relayed address: `(peer, bytes)`.
@@ -285,12 +433,15 @@ impl Relay {
 
     /// Advance timers to `now` and return when to call again.
     pub fn poll_timeout(&mut self, now: Instant) -> Option<Instant> {
+        if self.is_over() {
+            return None;
+        }
         let at = self.clock(now);
         let ret = self.client.poll(at);
         self.drain_events();
         match ret {
             TurnPollRet::WaitUntil(until) => {
-                if self.state == RelayState::Failed {
+                if self.is_over() {
                     None
                 } else {
                     // A TLS handshake in flight reports a far deadline; stay responsive.
@@ -298,12 +449,15 @@ impl Relay {
                 }
             }
             TurnPollRet::Closed => {
-                if self.state == RelayState::Allocating {
-                    self.state = RelayState::Failed;
-                }
+                self.end();
                 None
             }
-            TurnPollRet::AllocateTcpSocket { .. } | TurnPollRet::TcpClose { .. } => Some(now),
+            // TCP allocations (RFC 6062) are never requested, so neither is asked for;
+            // treat either as the end rather than spin.
+            TurnPollRet::AllocateTcpSocket { .. } | TurnPollRet::TcpClose { .. } => {
+                self.end();
+                None
+            }
         }
     }
 
@@ -311,18 +465,28 @@ impl Relay {
         while let Some(event) = self.client.poll_event() {
             match event {
                 TurnEvent::AllocationCreated(TransportType::Udp, addr) => {
-                    self.state = RelayState::Allocated(addr);
-                }
-                TurnEvent::AllocationCreateFailed(_) => {
                     if self.state == RelayState::Allocating {
-                        self.state = RelayState::Failed;
+                        self.state = RelayState::Allocated(addr);
                     }
                 }
-                TurnEvent::PermissionCreated(_, ip) | TurnEvent::PermissionCreateFailed(_, ip) => {
+                TurnEvent::AllocationCreateFailed(_) => self.end(),
+                TurnEvent::PermissionCreated(_, ip) => {
                     self.pending_permissions.remove(&ip);
+                }
+                TurnEvent::PermissionCreateFailed(_, ip) => {
+                    // The server stopped taking these credentials, or refuses the
+                    // peer: the allocation can carry nothing new. It is lost, and the
+                    // caller makes another with the credentials it holds now.
+                    self.pending_permissions.remove(&ip);
+                    self.end();
                 }
                 _ => {}
             }
+        }
+        if let RelayState::Allocated(addr) = self.state
+            && !self.client.relayed_addresses().any(|(_, a)| a == addr)
+        {
+            self.end();
         }
     }
 }
@@ -338,7 +502,7 @@ mod tests {
             credential: Secret::new("hunter2-credential".into()),
         };
         let shown = format!("{credentials:?}");
-        assert!(shown.contains("viewer"));
+        assert!(!shown.contains("viewer"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
         let server = RelayServer {
             transport: RelayTransport::Udp,

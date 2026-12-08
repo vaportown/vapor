@@ -6,15 +6,16 @@ This crate carries a remote browser view between two devices. Before writing a T
 
 | Crate | Version | Used for | Verdict |
 | --- | --- | --- | --- |
-| `turn-client-proto` | 0.8.0 | TURN client over UDP and TCP | Used |
-| `turn-client-rustls` | 0.2.0 | TURN client over TLS, with the workspace's `rustls` on `ring` | Used |
+| `turn-client-proto` | 0.8.0 | TURN client over UDP, TCP, and (inside the crate's own TLS layer) TLS | Used |
+| `turn-client-rustls` | 0.2.0 | TURN client over TLS | Not used: it can panic on server input (see below) |
 | `turn-server-proto` | 0.8.0 | Loopback TURN server in tests (UDP, TCP) | Used, dev-dependency only |
 | `turn-server-rustls` | 0.2.0 | Loopback TURN server in tests (TLS) | Used, dev-dependency only |
 | `str0m` | 0.26.0, `default-features = false` | WebRTC: ICE, DTLS, SRTP, SCTP, congestion control | Used |
 | `str0m-apple-crypto` | 0.7.0 | `str0m`'s DTLS and SRTP on CryptoKit, CommonCrypto, and Security | Used, Apple targets only |
-| `str0m-rust-crypto`, `str0m-aws-lc-rs`, `str0m-openssl` | 0.7.0 | `str0m` crypto on other targets | Not used: each adds a second crypto stack |
+| `str0m-rust-crypto` | 0.7.0 | `str0m`'s DTLS and SRTP in the peer simulations off Apple targets | Dev-dependency only, non-Apple targets |
+| `str0m-aws-lc-rs`, `str0m-openssl` | 0.7.0 | `str0m` crypto on other targets | Not used: each adds a second crypto stack |
 
-The crate's own code is what these crates lack: a wrapper that drives one TURN allocation and its permissions from datagrams and time (`src/turn.rs`), the ladder that picks the next transport (`src/ladder.rs`), the glue that routes the WebRTC peer's datagrams through the allocation (`src/transport.rs`), the signalling wire types (`src/wire.rs`), and flow control (`src/flow.rs`).
+The crate's own code is what these crates lack: a wrapper that drives one TURN allocation and its permissions from datagrams and time, with its own TLS layer (`src/turn.rs`), a STUN binding that learns a socket's public address (`src/stun.rs`), the ladder that picks the next transport (`src/ladder.rs`), the glue that routes the WebRTC peer's datagrams through the allocation (`src/transport.rs`), the signalling wire types (`src/wire.rs`), and flow control (`src/flow.rs`).
 
 ## Checks
 
@@ -24,16 +25,18 @@ The crate's own code is what these crates lack: a wrapper that drives one TURN a
 
 ### One TLS stack, no second crypto stack
 
-- TLS to a TURN server uses the workspace's `rustls` 0.23 with the caller's `ClientConfig`. Neither TURN crate enables a `rustls` crypto provider, so the workspace's `ring` provider stays the only one. Tests build the configuration with `ring`.
-- `str0m` is built without default features, so `aws-lc-rs` is not linked. On Apple targets its DTLS (`dimpl`, sans-I/O) and SRTP use `str0m-apple-crypto`, which calls the system frameworks through a small Swift shim compiled by its build script. It links no crypto library.
-- `stun-proto` brings the RustCrypto digests `hmac` 0.13, `sha1` 0.11, `sha2` 0.11, and `md-5` 0.11 for STUN message integrity and the TURN long-term credential key. The workspace already links `sha1` and `sha2` 0.10 from the same family, so these add newer majors of one family, not a second stack. `cargo deny` reports them as duplicate versions, which this policy warns on.
+- TLS to a TURN server uses the workspace's `rustls` 0.23 with the caller's `ClientConfig`. The crate runs `turn-client-proto`'s TCP client inside a `rustls` client session it drives itself, so no TURN crate enables a `rustls` crypto provider and the workspace's `ring` provider stays the only one. Tests build the configuration with `ring`.
+- `str0m` is built without default features, so `aws-lc-rs` is not linked. On Apple targets its DTLS (`dimpl`, sans-I/O) and SRTP use `str0m-apple-crypto`, which calls the system frameworks through a small Swift shim compiled by its build script. It links no crypto library, but its build script runs `swiftc`, so every Apple machine that builds the crate, the viewer apps' builders included, needs Xcode or the command-line tools.
+- `stun-proto` brings the RustCrypto digests `hmac` 0.13, `sha1` 0.11, `sha2` 0.11, and `md-5` 0.11 for STUN message integrity and the TURN long-term credential key. SHA-1, SHA-256, HMAC, and MD5 therefore have two implementations in the workspace: `ring`'s and RustCrypto's, and the workspace already links `sha1` and `sha2` 0.10 beside the 0.11 majors. `cargo deny` warns on the duplicate versions; with this crate it lists `sha1`, `sha2`, `digest`, `block-buffer`, `crypto-common`, `cpufeatures`, `base64` (3), `hashbrown` (3), `getrandom` (3), `nom`, `rand`, and `rand_core`, among others. `hmac` and `md-5` are single versions.
 - `str0m-apple-crypto` adds X.509 and key encoding crates (`der`, `pkcs8`, `sec1`, `spki`, `x509-cert`) for its certificate. They encode and parse; they hold no primitives.
 
-**Other targets.** `str0m` needs a crypto provider for DTLS and SRTP, and every provider that builds on Linux (`rust-crypto`, `aws-lc-rs`, `openssl`) is a second crypto stack beside `ring`. We did not add one. The WebRTC peer (`peer`, `transport`) therefore compiles on Apple targets only. The wire types, flow control, the TURN client, and the ladder build and run everywhere, and their tests run in the Linux workspace suite. The peer's simulations and its measurement run on the macOS runner. A provider written on `ring` would remove the split; it is not part of this change.
+**Other targets.** `str0m` needs a crypto provider for DTLS and SRTP, and every provider that builds on Linux (`rust-crypto`, `aws-lc-rs`, `openssl`) is a second crypto stack beside `ring`. No shipped graph gets one. The WebRTC peer (`peer`, `transport`) compiles on every target and takes its provider from the caller; the apps pass the system's (`peer::apple_crypto`). A provider on `ring` alone cannot fill the gap: `ring` has no raw AES block cipher, and SRTP's key derivation and AES counter mode need one.
+
+For tests, Linux uses `str0m-rust-crypto` as a dev-dependency on non-Apple targets, behind the `peer-sim` feature. Its DTLS crate (`dimpl`) enables `rcgen` for certificates, and `rcgen` brings `aws-lc-rs` and `aws-lc-sys`, so those enter the Linux dev graph too; the lock file gains them. `cargo deny` passes with them. `scripts/verify-repo.sh` fails if `str0m-rust-crypto`, `aws-lc-rs`, or `aws-lc-sys` appears in a normal or build graph of any workspace crate, with or without the feature. CI runs the peer simulations and the TURN input property tests on Linux in their own job (`scripts/check-view-peers.sh`) with their own time budget, outside the timed workspace run; the macOS runner runs them with the system provider and measures the transport.
 
 ### Dependency weight
 
-The crate adds 62 packages to `Cargo.lock`, test-only crates included. `cargo tree -e normal` lists 132 crates for the crate on `aarch64-apple-darwin` and 111 on `x86_64-unknown-linux-gnu`. `vapord`, `vapor`, `vapor-runtime`, and the shipped `vapor-app-core` link none of them: `scripts/verify-repo.sh` checks that with `cargo tree` on every run. The executable size of a helper that links the crate is unmeasured, because the helper is not built in this change.
+The crate adds 118 packages to `Cargo.lock`, test-only crates included (the Linux test crypto and `aws-lc` among them). `cargo tree -e normal` lists 132 crates for the crate on `aarch64-apple-darwin` and 111 on `x86_64-unknown-linux-gnu`. `vapord`, `vapor`, `vapor-runtime`, and the shipped `vapor-app-core` link none of them: `scripts/verify-repo.sh` checks that with `cargo tree` on every run. The executable size of a helper that links the crate is unmeasured, because the helper is not built in this change.
 
 ### Maintenance
 
@@ -56,8 +59,12 @@ The crate adds 62 packages to `Cargo.lock`, test-only crates included. `cargo tr
 
 ### Gaps found and how the crate handles them
 
-- `turn-client-rustls` unwraps `ClientConnection::new` when it allocates. It fails only for an invalid client configuration, which the caller supplies once.
-- While its TLS handshake runs, `turn-client-rustls` asks to be polled again in 60 seconds. `Relay::poll_timeout` caps every wait at one second, so a stalled handshake is retried and timed out by the ladder.
+- `turn-client-rustls` 0.2.0, the latest release, can panic on input from the server: it ends in `unreachable!()` when `TurnClientTcp::recv` reports a message it ignored, and it unwraps a `rustls` write and its connection constructor. The current upstream source has the same code. The crate does not use it: `Relay` wraps `turn-client-proto`'s TCP client in its own `rustls` session. A TLS error, a write the session refuses, or a broken record ends the relay as failed or lost; nothing unwraps. The session's buffer is capped at 64 KiB. A property test (`tests/turn_input.rs`) feeds arbitrary and mutated server bytes to the client over UDP, TCP, and TLS (raw records, and plaintext inside a valid session) and checks that nothing panics and that a case holds at most 2 MiB.
+- While a TLS handshake runs, the TCP client asks to be polled again far ahead. `Relay::poll_timeout` caps every wait at one second, so a stalled handshake is retried and timed out by the ladder.
+- A TURN server refuses a second allocation on the 5-tuple of one that is live. The transport asks the caller for a new socket for every allocation (`TransportOutput::Connect`), so a lost allocation can be made again at once.
+- A refused permission (expired credentials, or a refused peer) leaves an allocation that can carry nothing new. `Relay` reports it lost, and the transport makes another with the credentials it holds now (`ViewTransport::renew_credentials`).
+- The relay uses Send indications, not channel binds: 36 bytes more per packet.
+- `turn-server-proto` 0.8.0, used only in tests, addresses its BINDING response to its own address. The loopback stand-in sends it to the requester.
 - The TURN client needs a permission before it relays to a peer. `Relay::send_to` asks for one on first use and drops that datagram; ICE and DTLS retransmit.
 - `turn-types` derives `Debug` for its credentials, password included. The crate never formats the inner client: `Relay`'s `Debug` prints the server and state only, and `Secret` prints `Secret(..)`. Neither the crate nor its dependencies write logs unless a process installs a `tracing` subscriber; the crate installs none.
 - RFC 6062 TCP allocations are not used: the relayed side is always UDP, which is what the TURN service issues.

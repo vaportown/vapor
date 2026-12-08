@@ -51,12 +51,29 @@ fi
 
 # 3. The daemon, the CLI, and the shipped app core never link the remote view transport:
 #    its WebRTC and TURN code runs in a separate helper and, later, in the viewer apps.
+#    A `cargo tree` that fails is a failure, never an empty match.
 if command -v cargo >/dev/null 2>&1; then
   for spec in "vapord" "vapor" "vapor-runtime" "vapor-app-core --features native-session"; do
     # shellcheck disable=SC2086
-    if cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p $spec -e normal --target all --prefix none \
-      | grep -Eq '^(vapor-view|str0m|turn-client-proto) '; then
+    if ! TREE="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p $spec -e normal --target all --prefix none)"; then
+      echo "FAIL: cargo tree failed for ${spec%% *}" >&2
+      FAIL=1
+    elif grep -Eq '^(vapor-view|str0m|turn-client-proto) ' <<<"$TREE"; then
       echo "FAIL: ${spec%% *} links the remote view transport" >&2
+      FAIL=1
+    fi
+  done
+
+  # 4. The peer simulations' pure-Rust crypto (and the aws-lc it brings) is for tests
+  #    only: it never appears in a normal or build graph of any workspace crate, with
+  #    or without the simulation feature.
+  for features in "" "--features vapor-view/peer-sim"; do
+    # shellcheck disable=SC2086
+    if ! TREE="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --workspace $features -e normal,build --target all --prefix none)"; then
+      echo "FAIL: cargo tree failed for the workspace graph ${features}" >&2
+      FAIL=1
+    elif grep -Eq '^(str0m-rust-crypto|aws-lc-rs|aws-lc-sys) ' <<<"$TREE"; then
+      echo "FAIL: test-only crypto reaches a normal or build graph ${features}" >&2
       FAIL=1
     fi
   done
@@ -65,4 +82,4 @@ fi
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI)."
+echo "verify-repo OK (workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only)."

@@ -17,8 +17,13 @@ import json, re, sys
 budgets = json.load(open(sys.argv[1]))["budgets"]
 measured = {m.group(1): float(m.group(2)) for m in re.finditer(r"PERF_METRIC\s+([a-z0-9_]+)=([0-9.]+)", sys.argv[2])}
 failures = []
+known = {"linux", "macos", "linux-peers"}
 for key, spec in budgets.items():
-    if spec.get("runner") != "macos":
+    runner = spec.get("runner", "linux")
+    if runner not in known:
+        failures.append(f"{key}: unknown runner {runner!r}")
+        continue
+    if runner != "macos":
         continue
     if key not in measured:
         failures.append(f"missing metric {key}")

@@ -1,18 +1,25 @@
-//! The WebRTC peer of a view: `str0m` with the Apple crypto provider.
+//! The WebRTC peer of a view, on `str0m`.
 //!
 //! The viewer makes the offer: one receive-only video section and one data channel.
-//! The host answers and sends H.264 access units the browser encoded. `str0m` is
-//! sans-I/O, so the peer takes datagrams and time and returns datagrams, events,
-//! and its next deadline.
+//! The host answers and sends H.264 access units the browser encoded. A later offer
+//! from the viewer is an ICE restart on the same session: the media, the channel,
+//! and the DTLS keys stay, and the candidates change. `str0m` is sans-I/O, so the
+//! peer takes datagrams and time and returns datagrams, events, and its next
+//! deadline.
+//!
+//! The caller supplies the crypto provider for DTLS and SRTP. The apps ship
+//! [`apple_crypto`], on the system frameworks; tests on other targets use a
+//! provider from their dev-dependencies.
 
 use crate::wire::{Sdp, fingerprint_digest};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use str0m::bwe::Bitrate;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
+use str0m::crypto::CryptoProvider;
 use str0m::format::Codec;
 use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
@@ -22,6 +29,14 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 pub const CHANNEL_LABEL: &str = "view";
 /// The bitrate congestion control starts from.
 pub const START_BITRATE_BPS: u64 = 3_000_000;
+/// How often the peer reports loss and round trip.
+pub const STATS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// DTLS and SRTP on CryptoKit, CommonCrypto, and Security: the provider the apps ship.
+#[cfg(target_vendor = "apple")]
+pub fn apple_crypto() -> Arc<CryptoProvider> {
+    Arc::new(str0m_apple_crypto::default_provider())
+}
 
 /// Which end of the view this peer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +61,12 @@ pub enum PeerEvent {
     },
     /// One data channel message arrived.
     Data(Vec<u8>),
+    /// The link over the last interval: received media lost, in thousandths, and the
+    /// round trip of the selected pair, when known.
+    Stats {
+        loss_permille: Option<u16>,
+        rtt: Option<Duration>,
+    },
 }
 
 /// What the caller does next.
@@ -85,6 +106,14 @@ impl fmt::Display for PeerError {
 
 impl std::error::Error for PeerError {}
 
+/// The kind of a local candidate this peer offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalKind {
+    Host,
+    Reflexive,
+    Relayed,
+}
+
 /// One end of a view's peer connection.
 pub struct Peer {
     rtc: Rtc,
@@ -92,6 +121,9 @@ pub struct Peer {
     video: Option<Mid>,
     channel: Option<ChannelId>,
     pending: Option<SdpPendingOffer>,
+    negotiated: bool,
+    /// Local candidates on offer: kind, address, base, and the candidate itself.
+    local: Vec<(LocalKind, SocketAddr, SocketAddr, Candidate)>,
     local_sdp: Option<Sdp>,
     started: Instant,
 }
@@ -106,12 +138,13 @@ impl fmt::Debug for Peer {
 }
 
 impl Peer {
-    pub fn new(role: Role, now: Instant) -> Self {
+    pub fn new(role: Role, now: Instant, crypto: Arc<CryptoProvider>) -> Self {
         let rtc = Rtc::builder()
-            .set_crypto_provider(Arc::new(str0m_apple_crypto::default_provider()))
+            .set_crypto_provider(crypto)
             .clear_codecs()
             .enable_h264(true)
             .enable_bwe(Some(Bitrate::bps(START_BITRATE_BPS)))
+            .set_stats_interval(Some(STATS_INTERVAL))
             .build(now);
         Self {
             rtc,
@@ -119,18 +152,51 @@ impl Peer {
             video: None,
             channel: None,
             pending: None,
+            negotiated: false,
+            local: Vec::new(),
             local_sdp: None,
             started: now,
         }
     }
 
+    fn add(
+        &mut self,
+        kind: LocalKind,
+        base: SocketAddr,
+        candidate: Candidate,
+    ) -> Result<(), PeerError> {
+        let addr = candidate.addr();
+        if self
+            .local
+            .iter()
+            .any(|(k, a, b, _)| *k == kind && *a == addr && *b == base)
+        {
+            return Ok(());
+        }
+        let added = self
+            .rtc
+            .add_local_candidate(candidate)
+            .ok_or(PeerError::State)?
+            .clone();
+        self.local.push((kind, addr, base, added));
+        Ok(())
+    }
+
     /// Offer candidates on a local UDP socket address.
     pub fn add_host_candidate(&mut self, addr: SocketAddr) -> Result<(), PeerError> {
         let candidate = Candidate::host(addr, "udp").map_err(|_| PeerError::State)?;
-        self.rtc
-            .add_local_candidate(candidate)
-            .ok_or(PeerError::State)?;
-        Ok(())
+        self.add(LocalKind::Host, addr, candidate)
+    }
+
+    /// Offer the public address a STUN server saw for the local socket `base`.
+    pub fn add_reflexive_candidate(
+        &mut self,
+        addr: SocketAddr,
+        base: SocketAddr,
+    ) -> Result<(), PeerError> {
+        let candidate =
+            Candidate::server_reflexive(addr, base, "udp").map_err(|_| PeerError::State)?;
+        self.add(LocalKind::Reflexive, base, candidate)
     }
 
     /// Offer a TURN relayed address. `local` is the address the TURN client sends
@@ -141,30 +207,50 @@ impl Peer {
         local: SocketAddr,
     ) -> Result<(), PeerError> {
         let candidate = Candidate::relayed(relayed, local, "udp").map_err(|_| PeerError::State)?;
-        self.rtc
-            .add_local_candidate(candidate)
-            .ok_or(PeerError::State)?;
-        Ok(())
+        self.add(LocalKind::Relayed, local, candidate)
     }
 
-    /// The viewer's offer: receive video, one data channel, every candidate added.
+    /// Stop offering and using every local candidate for which `drop` holds.
+    pub fn remove_candidates(&mut self, mut drop: impl FnMut(LocalKind, SocketAddr) -> bool) {
+        let mut kept = Vec::new();
+        for entry in std::mem::take(&mut self.local) {
+            if drop(entry.0, entry.1) {
+                self.rtc.direct_api().invalidate_candidate(&entry.3);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.local = kept;
+    }
+
+    /// The local candidates on offer.
+    pub fn local_candidates(&self) -> impl Iterator<Item = (LocalKind, SocketAddr)> + '_ {
+        self.local.iter().map(|(k, a, _, _)| (*k, *a))
+    }
+
+    /// The viewer's offer. The first one adds receive-only video and the data
+    /// channel; every later one restarts ICE with the candidates now on offer.
     pub fn offer(&mut self) -> Result<Sdp, PeerError> {
-        if self.role != Role::Viewer || self.pending.is_some() {
+        if self.role != Role::Viewer {
             return Err(PeerError::State);
         }
+        // An unanswered offer is replaced by the new one.
+        self.pending = None;
         let mut change = self.rtc.sdp_api();
-        let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let channel = change.add_channel(CHANNEL_LABEL.to_string());
+        if self.negotiated {
+            change.ice_restart(true);
+        } else {
+            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            change.add_channel(CHANNEL_LABEL.to_string());
+        }
         let (offer, pending) = change.apply().ok_or(PeerError::State)?;
-        self.video = Some(mid);
-        self.channel = Some(channel);
         self.pending = Some(pending);
         let sdp = Sdp(offer.to_sdp_string());
         self.local_sdp = Some(sdp.clone());
         Ok(sdp)
     }
 
-    /// The host's answer to a viewer's offer.
+    /// The host's answer to a viewer's offer, the first or a restart.
     pub fn accept_offer(&mut self, offer: &Sdp) -> Result<Sdp, PeerError> {
         if self.role != Role::Host {
             return Err(PeerError::State);
@@ -175,6 +261,7 @@ impl Peer {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|_| PeerError::Sdp)?;
+        self.negotiated = true;
         let sdp = Sdp(answer.to_sdp_string());
         self.local_sdp = Some(sdp.clone());
         Ok(sdp)
@@ -187,7 +274,9 @@ impl Peer {
         self.rtc
             .sdp_api()
             .accept_answer(pending, answer)
-            .map_err(|_| PeerError::Sdp)
+            .map_err(|_| PeerError::Sdp)?;
+        self.negotiated = true;
+        Ok(())
     }
 
     /// [`fingerprint_digest`] of this peer's own session description.
@@ -258,6 +347,15 @@ impl Peer {
                 Event::MediaData(data) => Some(PeerEvent::Frame {
                     bytes: data.data.to_vec(),
                     network_time: data.network_time,
+                }),
+                Event::PeerStats(stats) => Some(PeerEvent::Stats {
+                    loss_permille: stats
+                        .ingress_loss_fraction
+                        .map(|f| (f.clamp(0.0, 1.0) * 1000.0) as u16),
+                    rtt: stats
+                        .selected_candidate_pair
+                        .and_then(|p| p.current_round_trip_time)
+                        .or(stats.rtt),
                 }),
                 _ => None,
             };

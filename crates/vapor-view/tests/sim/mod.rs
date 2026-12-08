@@ -2,15 +2,21 @@
 //!
 //! Packets wait in one queue ordered by delivery time. UDP may be delayed, jittered,
 //! reordered, or lost by the seeded model; TCP segments arrive in order and are never
-//! lost. A firewall on the viewer's side can refuse UDP, refuse TCP to some ports, or
-//! refuse the direct path between the two devices. No socket is opened and no clock
-//! is read: time starts at a fixed instant and moves only by the queue.
+//! lost. Each device may sit behind a NAT: one that keeps one public port per local
+//! socket (endpoint-independent mapping) or one per local socket and destination
+//! (symmetric). Both filter inbound packets to the exact addresses the mapping sent
+//! to, and nothing outside a private network reaches a private address, the TURN
+//! server included. A firewall on the viewer's side can refuse UDP or TCP to some
+//! ports, and a cut can drop UDP between the two devices at any time. No socket is
+//! opened and no clock is read: time starts at a fixed instant and moves only by the
+//! queue.
 
 #![allow(dead_code)]
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::{BTreeMap, HashMap};
+use sha2::Digest;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,14 +25,19 @@ use turn_server_proto::server::TurnServer;
 use turn_server_proto::stun::Instant as TurnInstant;
 use turn_server_proto::stun::agent::Transmit;
 use turn_server_proto::stun::types::TransportType;
+use turn_server_proto::stun::types::attribute::{Userhash, Username};
+use turn_server_proto::stun::types::message::Message;
 use turn_server_rustls::RustlsTurnServer;
 use vapor_view::turn::{RelayCredentials, RelayServer, RelayTransport, Secret};
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", feature = "peer-sim"))]
 pub mod pair;
 
 pub const HOST_IP: [u8; 4] = [10, 1, 0, 2];
 pub const VIEWER_IP: [u8; 4] = [10, 2, 0, 2];
+pub const REALM: &str = "vapor.test";
+pub const HOST_PUBLIC: [u8; 4] = [198, 51, 100, 10];
+pub const VIEWER_PUBLIC: [u8; 4] = [198, 51, 100, 20];
 pub const TURN_IP: [u8; 4] = [203, 0, 113, 1];
 pub const TURN_USER: &str = "1700000000:viewer";
 pub const TURN_PASSWORD: &str = "loopback-test-credential";
@@ -84,14 +95,74 @@ impl Link {
     }
 }
 
-/// What the viewer's network lets through.
+/// What the viewer's network lets through, and whether the devices can reach each
+/// other over UDP at all.
 #[derive(Debug, Clone, Default)]
 pub struct Firewall {
     pub block_udp: bool,
     /// When set, TCP from the viewer reaches only these ports.
     pub tcp_ports: Option<Vec<u16>>,
-    /// No UDP between the host and the viewer, as behind two strict NATs.
+    /// Drop UDP between the two devices, as when a path drops mid-view.
     pub no_direct: bool,
+}
+
+/// How a NAT maps a local socket to a public port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatKind {
+    /// One public port per local socket, whatever the destination.
+    EndpointIndependent,
+    /// One public port per local socket and destination.
+    Symmetric,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    Host,
+    Viewer,
+}
+
+struct NatTable {
+    kind: NatKind,
+    public: IpAddr,
+    out: HashMap<(Wire, SocketAddr, Option<SocketAddr>), u16>,
+    /// Public port to the local socket and the remote addresses it sent to.
+    inbound: HashMap<(Wire, u16), (SocketAddr, HashSet<SocketAddr>)>,
+    next_port: u16,
+}
+
+impl NatTable {
+    fn new(kind: NatKind, public: [u8; 4]) -> Self {
+        Self {
+            kind,
+            public: IpAddr::from(public),
+            out: HashMap::new(),
+            inbound: HashMap::new(),
+            next_port: 40000,
+        }
+    }
+
+    fn outbound(&mut self, wire: Wire, from: SocketAddr, to: SocketAddr) -> SocketAddr {
+        let key = match self.kind {
+            NatKind::EndpointIndependent => (wire, from, None),
+            NatKind::Symmetric => (wire, from, Some(to)),
+        };
+        let next = &mut self.next_port;
+        let port = *self.out.entry(key).or_insert_with(|| {
+            *next += 1;
+            *next
+        });
+        self.inbound
+            .entry((wire, port))
+            .or_insert_with(|| (from, HashSet::new()))
+            .1
+            .insert(to);
+        SocketAddr::new(self.public, port)
+    }
+
+    fn inbound(&self, wire: Wire, from: SocketAddr, to: SocketAddr) -> Option<SocketAddr> {
+        let (local, allowed) = self.inbound.get(&(wire, to.port()))?;
+        allowed.contains(&from).then_some(*local)
+    }
 }
 
 pub struct Network {
@@ -99,6 +170,7 @@ pub struct Network {
     rng: ChaCha8Rng,
     pub link: Link,
     pub firewall: Firewall,
+    nats: HashMap<Side, NatTable>,
     queue: BTreeMap<(Instant, u64), Packet>,
     counter: u64,
     tcp_tail: HashMap<(SocketAddr, SocketAddr), Instant>,
@@ -112,6 +184,7 @@ impl Network {
             rng: ChaCha8Rng::seed_from_u64(seed),
             link,
             firewall,
+            nats: HashMap::new(),
             queue: BTreeMap::new(),
             counter: 0,
             tcp_tail: HashMap::new(),
@@ -119,23 +192,45 @@ impl Network {
         }
     }
 
-    fn viewer_side(&self, a: SocketAddr) -> bool {
-        a.ip() == IpAddr::from(VIEWER_IP)
+    /// Put `side` behind a NAT of `kind`.
+    pub fn behind(&mut self, side: Side, kind: NatKind) {
+        let public = match side {
+            Side::Host => HOST_PUBLIC,
+            Side::Viewer => VIEWER_PUBLIC,
+        };
+        self.nats.insert(side, NatTable::new(kind, public));
     }
 
-    fn allowed(&self, p: &Packet) -> bool {
-        let viewer = self.viewer_side(p.from) || self.viewer_side(p.to);
-        if !viewer {
+    fn private_side(ip: IpAddr) -> Option<Side> {
+        if ip == IpAddr::from(HOST_IP) {
+            Some(Side::Host)
+        } else if ip == IpAddr::from(VIEWER_IP) {
+            Some(Side::Viewer)
+        } else {
+            None
+        }
+    }
+
+    fn side(&self, ip: IpAddr) -> Option<Side> {
+        Self::private_side(ip).or_else(|| {
+            self.nats
+                .iter()
+                .find(|(_, t)| t.public == ip)
+                .map(|(side, _)| *side)
+        })
+    }
+
+    /// The viewer's firewall, on the viewer's own addresses.
+    fn viewer_allows(&self, p: &Packet) -> bool {
+        let viewer = |a: SocketAddr| a.ip() == IpAddr::from(VIEWER_IP);
+        if !viewer(p.from) && !viewer(p.to) {
             return true;
         }
         let fw = &self.firewall;
         match p.wire {
-            Wire::Udp => {
-                let direct = [p.from.ip(), p.to.ip()].contains(&IpAddr::from(HOST_IP));
-                !(fw.block_udp || (fw.no_direct && direct))
-            }
+            Wire::Udp => !fw.block_udp,
             Wire::Tcp => {
-                let server_port = if self.viewer_side(p.from) {
+                let server_port = if viewer(p.from) {
                     p.to.port()
                 } else {
                     p.from.port()
@@ -147,11 +242,46 @@ impl Network {
         }
     }
 
+    /// Translate and filter `p` as the NATs and firewalls on its way would.
+    fn route(&mut self, mut p: Packet) -> Option<Packet> {
+        if !self.viewer_allows(&p) {
+            return None;
+        }
+        let from_side = Self::private_side(p.from.ip());
+        if let Some(side) = from_side
+            && let Some(table) = self.nats.get_mut(&side)
+        {
+            p.from = table.outbound(p.wire, p.from, p.to);
+        }
+        let to_side = self.side(p.to.ip());
+        if let Some(side) = to_side
+            && let Some(table) = self.nats.get(&side)
+        {
+            if p.to.ip() == table.public {
+                p.to = table.inbound(p.wire, p.from, p.to)?;
+            } else {
+                // A private address behind a NAT: unroutable from outside.
+                return None;
+            }
+        }
+        if !self.viewer_allows(&p) {
+            return None;
+        }
+        let across = matches!(
+            (from_side, to_side),
+            (Some(Side::Host), Some(Side::Viewer)) | (Some(Side::Viewer), Some(Side::Host))
+        );
+        if self.firewall.no_direct && across && p.wire == Wire::Udp {
+            return None;
+        }
+        Some(p)
+    }
+
     pub fn send(&mut self, p: Packet) {
-        if !self.allowed(&p) {
+        let Some(p) = self.route(p) else {
             self.dropped += 1;
             return;
-        }
+        };
         let link = self.link;
         let at = match p.wire {
             Wire::Udp => {
@@ -253,7 +383,7 @@ pub fn tls_client() -> Arc<rustls::ClientConfig> {
     )
 }
 
-fn tls_server() -> Arc<rustls::ServerConfig> {
+pub fn tls_server() -> Arc<rustls::ServerConfig> {
     let cert = rustls_pki_types::CertificateDer::from(
         include_bytes!("../fixtures/turn-test-leaf.der").to_vec(),
     );
@@ -306,6 +436,10 @@ pub struct TurnStandIn {
     pub seen: Vec<u8>,
     pub relayed_packets: u64,
     pub relayed_bytes: u64,
+    /// Usernames whose credentials have expired: their requests over UDP go
+    /// unanswered, as a TURN service refuses an expired time-limited credential.
+    pub expired: HashSet<String>,
+    pub refused: u64,
 }
 
 impl Default for TurnStandIn {
@@ -316,7 +450,7 @@ impl Default for TurnStandIn {
 
 impl TurnStandIn {
     pub fn new() -> Self {
-        let realm = String::from("vapor.test");
+        let realm = String::from(REALM);
         let mut udp = TurnServer::new(TransportType::Udp, addr(TURN_IP, 3478), realm.clone());
         let mut tcp = TurnServer::new(TransportType::Tcp, addr(TURN_IP, 3478), realm.clone());
         let mut tls = RustlsTurnServer::new(addr(TURN_IP, 443), realm, tls_server());
@@ -330,7 +464,35 @@ impl TurnStandIn {
             seen: Vec::new(),
             relayed_packets: 0,
             relayed_bytes: 0,
+            expired: HashSet::new(),
+            refused: 0,
         }
+    }
+
+    pub fn add_user(&mut self, username: &str, password: &str) {
+        for server in &mut self.servers {
+            each!(server, s => s.add_user(username.into(), password.into()));
+        }
+    }
+
+    fn sent_with_expired_credentials(&self, p: &Packet) -> bool {
+        if self.expired.is_empty() || p.wire != Wire::Udp {
+            return false;
+        }
+        let Ok(message) = Message::from_bytes(&p.bytes) else {
+            return false;
+        };
+        if let Ok(user) = message.attribute::<Username>() {
+            return self.expired.contains(user.username());
+        }
+        // RFC 8489 clients send SHA-256(username ":" realm) in USERHASH instead.
+        let Ok(hash) = message.attribute::<Userhash>() else {
+            return false;
+        };
+        self.expired.iter().any(|user| {
+            let digest = sha2::Sha256::digest(format!("{user}:{REALM}").as_bytes());
+            hash.hash()[..] == digest[..]
+        })
     }
 
     pub fn ip() -> IpAddr {
@@ -355,6 +517,10 @@ impl TurnStandIn {
         let Some(index) = self.server_for(&p) else {
             return Vec::new();
         };
+        if !self.relay_owner.contains_key(&p.to) && self.sent_with_expired_credentials(&p) {
+            self.refused += 1;
+            return Vec::new();
+        }
         if self.relay_owner.contains_key(&p.to) {
             self.relayed_packets += 1;
             self.relayed_bytes += p.bytes.len() as u64;
@@ -367,7 +533,18 @@ impl TurnStandIn {
         let at = turn_time(now);
         let transmit = Transmit::new(p.bytes.as_slice(), transport, p.from, p.to);
         let reply = each!(&mut self.servers[index], s => s.recv(transmit, at).map(|t| t.build()));
-        let mut out: Vec<Packet> = reply.into_iter().map(to_packet).collect();
+        let mut out: Vec<Packet> = reply
+            .into_iter()
+            .map(to_packet)
+            .map(|mut reply| {
+                // turn-server-proto 0.8.0 addresses its BINDING response to the
+                // server's own address; it belongs to the requester.
+                if reply.to == p.to {
+                    reply.to = p.from;
+                }
+                reply
+            })
+            .collect();
         out.extend(self.drive(now));
         out
     }

@@ -15,6 +15,27 @@ use vapor_view::wire::*;
 
 const FIXTURE_OFFER: &str = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 6B:8B:13:F8:2C:A4:B1:93:0E:62:B9:1C:42:9C:3A:61:5A:63:DC:3D:A1:73:F0:0D:5E:11:27:7A:8A:62:9A:C9\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtpmap:96 H264/90000\r\na=candidate:1 1 udp 2130706175 10.2.0.2 5000 typ host\r\n";
 
+/// Statement bytes in the fixture: base64url like [`B64`], without its limit.
+#[derive(Debug, PartialEq)]
+struct Raw(Vec<u8>);
+
+impl Serialize for Raw {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        B64(self.0.clone()).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Raw {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use base64::Engine;
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .map(Raw)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct SeqCase {
     seq: u64,
@@ -31,15 +52,14 @@ struct Fixtures {
     open_signed: Signed,
     open_answer: Answer,
     restart_request: Request,
-    still_request: Request,
-    input_request: Request,
     take_request: Request,
     close_request: Request,
     refused_answer: Answer,
     offer_fingerprint: String,
     offer_fingerprint_sha256: B64,
-    presence_statement: B64,
-    request_signing_bytes: B64,
+    presence_statement: Raw,
+    host_open_statement: Raw,
+    request_signing_bytes: Raw,
     /// The host's replay check after an open at `sent_ms` 1,000,000 read at host
     /// time 1,005,000: each case in order against one guard.
     seq_cases: Vec<SeqCase>,
@@ -77,11 +97,12 @@ fn fixtures() -> Fixtures {
         challenge: &challenge,
         action: Action::Open,
         mode: Mode::Control,
-        tab: "t7",
+        target: &Target::Tab { id: "t7".into() },
         fingerprint_digest: digest,
         view_key: &view_key.0,
         time_ms: 1_000_000,
-    });
+    })
+    .unwrap();
     let later = |seq: u64, body: RequestBody| Request {
         view: "rv_01JEQ2".into(),
         seq,
@@ -102,7 +123,13 @@ fn fixtures() -> Fixtures {
         .map(|(seq, sent_ms, host_ms)| {
             let accepted = guard
                 .check(
-                    &later(seq, RequestBody::Still { last: 0 }).with_sent(sent_ms),
+                    &later(
+                        seq,
+                        RequestBody::Close {
+                            reason: String::new(),
+                        },
+                    )
+                    .with_sent(sent_ms),
                     host_ms,
                 )
                 .is_ok();
@@ -117,9 +144,8 @@ fn fixtures() -> Fixtures {
     Fixtures {
         challenge_request: ChallengeRequest {
             viewer: "dev_ios_4f2".into(),
-            target: Target {
-                handoff: Some("hr_9c1".into()),
-                ..Target::default()
+            target: Target::Handoff {
+                id: "hr_9c1".into(),
             },
             action: Action::Open,
         },
@@ -133,6 +159,16 @@ fn fixtures() -> Fixtures {
             sig: B64(vec![0x30; 70]),
         },
         open_request: open,
+        host_open_statement: Raw(host_open_statement(&HostOpenFields {
+            host: "dev_mac_1a2",
+            viewer: "dev_ios_4f2",
+            view: "rv_01JEQ2",
+            challenge: &challenge,
+            offer_digest: digest,
+            answer_digest: digest,
+            host_view_key: &[0x04; 65],
+            payload: b"{}",
+        })),
         open_answer: Answer {
             view: "rv_01JEQ2".into(),
             seq: 1,
@@ -160,13 +196,6 @@ fn fixtures() -> Fixtures {
                 offer: Sdp(FIXTURE_OFFER.into()),
             },
         ),
-        still_request: later(3, RequestBody::Still { last: 41 }),
-        input_request: later(
-            4,
-            RequestBody::Input {
-                events: vec![serde_json::json!({"type": "text", "text": "a"})],
-            },
-        ),
         take_request: later(
             5,
             RequestBody::Control {
@@ -191,8 +220,8 @@ fn fixtures() -> Fixtures {
         },
         offer_fingerprint: dtls_fingerprint(FIXTURE_OFFER).unwrap(),
         offer_fingerprint_sha256: B64(digest.to_vec()),
-        presence_statement: B64(statement),
-        request_signing_bytes: B64(signing_bytes(REQUEST_DOMAIN, &payload)),
+        presence_statement: Raw(statement),
+        request_signing_bytes: Raw(signing_bytes(REQUEST_DOMAIN, &payload)),
         seq_cases,
     }
 }
@@ -268,7 +297,9 @@ fn replayed_reordered_and_stale_signalling_is_refused() {
                 view: "rv_1".into(),
                 seq,
                 sent_ms: ms_now(&net),
-                body: RequestBody::Still { last: seq },
+                body: RequestBody::Close {
+                    reason: String::new(),
+                },
             };
             let bytes = serde_json::to_vec(&Signed {
                 payload: B64(serde_json::to_vec(&request).unwrap()),
@@ -301,10 +332,10 @@ fn replayed_reordered_and_stale_signalling_is_refused() {
             while let Some(at) = net.next_delivery() {
                 net.now = net.now.max(at);
                 for p in net.due() {
-                    let signed: Signed = serde_json::from_slice(&p.bytes).unwrap();
-                    let request: Request = signed.parse().unwrap();
+                    let signed = Signed::from_bytes(&p.bytes).unwrap();
+                    let request = signed.parse_request(Kind::Close).unwrap();
                     match guard.check(&request, ms_now(net)) {
-                        Ok(()) => accepted.push(request.seq),
+                        Ok(_) => accepted.push(request.seq),
                         Err(Refusal::Replayed) => refusals.0 += 1,
                         Err(Refusal::Stale) => refusals.1 += 1,
                         Err(other) => panic!("unexpected refusal {other:?}"),
@@ -333,7 +364,9 @@ fn replayed_reordered_and_stale_signalling_is_refused() {
             view: "rv_1".into(),
             seq: last + 1,
             sent_ms: base_ms,
-            body: RequestBody::Still { last: 0 },
+            body: RequestBody::Close {
+                reason: String::new(),
+            },
         };
         assert_eq!(guard.check(&replay, ms_now(&net)), Err(Refusal::Stale));
         for bytes in &sent {
@@ -537,5 +570,5 @@ fn turn_over_tls_refuses_a_server_with_another_name() {
     assert!(run.relay.relayed_addr().is_none());
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", feature = "peer-sim"))]
 mod peers;

@@ -5,7 +5,9 @@
 //! how long the frame waited in the viewer, so the host can tell a slow viewer from a
 //! slow network. [`FlowControl`] keeps the frames in flight within a window: when the
 //! window is full the host drops delta frames, and the next frame it sends is a
-//! keyframe, so the viewer never decodes against a frame it did not receive.
+//! keyframe, so the viewer never decodes against a frame it did not receive. A frame
+//! never acknowledged leaves the window after a few network delays, so losing every
+//! frame in flight cannot freeze the view.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -18,6 +20,14 @@ pub const HEADER_LEN: usize = 20;
 pub const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
 
 const FLAG_KEYFRAME: u8 = 0x01;
+
+/// A frame in flight this many network delays is taken as lost.
+pub const EXPIRY_DELAYS: u32 = 4;
+/// Bounds of the time a frame may stay in flight.
+pub const MIN_EXPIRY: Duration = Duration::from_millis(500);
+pub const MAX_EXPIRY: Duration = Duration::from_secs(5);
+/// The expiry before any acknowledgement measured the network.
+pub const FIRST_EXPIRY: Duration = Duration::from_secs(1);
 
 /// What follows a header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +218,8 @@ pub struct FlowControl {
     need_keyframe: bool,
     /// The lowest network delay seen in acknowledgements, without the viewer's wait.
     network_min: Option<Duration>,
+    /// A smoothed network delay (7/8 old, 1/8 new), which sets the expiry.
+    network_smooth: Option<Duration>,
 }
 
 impl FlowControl {
@@ -220,11 +232,45 @@ impl FlowControl {
             in_flight: VecDeque::new(),
             need_keyframe: true,
             network_min: None,
+            network_smooth: None,
         }
+    }
+
+    /// How long a frame may stay in flight before it is taken as lost.
+    pub fn expiry(&self) -> Duration {
+        self.network_smooth
+            .map_or(FIRST_EXPIRY, |d| d * EXPIRY_DELAYS)
+            .clamp(MIN_EXPIRY, MAX_EXPIRY)
+    }
+
+    /// When the oldest frame in flight expires.
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        self.in_flight.front().map(|f| f.sent + self.expiry())
+    }
+
+    /// Take frames in flight past their expiry as lost. The chain of deltas has a
+    /// gap after a loss, so the next frame must be a keyframe. Returns how many
+    /// frames expired.
+    pub fn handle_timeout(&mut self, now: Instant) -> usize {
+        let expiry = self.expiry();
+        let before = self.in_flight.len();
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|f| now.saturating_duration_since(f.sent) >= expiry)
+        {
+            self.in_flight.pop_front();
+        }
+        let expired = before - self.in_flight.len();
+        if expired > 0 {
+            self.need_keyframe = true;
+        }
+        expired
     }
 
     /// Ask to send a frame of `bytes` bytes.
     pub fn admit(&mut self, now: Instant, bytes: u32, keyframe: bool) -> Admit {
+        self.handle_timeout(now);
         if self.need_keyframe && !keyframe {
             return Admit::Drop {
                 keyframe_next: true,
@@ -259,8 +305,11 @@ impl FlowControl {
 
     /// Take an acknowledgement. Frames up to and including its `seq` leave the window.
     /// Returns the network delay of the acknowledged frame, without the viewer's wait.
+    /// An acknowledgement of a frame not yet sent, or of an older generation, changes
+    /// nothing; one whose wait is as long as the whole round trip measures nothing.
     pub fn on_ack(&mut self, now: Instant, ack: Ack) -> Option<Duration> {
-        if ack.generation != self.generation {
+        let last_sent = self.next_seq.wrapping_sub(1);
+        if ack.generation != self.generation || seq_after(ack.seq, last_sent) {
             return None;
         }
         let mut delay = None;
@@ -269,10 +318,15 @@ impl FlowControl {
                 break;
             }
             self.in_flight.pop_front();
-            if front.seq == ack.seq {
-                let total = now.saturating_duration_since(front.sent);
-                let network = total.saturating_sub(Duration::from_millis(u64::from(ack.waited_ms)));
+            let total = now.saturating_duration_since(front.sent);
+            let waited = Duration::from_millis(u64::from(ack.waited_ms));
+            if front.seq == ack.seq && waited < total {
+                let network = total - waited;
                 self.network_min = Some(self.network_min.map_or(network, |m| m.min(network)));
+                self.network_smooth = Some(
+                    self.network_smooth
+                        .map_or(network, |s| (s * 7 + network) / 8),
+                );
                 delay = Some(network);
             }
         }
@@ -399,6 +453,88 @@ mod tests {
             panic!()
         };
         assert_eq!(header.generation, 1);
+    }
+
+    #[test]
+    fn losing_every_frame_in_flight_recovers_with_a_keyframe() {
+        let t0 = Instant::now();
+        let mut flow = FlowControl::new(3, 1 << 20);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(matches!(flow.admit(at(0), 100, true), Admit::Send(_)));
+        let Admit::Send(first) = flow.admit(at(33), 100, false) else {
+            panic!("delta refused")
+        };
+        // One acknowledgement measures the network at 40 ms: expiry is 500 ms (floor).
+        flow.on_ack(
+            at(73),
+            Ack {
+                generation: 0,
+                seq: first.seq,
+                waited_ms: 0,
+            },
+        );
+        assert_eq!(flow.expiry(), MIN_EXPIRY);
+        for i in 0..3 {
+            assert!(matches!(
+                flow.admit(at(100 + i * 33), 100, i == 0),
+                Admit::Send(_)
+            ));
+        }
+        // Every one of them is lost: the window is full.
+        assert_eq!(
+            flow.admit(at(200), 100, true),
+            Admit::Drop {
+                keyframe_next: true
+            }
+        );
+        assert_eq!(flow.poll_timeout(), Some(at(600)));
+        assert_eq!(flow.handle_timeout(at(599)), 0);
+        assert_eq!(flow.handle_timeout(at(666)), 3);
+        assert_eq!(flow.in_flight(), 0);
+        // A delta would decode against lost frames; a keyframe restarts the view.
+        assert_eq!(
+            flow.admit(at(667), 100, false),
+            Admit::Drop {
+                keyframe_next: true
+            }
+        );
+        assert!(matches!(flow.admit(at(700), 100, true), Admit::Send(_)));
+    }
+
+    #[test]
+    fn acks_ahead_of_the_sender_or_longer_than_the_trip_change_nothing() {
+        let t0 = Instant::now();
+        let mut flow = FlowControl::new(4, 1 << 20);
+        let Admit::Send(first) = flow.admit(t0, 10, true) else {
+            panic!()
+        };
+        let ahead = Ack {
+            generation: 0,
+            seq: first.seq + 5,
+            waited_ms: 0,
+        };
+        assert_eq!(flow.on_ack(t0 + Duration::from_millis(30), ahead), None);
+        assert_eq!(
+            flow.in_flight(),
+            1,
+            "an ack ahead of anything sent emptied the window"
+        );
+        let inflated = Ack {
+            generation: 0,
+            seq: first.seq,
+            waited_ms: 5_000,
+        };
+        assert_eq!(flow.on_ack(t0 + Duration::from_millis(30), inflated), None);
+        assert_eq!(
+            flow.network_min(),
+            None,
+            "a wait past the round trip set the network delay"
+        );
+        assert_eq!(
+            flow.in_flight(),
+            0,
+            "the acknowledgement did not take the frame out of the window"
+        );
     }
 
     proptest! {

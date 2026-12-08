@@ -64,9 +64,15 @@ rows = []
 failures = []
 ratchets = []
 
+known = {"linux", "macos", "linux-peers"}
 for key, spec in budgets.items():
-    # Budgets marked for the macOS runner are checked by scripts/check-view-budgets.sh.
-    if spec.get("runner", "linux") != "linux":
+    runner = spec.get("runner", "linux")
+    if runner not in known:
+        failures.append(f"{key}: unknown runner {runner!r}")
+        continue
+    # scripts/check-view-budgets.sh checks "macos"; scripts/check-view-peers.sh checks
+    # "linux-peers".
+    if runner != "linux":
         continue
     if key not in measured:
         failures.append(f"missing metric {key}")

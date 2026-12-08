@@ -1,11 +1,11 @@
 //! The view transport's loopback figure: transport-in to transport-out.
 //!
 //! The host hands an access unit to its transport; the figure is the time until the
-//! viewer's transport hands back the whole unit, over a simulated path with a 5 ms
-//! round trip. The encoder and decoder live in the apps, so this measures the
-//! transport alone: packetizing, pacing, SRTP, the simulated link, and
+//! viewer's transport hands back the whole unit. The simulated link adds no delay, so
+//! the figure is the transport's own time: packetizing, pacing, SRTP, and
 //! depacketizing. Virtual time advances by the wall-clock time each call into the
-//! stack takes, so the figure includes the transport's own computing time.
+//! stack takes, which is where the computing time enters. The encoder and decoder
+//! live in the apps and are not part of it.
 //!
 //! The WebRTC peer builds on Apple platforms only, so the figure is measured on the
 //! macOS runner (`scripts/check-view-budgets.sh`).
@@ -20,12 +20,7 @@ use std::time::Duration;
 use vapor_view::ladder::Policy;
 
 fn loopback_ms_p50(seed: u64, frames: usize) -> f64 {
-    let mut pair = Pair::new(
-        seed,
-        Link::clean(0).with_delay_us(2500),
-        Firewall::default(),
-        Policy::Any,
-    );
+    let mut pair = Pair::new(seed, Link::clean(0), Firewall::default(), Policy::Any);
     assert!(pair.connect(), "the loopback pair did not connect");
     pair.charge_cpu = true;
     // A moving page at 30 frames a second: a keyframe, then deltas of 4 to 20 KB.

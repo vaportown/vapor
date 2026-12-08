@@ -57,7 +57,14 @@
       "unit": "ms",
       "goal": 3,
       "runner": "macos",
-      "note": "PLACEHOLDER"
+      "note": "The transport's own time from host transport in to viewer transport out, over a simulated link with no delay (release build, macOS runner). Limit about twice the CI figure."
+    },
+    "view_peer_tests_ms": {
+      "max": 60000,
+      "unit": "ms",
+      "goal": 30000,
+      "runner": "linux-peers",
+      "note": "The WebRTC peer simulations and TURN input property tests on Linux with test-only crypto (feature peer-sim), build excluded. Limit about twice the CI figure."
     },
     "installed_executables_mb": {
       "max": 13.87,
