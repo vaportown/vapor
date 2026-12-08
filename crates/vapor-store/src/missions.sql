@@ -60,7 +60,10 @@ CREATE INDEX IF NOT EXISTS forum_open_questions
 ON plugin_forum__questions(project, updated_at_secs DESC, id) WHERE answer IS NULL;
 CREATE INDEX IF NOT EXISTS forum_active_tasks
 ON plugin_forum__tasks(project, updated_at_secs DESC, id) WHERE status IN ('claimed','in_progress');
-CREATE INDEX IF NOT EXISTS mission_pass_history ON mission_runs(host, mission_id, started DESC, id DESC);
+-- Pass history reads newest first by (started, rowid); read backwards, this index gives
+-- that order. It replaces mission_pass_history, which ordered same-second passes by id.
+DROP INDEX IF EXISTS mission_pass_history;
+CREATE INDEX IF NOT EXISTS mission_pass_order ON mission_runs(host, mission_id, started);
 
 CREATE TABLE IF NOT EXISTS mission_fuel_pools (
     host TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(host,id)
