@@ -2355,7 +2355,8 @@ with socket.socket(socket.AF_UNIX) as connection:
                 if info.si_signo == nix::libc::SIGCHLD {
                     break;
                 }
-                tokio::task::yield_now().await;
+                // A timer rather than a spin, which held a CPU the fixture needed.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
