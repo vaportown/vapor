@@ -295,6 +295,8 @@ pub type ClaimResetCallback =
 
 /// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
 pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId) + Send + Sync>;
+/// The session token the daemon issued for this session, once the wrapper holds one.
+pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
@@ -907,6 +909,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     judge: Option<JudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_spawn: Option<SpawnCallback>,
+    session_token: Option<SessionTokenSource>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -929,6 +932,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             judge: None,
             on_claim_reset: None,
             on_spawn: None,
+            session_token: None,
             size_source: None,
             size: Cell::new(size),
         }
@@ -999,6 +1003,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
     {
         self.on_spawn = Some(Arc::new(f));
+        self
+    }
+
+    /// Where each client this session starts gets the session's token from. A client
+    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN`.
+    pub fn with_session_token_source<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.session_token = Some(Arc::new(f));
         self
     }
 
@@ -2098,7 +2112,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
-        let spec = self.build_spawn_spec(&account, initial)?;
+        let mut spec = self.build_spawn_spec(&account, initial)?;
+        // The session's own token: what the client writes through it is the
+        // session's, and it cannot answer a notification. Never the local token.
+        if let Some(token) = self.session_token.as_ref().and_then(|token| token()) {
+            spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
+            spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
+        }
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -2806,6 +2826,42 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    // A client the wrapper starts while it holds the session's token sees it.
+    #[test]
+    fn the_client_sees_the_session_token_the_wrapper_holds() {
+        let dir = unique_temp_dir("session-token");
+        let script = dir.join("client.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\nprintf 'token=%s\\r\\n' \"$VAPOR_SESSION_TOKEN\"\nexit 0\n",
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &dir, false))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("token-sess".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        let script_str = script.to_string_lossy().into_owned();
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_acc, mut spec| {
+                spec.program = script_str.clone();
+                spec.argv.clear();
+                spec
+            })
+            .with_session_token_source(|| Some("vapor-session-0.s".into()))
+            .run_with_writer(out.clone(), None)
+            .expect("runner should succeed");
+        assert_eq!(outcome.exit_code, 0);
+        assert!(
+            out.text().contains("token=vapor-session-0.s"),
+            "{}",
+            out.text()
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

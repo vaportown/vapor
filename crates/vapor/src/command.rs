@@ -1841,6 +1841,8 @@ async fn run_provider(
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let token_client = client.clone();
+    let token_session = config.session_id.0.clone();
     let attach_task_id = task_id.map(str::to_owned);
 
     let outcome = tokio::task::spawn_blocking(move || {
@@ -1852,6 +1854,10 @@ async fn run_provider(
                 reset_handle
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
+            })
+            .with_session_token_source({
+                let session = token_session.clone();
+                move || token_client.session_token_for(&session)
             });
         if let Some(tid) = attach_task_id {
             runner = runner.with_spawn_callback(move |pid, session_id, account_id| {

@@ -23,12 +23,22 @@ pub const MAX_TEXT: usize = 4000;
 /// The longest short identifier a record holds: a signal, a session, a group.
 const MAX_ID: usize = 256;
 
+/// Reads a word through a type's `parse`, with one error naming the word given.
+fn word<'de, D: serde::Deserializer<'de>, T>(
+    deserializer: D,
+    what: &'static str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<T, D::Error> {
+    let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+    parse(&text).ok_or_else(|| serde::de::Error::custom(format!("unknown {what} {text:?}")))
+}
+
 macro_rules! words {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $text:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum $name {
-            $($(#[$vmeta])* #[serde(rename = $text)] $variant),+
+            $($(#[$vmeta])* $variant),+
         }
 
         impl $name {
@@ -45,6 +55,19 @@ macro_rules! words {
                     $($text => Some(Self::$variant),)+
                     _ => None,
                 }
+            }
+        }
+
+        // Through the word table above, so each enum has one reader and one writer.
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                word(deserializer, stringify!($name), Self::parse)
             }
         }
     };
@@ -754,6 +777,105 @@ mod tests {
         check_key("session/7c1e/pause/permission").unwrap();
         for bad in ["", "a//b", "/a", "a/", "a b", &"k".repeat(257)] {
             assert!(check_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    mod parsers {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn text_request(options: Vec<String>) -> Request {
+            Request {
+                answer: Some(Answer {
+                    kind: AnswerKind::Multi,
+                    options,
+                }),
+                ..asked(
+                    AnswerPath::Mailbox,
+                    &["choose", "choose_many", "reply", "dismiss"],
+                    None,
+                )
+                .request
+                .unwrap()
+            }
+        }
+
+        proptest! {
+            // A key the checker accepts has no empty part, no space or control
+            // character, and fits its bound; anything else is refused, never a panic.
+            #[test]
+            fn a_key_is_accepted_only_in_its_form(key in "\\PC{0,8}(/\\PC{0,8}){0,3}|.{0,300}") {
+                let ok = check_key(&key).is_ok();
+                let form = !key.is_empty()
+                    && key.len() <= MAX_KEY
+                    && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && key.split('/').all(|p| !p.is_empty());
+                prop_assert_eq!(ok, form);
+            }
+
+            // An answer the checker accepts names an action the request offers, and a
+            // choice it accepts is among the options, each once.
+            #[test]
+            fn an_accepted_answer_is_one_the_request_offers(
+                options in proptest::collection::vec("[a-c]{1,2}", 1..4),
+                action in prop_oneof!["choose", "choose_many", "reply", "dismiss", "open", "frob"],
+                picks in proptest::collection::vec("[a-d]{1,2}", 0..4),
+                text in proptest::option::of(".{0,20}"),
+            ) {
+                let request = text_request(options.clone());
+                let value = match action.as_str() {
+                    "choose" => picks.first().map(|p| json!(p)),
+                    "choose_many" => Some(json!(picks)),
+                    _ => None,
+                };
+                let given = Given { action: action.clone(), value: value.clone(), text: text.clone() };
+                if given.check(&request).is_ok() {
+                    prop_assert!(request.offers(&action));
+                    if let Some(Value::String(one)) = &value {
+                        prop_assert!(options.contains(one));
+                    }
+                    if let Some(Value::Array(list)) = &value {
+                        prop_assert!(!list.is_empty());
+                        for (i, item) in list.iter().enumerate() {
+                            prop_assert!(options.iter().any(|o| Some(o.as_str()) == item.as_str()));
+                            prop_assert!(!list[..i].contains(item));
+                        }
+                    }
+                    if action == "reply" {
+                        prop_assert!(text.is_some_and(|t| !t.trim().is_empty()));
+                    }
+                }
+            }
+
+            // A record the checker accepts has a one-line title, a need exactly when
+            // it waits on you, and a passive follow-up; anything else is refused.
+            #[test]
+            fn an_accepted_record_keeps_its_rules(
+                title in ".{0,10}",
+                body in proptest::option::of(".{0,10}"),
+                kind in prop_oneof![Just(Kind::NeedsYou), Just(Kind::Report), Just(Kind::Problem)],
+                need in proptest::option::of(prop_oneof![Just(Need::Question), Just(Need::Followup)]),
+                urgency in prop_oneof![Just(Urgency::Passive), Just(Urgency::Active)],
+                group in proptest::option::of(".{0,6}"),
+            ) {
+                let mut content = asked(AnswerPath::Mailbox, &["reply"], None);
+                content.title = title.clone();
+                content.body = body;
+                content.kind = kind;
+                content.need = need;
+                content.urgency = urgency;
+                content.group = group;
+                if kind != Kind::NeedsYou {
+                    content.request = None;
+                }
+                if content.check().is_ok() {
+                    prop_assert!(!title.trim().is_empty() && !title.chars().any(char::is_control));
+                    prop_assert_eq!(need.is_some(), kind == Kind::NeedsYou);
+                    if need == Some(Need::Followup) {
+                        prop_assert_eq!(urgency, Urgency::Passive);
+                    }
+                }
+            }
         }
     }
 }

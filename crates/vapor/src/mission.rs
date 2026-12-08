@@ -315,6 +315,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     if let ("ask-question", [flag, question]) = (cmd, tail)
         && flag == "--text"
     {
+        // Outside a Mission pass there is no Forum to ask: ask the person instead.
+        if std::env::var_os("VAPOR_TASK_ID").is_none() {
+            return crate::notification_cli::run_ask(std::slice::from_ref(question)).await;
+        }
         let question = crate::mission_checkpoint::ask(&client, question).await?;
         println!(
             "{}",

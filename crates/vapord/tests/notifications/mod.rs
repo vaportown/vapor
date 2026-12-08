@@ -121,7 +121,10 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
         post_as(addr, &session, "/v2/notifications", ask).await.1["notification"]["id"],
         record["id"]
     );
-    assert_eq!(get(addr, "/v2/notifications/count").await["needs_you"], 1);
+    assert_eq!(
+        get(addr, "/v2/notifications?count_only=1").await["needs_you"],
+        1
+    );
     assert_eq!(get(addr, "/v2/notifications").await["needs_you"], 1);
 
     let answer = json!({"request_id": "x1", "action": "choose", "value": "SQLite"});
@@ -197,7 +200,10 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let heard = asker.await.unwrap();
     assert_eq!(heard["resolution"]["reason"], "answered");
     assert_eq!(heard["resolution"]["value"], "SQLite");
-    assert_eq!(get(addr, "/v2/notifications/count").await["needs_you"], 0);
+    assert_eq!(
+        get(addr, "/v2/notifications?count_only=1").await["needs_you"],
+        0
+    );
 
     // The agent takes back a request it asked; it cannot open records as another
     // session, and a wrapper token opens none.
@@ -326,4 +332,156 @@ async fn reports_are_listed_and_never_counted() {
     .await;
     assert_eq!(status, 200, "{answered}");
     assert_eq!(answered["notification"]["resolution"]["text"], "main");
+}
+
+// A request id belongs to its writer, and the key alone decides which question is
+// still open: two sessions asking with the same key each get their own record and
+// their own answer; another session's repeat of a request id opens and learns
+// nothing; and asking again after an answer opens a new question.
+#[tokio::test]
+async fn each_session_gets_its_own_question_and_its_own_answer() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone()).await;
+    let a = session_token(&state, addr, "sa").await;
+    let b = session_token(&state, addr, "sb").await;
+    let ask = |id: &str, title: &str| json!({"request_id": id, "key": "deploy", "title": title});
+    let (_, first) = post_as(addr, &a, "/v2/notifications", ask("ra1", "Deploy?")).await;
+    let (status, refused) = post_as(addr, &b, "/v2/notifications", ask("ra1", "Merge?")).await;
+    assert_eq!(status, 400, "another writer's request id: {refused}");
+    assert!(refused.get("notification").is_none());
+    let (_, second) = post_as(addr, &b, "/v2/notifications", ask("rb1", "Merge?")).await;
+    let (id_a, id_b) = (
+        first["notification"]["id"].as_str().unwrap().to_owned(),
+        second["notification"]["id"].as_str().unwrap().to_owned(),
+    );
+    assert_ne!(id_a, id_b);
+    assert_eq!(second["notification"]["title"], "Merge?");
+    let answer =
+        |text: &str, rid: &str| json!({"request_id": rid, "action": "reply", "text": text});
+    let path = |id: &str| format!("/v2/notifications/{id}/answer");
+    assert_eq!(
+        post_as(addr, TOKEN, &path(&id_a), answer("no", "p1"))
+            .await
+            .0,
+        200
+    );
+    let waited = get(addr, &format!("/v2/notifications/{id_b}/answer?wait=0")).await;
+    assert_eq!(
+        waited["state"], "open",
+        "B's question is not answered by A's answer"
+    );
+
+    // A asks again with the same key after the answer: a new, open question.
+    let (_, again) = post_as(addr, &a, "/v2/notifications", ask("ra2", "Deploy now?")).await;
+    assert_eq!(again["opened"], true);
+    assert_ne!(again["notification"]["id"], json!(id_a));
+    assert_eq!(again["notification"]["state"], "open");
+
+    // B cannot withdraw A's question; a session token's `session` field is ignored.
+    let a_open = again["notification"]["id"].as_str().unwrap();
+    let (status, _) = post_as(
+        addr,
+        &b,
+        &format!("/v2/notifications/{a_open}/resolve"),
+        json!({"request_id": "w1", "reason": "withdrawn"}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (_, posed) = post_as(
+        addr,
+        &b,
+        "/v2/notifications",
+        json!({"request_id": "rb2", "title": "As someone else?", "session": "sa"}),
+    )
+    .await;
+    assert_eq!(
+        posed["notification"]["refs"]["session"],
+        second["notification"]["refs"]["session"]
+    );
+}
+
+// Under a wrapper that gives its session no token, a write with the local token that
+// names the session is recorded as the session's, declared, never as the person's.
+#[tokio::test]
+async fn a_write_naming_a_session_is_recorded_as_that_sessions() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone()).await;
+    session_token(&state, addr, "s1").await;
+    let (status, opened) = post_as(
+        addr,
+        TOKEN,
+        "/v2/notifications",
+        json!({"request_id": "o1", "title": "Ready?", "session": "s1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{opened}");
+    let events = get(
+        addr,
+        "/v2/events?after=0&limit=500&type=notification.opened",
+    )
+    .await;
+    let event = &events["events"][0];
+    assert_eq!(event["trust"], "declared");
+    assert!(
+        event["source"].as_str().unwrap().starts_with("session/"),
+        "{event}"
+    );
+}
+
+// A built-in trigger keeps its name and definition: no route edits, renames, or
+// removes one, and no trigger takes a `core.` name.
+#[tokio::test]
+async fn built_in_triggers_cannot_be_edited_renamed_or_removed() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone()).await;
+    state.start_notifications().abort();
+    let definition = |name: &str| json!({"name": name, "on": [{"event": "session.ended"}], "do": [{"emit": "x"}]});
+    let command = |rid: &str, command: &str, target: Option<&str>, definition: Option<Value>| {
+        let mut body = json!({"request_id": rid, "command": command});
+        if let Some(target) = target {
+            body["trigger"] = json!(target);
+        }
+        if let Some(definition) = definition {
+            body["definition"] = definition;
+        }
+        body
+    };
+    let send = |body: Value| post_as(addr, TOKEN, "/v2/triggers/commands", body);
+    assert_eq!(
+        send(command("c1", "create", None, Some(definition("core.mine"))))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        send(command("c2", "create", None, Some(definition("mine"))))
+            .await
+            .0,
+        200
+    );
+    for (rid, cmd, target, def) in [
+        ("c3", "update", "mine", Some(definition("core.mine"))),
+        (
+            "c4",
+            "update",
+            "core.needs-you-here",
+            Some(definition("core.needs-you-here")),
+        ),
+        (
+            "c5",
+            "update",
+            "core.needs-you-here",
+            Some(definition("renamed")),
+        ),
+        ("c6", "remove", "core.problem", None),
+    ] {
+        let (status, body) = send(command(rid, cmd, Some(target), def)).await;
+        assert_eq!(status, 403, "{cmd} {target}: {body}");
+    }
+    assert_eq!(
+        send(command("c7", "disable", Some("core.problem"), None))
+            .await
+            .0,
+        200
+    );
 }

@@ -11,7 +11,9 @@
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //!
 //! Every write is refused unless it was made on this host: through Cloud Relay or a
-//! listener on another interface, nothing here changes.
+//! listener on another interface, nothing here changes. The token rules keep a
+//! session's own token from answering; a program running as the same user can still
+//! read the person's local token, so they are one layer, not confinement.
 
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
@@ -23,16 +25,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    Answer, AnswerKind, AnswerPath, Content, Given, How, Kind, Need, Origin, Reason, Refs, Refusal,
-    Request, RequestAction, Urgency,
+    AnswerPath, Content, Given, How, Kind, Need, Origin, Reason, Refs, Refusal, Request, Urgency,
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
-use vapor_store::notifications::{ListQuery, Step, Write, fresh_id};
+use vapor_store::notifications::{ListQuery, NotificationRow, Step, Write, fresh_id};
 use vapor_store::triggers::FiringRow;
 
 use crate::events_v2::HostRule;
@@ -49,6 +51,16 @@ const MAX_BODY: usize = 64 * 1024;
 const MAX_WAIT_SECS: u64 = 60;
 /// The most records a list returns.
 const MAX_LIST: usize = 500;
+/// The longest key suffix or request id a caller may send.
+const MAX_ID: usize = 64;
+/// The writer of the person's own requests.
+const PERSON: &str = "user";
+
+/// The default request of a declared question: answered with text, by mailbox.
+const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
+ "actions": [{"id": "reply", "label": "Reply"}, {"id": "dismiss", "label": "Dismiss"},
+             {"id": "open", "label": "Open session"}],
+ "answer_path": "mailbox"}"#;
 
 /// What the daemon remembers of each session's reported need, so a report that
 /// repeats it writes nothing. Not kept across a restart: the first report after
@@ -160,7 +172,7 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         )
     });
     let written = db.sync_session_needs(
-        write(state, None, Trust::Internal),
+        write(state, None, "", Trust::Internal),
         &task.id,
         record
             .as_ref()
@@ -185,10 +197,16 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     }
 }
 
-fn write<'a>(state: &'a DaemonState, request_id: Option<&'a str>, trust: Trust) -> Write<'a> {
+fn write<'a>(
+    state: &'a DaemonState,
+    request_id: Option<&'a str>,
+    writer: &'a str,
+    trust: Trust,
+) -> Write<'a> {
     Write {
         host: &state.host_id().0,
         request_id,
+        writer,
         trust,
         now: now(),
     }
@@ -209,7 +227,7 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     for id in db.notifications_due(at, DUE_BATCH)? {
         let w = Write {
             now: at,
-            ..write(state, None, Trust::Internal)
+            ..write(state, None, "", Trust::Internal)
         };
         if let Ok(Some(_)) = db.notification_step(w, &id, &Step::Due)? {
             changed += 1;
@@ -221,8 +239,9 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     Ok(changed)
 }
 
-/// Writes the built-in triggers that deliver records, each once, with owner `core`.
-/// A person can disable one; it is never written again over their choice.
+/// Writes each built-in trigger that delivers records with owner `core` when it is
+/// missing, at every start. A person can disable one, which is kept; no route
+/// renames, edits, or removes one.
 // spec[impl notification.interrupt.built-in-trigger]
 pub(crate) fn seed_built_in_triggers(state: &DaemonState) -> Result<usize, String> {
     use vapor_store::triggers::{CORE, TriggerChange, TriggerCommand};
@@ -230,11 +249,18 @@ pub(crate) fn seed_built_in_triggers(state: &DaemonState) -> Result<usize, Strin
     let mut written = 0;
     for spec in vapor_notify::built_in_triggers() {
         let name = spec["name"].as_str().unwrap_or_default().to_owned();
-        if db.trigger(&name)?.is_some() {
-            continue;
+        match db.trigger(&name)? {
+            Some(row) if row.owner == CORE => continue,
+            Some(_) => {
+                eprintln!(
+                    "vapord: a trigger that is not built in holds the name {name}; the built-in trigger was not written"
+                );
+                continue;
+            }
+            None => {}
         }
         let cmd = TriggerCommand {
-            request_id: format!("built-in/{name}/1"),
+            request_id: format!("built-in/{name}/{}", now().millis()),
             owner: CORE.into(),
             target: None,
             expected_revision: None,
@@ -264,19 +290,15 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
-    let open = db.notifications(&ListQuery {
-        limit: 1000,
-        ..ListQuery::default()
-    })?;
-    let mut gone: Vec<&str> = open
-        .iter()
-        .filter_map(|row| row.content.refs.session.as_deref())
-        .filter(|session| !tasks.iter().any(|t| t.id == *session))
-        .collect();
-    gone.sort_unstable();
-    gone.dedup();
-    for session in gone {
-        db.sync_session_needs(write(state, None, Trust::Internal), session, None, true)?;
+    for session in db.sessions_with_open_notifications()? {
+        if !tasks.iter().any(|t| t.id == session) {
+            db.sync_session_needs(
+                write(state, None, "", Trust::Internal),
+                &session,
+                None,
+                true,
+            )?;
+        }
     }
     wake_readers(state, &db);
     Ok(())
@@ -334,12 +356,22 @@ impl DaemonState {
 
 /// Runs a `deliver` action of a firing: one delivery row per surface for the round
 /// of the record the firing's event is about. Writing it again writes nothing.
+/// Nothing shows these rows yet: the surfaces that read them come later.
 pub(crate) fn deliver(
     state: &DaemonState,
     db: &VaporStore,
     firing: &FiringRow,
     surfaces: &[String],
 ) -> Result<Value, String> {
+    let surfaces: Vec<&'static str> = surfaces
+        .iter()
+        .filter_map(|s| {
+            vapor_triggers::definition::SURFACES
+                .iter()
+                .copied()
+                .find(|k| k == s)
+        })
+        .collect();
     let event = match firing.first_event {
         Some(seq) => db
             .events_after(
@@ -354,9 +386,7 @@ pub(crate) fn deliver(
         None => None,
     };
     let Some(event) = event.filter(|e| e.subject.kind() == "notification") else {
-        return Ok(
-            json!({ "deliver": surfaces, "written": 0, "why": "the firing's event is about no notification" }),
-        );
+        return Ok(json!({ "deliver": surfaces, "written": 0 }));
     };
     let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let written = db.deliver_notification(
@@ -364,21 +394,18 @@ pub(crate) fn deliver(
         &firing.id,
         event.subject.id(),
         round,
-        surfaces,
+        &surfaces,
         now(),
     )?;
     if written > 0 {
         wake_readers(state, db);
     }
-    Ok(
-        json!({ "deliver": surfaces, "notification": event.subject.id(), "round": round, "written": written }),
-    )
+    Ok(json!({ "deliver": surfaces, "round": round, "written": written }))
 }
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/notifications", get(list).post(open))
-        .route("/notifications/count", get(count))
         .route("/notifications/{id}", get(show))
         .route("/notifications/{id}/{verb}", get(wait).post(change))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -421,66 +448,67 @@ async fn on_pool(
     }
 }
 
-fn query_pairs(raw: Option<&str>) -> Vec<(&str, &str)> {
-    raw.unwrap_or_default()
+/// A query string as key and value pairs, at most 8 of them.
+fn query_pairs(raw: Option<&str>) -> Result<Vec<(&str, &str)>, Refused> {
+    let pairs: Vec<_> = raw
+        .unwrap_or_default()
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|p| p.split_once('=').unwrap_or((p, "")))
-        .collect()
+        .collect();
+    if pairs.len() > 8 {
+        return Err(refuse(StatusCode::BAD_REQUEST, "too many query parameters"));
+    }
+    Ok(pairs)
 }
 
+/// `GET /v2/notifications`: the records and the needs-you count, or with
+/// `count_only` the count alone.
 // spec[impl notification.inbox.always]
+// spec[impl notification.count.same-everywhere+2]
 async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let mut query = ListQuery {
         limit: 100,
         ..ListQuery::default()
     };
-    for (key, value) in query_pairs(raw.as_deref()) {
+    let mut count_only = false;
+    let pairs = match query_pairs(raw.as_deref()) {
+        Ok(pairs) => pairs,
+        Err(refused) => return refused.into_response(),
+    };
+    for (key, value) in pairs {
         match key {
             "all" if matches!(value, "" | "1" | "true") => query.all = true,
+            "count_only" if matches!(value, "" | "1" | "true") => count_only = true,
             "session" if !value.is_empty() && value.len() <= 256 => {
                 query.session = Some(value.to_owned());
             }
-            "limit" => match value.parse::<usize>() {
-                Ok(n) if (1..=MAX_LIST).contains(&n) => query.limit = n,
-                _ => {
-                    return refuse(
-                        StatusCode::BAD_REQUEST,
-                        "limit is a whole number from 1 to 500",
-                    )
-                    .into_response();
-                }
-            },
+            "limit"
+                if value
+                    .parse()
+                    .is_ok_and(|n: usize| (1..=MAX_LIST).contains(&n)) =>
+            {
+                query.limit = value.parse().unwrap_or(100);
+            }
             _ => {
-                return refuse(StatusCode::BAD_REQUEST, format!("unknown query {key:?}"))
+                return refuse(StatusCode::BAD_REQUEST, format!("bad query {key:?}"))
                     .into_response();
             }
         }
     }
     on_pool(state, move |_, db| {
+        let count = db.needs_you_count().map_err(unavailable)?;
+        if count_only {
+            return Ok(json!({ "needs_you": count }));
+        }
         let rows = db.notifications(&query).map_err(unavailable)?;
-        let count = db.needs_you_count(now()).map_err(unavailable)?;
-        Ok(json!({
-            "notifications": rows.iter().map(|row| row.to_json()).collect::<Vec<_>>(),
-            "needs_you": count,
-        }))
+        let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
+        Ok(json!({ "notifications": views, "needs_you": count }))
     })
     .await
 }
 
-/// The needs-you count every surface shows.
-// spec[impl notification.count.same-everywhere+2]
-async fn count(State(state): State<DaemonState>) -> Response {
-    on_pool(state, |_, db| {
-        Ok(json!({ "needs_you": db.needs_you_count(now()).map_err(unavailable)? }))
-    })
-    .await
-}
-
-fn found(
-    db: &VaporStore,
-    id: &str,
-) -> Result<vapor_store::notifications::NotificationRow, Refused> {
+fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
     db.notification(id)
         .map_err(unavailable)?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))
@@ -496,20 +524,9 @@ async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Respo
     .await
 }
 
-/// What a waiting asker reads: the state and, once resolved, how.
-fn settled(row: &vapor_store::notifications::NotificationRow) -> Value {
-    json!({
-        "id": row.id,
-        "state": row.life.state,
-        "resolution": row.life.resolution,
-        "updated": row.life.updated.to_string(),
-    })
-}
-
 /// `GET /v2/notifications/<id>/answer?wait=<secs>`: the asker's long poll. Answers
-/// at once when the record is resolved, else when it resolves or the wait ends. A
-/// request whose expiry passed resolves as expired here, without waiting for the
-/// clock.
+/// at once when the record is resolved, else when it resolves or the wait ends. It
+/// only reads: the clock expires requests.
 // spec[impl notification.answer.reaches-asker]
 async fn wait(
     State(state): State<DaemonState>,
@@ -520,17 +537,22 @@ async fn wait(
         return refuse(StatusCode::NOT_FOUND, "no such route").into_response();
     }
     let mut wait = 0;
-    for (key, value) in query_pairs(raw.as_deref()) {
-        match (key, value.parse::<u64>()) {
-            ("wait", Ok(secs)) if secs <= MAX_WAIT_SECS => wait = secs,
-            _ => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "wait is a whole number of seconds from 0 to 60",
-                )
-                .into_response();
+    match query_pairs(raw.as_deref()) {
+        Ok(pairs) => {
+            for (key, value) in pairs {
+                match (key, value.parse::<u64>()) {
+                    ("wait", Ok(secs)) if secs <= MAX_WAIT_SECS => wait = secs,
+                    _ => {
+                        return refuse(
+                            StatusCode::BAD_REQUEST,
+                            "wait is a whole number of seconds from 0 to 60",
+                        )
+                        .into_response();
+                    }
+                }
             }
         }
+        Err(refused) => return refused.into_response(),
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
@@ -541,16 +563,12 @@ async fn wait(
             crate::blocking::run(move || -> Result<Value, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
                 let row = found(&db, &id)?;
-                if vapor_notify::machine::due_at(&row.life, &row.content)
-                    .is_some_and(|at| at <= now())
-                {
-                    db.notification_step(write(&state, None, Trust::Internal), &id, &Step::Due)
-                        .map_err(unavailable)?
-                        .ok();
-                    wake_readers(&state, &db);
-                    return Ok(settled(&found(&db, &id)?));
-                }
-                Ok(settled(&row))
+                Ok(json!({
+                    "id": row.id,
+                    "state": row.life.state,
+                    "resolution": row.life.resolution,
+                    "updated": row.life.updated,
+                }))
             })
             .await
             .map_err(unavailable)
@@ -570,29 +588,31 @@ async fn wait(
     }
 }
 
-fn body_object(body: &Bytes) -> Result<Map<String, Value>, Refused> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(refuse(StatusCode::BAD_REQUEST, "send a JSON object")),
-    }
+/// A request id or a key suffix: 1 to 64 of letters, digits, and `- _ .`.
+fn is_id(text: &str) -> bool {
+    (1..=MAX_ID).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn request_id(map: &Map<String, Value>) -> Result<String, Refused> {
-    map.get("request_id")
-        .and_then(Value::as_str)
-        .filter(|id| {
-            (1..=128).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-        })
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            refuse(
-                StatusCode::BAD_REQUEST,
-                "request_id is 1 to 128 of letters, digits, and - _ . :",
-            )
-        })
+fn bad_request(err: impl std::fmt::Display) -> Refused {
+    refuse(StatusCode::BAD_REQUEST, err.to_string())
+}
+
+/// Reads a route's JSON body into its typed form, refusing unknown fields, and
+/// checks its request id.
+fn body<T: serde::de::DeserializeOwned>(
+    bytes: &Bytes,
+    request_id: impl Fn(&T) -> &str,
+) -> Result<T, Refused> {
+    let parsed: T = serde_json::from_slice(bytes).map_err(bad_request)?;
+    if !is_id(request_id(&parsed)) {
+        return Err(bad_request(
+            "request_id is 1 to 64 of letters, digits, and - _ .",
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Refuses a write that did not come from this host: notifications change only
@@ -616,54 +636,30 @@ fn session_record(state: &DaemonState, named: &str) -> Option<String> {
     state.task_id_for_session(named)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(value: &Value, what: &str) -> Result<T, Refused> {
-    serde_json::from_value(value.clone())
-        .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("{what}: {e}")))
-}
-
-/// A request a person or an agent declares, with its defaults: a question with no
-/// request is answered with text, and the answer waits on the record for the asker.
-fn declared_request(kind: Kind, given: Option<&Value>) -> Result<Option<Request>, Refused> {
-    let request = match given {
-        Some(value) => Some(parse::<Request>(value, "request")?),
-        None if kind == Kind::NeedsYou => Some(Request {
-            answer: Some(Answer {
-                kind: AnswerKind::Text,
-                options: Vec::new(),
-            }),
-            actions: [
-                ("reply", "Reply"),
-                ("dismiss", "Dismiss"),
-                ("open", "Open session"),
-            ]
-            .iter()
-            .map(|(id, label)| RequestAction {
-                id: (*id).into(),
-                label: (*label).into(),
-                surfaces: Vec::new(),
-            })
-            .collect(),
-            answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
-            expires: None,
-        }),
-        None => None,
-    };
-    if let Some(request) = &request
-        && !matches!(request.answer_path, AnswerPath::Mailbox | AnswerPath::None)
-    {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "this daemon delivers answers by mailbox only; use answer_path mailbox or none",
-        ));
-    }
-    Ok(request)
+/// The body of `POST /v2/notifications`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenBody {
+    request_id: String,
+    key: Option<String>,
+    kind: Option<Kind>,
+    need: Option<Need>,
+    urgency: Option<Urgency>,
+    #[serde(default)]
+    title: String,
+    body: Option<String>,
+    detail: Option<String>,
+    request: Option<Request>,
+    group: Option<String>,
+    /// Under a wrapper that gives its session no token: the session that asks.
+    session: Option<String>,
 }
 
 /// `POST /v2/notifications`: an agent or the person declares a need, a report, or a
 /// problem. A session token's record names its own session, whatever the body
-/// says, and its key sits under that session.
+/// says, and its key sits under that session. A write with the local token that
+/// names a session is that session's, recorded as declared with the session as its
+/// source, never as the person's.
 // spec[impl notification.needs-you.declared]
 // spec[impl notification.needs-you.question]
 // spec[impl notification.report.declared]
@@ -671,37 +667,16 @@ async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
-    body: Bytes,
+    bytes: Bytes,
 ) -> Response {
     if let Err(refused) = on_this_host(rule) {
         return refused.into_response();
     }
     on_pool(state, move |state, db| {
-        let map = body_object(&body)?;
-        const KNOWN: &[&str] = &[
-            "request_id", "key", "kind", "need", "urgency", "title", "body", "detail", "request",
-            "group", "session",
-        ];
-        if let Some(extra) = map.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-            return Err(refuse(StatusCode::BAD_REQUEST, format!("unknown field {extra:?}")));
-        }
-        let request_id = request_id(&map)?;
-        let (session, signal) = match &writer {
-            Writer::Session { session } => (
-                Some(session_record(state, session).ok_or_else(|| {
-                    refuse(StatusCode::CONFLICT, "this session is not known to the daemon")
-                })?),
-                "agent",
-            ),
-            Writer::Person => match map.get("session").and_then(Value::as_str) {
-                Some(named) => (
-                    Some(session_record(state, named).ok_or_else(|| {
-                        refuse(StatusCode::NOT_FOUND, "no such session on this host")
-                    })?),
-                    "agent",
-                ),
-                None => (None, "person"),
-            },
+        let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id)?;
+        let named = match &writer {
+            Writer::Session { session } => Some(session.as_str()),
+            Writer::Person => b.session.as_deref(),
             Writer::Wrapper { .. } => {
                 return Err(refuse(
                     StatusCode::FORBIDDEN,
@@ -709,21 +684,48 @@ async fn open(
                 ));
             }
         };
-        let kind = match map.get("kind") {
-            None => Kind::NeedsYou,
-            Some(value) => parse(value, "kind")?,
-        };
-        let need = match (map.get("need"), kind) {
-            (Some(value), _) => Some(parse(value, "need")?),
-            (None, Kind::NeedsYou) => Some(Need::Question),
-            (None, _) => None,
-        };
-        let urgency = match map.get("urgency") {
-            Some(value) => parse(value, "urgency")?,
+        let session = named
+            .map(|named| {
+                session_record(state, named)
+                    .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such session on this host"))
+            })
+            .transpose()?;
+        let kind = b.kind.unwrap_or(Kind::NeedsYou);
+        let need = b.need.or((kind == Kind::NeedsYou).then_some(Need::Question));
+        let urgency = match b.urgency {
+            // Time-sensitive is a Mission's choice, not an agent's.
+            Some(Urgency::TimeSensitive) if session.is_some() => {
+                return Err(bad_request("a session cannot mark a notification time_sensitive"));
+            }
+            Some(urgency) => urgency,
             None if kind == Kind::Report || need == Some(Need::Followup) => Urgency::Passive,
             None => Urgency::Active,
         };
-        let text = |name: &str| map.get(name).and_then(Value::as_str).map(str::to_owned);
+        let request = match b.request {
+            Some(request) => Some(request),
+            None if kind == Kind::NeedsYou => serde_json::from_str(TEXT_REQUEST).ok(),
+            None => None,
+        };
+        if request
+            .as_ref()
+            .is_some_and(|r| !matches!(r.answer_path, AnswerPath::Mailbox | AnswerPath::None))
+        {
+            return Err(bad_request(
+                "this daemon delivers answers by mailbox only; use answer_path mailbox or none",
+            ));
+        }
+        let suffix = b.key.unwrap_or_else(|| b.request_id.clone());
+        if !is_id(&suffix) {
+            return Err(bad_request("key is 1 to 64 of letters, digits, and - _ ."));
+        }
+        let (key, writer_id, signal) = match &session {
+            Some(session) => (
+                format!("session/{session}/ask/{suffix}"),
+                format!("session/{session}"),
+                "agent",
+            ),
+            None => (format!("ask/{suffix}"), PERSON.to_owned(), "person"),
+        };
         let content = Content {
             kind,
             need,
@@ -732,28 +734,25 @@ async fn open(
                 signal: signal.into(),
             },
             urgency,
-            title: text("title").unwrap_or_default(),
-            body: text("body"),
-            detail: text("detail"),
-            request: declared_request(kind, map.get("request"))?,
-            group: text("group"),
+            title: b.title,
+            body: b.body,
+            detail: b.detail,
+            request,
+            group: b.group,
             refs: Refs {
                 session: session.clone(),
                 ..Refs::default()
             },
         };
-        let suffix = text("key").unwrap_or_else(|| request_id.clone());
-        let key = match &session {
-            Some(session) => format!("session/{session}/ask/{suffix}"),
-            None => format!("ask/{suffix}"),
-        };
         let id = fresh_id().map_err(unavailable)?;
-        let trust = match writer {
-            Writer::Session { .. } => Trust::Declared,
-            _ => Trust::Internal,
+        let trust = if session.is_some() {
+            Trust::Declared
+        } else {
+            Trust::Internal
         };
+        let w = write(state, Some(&b.request_id), &writer_id, trust);
         let opened = db
-            .open_notification(write(state, Some(&request_id), trust), &id, &key, content)
+            .open_notification(w, &id, &key, content)
             .map_err(unavailable)?;
         wake_readers(state, db);
         opened.map_err(refusal)
@@ -774,8 +773,24 @@ fn refusal(refusal: Refusal) -> Refused {
             StatusCode::CONFLICT,
             "this notification changed after it was shown; read it again",
         ),
-        Refusal::Invalid(why) => refuse(StatusCode::BAD_REQUEST, why),
+        Refusal::Invalid(why) => bad_request(why),
     }
+}
+
+/// The body of `POST /v2/notifications/<id>/<verb>`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeBody {
+    request_id: String,
+    /// `snooze`: for how long.
+    seconds: Option<u64>,
+    /// `resolve`: why.
+    reason: Option<Reason>,
+    /// `answer`: the action, its value or text, and the version the person saw.
+    action: Option<String>,
+    value: Option<Value>,
+    text: Option<String>,
+    seen_updated: Option<Timestamp>,
 }
 
 /// `POST /v2/notifications/<id>/<verb>`: answer, acknowledge, snooze, or resolve.
@@ -785,7 +800,7 @@ async fn change(
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
     Path((id, verb)): Path<(String, String)>,
-    body: Bytes,
+    bytes: Bytes,
 ) -> Response {
     if let Err(refused) = on_this_host(rule) {
         return refused.into_response();
@@ -811,46 +826,41 @@ async fn change(
         }
     };
     on_pool(state, move |state, db| {
-        let map = body_object(&body)?;
-        let request_id = request_id(&map)?;
+        let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
         let row = found(db, &id)?;
+        let mut writer_id = PERSON.to_owned();
         let step = match verb.as_str() {
             "acknowledge" => Step::Acknowledge,
             "snooze" => {
-                let secs = map
-                    .get("seconds")
-                    .and_then(Value::as_u64)
+                let secs = b
+                    .seconds
                     .filter(|s| (1..=MAX_SNOOZE_MS / 1000).contains(s))
-                    .ok_or_else(|| {
-                        refuse(StatusCode::BAD_REQUEST, "seconds is a whole number from 1 to 604800")
-                    })?;
+                    .ok_or_else(|| bad_request("seconds is a whole number from 1 to 604800"))?;
                 Step::Snooze(Timestamp::from_millis(now().millis() + secs * 1000))
             }
             "resolve" => {
-                let reason: Reason = parse(
-                    map.get("reason").unwrap_or(&json!("withdrawn")),
-                    "reason",
-                )?;
+                let reason = b.reason.unwrap_or(Reason::Withdrawn);
                 if let Some(wrapper) = &session {
                     // An agent takes back only what its own session asked.
-                    let own = session_record(state, wrapper).map(|r| format!("session/{r}/ask/"));
-                    if reason != Reason::Withdrawn
-                        || !own.is_some_and(|prefix| row.key.starts_with(&prefix))
-                    {
+                    let own = session_record(state, wrapper);
+                    let mine = own
+                        .as_ref()
+                        .is_some_and(|r| row.key.starts_with(&format!("session/{r}/ask/")));
+                    if reason != Reason::Withdrawn || !mine {
                         return Err(refuse(
                             StatusCode::FORBIDDEN,
                             "a session token withdraws only what its own session asked",
                         ));
                     }
+                    writer_id = format!("session/{}", own.unwrap_or_default());
                 }
                 Step::Resolve(reason)
             }
             _ => {
-                let given: Given = parse(&Value::Object(map.clone()), "answer")
-                    .map_err(|_| refuse(StatusCode::BAD_REQUEST, "an answer names its action, with value or text when the action takes one"))?;
-                let seen = match map.get("seen_updated") {
-                    None => None,
-                    Some(value) => Some(parse::<Timestamp>(value, "seen_updated")?),
+                let given = Given {
+                    action: b.action.ok_or_else(|| bad_request("an answer names its action"))?,
+                    value: b.value,
+                    text: b.text,
                 };
                 let path = row.content.request.as_ref().map(|r| r.answer_path);
                 if row.life.resolution.is_none() {
@@ -873,21 +883,23 @@ async fn change(
                         }
                     }
                 }
-                Step::Answer { given, seen }
+                Step::Answer {
+                    given,
+                    seen: b.seen_updated,
+                }
             }
         };
-        let done = db
-            .notification_step(write(state, Some(&request_id), Trust::Internal), &id, &step)
-            .map_err(unavailable)?;
+        let trust = if session.is_some() {
+            Trust::Declared
+        } else {
+            Trust::Internal
+        };
+        let w = write(state, Some(&b.request_id), &writer_id, trust);
+        let done = db.notification_step(w, &id, &step).map_err(unavailable)?;
         wake_readers(state, db);
         match done {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err(refuse(StatusCode::NOT_FOUND, "no such notification")),
-            Err(Refusal::Stale) => {
-                let mut refused = refusal(Refusal::Stale);
-                refused.1["notification"] = found(db, &id)?.to_json();
-                Err(refused)
-            }
             Err(other) => {
                 let mut refused = refusal(other);
                 if refused.0 == StatusCode::CONFLICT {
@@ -997,10 +1009,7 @@ mod tests {
             Some((AttentionKind::Permission, "Run git push origin main?")),
         );
         assert_eq!(rows(&state, false)[0].life.count, 1);
-        assert_eq!(
-            state.vapor_store().unwrap().needs_you_count(now()).unwrap(),
-            1
-        );
+        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
         status(&state, "s1", None);
         assert!(rows(&state, false).is_empty());
         let resolved = &rows(&state, true)[0];
@@ -1008,10 +1017,7 @@ mod tests {
             resolved.life.resolution.as_ref().unwrap().reason,
             Reason::Cleared
         );
-        assert_eq!(
-            state.vapor_store().unwrap().needs_you_count(now()).unwrap(),
-            0
-        );
+        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 0);
         // After a restart the notes are empty: the first report brings records up to
         // date and opens no second record for a need already open.
         status(&state, "s1", Some((AttentionKind::Question, "Pick one")));
@@ -1020,38 +1026,37 @@ mod tests {
         assert_eq!(rows(&state, false).len(), 1);
     }
 
-    fn declared(db: &VaporStore, state: &DaemonState, key: &str, mission: Option<&str>) -> String {
-        let mut content = Content {
+    fn declared(db: &VaporStore, state: &DaemonState, key: &str, urgency: Urgency) -> String {
+        let content = Content {
             kind: Kind::NeedsYou,
             need: Some(Need::Question),
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
             },
-            urgency: Urgency::Active,
+            urgency,
             title: "Which database?".into(),
             body: None,
             detail: None,
-            request: declared_request(Kind::NeedsYou, None).ok().flatten(),
+            request: serde_json::from_str(TEXT_REQUEST).ok(),
             group: None,
             refs: Refs::default(),
         };
-        content.refs.mission = mission.map(str::to_owned);
         let id = fresh_id().unwrap();
-        db.open_notification(write(state, None, Trust::Declared), &id, key, content)
+        db.open_notification(write(state, None, "", Trust::Declared), &id, key, content)
             .unwrap()
             .unwrap();
         wake_readers(state, db);
         id
     }
 
-    fn deliveries(db: &VaporStore, id: &str) -> Vec<(String, u64, String)> {
+    fn deliveries(db: &VaporStore, id: &str) -> Vec<(u64, String)> {
         db.notification_deliveries(id)
             .unwrap()
             .iter()
             .map(|d| {
+                assert_eq!(d["surface"], "present");
                 (
-                    d["surface"].as_str().unwrap().to_owned(),
                     d["round"].as_u64().unwrap(),
                     d["state"].as_str().unwrap().to_owned(),
                 )
@@ -1059,18 +1064,21 @@ mod tests {
             .collect()
     }
 
+    fn rounds(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
+        pairs.iter().map(|(r, s)| (*r, (*s).to_owned())).collect()
+    }
+
     // The delivery rules are built-in triggers a person can list and disable. A
-    // declared request is delivered where the person is, and to its Mission's
-    // manager; a detected one is listed and counted and delivers nothing; a
-    // reminder and a snooze that ends deliver it again; acknowledging stops them.
+    // declared request is delivered where the person is; a detected one is listed and
+    // counted and delivers nothing. A reminder, a snooze that ends, and a rise in
+    // urgency each deliver it again, acknowledged or not, until it resolves.
     // spec[verify notification.interrupt.built-in-trigger]
     // spec[verify notification.needs-you.reminds+2]
-    // spec[verify notification.mission.wakes-manager+2]
     // spec[verify notification.needs-you.through-triggers]
     #[tokio::test]
     async fn built_in_triggers_deliver_declared_records_and_their_reminders() {
         let (state, task) = adopted("s1").await;
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 4);
+        assert_eq!(seed_built_in_triggers(&state).unwrap(), 3);
         assert_eq!(seed_built_in_triggers(&state).unwrap(), 0, "written once");
         state.run_triggers().await.unwrap();
         let db = state.vapor_store().unwrap();
@@ -1083,7 +1091,7 @@ mod tests {
         );
 
         status(&state, "s1", Some((AttentionKind::Question, "Pick one")));
-        let asked = declared(&db, &state, "session/x/ask/q1", Some("deps"));
+        let asked = declared(&db, &state, "session/x/ask/q1", Urgency::Active);
         state.run_triggers().await.unwrap();
         let detected = rows(&state, false)
             .into_iter()
@@ -1093,56 +1101,49 @@ mod tests {
             deliveries(&db, &detected.id).is_empty(),
             "a detected record never interrupts"
         );
-        assert_eq!(
-            deliveries(&db, &asked),
-            [
-                ("manager".to_owned(), 0, "pending".to_owned()),
-                ("present".to_owned(), 0, "pending".to_owned())
-            ]
-        );
+        assert_eq!(deliveries(&db, &asked), rounds(&[(0, "pending")]));
         // Running the evaluator again delivers nothing twice.
         state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &asked).len(), 2);
+        assert_eq!(deliveries(&db, &asked).len(), 1);
 
-        // The first reminder is due five minutes on.
-        let later = Timestamp::from_millis(now().millis() + vapor_notify::machine::REMIND_FIRST_MS);
-        assert!(tick(&state, later).unwrap() >= 1);
-        state.run_triggers().await.unwrap();
-        assert!(deliveries(&db, &asked).contains(&("present".to_owned(), 1, "pending".to_owned())));
-
-        // Acknowledged, it is not reminded; snoozed, it comes back when the snooze ends.
         let w = |at: Timestamp| Write {
             now: at,
-            ..write(&state, None, Trust::Internal)
+            ..write(&state, None, "", Trust::Internal)
         };
-        db.notification_step(w(later), &asked, &Step::Acknowledge)
+        let at = |ms: u64| Timestamp::from_millis(now().millis() + ms);
+        // Acknowledged, it is still reminded: the first reminder is due five minutes on.
+        db.notification_step(w(at(0)), &asked, &Step::Acknowledge)
             .unwrap()
             .unwrap();
-        let much_later =
-            Timestamp::from_millis(later.millis() + 10 * vapor_notify::machine::REMIND_MAX_MS);
-        tick(&state, much_later).unwrap();
-        db.notification_step(
-            w(much_later),
-            &asked,
-            &Step::Snooze(Timestamp::from_millis(much_later.millis() + 1000)),
-        )
-        .unwrap()
-        .unwrap();
-        tick(&state, Timestamp::from_millis(much_later.millis() + 1000)).unwrap();
+        assert!(tick(&state, at(vapor_notify::machine::REMIND_FIRST_MS)).unwrap() >= 1);
         state.run_triggers().await.unwrap();
-        let rounds: Vec<u64> = deliveries(&db, &asked)
-            .iter()
-            .filter(|d| d.0 == "present")
-            .map(|d| d.1)
-            .collect();
+        // Snoozed, it is silent, and it comes back when the snooze ends.
+        let snooze_at = at(vapor_notify::machine::REMIND_FIRST_MS + 1);
+        let until = at(vapor_notify::machine::REMIND_FIRST_MS + 1000);
+        db.notification_step(w(snooze_at), &asked, &Step::Snooze(until))
+            .unwrap()
+            .unwrap();
+        tick(&state, until).unwrap();
+        state.run_triggers().await.unwrap();
         assert_eq!(
-            rounds,
-            [0, 1, 2],
-            "no reminder while acknowledged; one when the snooze ended"
+            deliveries(&db, &asked),
+            rounds(&[(0, "pending"), (1, "pending"), (2, "pending")]),
+            "the reminder of an acknowledged record and the snooze's end each deliver"
+        );
+
+        // A passive request that turns active is delivered for the rise.
+        let quiet = declared(&db, &state, "session/x/ask/q2", Urgency::Passive);
+        state.run_triggers().await.unwrap();
+        assert_eq!(deliveries(&db, &quiet), rounds(&[(0, "suppressed")]));
+        declared(&db, &state, "session/x/ask/q2", Urgency::Active);
+        state.run_triggers().await.unwrap();
+        assert_eq!(
+            deliveries(&db, &quiet),
+            rounds(&[(0, "suppressed"), (1, "pending")])
         );
 
         // A person disables the reminder rule: no more deliveries for reminders.
-        let other = declared(&db, &state, "session/x/ask/q2", None);
+        let other = declared(&db, &state, "session/x/ask/q3", Urgency::Active);
         state.run_triggers().await.unwrap();
         assert_eq!(deliveries(&db, &other).len(), 1);
         let reminder = db.trigger("core.needs-you-remind").unwrap().unwrap();
@@ -1159,13 +1160,17 @@ mod tests {
             now(),
         )
         .unwrap();
-        tick(
-            &state,
-            Timestamp::from_millis(much_later.millis() + vapor_notify::machine::REMIND_MAX_MS * 3),
-        )
-        .unwrap();
+        tick(&state, at(vapor_notify::machine::REMIND_MAX_MS * 3)).unwrap();
         state.run_triggers().await.unwrap();
         assert_eq!(deliveries(&db, &other).len(), 1);
+        // A disabled built-in stays as the person left it after a restart's seed.
+        assert_eq!(seed_built_in_triggers(&state).unwrap(), 0);
+        assert!(
+            !db.trigger("core.needs-you-remind")
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
     }
 
     #[tokio::test]
@@ -1177,7 +1182,7 @@ mod tests {
         let mut content = detected(&state.get_task(&task).unwrap(), Need::Error, "x");
         content.refs.session = Some("gone".into());
         db.open_notification(
-            write(&state, None, Trust::Internal),
+            write(&state, None, "", Trust::Internal),
             &orphan,
             "session/gone/pause/error",
             content,
@@ -1220,7 +1225,7 @@ mod tests {
         let (state, _) = adopted("s1").await;
         state.set_local_token("t".into());
         let db = state.vapor_store().unwrap();
-        let id = declared(&db, &state, "ask/q1", None);
+        let id = declared(&db, &state, "ask/q1", Urgency::Active);
         let relay = crate::http::relay_router(state.clone());
         let answer = json!({"request_id": "p1", "action": "reply", "text": "yes"});
         for path in [
@@ -1263,5 +1268,39 @@ mod tests {
             state.state_path().is_none(),
             "nothing opened a database file"
         );
+    }
+
+    mod parsers {
+        use super::super::{is_id, query_pairs};
+        use proptest::prelude::*;
+
+        proptest! {
+            // A query string splits into at most 8 pairs, each taken from the text
+            // as written; more is refused, never a panic.
+            #[test]
+            fn a_query_splits_into_its_pairs(raw in "[a-z=&]{0,40}") {
+                let parts = raw.split('&').filter(|p| !p.is_empty()).count();
+                match query_pairs(Some(&raw)) {
+                    Ok(pairs) => {
+                        prop_assert!(parts <= 8);
+                        prop_assert_eq!(pairs.len(), parts);
+                        for (key, value) in pairs {
+                            prop_assert!(!key.contains('&') && !value.contains('&'));
+                            prop_assert!(raw.contains(key) && raw.contains(value));
+                        }
+                    }
+                    Err(_) => prop_assert!(parts > 8),
+                }
+            }
+
+            // A key suffix or request id is accepted only as 1 to 64 of letters,
+            // digits, and `- _ .`, so no text reaches a key that is not an id.
+            #[test]
+            fn an_id_is_accepted_only_in_its_charset(text in "\\PC{0,70}") {
+                let form = (1..=64).contains(&text.len())
+                    && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+                prop_assert_eq!(is_id(&text), form);
+            }
+        }
     }
 }

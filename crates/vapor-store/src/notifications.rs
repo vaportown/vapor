@@ -29,34 +29,63 @@ pub struct NotificationRow {
     pub life: Lifecycle,
 }
 
+/// A record as the routes show it.
+#[derive(serde::Serialize)]
+pub struct RecordView<'a> {
+    id: &'a str,
+    key: &'a str,
+    kind: Kind,
+    need: Option<Need>,
+    origin: &'a vapor_notify::Origin,
+    urgency: Urgency,
+    passive: bool,
+    refs: &'a Refs,
+    group: Option<&'a str>,
+    title: &'a str,
+    body: Option<&'a str>,
+    detail: Option<&'a str>,
+    request: Option<&'a vapor_notify::Request>,
+    state: State,
+    snoozed_until: Option<Timestamp>,
+    resolution: Option<&'a machine::Resolution>,
+    count: u32,
+    round: u32,
+    opened: Timestamp,
+    updated: Timestamp,
+}
+
 impl NotificationRow {
     /// The record as the routes show it.
-    pub fn to_json(&self) -> Value {
+    pub fn view(&self) -> RecordView<'_> {
         let c = &self.content;
         let l = &self.life;
-        let time = |t: Option<Timestamp>| t.map(|t| t.to_string());
-        json!({
-            "id": self.id,
-            "key": self.key,
-            "kind": c.kind,
-            "need": c.need,
-            "origin": c.origin,
-            "urgency": c.urgency,
-            "passive": !c.counts() && c.kind == Kind::NeedsYou,
-            "refs": c.refs,
-            "group": c.group,
-            "title": c.title,
-            "body": c.body,
-            "detail": c.detail,
-            "request": c.request,
-            "state": l.state,
-            "snoozed_until": time(l.snoozed_until),
-            "resolution": l.resolution,
-            "count": l.count,
-            "round": l.round,
-            "opened": l.opened.to_string(),
-            "updated": l.updated.to_string(),
-        })
+        RecordView {
+            id: &self.id,
+            key: &self.key,
+            kind: c.kind,
+            need: c.need,
+            origin: &c.origin,
+            urgency: c.urgency,
+            passive: !c.counts() && c.kind == Kind::NeedsYou,
+            refs: &c.refs,
+            group: c.group.as_deref(),
+            title: &c.title,
+            body: c.body.as_deref(),
+            detail: c.detail.as_deref(),
+            request: c.request.as_ref(),
+            state: l.state,
+            snoozed_until: l.snoozed_until,
+            resolution: l.resolution.as_ref(),
+            count: l.count,
+            round: l.round,
+            opened: l.opened,
+            updated: l.updated,
+        }
+    }
+
+    /// The record as JSON, as the routes show it.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self.view()).unwrap_or(Value::Null)
     }
 }
 
@@ -198,48 +227,78 @@ fn write(
     Ok(())
 }
 
-/// Appends the events a step records, in the caller's transaction. Event data holds
-/// ids, kinds, states, and counts: never a title, a body, or an answer's text.
+/// What a step adds to its events' data.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+struct Extra {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urgency_rose: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_ended: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surface: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<&'static str>,
+}
+
+/// The data of a `notification.*` event: ids, kinds, states, and counts. Never the
+/// key, a title, a body, an answer's text, or anything else an agent or a person
+/// wrote; the record's id names it.
+#[derive(serde::Serialize)]
+struct EventData<'a> {
+    kind: Kind,
+    origin: How,
+    signal: &'a str,
+    urgency: Urgency,
+    state: State,
+    count: u32,
+    round: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    need: Option<Need>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mission: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a str>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+/// Appends the events a step records, in the caller's transaction.
+#[inline(never)]
 fn record(
     conn: &SqliteConn,
-    host: &str,
     row: &NotificationRow,
     types: &[&'static str],
-    extra: &Value,
-    trust: Trust,
-    now: Timestamp,
+    extra: Extra,
+    w: &Write<'_>,
 ) -> Result<(), String> {
     let c = &row.content;
     let l = &row.life;
-    let mut data = json!({
-        "key": row.key,
-        "kind": c.kind,
-        "origin": c.origin.how,
-        "signal": c.origin.signal,
-        "urgency": c.urgency,
-        "state": l.state,
-        "count": l.count,
-        "round": l.round,
-    });
-    if let Some(need) = c.need {
-        data["need"] = json!(need);
-    }
-    for (key, value) in [("session", &c.refs.session), ("mission", &c.refs.mission)] {
-        if let Some(value) = value {
-            data[key] = json!(value);
-        }
-    }
-    if let Some(resolution) = &l.resolution {
-        data["reason"] = json!(resolution.reason);
-        if let Some(action) = &resolution.action {
-            data["action"] = json!(action);
-        }
-    }
-    if let Value::Object(extra) = extra {
-        for (key, value) in extra {
-            data[key] = value.clone();
-        }
-    }
+    let resolution = l.resolution.as_ref();
+    let data = serde_json::to_value(EventData {
+        kind: c.kind,
+        origin: c.origin.how,
+        signal: &c.origin.signal,
+        urgency: c.urgency,
+        state: l.state,
+        count: l.count,
+        round: l.round,
+        need: c.need,
+        session: c.refs.session.as_deref(),
+        mission: c.refs.mission.as_deref(),
+        reason: resolution.map(|r| r.reason),
+        // An action id from the fixed list, never free text.
+        action: resolution
+            .and_then(|r| r.action.as_deref())
+            .filter(|a| vapor_notify::record::ACTION_IDS.contains(a)),
+        extra,
+    })
+    .map_err(|e| e.to_string())?;
     for event_type in types {
         let draft = Draft {
             event_type,
@@ -254,22 +313,32 @@ fn record(
             data: data.clone(),
         };
         let origin = Origin {
-            trust,
+            trust: w.trust,
             cause: None,
             depth: 0,
         };
-        let append = Append::built_in(draft, host, origin, now)?;
+        let mut append = Append::built_in(draft, w.host, origin, w.now)?;
+        // What a session wrote names the session as its source, never the person.
+        if w.writer.starts_with("session/") {
+            append.source = w.writer.to_owned();
+        }
         let data = to_json(&append.data)?;
         insert(conn, &append, &data)?;
     }
     Ok(())
 }
 
-fn effect_data(effect: Effect) -> Value {
+fn effect_data(effect: Effect) -> Extra {
     match effect {
-        Effect::Updated { urgency_rose } => json!({ "urgency_rose": urgency_rose }),
-        Effect::Reminded { snooze_ended } => json!({ "snooze_ended": snooze_ended }),
-        _ => json!({}),
+        Effect::Updated { urgency_rose } => Extra {
+            urgency_rose: Some(urgency_rose),
+            ..Extra::default()
+        },
+        Effect::Reminded { snooze_ended } => Extra {
+            snooze_ended: Some(snooze_ended),
+            ..Extra::default()
+        },
+        _ => Extra::default(),
     }
 }
 
@@ -293,25 +362,30 @@ fn tx_or_refuse<T, E>(
     }
 }
 
-/// The answer a request id stored, if any. A request id is one request: its repeat
-/// for another record or another verb is refused.
+/// The answer a request id stored, if any. A request id is one request of one
+/// writer: its repeat by another writer, for another record, or for another verb is
+/// refused.
 fn repeated(
     conn: &SqliteConn,
-    request_id: Option<&str>,
+    w: &Write<'_>,
     verb: &str,
     notification: Option<&str>,
 ) -> Result<Option<Result<Value, Refusal>>, String> {
-    let Some(request_id) = request_id else {
+    let Some(request_id) = w.request_id else {
         return Ok(None);
     };
     let rows = conn.query(
-        "SELECT notification, verb, response FROM notification_commands WHERE request_id = ?1",
+        "SELECT notification, verb, response, writer FROM notification_commands \
+         WHERE request_id = ?1",
         &[request_id.into()],
     )?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    if row.get_string(1) != verb || notification.is_some_and(|id| id != row.get_string(0)) {
+    if row.get_string(3) != w.writer
+        || row.get_string(1) != verb
+        || notification.is_some_and(|id| id != row.get_string(0))
+    {
         return Ok(Some(Err(Refusal::Invalid(
             "this request id was used for another request".into(),
         ))));
@@ -321,22 +395,22 @@ fn repeated(
 
 fn remember(
     conn: &SqliteConn,
-    request_id: Option<&str>,
+    w: &Write<'_>,
     verb: &str,
     notification: &str,
     response: &Value,
-    now: Timestamp,
 ) -> Result<(), String> {
-    if let Some(request_id) = request_id {
+    if let Some(request_id) = w.request_id {
         conn.execute(
-            "INSERT INTO notification_commands(request_id, notification, verb, response, created) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO notification_commands(request_id, writer, notification, verb, response, \
+             created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
                 request_id.into(),
+                w.writer.into(),
                 notification.into(),
                 verb.into(),
                 to_json(response)?.into(),
-                int(now.millis()),
+                int(w.now.millis()),
             ],
         )?;
     }
@@ -349,6 +423,9 @@ pub struct Write<'a> {
     pub host: &'a str,
     /// The route's request id; `None` for the daemon's own writes.
     pub request_id: Option<&'a str>,
+    /// Who sent it: `user`, or `session/<id>` for a session. A request id belongs to
+    /// its writer.
+    pub writer: &'a str,
     pub trust: Trust,
     pub now: Timestamp,
 }
@@ -389,6 +466,7 @@ pub struct ListQuery {
 
 /// Opens a record, or updates the unresolved record with its key, in the caller's
 /// transaction. Returns the record and whether it is new.
+#[inline(never)]
 fn open_in(
     conn: &SqliteConn,
     w: &Write<'_>,
@@ -423,15 +501,7 @@ fn open_in(
             life,
         };
         write(conn, &row, false, w.now)?;
-        record(
-            conn,
-            w.host,
-            &row,
-            effect.events(),
-            &effect_data(effect),
-            w.trust,
-            w.now,
-        )?;
+        record(conn, &row, effect.events(), effect_data(effect), w)?;
         return Ok((row, false));
     }
     let life = machine::open(&content, w.now);
@@ -442,19 +512,12 @@ fn open_in(
         life,
     };
     write(conn, &row, true, w.now)?;
-    record(
-        conn,
-        w.host,
-        &row,
-        &["notification.opened"],
-        &json!({}),
-        w.trust,
-        w.now,
-    )?;
+    record(conn, &row, &["notification.opened"], Extra::default(), w)?;
     Ok((row, true))
 }
 
 /// Applies one step to a record in the caller's transaction.
+#[inline(never)]
 fn step_in(
     conn: &SqliteConn,
     w: &Write<'_>,
@@ -475,15 +538,7 @@ fn step_in(
     let row = NotificationRow { life, ..row };
     if effect != Effect::Nothing {
         write(conn, &row, false, w.now)?;
-        record(
-            conn,
-            w.host,
-            &row,
-            effect.events(),
-            &effect_data(effect),
-            w.trust,
-            w.now,
-        )?;
+        record(conn, &row, effect.events(), effect_data(effect), w)?;
     }
     Ok(Ok((row, effect)))
 }
@@ -504,12 +559,12 @@ impl VaporStore {
         }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tx_or_refuse(&guard.conn, |conn| {
-            if let Some(answer) = repeated(conn, w.request_id, "open", None)? {
+            if let Some(answer) = repeated(conn, &w, "open", None)? {
                 return Ok(answer);
             }
             let (row, opened) = open_in(conn, &w, new_id, key, content)?;
-            let response = json!({ "notification": row.to_json(), "opened": opened });
-            remember(conn, w.request_id, "open", &row.id, &response, w.now)?;
+            let response = json!({ "notification": row.view(), "opened": opened });
+            remember(conn, &w, "open", &row.id, &response)?;
             Ok(Ok(response))
         })
     }
@@ -525,7 +580,7 @@ impl VaporStore {
     ) -> Result<Result<Option<Value>, Refusal>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tx_or_refuse(&guard.conn, |conn| {
-            if let Some(answer) = repeated(conn, w.request_id, step.verb(), Some(id))? {
+            if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
                 return Ok(answer.map(Some));
             }
             let Some(row) = by(conn, "id = ?1", id)? else {
@@ -535,8 +590,8 @@ impl VaporStore {
                 Ok(done) => done,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            let response = json!({ "notification": row.to_json() });
-            remember(conn, w.request_id, step.verb(), &row.id, &response, w.now)?;
+            let response = json!({ "notification": row.view() });
+            remember(conn, &w, step.verb(), &row.id, &response)?;
             Ok(Ok(Some(response)))
         })
     }
@@ -582,20 +637,34 @@ impl VaporStore {
     }
 
     /// The needs-you count every surface shows: unresolved needs-you records that are
-    /// not passive and not snoozed at `now`. The one query for it.
+    /// not passive, snoozed or not. The one query for it.
     // spec[impl notification.count.same-everywhere+2]
-    pub fn needs_you_count(&self, now: Timestamp) -> Result<u64, String> {
+    pub fn needs_you_count(&self) -> Result<u64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .conn
             .query(
                 "SELECT COUNT(*) FROM notifications WHERE state <> 'resolved' \
-                 AND kind = 'needs_you' AND urgency <> 'passive' \
-                 AND (snoozed_until IS NULL OR snoozed_until <= ?1)",
-                &[int(now.millis())],
+                 AND kind = 'needs_you' AND urgency <> 'passive'",
+                &[],
             )?
             .first()
             .map_or(0, |row| row.get_u64(0)))
+    }
+
+    /// Every session that names an unresolved record.
+    pub fn sessions_with_open_notifications(&self) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .conn
+            .query(
+                "SELECT DISTINCT session FROM notifications \
+                 WHERE state <> 'resolved' AND session IS NOT NULL",
+                &[],
+            )?
+            .iter()
+            .map(|row| row.get_string(0))
+            .collect())
     }
 
     /// Records whose expiry, snooze end, or reminder has come by `now`.
@@ -666,17 +735,15 @@ impl VaporStore {
     /// one transaction with a `notification.delivered` event for each new row. Each
     /// row is keyed by record, surface, device, and round, so running the action
     /// again writes nothing. A delivery the record's state rules out is written
-    /// `suppressed` with the reason: a resolved, passive, or snoozed record, a
-    /// reminder for one the person acknowledged, or a manager with no Mission.
+    /// `suppressed` with the reason: a resolved, passive, or snoozed record.
     /// Returns how many rows it wrote.
-    #[allow(clippy::too_many_arguments)]
     pub fn deliver_notification(
         &self,
         host: &str,
         firing: &str,
         id: &str,
         round: u32,
-        surfaces: &[String],
+        surfaces: &[&'static str],
         now: Timestamp,
     ) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -685,11 +752,7 @@ impl VaporStore {
                 return Ok(0);
             };
             let mut written = 0;
-            for surface in surfaces {
-                let device = match surface.as_str() {
-                    "manager" => row.content.refs.mission.clone().unwrap_or_default(),
-                    _ => String::new(),
-                };
+            for &surface in surfaces {
                 let reason = if row.life.state == State::Resolved {
                     Some("resolved")
                 } else if row.content.urgency == Urgency::Passive {
@@ -697,10 +760,6 @@ impl VaporStore {
                     Some("passive")
                 } else if row.life.snoozed_until.is_some_and(|until| until > now) {
                     Some("snoozed")
-                } else if round > 0 && row.life.state == State::Acknowledged {
-                    Some("acknowledged")
-                } else if surface == "manager" && device.is_empty() {
-                    Some("no_mission")
                 } else {
                     None
                 };
@@ -715,8 +774,8 @@ impl VaporStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     &[
                         id.into(),
-                        surface.as_str().into(),
-                        device.as_str().into(),
+                        surface.into(),
+                        "".into(),
                         int(u64::from(round)),
                         state.into(),
                         text(reason),
@@ -728,18 +787,32 @@ impl VaporStore {
                     continue;
                 }
                 written += 1;
-                let mut extra = json!({ "surface": surface, "delivery": state, "round": round });
-                if let Some(reason) = reason {
-                    extra["why"] = json!(reason);
-                }
+                let extra = Extra {
+                    surface: Some(surface),
+                    delivery: Some(state),
+                    why: reason,
+                    ..Extra::default()
+                };
+                // The event names the round delivered, which may be one the record left.
+                let shown = NotificationRow {
+                    life: Lifecycle {
+                        round,
+                        ..row.life.clone()
+                    },
+                    ..row.clone()
+                };
                 record(
                     conn,
-                    host,
-                    &row,
+                    &shown,
                     &["notification.delivered"],
-                    &extra,
-                    Trust::Internal,
-                    now,
+                    extra,
+                    &Write {
+                        host,
+                        request_id: None,
+                        writer: "",
+                        trust: Trust::Internal,
+                        now,
+                    },
                 )?;
             }
             Ok(written)
@@ -772,16 +845,21 @@ impl VaporStore {
             .collect())
     }
 
-    /// Clears the body and detail of records resolved before `before`, and forgets
-    /// request ids older than it, at most `limit` rows each. Returns how many rows
-    /// it changed.
+    /// Clears the text of records resolved before `before`: the body, the detail, a
+    /// declared title, and the text of the answer. Forgets request ids older than it,
+    /// with the responses they stored. At most `limit` rows each. Returns how many
+    /// rows it changed.
     pub fn prune_notification_text(&self, before: u64, limit: usize) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             let cleared = conn.execute(
-                "UPDATE notifications SET body = NULL, detail = NULL WHERE id IN \
+                "UPDATE notifications SET body = NULL, detail = NULL, \
+                 title = CASE WHEN origin = 'declared' THEN '' ELSE title END, \
+                 resolution = json_remove(resolution, '$.text') WHERE id IN \
                  (SELECT id FROM notifications WHERE state = 'resolved' AND changed < ?1 \
-                  AND (body IS NOT NULL OR detail IS NOT NULL) LIMIT ?2)",
+                  AND (body IS NOT NULL OR detail IS NOT NULL \
+                       OR (origin = 'declared' AND title <> '') \
+                       OR json_extract(resolution, '$.text') IS NOT NULL) LIMIT ?2)",
                 &[int(before), int(limit as u64)],
             )?;
             let forgotten = conn.execute(
@@ -824,6 +902,7 @@ mod tests {
         Write {
             host: "host-a",
             request_id,
+            writer: "user",
             trust: Trust::Internal,
             now,
         }
@@ -985,7 +1064,7 @@ mod tests {
 
     // spec[verify notification.count.same-everywhere+2]
     #[test]
-    fn the_count_holds_open_needs_that_are_not_passive_or_snoozed() {
+    fn the_count_holds_open_needs_that_are_not_passive() {
         let db = store();
         db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))
             .unwrap()
@@ -1006,16 +1085,15 @@ mod tests {
         db.open_notification(w(t(0), None), "ntf_4", "k/4", asked("s2"))
             .unwrap()
             .unwrap();
-        assert_eq!(db.needs_you_count(t(1)).unwrap(), 2);
-        // Acknowledged still counts; snoozed does not until the snooze ends.
+        assert_eq!(db.needs_you_count().unwrap(), 2);
+        // Acknowledged and snoozed records are open, and count.
         db.notification_step(w(t(1), None), "ntf_1", &Step::Acknowledge)
             .unwrap()
             .unwrap();
         db.notification_step(w(t(1), None), "ntf_4", &Step::Snooze(t(100)))
             .unwrap()
             .unwrap();
-        assert_eq!(db.needs_you_count(t(2)).unwrap(), 1);
-        assert_eq!(db.needs_you_count(t(100)).unwrap(), 2);
+        assert_eq!(db.needs_you_count().unwrap(), 2);
         // Every record is listed, the passive one included.
         let listed = db
             .notifications(&ListQuery {
@@ -1027,7 +1105,7 @@ mod tests {
         db.notification_step(w(t(3), None), "ntf_1", &Step::Resolve(Reason::Cleared))
             .unwrap()
             .unwrap();
-        assert_eq!(db.needs_you_count(t(100)).unwrap(), 1);
+        assert_eq!(db.needs_you_count().unwrap(), 1);
         let only_s1 = db
             .notifications(&ListQuery {
                 session: Some("s1".into()),
@@ -1133,7 +1211,7 @@ mod tests {
         db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))
             .unwrap()
             .unwrap();
-        let surfaces = vec!["present".to_owned(), "manager".to_owned()];
+        let surfaces = ["present", "mac"];
         assert_eq!(
             db.deliver_notification("host-a", "f1", "ntf_1", 0, &surfaces, t(1))
                 .unwrap(),
@@ -1146,8 +1224,10 @@ mod tests {
             "a repeated action writes nothing"
         );
         let rows = db.notification_deliveries("ntf_1").unwrap();
-        assert_eq!(rows[0]["surface"], "manager");
-        assert_eq!(rows[0]["reason"], "no_mission");
+        assert_eq!(
+            (&rows[0]["surface"], &rows[0]["state"]),
+            (&json!("mac"), &json!("pending"))
+        );
         assert_eq!(rows[1]["state"], "pending");
         db.notification_step(w(t(3), None), "ntf_1", &Step::Snooze(t(1000)))
             .unwrap()
@@ -1178,11 +1258,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(db.prune_notification_text(t(1).millis(), 10).unwrap(), 0);
-        // The body goes, and so does the request id.
+        // The body, the agent's title, and the request id go.
         assert_eq!(db.prune_notification_text(t(2).millis(), 10).unwrap(), 2);
+        let pruned = db.notification("ntf_1").unwrap().unwrap();
         assert_eq!(
-            db.notification("ntf_1").unwrap().unwrap().content.body,
-            None
+            (pruned.content.body, pruned.content.title.as_str()),
+            (None, "")
         );
         assert!(
             db.notification("ntf_2")
@@ -1192,5 +1273,92 @@ mod tests {
                 .body
                 .is_some()
         );
+    }
+
+    // A request id belongs to its writer: the same id from another writer opens
+    // nothing and learns nothing, and a request asked again after it resolved, with
+    // a new id, opens a new record.
+    #[test]
+    fn a_request_id_is_one_writers_and_an_answered_key_opens_anew() {
+        let db = store();
+        let as_writer = |writer: &'static str, id: &'static str| Write {
+            writer,
+            ..w(t(1), Some(id))
+        };
+        let first = db
+            .open_notification(
+                as_writer("session/a", "r1"),
+                "ntf_1",
+                "session/a/ask/deploy",
+                asked("a"),
+            )
+            .unwrap()
+            .unwrap();
+        let other = db
+            .open_notification(
+                as_writer("session/b", "r1"),
+                "ntf_2",
+                "session/b/ask/deploy",
+                asked("b"),
+            )
+            .unwrap();
+        assert!(matches!(other, Err(Refusal::Invalid(_))), "{other:?}");
+        assert!(db.notification("ntf_2").unwrap().is_none());
+        assert_eq!(first["opened"], true);
+        db.notification_step(w(t(2), Some("p1")), "ntf_1", &reply("no"))
+            .unwrap()
+            .unwrap();
+        let again = db
+            .open_notification(
+                as_writer("session/a", "r2"),
+                "ntf_3",
+                "session/a/ask/deploy",
+                asked("a"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                again["opened"].clone(),
+                again["notification"]["state"].clone()
+            ),
+            (json!(true), json!("open"))
+        );
+    }
+
+    // Event data names records by id: no key, title, body, or answer text.
+    #[test]
+    fn events_carry_no_text_an_agent_or_a_person_wrote() {
+        let db = store();
+        db.open_notification(
+            w(t(0), None),
+            "ntf_1",
+            "session/a/ask/secret-plan",
+            asked("a"),
+        )
+        .unwrap()
+        .unwrap();
+        db.notification_step(
+            w(t(1), None),
+            "ntf_1",
+            &reply("the password is in the vault"),
+        )
+        .unwrap()
+        .unwrap();
+        let all: Vec<_> = [
+            "notification.opened",
+            "notification.answered",
+            "notification.resolved",
+        ]
+        .iter()
+        .flat_map(|t| events(&db, t))
+        .collect();
+        assert_eq!(all.len(), 3);
+        for event in all {
+            let data = event.data.to_string();
+            for text in ["secret-plan", "Which database", "Staging", "password"] {
+                assert!(!data.contains(text), "{data}");
+            }
+        }
     }
 }

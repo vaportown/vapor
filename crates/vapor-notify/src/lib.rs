@@ -16,7 +16,7 @@ pub use record::{
     QuoteRef, Reason, Refs, Request, RequestAction, State, Urgency,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.
 pub const NOTIFICATIONS_FEATURE: &str = "notifications";
@@ -44,49 +44,34 @@ pub fn detected_title(need: Need) -> &'static str {
 }
 
 /// The built-in triggers that deliver records, as definitions the trigger store
-/// keeps with owner `core`. A person can list, disable, and copy each one. Each
-/// fires only on a declared record: a detected or extracted record is listed and
-/// counted, and never interrupts by itself.
+/// keeps with owner `core`, in one JSON array. A person can list, disable, and copy
+/// each one. Each fires only on a declared record: a detected or extracted record is
+/// listed and counted, and never interrupts by itself.
 // spec[impl notification.interrupt.built-in-trigger]
+// spec[impl notification.needs-you.reminds+2]
+pub const BUILT_IN_TRIGGERS: &str = r#"[
+{"name": "core.needs-you-here",
+ "on": [{"id": "opened", "event": "notification.opened",
+         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"]}}},
+        {"id": "louder", "event": "notification.updated",
+         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"], "urgency_rose": [true]}}}],
+ "overlap": "parallel", "parallel": 64,
+ "do": [{"deliver": ["present"]}]},
+{"name": "core.needs-you-remind",
+ "on": [{"id": "reminded", "event": "notification.reminded",
+         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"]}}}],
+ "overlap": "parallel", "parallel": 64,
+ "do": [{"deliver": ["present"]}]},
+{"name": "core.problem",
+ "on": [{"id": "opened", "event": "notification.opened",
+         "match": {"data": {"kind": ["problem"], "origin": ["declared"]}}}],
+ "overlap": "parallel", "parallel": 64,
+ "do": [{"deliver": ["mac"]}]}
+]"#;
+
+/// [`BUILT_IN_TRIGGERS`], parsed.
 pub fn built_in_triggers() -> Vec<Value> {
-    let declared = |kind: &str| json!({"kind": [kind], "origin": ["declared"]});
-    vec![
-        json!({
-            "name": "core.needs-you-here",
-            "on": [
-                {"id": "opened", "event": "notification.opened",
-                 "match": {"data": declared("needs_you")}},
-                {"id": "louder", "event": "notification.updated",
-                 "match": {"data": {"kind": ["needs_you"], "origin": ["declared"], "urgency_rose": [true]}}}
-            ],
-            "overlap": "parallel", "parallel": 64,
-            "do": [{"deliver": ["present"]}]
-        }),
-        // spec[impl notification.needs-you.reminds+2]
-        json!({
-            "name": "core.needs-you-remind",
-            "on": [{"id": "reminded", "event": "notification.reminded",
-                    "match": {"data": declared("needs_you")}}],
-            "overlap": "parallel", "parallel": 64,
-            "do": [{"deliver": ["present"]}]
-        }),
-        json!({
-            "name": "core.problem",
-            "on": [{"id": "opened", "event": "notification.opened",
-                    "match": {"data": declared("problem")}}],
-            "overlap": "parallel", "parallel": 64,
-            "do": [{"deliver": ["mac"]}]
-        }),
-        // spec[impl notification.mission.wakes-manager+2]
-        json!({
-            "name": "core.mission-needs-you",
-            "on": [{"id": "opened", "event": "notification.opened",
-                    "match": {"data": {"kind": ["needs_you"], "origin": ["declared"],
-                                       "mission": [{"exists": true}]}}}],
-            "overlap": "parallel", "parallel": 64,
-            "do": [{"deliver": ["manager"]}]
-        }),
-    ]
+    serde_json::from_str(BUILT_IN_TRIGGERS).unwrap_or_default()
 }
 
 /// The name every built-in trigger starts with. A person's trigger cannot take it.
@@ -108,6 +93,8 @@ mod tests {
 
     #[test]
     fn built_in_triggers_are_named_as_built_in_and_fire_on_declared_records_only() {
+        use serde_json::json;
+        assert_eq!(built_in_triggers().len(), 3);
         for definition in built_in_triggers() {
             assert!(
                 definition["name"]

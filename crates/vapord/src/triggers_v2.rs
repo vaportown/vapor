@@ -972,13 +972,30 @@ fn command(
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
-    if let TriggerChange::Create { name, .. } = &cmd.change
-        && name.starts_with(vapor_notify::BUILT_IN_PREFIX)
-    {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "names that start with core. belong to built-in triggers; choose another name",
-        ));
+    // Built-in triggers keep their names and definitions: a person enables or
+    // disables one, and copies it under another name to change it.
+    let built_in = |name: &str| name.starts_with(vapor_notify::BUILT_IN_PREFIX);
+    match &cmd.change {
+        TriggerChange::Create { name, .. } | TriggerChange::Update { name, .. }
+            if built_in(name) =>
+        {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "names that start with core. belong to built-in triggers; choose another name",
+            ));
+        }
+        TriggerChange::Update { .. } | TriggerChange::Remove => {
+            let target = cmd.target.as_deref().unwrap_or("");
+            if let Ok(Some(row)) = db.trigger(target)
+                && (row.owner == vapor_store::triggers::CORE || built_in(&row.name))
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "a built-in trigger is enabled or disabled, never edited or removed; copy it under another name to change it",
+                ));
+            }
+        }
+        _ => {}
     }
     // Enabling a trigger that runs a command or starts a session lets it act as
     // the person, so only the person does it, as only the person writes or fires

@@ -1943,6 +1943,12 @@ impl VaporClient {
     /// everything on an older daemon, on `POST /v1/events/emit`.
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
+    /// The session token the daemon issued for `session` in answer to this
+    /// wrapper's reports, once it has.
+    pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {
+        self.reports.session_token_for(session)
+    }
+
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
         let Some(ep) = &self.endpoint else {
             return Ok(());

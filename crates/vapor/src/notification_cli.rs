@@ -20,11 +20,11 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification resolve <id> [--reason withdrawn | expired | superseded | cleared]
 
 ls lists open records, newest first; --all adds resolved ones. status prints the
-needs-you count every surface shows. ack keeps a record open and stops its
-reminders; snooze hides it until the time given, then it returns. answer applies
-once: a second answer is refused and names the first. --seen refuses the answer if
-the record changed after the version you read. Only the person's local token
-answers; a session's token cannot. Answers print as JSON.";
+needs-you count every surface shows. ack marks a record seen; it stays open, still
+counts, and is reminded until it resolves. snooze hides it until the time given,
+then it returns. answer applies once: a second answer is refused and names the
+first. --seen refuses the answer if the record changed after the version you read.
+A session's own token cannot answer. Answers print as JSON.";
 
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 
@@ -34,10 +34,13 @@ const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 
 With no --choice the person answers with text. Two or more --choice options make
 it a choice; --many lets the person pick several. The command waits until the
-person answers, the request is withdrawn, or --wait seconds pass, then prints the
-record's state and resolution as JSON; --no-wait prints the record at once. The
-same --key asks again without opening a second request. --forum asks the Mission's
-Forum instead, as `vapor mission ask-question --text` does.";
+question resolves or --wait seconds pass, prints the record's state and resolution
+as JSON, and exits 0 when the person answered, 3 when the question expired, 4 when
+it was withdrawn or replaced, 5 when the person dismissed it, and 2 when the wait
+ran out first. --no-wait prints the record at once. While a question with the same
+--key is open, asking again finds it instead of opening a second one; once it is
+answered, the same key asks anew. Keys belong to the session that asks. --forum
+asks the Mission's Forum instead.";
 
 const REPORT_HELP: &str = "Leave the person a report or a problem.
 
@@ -181,7 +184,7 @@ fn notification(args: &[String]) -> Result<Plan, String> {
         }
         "status" | "count" => {
             only(&flags, &[], &what)?;
-            Ok(Plan::Read("/v2/notifications/count".into()))
+            Ok(Plan::Read("/v2/notifications?count_only=1".into()))
         }
         "show" => {
             only(&flags, &[], &what)?;
@@ -302,8 +305,6 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     }
     if let Some(key) = value(&flags, "--key") {
         body["key"] = json!(key);
-        // Asking again with the same key is the same request.
-        body["request_id"] = json!(format!("ask-{key}"));
     }
     let wait = match (value(&flags, "--wait"), value(&flags, "--no-wait")) {
         (Some(_), Some(_)) => return Err("Use --wait or --no-wait, not both.".into()),
@@ -462,10 +463,24 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             let id = record["id"].as_str().ok_or("The daemon named no record.")?;
             let settled = await_answer(&client, id, wait).await?;
             println!("{}", pretty(&settled));
-            // A wait that ran out without an answer is not success.
-            Ok(if settled["state"] == "resolved" { 0 } else { 2 })
+            Ok(ask_exit(&settled))
         }
         Plan::Help(_) | Plan::Forum(_) => Ok(0),
+    }
+}
+
+/// The exit code of a settled `vapor ask`: 0 answered, 3 expired, 4 withdrawn,
+/// replaced, or cleared, 5 dismissed, and 2 when the wait ran out first.
+fn ask_exit(settled: &Value) -> i32 {
+    if settled["state"] != "resolved" {
+        return 2;
+    }
+    let resolution = &settled["resolution"];
+    match resolution["reason"].as_str() {
+        Some("answered") if resolution["action"] == "dismiss" => 5,
+        Some("answered") => 0,
+        Some("expired") => 3,
+        _ => 4,
     }
 }
 
@@ -507,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             notification(&args("status")).unwrap(),
-            Plan::Read("/v2/notifications/count".into())
+            Plan::Read("/v2/notifications?count_only=1".into())
         );
         let (path, body) = write(notification(&args("snooze ntf_1 --for 2h")).unwrap());
         assert_eq!(path, "/v2/notifications/ntf_1/snooze");
@@ -564,7 +579,14 @@ mod tests {
             body.get("request").is_none(),
             "the daemon answers with text by default"
         );
-        assert_eq!(body["request_id"], "ask-ready");
+        assert_eq!(body["key"], "ready");
+        let Plan::Ask(again, _) = ask(&args("Ready? --no-wait --key ready")).unwrap() else {
+            panic!()
+        };
+        assert_ne!(
+            again["request_id"], body["request_id"],
+            "each ask is its own request; the key finds an open question"
+        );
         assert_eq!(
             ask(&args("--forum Is it done?")).unwrap(),
             Plan::Forum("Is it done?".into())
@@ -578,6 +600,18 @@ mod tests {
             (Some("problem"), Some("all"))
         );
         assert_eq!(write(report(&args("Done")).unwrap()).1["kind"], "report");
+    }
+
+    #[test]
+    fn ask_exits_by_how_the_question_resolved() {
+        let settled = |reason: &str, action: Option<&str>| json!({"state": "resolved", "resolution": {"reason": reason, "action": action}});
+        assert_eq!(ask_exit(&settled("answered", Some("reply"))), 0);
+        assert_eq!(ask_exit(&settled("answered", Some("dismiss"))), 5);
+        assert_eq!(ask_exit(&settled("expired", None)), 3);
+        for reason in ["withdrawn", "superseded", "cleared"] {
+            assert_eq!(ask_exit(&settled(reason, None)), 4);
+        }
+        assert_eq!(ask_exit(&json!({"state": "open"})), 2);
     }
 
     #[test]

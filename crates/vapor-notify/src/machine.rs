@@ -45,7 +45,8 @@ pub struct Lifecycle {
     /// How many reports of the need this record has taken.
     pub count: u32,
     /// How many times it was due to be shown: 0 when it opened, one more for each
-    /// reminder and each snooze that ended. A delivery names its round.
+    /// reminder, each snooze that ended, and each rise in urgency. A delivery names
+    /// its round.
     pub round: u32,
     /// When the next reminder is due, while one is armed.
     pub remind_at: Option<Timestamp>,
@@ -121,9 +122,12 @@ impl Effect {
     }
 }
 
-/// Whether a record waits on reminders: a needs-you record that may interrupt.
+/// Whether a record waits on reminders: a needs-you record that was declared and may
+/// interrupt. A record Vapor detected is listed and counted, never reminded.
 pub fn reminds(content: &Content) -> bool {
-    content.kind == Kind::NeedsYou && content.urgency != Urgency::Passive
+    content.kind == Kind::NeedsYou
+        && content.urgency != Urgency::Passive
+        && content.origin.how == How::Declared
 }
 
 /// The wait before the reminder after `round`.
@@ -206,7 +210,13 @@ pub fn step(
             if *changed {
                 next.updated = later(life.updated, now);
             }
-            if next.remind_at.is_none() && life.state == State::Open && reminds(content) {
+            // A rise in urgency is shown again, as a round of its own.
+            if *urgency_rose {
+                next.round = next.round.saturating_add(1);
+            }
+            if !reminds(content) {
+                next.remind_at = None;
+            } else if next.remind_at.is_none() || *urgency_rose {
                 next.remind_at = Some(after(now, remind_after(next.round)));
             }
             Effect::Updated {
@@ -214,9 +224,10 @@ pub fn step(
             }
         }
         Command::Acknowledge if life.state == State::Acknowledged => Effect::Nothing,
+        // Seen, still open and still counted. Reminders go on until the record
+        // resolves.
         Command::Acknowledge => {
             next.state = State::Acknowledged;
-            next.remind_at = None;
             Effect::Acknowledged
         }
         Command::Snooze { until } => {
@@ -239,11 +250,11 @@ pub fn step(
                 }
                 next.snoozed_until = None;
                 next.round = next.round.saturating_add(1);
-                if life.state == State::Open && reminds(content) {
+                if reminds(content) {
                     next.remind_at = Some(after(now, remind_after(next.round)));
                 }
                 Effect::Reminded { snooze_ended: true }
-            } else if life.state == State::Open && life.remind_at.is_some_and(|at| at <= now) {
+            } else if life.remind_at.is_some_and(|at| at <= now) {
                 next.round = next.round.saturating_add(1);
                 next.remind_at = Some(after(now, remind_after(next.round)));
                 Effect::Reminded {
@@ -437,18 +448,25 @@ mod tests {
         assert_eq!(same.count, 3);
     }
 
+    // Acknowledged means seen: the record stays open, and it is reminded until it
+    // resolves.
+    // spec[verify notification.needs-you.reminds+2]
     #[test]
-    fn acknowledging_stops_reminders_and_keeps_the_record_open() {
+    fn acknowledging_keeps_the_record_open_and_reminded() {
         let c = content();
         let life = open(&c, t(0));
         assert_eq!(life.remind_at, Some(t(REMIND_FIRST_MS)));
         let (acked, effect) = step(&life, &c, &Command::Acknowledge, t(1)).unwrap();
         assert_eq!(effect, Effect::Acknowledged);
         assert_eq!(acked.state, State::Acknowledged);
-        assert_eq!(acked.remind_at, None);
         assert!(acked.resolution.is_none());
-        let (_, again) = step(&acked, &c, &Command::Due, t(REMIND_MAX_MS * 4)).unwrap();
-        assert_eq!(again, Effect::Nothing, "no reminder once acknowledged");
+        let (_, again) = step(&acked, &c, &Command::Due, t(REMIND_FIRST_MS)).unwrap();
+        assert_eq!(
+            again,
+            Effect::Reminded {
+                snooze_ended: false
+            }
+        );
         assert_eq!(
             step(&acked, &c, &Command::Acknowledge, t(2)).unwrap().1,
             Effect::Nothing
@@ -501,6 +519,35 @@ mod tests {
         let mut passive = c.clone();
         passive.urgency = Urgency::Passive;
         assert_eq!(open(&passive, t(0)).remind_at, None);
+        let mut detected = c.clone();
+        detected.origin.how = How::Detected;
+        assert_eq!(
+            open(&detected, t(0)).remind_at,
+            None,
+            "detected records are not reminded"
+        );
+    }
+
+    #[test]
+    fn a_rise_in_urgency_is_a_round_of_its_own() {
+        let mut c = content();
+        c.urgency = Urgency::Passive;
+        let life = open(&c, t(0));
+        let mut louder = c.clone();
+        louder.urgency = Urgency::Active;
+        let (next, effect) = step(
+            &life,
+            &louder,
+            &Command::Report {
+                changed: true,
+                urgency_rose: true,
+            },
+            t(5),
+        )
+        .unwrap();
+        assert_eq!(effect, Effect::Updated { urgency_rose: true });
+        assert_eq!(next.round, 1);
+        assert_eq!(next.remind_at, Some(t(5 + remind_after(1))));
     }
 
     #[test]
@@ -595,7 +642,7 @@ mod tests {
                         if before.state == State::Acknowledged {
                             prop_assert_ne!(next.state, State::Open);
                         }
-                        if next.state != State::Open {
+                        if next.state == State::Resolved {
                             prop_assert_eq!(next.remind_at, None);
                         }
                         if effect == Effect::Answered {

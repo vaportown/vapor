@@ -45,9 +45,8 @@ pub const MAX_RUN_SECS: u32 = 600;
 pub const MAX_PROMPT_BYTES: usize = 8192;
 /// The longest project folder a `start` action may name, in bytes.
 pub const MAX_PROJECT_BYTES: usize = 1024;
-/// The surfaces a `deliver` action may name. `present` is wherever the person is,
-/// and `manager` is the manager of the notification's Mission.
-pub const SURFACES: &[&str] = &["present", "mac", "tui", "ios", "manager"];
+/// The surfaces a `deliver` action may name. `present` is wherever the person is.
+pub const SURFACES: &[&str] = &["present", "mac", "tui", "ios"];
 /// The providers a `start` action may name; routing picks one when it names none.
 pub const PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 
@@ -507,14 +506,15 @@ impl Action {
                 .ok()
                 .filter(|list| {
                     list.len() <= SURFACES.len()
-                        && list.iter().enumerate().all(|(i, s)| {
-                            SURFACES.contains(&s.as_str()) && !list[..i].contains(s)
-                        })
+                        && list
+                            .iter()
+                            .enumerate()
+                            .all(|(i, s)| SURFACES.contains(&s.as_str()) && !list[..i].contains(s))
                 })
                 .ok_or_else(|| {
                     fail(
                         at,
-                        "deliver is a list of surfaces, each once: present, mac, tui, ios, or manager",
+                        "deliver is a list of surfaces, each once: present, mac, tui, or ios",
                     )
                 })?;
             return Ok(Self::Deliver { surfaces });
@@ -1272,13 +1272,13 @@ mod tests {
         };
         let ok = on(
             "notification.opened",
-            json!({"deliver": ["present", "manager"]}),
+            json!({"deliver": ["present", "mac"]}),
         )
         .unwrap();
         assert_eq!(
             ok.actions,
             vec![Action::Deliver {
-                surfaces: vec!["present".into(), "manager".into()]
+                surfaces: vec!["present".into(), "mac".into()]
             }]
         );
         assert_eq!(Definition::parse(&ok.to_json()).unwrap(), ok);

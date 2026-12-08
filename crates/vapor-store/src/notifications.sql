@@ -40,8 +40,10 @@ CREATE INDEX IF NOT EXISTS notifications_due ON notifications(due) WHERE due IS 
 CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session, key) WHERE state <> 'resolved';
 CREATE INDEX IF NOT EXISTS notifications_resolved ON notifications(changed) WHERE state = 'resolved';
 -- Each write through a route names a request id, so a repeat answers as the first did.
+-- The writer is `user` or `session/<id>`: a repeat from another writer is refused.
 CREATE TABLE IF NOT EXISTS notification_commands (
     request_id TEXT PRIMARY KEY,
+    writer TEXT NOT NULL,
     notification TEXT NOT NULL,
     verb TEXT NOT NULL,
     response TEXT NOT NULL,
