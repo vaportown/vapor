@@ -189,12 +189,13 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
             else:
                 executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
                 repack()
-                executable(tools / "cp", r'''#!/usr/bin/env python3
-import pathlib, shutil, sys
-source, destination = map(pathlib.Path, sys.argv[-2:])
-if source.name == "vapord":
-    sys.exit(23)
-shutil.copyfile(source, destination)
+                # A shell cp, like curl above: a Python one started an interpreter per copy.
+                executable(tools / "cp", r'''#!/bin/sh
+source=""
+destination=""
+for argument; do source="$destination"; destination="$argument"; done
+[ "${source##*/}" = vapord ] && exit 23
+exec /bin/cp "$source" "$destination"
 ''')
             install(expect_success=False)
             assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
