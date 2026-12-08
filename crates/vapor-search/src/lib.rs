@@ -24,6 +24,11 @@
 //! with a `partial` field replaces them. On a file upgraded from an older version the
 //! two answers can differ where `_vapor_search_fts` held rows `_vapor_vec_index` did
 //! not (or missed some): the copy here is built from `_vapor_vec_index` alone.
+//!
+//! Known limits of the link check on `search.db`: it runs just before the open, so a
+//! link put in place between the two is followed, and it looks at the file and its
+//! companions, not at the state folder, which may itself be a link. Both need write
+//! access to that folder.
 
 mod legacy;
 mod query;

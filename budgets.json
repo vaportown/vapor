@@ -44,7 +44,7 @@
       "max": 40,
       "unit": "us",
       "goal": 15,
-      "note": "What the search log's triggers add to one search document write on a file-backed vapor.db (release): the median index_document time with the log less the median without it, over 2,000 new documents each written alternately, best of three runs. Each write logs two entries. Linux CI measured 13.2 us on Intel Xeon 6973P-C, 24.0 us on AMD EPYC 9V74, and 31.6 us on AMD EPYC 7763; the limit is 1.25 times the highest reading."
+      "note": "What the search log's triggers add to one search document write (release): 5 batches of 400 new documents, each written to an in-memory vapor.db with the log and to one without, in alternating order; each batch's figure is the median of its pairs' differences, and the reading is the lowest batch. In memory, so disk noise does not swamp the effect. Each write logs two entries. The limit is about twice the slowest runner class's reading: PENDING."
     },
     "vt_parse_mb_per_sec": {
       "min": 130,

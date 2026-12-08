@@ -219,7 +219,8 @@ impl SqliteConn {
         }
     }
     /// Runs a batch as it is: a batch may have run some of its statements before one
-    /// fails, so it is never run again.
+    /// fails, so it is never run again. It gets no search log repair, so no batch may
+    /// write `_vapor_vec_index` or a decision's status.
     pub fn exec_batch(&self, sql: &str) -> Result<(), String> {
         self.0.execute_batch(sql).map_err(|e| e.to_string())
     }

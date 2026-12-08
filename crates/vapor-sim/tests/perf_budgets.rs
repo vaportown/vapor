@@ -124,9 +124,7 @@ fn measure_hot_path_budgets() {
             "PERF_METRIC search_query_small_ms_p95={:.2}",
             query_us / 1000.0
         );
-        let added = (0..3)
-            .map(|_| search_log_write_us(2_000))
-            .fold(f64::INFINITY, f64::min);
+        let added = search_log_write_us(5, 400);
         println!("PERF_METRIC search_log_write_added_us_p50={added:.2}");
     }
 }
@@ -336,44 +334,48 @@ fn event_record_us(warm: u64, samples: u64) -> (f64, f64) {
     (at(95), at(99))
 }
 
-/// What the search log adds to every search document write: the median time of
-/// `index_document` on a file-backed `vapor.db` that keeps the log, less the median on
-/// one that does not, over `writes` new documents each, written alternately. Each
-/// write logs two entries (the old row's removal and the new row), as a rewrite does.
-fn search_log_write_us(writes: usize) -> f64 {
-    let dir = std::env::temp_dir().join(format!(
-        "vapor-perf-search-log-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let plain = vapor_store::VaporStore::open(&dir.join("plain").join("vapor.db"), "perf").unwrap();
-    let logged =
-        vapor_store::VaporStore::open(&dir.join("logged").join("vapor.db"), "perf").unwrap();
+/// What the search log adds to every search document write: `batches` batches of
+/// `pairs` new documents, each written to an in-memory `vapor.db` with the log and one
+/// without; each batch's figure is the median of its pairs' differences, and the
+/// result is the lowest batch. Each write logs two entries (the old row's removal and
+/// the new row), as a rewrite does.
+fn search_log_write_us(batches: usize, pairs: usize) -> f64 {
+    // In memory, so the figure is the triggers' work and not the disk's; the two
+    // stores are written in turn, in alternating order, so a slow moment lands on a
+    // pair and not on one side.
+    let plain = vapor_store::VaporStore::open_in_memory("perf").unwrap();
+    let logged = vapor_store::VaporStore::open_in_memory("perf").unwrap();
     logged.enable_search_log().unwrap();
-    let mut times = [Vec::with_capacity(writes), Vec::with_capacity(writes)];
-    for i in 0..writes {
-        for (slot, db) in [&plain, &logged].into_iter().enumerate() {
-            let body = format!("Relay scrub {i} removes source_path at every depth.");
-            let t0 = Instant::now();
-            db.index_document(
-                &format!("forum_post:p{i}"),
-                "forum_post",
-                "vapor",
-                "Relay",
-                &body,
-                false,
-            )
-            .unwrap();
-            times[slot].push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        }
-    }
-    drop((plain, logged));
-    let _ = std::fs::remove_dir_all(&dir);
-    let median = |samples: &mut Vec<f64>| {
-        samples.sort_by(|a, b| a.total_cmp(b));
-        samples[samples.len() / 2]
+    let write = |db: &vapor_store::VaporStore, n: usize| {
+        let body = format!("Relay scrub {n} removes source_path at every depth.");
+        let t0 = Instant::now();
+        db.index_document(
+            &format!("forum_post:p{n}"),
+            "forum_post",
+            "vapor",
+            "Relay",
+            &body,
+            false,
+        )
+        .unwrap();
+        t0.elapsed().as_secs_f64() * 1_000_000.0
     };
-    let [mut plain, mut logged] = times;
-    (median(&mut logged) - median(&mut plain)).max(0.0)
+    let mut best = f64::INFINITY;
+    for batch in 0..batches {
+        let mut diffs: Vec<f64> = (0..pairs)
+            .map(|i| {
+                let n = batch * pairs + i;
+                if i % 2 == 0 {
+                    let without = write(&plain, n);
+                    write(&logged, n) - without
+                } else {
+                    let with = write(&logged, n);
+                    with - write(&plain, n)
+                }
+            })
+            .collect();
+        diffs.sort_by(|a, b| a.total_cmp(b));
+        best = best.min(diffs[diffs.len() / 2]);
+    }
+    best.max(0.0)
 }
