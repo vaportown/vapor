@@ -107,6 +107,12 @@ impl EventLogNotes {
         self.closing.send_replace(true);
     }
 
+    /// Whether shutdown has begun, for work on the blocking pool that stops between
+    /// batches.
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
     /// How many broadcasts the log failed to record, and when the latest was lost.
     pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
         let lost = self.lost.load(Ordering::Relaxed);

@@ -597,3 +597,90 @@ async fn routes_name_triggers_exactly_and_commands_refuse_what_they_ignore() {
         "{created}"
     );
 }
+
+// `update` replaces a definition: it checks the revision and the definition, keeps
+// the owner and whether the trigger is enabled, and a firing recorded under the
+// old definition runs nothing.
+#[tokio::test]
+async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let id = create(addr, "c", on_end_emit()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let command = |request: &str, extra: Value| {
+        let mut body = json!({"request_id": request, "command": "update", "trigger": "on-end", "definition": on_end_emit()});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+    let mut ran = on_end_emit();
+    ran["do"] = json!([{"run": "make"}]);
+    let mut big = on_end_emit();
+    big["on"][0]["match"] = json!({"data": {"k": vec!["v".repeat(200); 100]}});
+    for (body, status) in [
+        (command("u1", json!({"expected_revision": 7})), 409),
+        (command("u2", json!({"enabled": true})), 400),
+        (command("u3", json!({"owner": "someone"})), 400),
+        (command("u4", json!({"definition": ran})), 400),
+        (command("u5", json!({"definition": big})), 400),
+    ] {
+        let (got, answer) = post(addr, "/v2/triggers/commands", body).await;
+        assert_eq!(got, status, "{answer}");
+    }
+
+    let disable = json!({"request_id": "d", "command": "disable", "trigger": "on-end"});
+    assert_eq!(post(addr, "/v2/triggers/commands", disable).await.0, 200);
+    // A firing recorded under revision 2, and not finished, as a crash leaves it.
+    let db = state.vapor_store().unwrap();
+    let row = db.trigger(&id).unwrap().unwrap();
+    let at = vapor_events::Timestamp::from_millis(1);
+    let starting = vapor_store::triggers::NewFiring {
+        id: format!("{id}:manual/old"),
+        trigger: id.clone(),
+        trigger_name: row.name.clone(),
+        revision: row.revision,
+        key: "manual/old".into(),
+        source: "manual".into(),
+        suppressed: None,
+        count: 1,
+        first_event: None,
+        last_event: None,
+        first: at,
+        last: at,
+        trust: vapor_events::Trust::Internal,
+        depth: 0,
+        refs: Default::default(),
+        root: None,
+        merge: false,
+    };
+    db.record_firings(&state.host_id().0, None, None, &[starting], at)
+        .ok()
+        .unwrap();
+
+    let mut renamed = on_end_emit();
+    renamed["do"] = json!([{"notify": "changed"}]);
+    let (status, updated) = post(
+        addr,
+        "/v2/triggers/commands",
+        command(
+            "u6",
+            json!({"definition": renamed, "expected_revision": row.revision}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    let shown = get(addr, "/v2/triggers/on-end").await;
+    assert_eq!(shown["enabled"], false, "{shown}");
+    assert_eq!(shown["owner"], "user");
+    assert_eq!(shown["revision"], row.revision + 1);
+    assert_eq!(shown["definition"]["do"][0]["notify"], "changed");
+
+    state.run_triggers().await.unwrap();
+    let old = &firings(addr, "on-end").await[0];
+    assert_eq!(old["state"], "failed", "{old}");
+    assert!(old["reason"].as_str().unwrap().contains("changed"), "{old}");
+    assert!(events_of(addr, "user.session-finished").await.is_empty());
+}

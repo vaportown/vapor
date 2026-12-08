@@ -189,6 +189,7 @@ fn new_firing(trigger: &Armed, key: FiringKey, source: String, event: Option<&Ev
         depth: event.map_or(0, |e| e.depth),
         refs: event.map_or_else(Refs::default, |e| e.refs.clone()),
         root: None,
+        merge: false,
     }
 }
 
@@ -216,17 +217,20 @@ fn evaluate(
     for event in events {
         let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
         for (index, trigger) in triggers.iter().enumerate() {
-            let (source, suppressed) = match decide(trigger, event, &chain, unfinished[index]) {
-                Outcome::NoMatch(_) => continue,
-                // The event joins the firing that is still running. No action at
-                // this build outlives its pass, so the store holds no such firing
-                // when events are decided; run and start will fold it in there.
-                Outcome::Merge { .. } => continue,
-                Outcome::Fire { source } => (source, None),
-                Outcome::Suppress { source, reason } => (source, Some(reason.as_str().to_owned())),
-            };
+            let (source, suppressed, merge) =
+                match decide(trigger, event, &chain, unfinished[index]) {
+                    Outcome::NoMatch(_) => continue,
+                    // The event joins the firing still starting and raises its count,
+                    // in the transaction that moves the cursor.
+                    Outcome::Merge { source } => (source, None, true),
+                    Outcome::Fire { source } => (source, None, false),
+                    Outcome::Suppress { source, reason } => {
+                        (source, Some(reason.as_str().to_owned()), false)
+                    }
+                };
             let mut firing = new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
             firing.suppressed = suppressed;
+            firing.merge = merge;
             firing.root = Some(root);
             firings.push(firing);
         }
@@ -408,8 +412,13 @@ fn pass(state: &DaemonState) -> Result<usize, String> {
             #[cfg(test)]
             TriggerNotes::hook(&notes.before_record, &db, &host);
             for chunk in chunks {
-                // The store's lock is not fair: leave a gap a waiting append can use.
                 if !first {
+                    // Shutdown does not wait for a long catch-up: it stops between
+                    // chunks, and the next start goes on from the cursor.
+                    if state.event_log().is_closing() {
+                        return Ok(recorded);
+                    }
+                    // The store's lock is not fair: leave a gap a waiting append can use.
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 first = false;
@@ -794,6 +803,10 @@ fn fire(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<
         }
         None => None,
     };
+    // A firing by hand is recorded and finished under the evaluator's pass lock, so
+    // no pass decides an event while it is starting.
+    let notes = state.triggers();
+    let _one = notes.pass.lock().unwrap_or_else(|e| e.into_inner());
     if replayed.is_none() {
         let trigger = arm(&row).map_err(store_error)?;
         let firing = new_firing(&trigger, key, "manual".into(), None);
@@ -1407,5 +1420,125 @@ mod tests {
         };
         let listed = dispatch(&state, &db, request).ok().unwrap();
         assert!(listed["skipped_events"].as_u64().unwrap() > 0, "{listed}");
+    }
+
+    // An event decided while a firing of a coalescing trigger is starting joins
+    // that firing and raises its count, in the transaction that moves the cursor:
+    // a matched event never leaves no record.
+    #[tokio::test]
+    async fn an_event_decided_while_a_firing_is_starting_raises_its_count() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let id = create_with(
+            &state,
+            json!({"name": "c", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}),
+        );
+        state.run_triggers().await.unwrap();
+        let db = state.vapor_store().unwrap();
+        let host = state.host_id().0.clone();
+        let (generation, triggers) = armed(&state, &db).unwrap();
+        // A firing by hand, recorded and not finished yet.
+        let manual = new_firing(
+            &triggers[0],
+            FiringKey::Manual("m".into()),
+            "manual".into(),
+            None,
+        );
+        db.record_firings(&host, None, None, &[manual], now())
+            .unwrap();
+        ended(&state);
+        let cursor = db.event_cursor(EVALUATOR, now()).unwrap();
+        let page = db
+            .events_after(&host, cursor, PAGE, &EventFilter::default())
+            .unwrap();
+        let open = unfinished(&db, &triggers).unwrap();
+        assert_eq!(open, vec![1]);
+        for chunk in evaluate(&db, &triggers, &open, &page.events, page.next) {
+            db.record_firings(
+                &host,
+                Some(generation),
+                Some((cursor, chunk.through)),
+                &chunk.firings,
+                now(),
+            )
+            .ok()
+            .unwrap();
+        }
+        let firings = db.firings(&id, 10).unwrap();
+        assert_eq!(firings.len(), 1, "the event joined the open firing");
+        assert_eq!(firings[0].count, 2);
+        assert_eq!(firings[0].last_event, page.events.last().map(|e| e.seq));
+        // Once nothing is starting, a merge is recorded as a firing of its own.
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        let firings_before = db.firings(&id, 10).unwrap().len();
+        let (generation, triggers) = armed(&state, &db).unwrap();
+        let cursor = db.event_cursor(EVALUATOR, now()).unwrap();
+        let page = db
+            .events_after(&host, cursor, PAGE, &EventFilter::default())
+            .unwrap();
+        for chunk in evaluate(&db, &triggers, &[1], &page.events, page.next) {
+            db.record_firings(
+                &host,
+                Some(generation),
+                Some((cursor, chunk.through)),
+                &chunk.firings,
+                now(),
+            )
+            .ok()
+            .unwrap();
+        }
+        assert_eq!(db.firings(&id, 10).unwrap().len(), firings_before + 1);
+    }
+
+    // A firing by hand waits for a pass in progress, so no pass decides an event
+    // while it is starting.
+    #[tokio::test]
+    async fn a_manual_fire_waits_for_a_pass_in_progress() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let id = create_with(
+            &state,
+            json!({"name": "c", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}),
+        );
+        let db = state.vapor_store().unwrap();
+        let held = state.triggers().pass.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let firing = std::thread::spawn({
+            let (state, db, id) = (state.clone(), db.clone(), id.clone());
+            move || {
+                let fired = fire(
+                    &state,
+                    &db,
+                    &id,
+                    &Bytes::from_static(br#"{"request_id": "m"}"#),
+                )
+                .is_ok();
+                done_tx.send(()).unwrap();
+                fired
+            }
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the fire did not wait for the pass"
+        );
+        drop(held);
+        assert!(firing.join().unwrap());
+        assert_eq!(db.firings(&id, 10).unwrap()[0].state, "done");
+    }
+
+    // Shutdown stops a pass between chunks; the next start goes on from the cursor.
+    #[tokio::test]
+    async fn a_pass_stops_between_chunks_at_shutdown() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        for _ in 0..(CHUNK * 3) {
+            ended(&state);
+        }
+        state.event_log().close();
+        let recorded = state.run_triggers().await.unwrap();
+        assert!(
+            recorded > 0 && recorded <= CHUNK,
+            "{recorded} firings after shutdown began"
+        );
     }
 }

@@ -144,6 +144,11 @@ pub struct NewFiring {
     /// The position of the earliest event in its cause chain, or `None` for a
     /// firing by hand. Firings are counted per root against [`MAX_ROOT_FIRINGS`].
     pub root: Option<u64>,
+    /// Folds the event into the trigger's oldest firing still `starting`, raising
+    /// its count, in the same transaction as the cursor. When none is starting any
+    /// more, the firing is recorded as a new one, so a matched event always leaves
+    /// a record.
+    pub merge: bool,
 }
 
 /// The most triggers one host holds.
@@ -591,6 +596,22 @@ fn insert_firing(
     if exists.is_empty() {
         return Ok((false, None));
     }
+    if firing.merge {
+        let folded = conn.execute(
+            "UPDATE trigger_firings SET count = count + 1, last_event = ?2, last_at = ?3, updated = ?4 \
+             WHERE rowid = (SELECT rowid FROM trigger_firings \
+                            WHERE trigger_id = ?1 AND state = 'starting' ORDER BY rowid LIMIT 1)",
+            &[
+                firing.trigger.as_str().into(),
+                opt_int(firing.last_event),
+                int(firing.last.millis()),
+                int(now.millis()),
+            ],
+        )?;
+        if folded > 0 {
+            return Ok((false, None));
+        }
+    }
     // spec[impl trigger.loop.depth]
     // One root event causes at most MAX_ROOT_FIRINGS firings, whatever the overlap
     // policy, across pages and restarts: the next is recorded suppressed, once, with
@@ -885,6 +906,7 @@ mod tests {
             depth: 0,
             refs: Refs::default(),
             root: first_event,
+            merge: false,
         }
     }
 
