@@ -53,6 +53,7 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 | **`vapor-tui`** | Headless `ratatui::TestBackend` snapshots + **`proptest` PBT** (resize, fuzz, and key-sequence crash freedom, Kitty APC chunking, OSC 8 safety) + **DST chaos snapshots** in `vapor-sim` | **No TLA+, Lean 4, or Kani** (high-velocity visual UI; CBMC chokes on floats and UI crates) |
 | **`vapord`** | Loopback HTTP/WS + Unix-socket integration tests + `PoolLedger::verify_invariants()` + `vapor-plugin-host` tests | Lean 4, Kani |
 | **`vapor`** | CLI parser unit tests + live-PTY end-to-end swap tests (`portable-pty` + mock CLIs) | Lean 4, Kani |
+| **`vapor-view`** | Seeded network simulation in virtual time (`tests/simulation.rs`, with a loopback TURN server) + **`proptest` PBT** on every parser + the wire fixture `fixtures/view-v1.json`; the WebRTC peer builds on Apple platforms only, so its simulations and `view_loopback_ms_p50` run on the macOS runner | TLA+, Lean 4, Kani |
 | **`vapor-sim`** | Seeded DST (`FaultConfig::aggressive()`, determinism check, and `specs/validate_trace.py` trace validation against TLA+) | None |
 
 ---

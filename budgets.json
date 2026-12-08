@@ -52,6 +52,13 @@
       "goal": 6.0,
       "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB. Raised 7.0 -> 7.26 MiB for the event log, by its measured growth on x86_64 glibc (7,197,984 -> 7,466,448 bytes). Raised 7.26 -> 7.31 MiB for the trigger core, by its measured growth on x86_64 glibc (7,479,512 -> 7,656,592 bytes). Raised 7.31 -> 7.38 MiB for the report route, by its measured growth on x86_64 glibc (7,658,984 -> 7,731,816 bytes). Raised 7.38 -> 7.49 MiB for trigger actions, by its measured growth on x86_64 glibc (7,731,944 -> 7,844,344 bytes). Raised 7.49 -> 7.67 MiB for approval requests, by their measured growth on x86_64 glibc (7,846,008 -> 8,024,168 bytes). Raised 7.67 -> 7.76 MiB for the approval floor's command reader, by its measured growth on x86_64 glibc (8,024,168 -> 8,125,976 bytes). Raised 7.76 -> 7.83 MiB for the trigger start action, by its measured growth on x86_64 glibc (8,124,784 -> 8,207,648 bytes). Raised 7.83 -> 7.87 MiB for the Claude and agy approval readers, by their measured growth on x86_64 glibc (8,207,648 -> 8,243,008 bytes). Raised 7.87 -> 7.89 MiB for the Codex approval layouts, by their measured growth on x86_64 glibc (8,243,008 -> 8,261,056 bytes). Raised 7.89 -> 7.9 MiB for the session inbox and landing tables, by their measured growth on x86_64 glibc (8,261,056 -> 8,281,360 bytes)."
     },
+    "view_loopback_ms_p50": {
+      "max": 5,
+      "unit": "ms",
+      "goal": 3,
+      "runner": "macos",
+      "note": "p50 time from the host's view transport taking an H.264 access unit to the viewer's transport handing it back whole, over a simulated path with a 5 ms round trip (2.5 ms each way), with virtual time charged for the transport's own computing (release, macOS runner, best of three runs of 150 frames of 4 to 20 KB at 30 frames a second). Measures the transport alone: the encoder and decoder are in the apps. A debug build on Apple silicon measured 3.32 ms."
+    },
     "installed_executables_mb": {
       "max": 13.87,
       "unit": "MiB",

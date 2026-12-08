@@ -65,6 +65,9 @@ failures = []
 ratchets = []
 
 for key, spec in budgets.items():
+    # Budgets marked for the macOS runner are checked by scripts/check-view-budgets.sh.
+    if spec.get("runner", "linux") != "linux":
+        continue
     if key not in measured:
         failures.append(f"missing metric {key}")
         continue

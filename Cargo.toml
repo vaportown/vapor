@@ -14,6 +14,7 @@ members = [
     "crates/vapor",
     "crates/vapor-sim",
     "crates/vapor-runtime",
+    "crates/vapor-view",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ vapor-providers = { version = "0.7.7", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.7", path = "crates/vapor-store" }
 vapor-app-core = { version = "0.7.7", path = "crates/vapor-app-core" }
 vapor-tui = { version = "0.7.7", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.7", path = "crates/vapor-view" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

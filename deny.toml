@@ -35,6 +35,7 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-sim" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-runtime" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-view" },
 ]
 
 [bans]

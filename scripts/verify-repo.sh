@@ -26,13 +26,13 @@ for wf in "$ROOT_DIR"/.github/workflows/*.yml "$ROOT_DIR"/.github/workflows/*.ya
   done < <(grep -E '^[[:space:]]*(-[[:space:]]*)?uses:' "$wf" || true)
 done
 
-# 2. Enforce zero-I/O crate boundary: vapor-proto, vapor-events, vapor-triggers, vapor-core, and vapor-vt must never depend
+# 2. Enforce zero-I/O crate boundary: vapor-proto, vapor-events, vapor-triggers, vapor-core, vapor-vt, and vapor-view must never depend
 #    on async/network/PTY runtimes (tokio, axum, reqwest, portable-pty).
 if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
   cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-core", "vapor-vt"}
+pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-core", "vapor-vt", "vapor-view"}
 forbidden = {"tokio", "axum", "reqwest", "portable-pty"}
 errs = []
 for pkg in data["packages"]:
@@ -49,7 +49,20 @@ if errs:
 ' || FAIL=1
 fi
 
+# 3. The daemon, the CLI, and the shipped app core never link the remote view transport:
+#    its WebRTC and TURN code runs in a separate helper and, later, in the viewer apps.
+if command -v cargo >/dev/null 2>&1; then
+  for spec in "vapord" "vapor" "vapor-runtime" "vapor-app-core --features native-session"; do
+    # shellcheck disable=SC2086
+    if cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p $spec -e normal --target all --prefix none \
+      | grep -Eq '^(vapor-view|str0m|turn-client-proto) '; then
+      echo "FAIL: ${spec%% *} links the remote view transport" >&2
+      FAIL=1
+    fi
+  done
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (workflows SHA-pinned with permissions; pure crate boundaries intact)."
+echo "verify-repo OK (workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI)."
