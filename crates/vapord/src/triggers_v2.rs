@@ -6,8 +6,9 @@
 //! only thing it shares with a publisher is the store's lock, which it holds for
 //! one bounded transaction at a time.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -30,9 +31,17 @@ use crate::state::DaemonState;
 
 /// How many events the evaluator reads at a time.
 const PAGE: usize = 64;
-/// The most firings one transaction records. One event may need more (one per
-/// trigger it matches); it is never split, so its cursor step stays atomic.
-const CHUNK: usize = 256;
+/// The most firings one transaction records, so a catch-up never holds the store
+/// long enough to push a publisher past its append limit. One event may need more
+/// (one per trigger it matches); it is never split, so its cursor step stays atomic.
+const CHUNK: usize = 32;
+/// The first wait before retrying a pass that failed, doubled up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// The largest definition a command may carry, in bytes of compact JSON.
+const MAX_DEFINITION: usize = 16 * 1024;
+/// The largest body a trigger route reads.
+const MAX_BODY: usize = 64 * 1024;
 /// The most firings `GET /v2/triggers/<id>/firings` returns.
 const MAX_FIRINGS: usize = 500;
 
@@ -48,15 +57,60 @@ impl Writer {
     pub(crate) const PERSON: Self = Self { owner: "user" };
 }
 
+/// A test hook that sees the store and the host, run once.
+#[cfg(test)]
+pub(crate) type StoreHook = fn(&VaporStore, &str);
+/// A test hook that sees how many firings a chunk held; `true` ends the pass.
+#[cfg(test)]
+pub(crate) type AfterRecord = fn(usize) -> bool;
+
 /// The evaluator's memory: triggers parsed at one generation of the stored ones,
 /// and the lock that lets one pass run at a time.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerNotes {
     armed: StdMutex<Option<(u64, Arc<Vec<Armed>>)>>,
     pass: StdMutex<()>,
-    /// Tests run this after a pass records firings and before their actions run.
+    /// Events retention removed before the evaluator read them, since the daemon
+    /// started. They were never evaluated.
+    skipped: AtomicU64,
+    /// The first wait before retrying a failed pass; zero means [`RETRY_FIRST`].
     #[cfg(test)]
-    pub(crate) after_record: StdMutex<Option<fn() -> bool>>,
+    pub(crate) retry: StdMutex<Duration>,
+    /// Tests run this after a pass records a chunk of firings, with how many, and
+    /// before their actions run; `true` ends the pass there.
+    #[cfg(test)]
+    pub(crate) after_record: StdMutex<Option<AfterRecord>>,
+    /// Tests run this once, after a pass or a manual fire decides and before it records.
+    #[cfg(test)]
+    pub(crate) before_record: StdMutex<Option<StoreHook>>,
+    /// Tests run this once, after a firing's actions are built and before they are written.
+    #[cfg(test)]
+    pub(crate) before_finish: StdMutex<Option<StoreHook>>,
+    /// Tests set this to fail the next pass before it reads anything.
+    #[cfg(test)]
+    pub(crate) fail_next: std::sync::atomic::AtomicBool,
+}
+
+impl TriggerNotes {
+    fn first_retry(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let set = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.is_zero() {
+                return set;
+            }
+        }
+        RETRY_FIRST
+    }
+
+    /// Runs a test hook that takes the store, once.
+    #[cfg(test)]
+    fn hook(slot: &StdMutex<Option<StoreHook>>, db: &VaporStore, host: &str) {
+        let hook = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook(db, host);
+        }
+    }
 }
 
 fn now() -> Timestamp {
@@ -134,6 +188,7 @@ fn new_firing(trigger: &Armed, key: FiringKey, source: String, event: Option<&Ev
         trust: event.map_or(vapor_events::Trust::Internal, |e| e.trust),
         depth: event.map_or(0, |e| e.depth),
         refs: event.map_or_else(Refs::default, |e| e.refs.clone()),
+        root: None,
     }
 }
 
@@ -145,52 +200,41 @@ struct Chunk {
 }
 
 /// Decides every event of a page against every trigger and cuts the firings into
-/// chunks. Within a chunk, a trigger's firings that have not run their actions yet
-/// are its unfinished ones, which the overlap policy reads.
+/// chunks. The overlap policy reads each trigger's firings that are unfinished in
+/// the store (`unfinished`, by trigger position), never earlier decisions of this
+/// page: those finish before the next chunk is decided, so counting them would make
+/// the outcome depend on how the log was split into passes.
 fn evaluate(
     db: &vapor_store::VaporStore,
     triggers: &[Armed],
+    unfinished: &[usize],
     events: &[Event],
     next: u64,
 ) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut firings: Vec<NewFiring> = Vec::new();
-    // For each trigger, by position, its unfinished firings in this chunk.
-    let mut open: Vec<Vec<usize>> = vec![Vec::new(); triggers.len()];
     for event in events {
-        let chain = chain_triggers(event, |seq| link_of(db, seq));
+        let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
         for (index, trigger) in triggers.iter().enumerate() {
-            let unfinished = open[index].len();
-            match decide(trigger, event, &chain, unfinished) {
-                Outcome::NoMatch(_) => {}
-                Outcome::Fire { source } => {
-                    let firing =
-                        new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
-                    open[index].push(firings.len());
-                    firings.push(firing);
-                }
-                Outcome::Merge { .. } => {
-                    if let Some(&at) = open[index].last() {
-                        let firing = &mut firings[at];
-                        firing.count += 1;
-                        firing.last_event = Some(event.seq);
-                        firing.last = event.time;
-                    }
-                }
-                Outcome::Suppress { source, reason } => {
-                    let mut firing =
-                        new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
-                    firing.suppressed = Some(reason.as_str().to_owned());
-                    firings.push(firing);
-                }
-            }
+            let (source, suppressed) = match decide(trigger, event, &chain, unfinished[index]) {
+                Outcome::NoMatch(_) => continue,
+                // The event joins the firing that is still running. No action at
+                // this build outlives its pass, so the store holds no such firing
+                // when events are decided; run and start will fold it in there.
+                Outcome::Merge { .. } => continue,
+                Outcome::Fire { source } => (source, None),
+                Outcome::Suppress { source, reason } => (source, Some(reason.as_str().to_owned())),
+            };
+            let mut firing = new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
+            firing.suppressed = suppressed;
+            firing.root = Some(root);
+            firings.push(firing);
         }
         if firings.len() >= CHUNK {
             chunks.push(Chunk {
                 firings: std::mem::take(&mut firings),
                 through: event.seq,
             });
-            open.iter_mut().for_each(Vec::clear);
         }
     }
     chunks.push(Chunk {
@@ -244,6 +288,7 @@ fn effects(
                     trust: origin.trust,
                     data: data.clone().unwrap_or_else(|| json!({})),
                 });
+                appends.last().map_or(Ok(()), Append::check)?;
                 results.push(json!({ "emit": event_type }));
             }
             Action::Notify { title } => {
@@ -265,18 +310,30 @@ fn finish(
     let Some(trigger) = db.trigger(&firing.trigger)? else {
         return Ok(None);
     };
+    // A reason that will not change on a retry fails the firing, so one bad firing
+    // never stops the evaluator: a definition this build cannot read (a later build
+    // may have written it), or an action whose event the log would refuse.
     let (appends, result, failed) = if trigger.revision != firing.revision {
         (
             Vec::new(),
             json!([]),
-            Some("the trigger changed before its actions ran"),
+            Some("the trigger changed before its actions ran".to_owned()),
         )
     } else {
-        let definition = Definition::parse(&trigger.definition)?;
-        let (appends, result) = effects(&state.host_id().0, firing, &trigger, &definition)?;
-        (appends, result, None)
+        match Definition::parse(&trigger.definition)
+            .and_then(|definition| effects(&state.host_id().0, firing, &trigger, &definition))
+        {
+            Ok((appends, result)) => (appends, result, None),
+            Err(err) => (
+                Vec::new(),
+                json!([]),
+                Some(format!("the actions could not run: {err}")),
+            ),
+        }
     };
-    let finished = db.finish_firing(&firing.id, &appends, failed, &result, now())?;
+    #[cfg(test)]
+    TriggerNotes::hook(&state.triggers().before_finish, db, &state.host_id().0);
+    let finished = db.finish_firing(&firing.id, &appends, failed.as_deref(), &result, now())?;
     Ok(finished.map(|(row, last)| {
         if let Some(seq) = last {
             state.event_log().note_head(seq);
@@ -297,6 +354,15 @@ fn finish_starting(state: &DaemonState, db: &vapor_store::VaporStore) -> Result<
     Ok(done)
 }
 
+/// How many firings of each trigger, by position, are unfinished in the store.
+fn unfinished(db: &VaporStore, triggers: &[Armed]) -> Result<Vec<usize>, String> {
+    let starting = db.starting_firings()?;
+    Ok(triggers
+        .iter()
+        .map(|t| starting.iter().filter(|f| f.trigger == t.id).count())
+        .collect())
+}
+
 /// One evaluator pass, on the calling thread: finish what a crash left starting,
 /// then read the log from the cursor to its end, recording firings and running
 /// their actions. Returns how many firings it recorded.
@@ -304,19 +370,33 @@ fn finish_starting(state: &DaemonState, db: &vapor_store::VaporStore) -> Result<
 fn pass(state: &DaemonState) -> Result<usize, String> {
     let notes = state.triggers();
     let _one = notes.pass.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    if notes.fail_next.swap(false, Ordering::SeqCst) {
+        return Err("a test failed this pass".into());
+    }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let host = state.host_id().0.clone();
     finish_starting(state, &db)?;
     let mut recorded = 0;
+    let mut first = true;
     loop {
         let cursor = db.event_cursor(EVALUATOR, now())?;
         let page = db.events_after(&host, cursor, PAGE, &EventFilter::default())?;
+        if let Some(gap) = page.gap {
+            let missed = gap.to.saturating_sub(gap.from) + 1;
+            notes.skipped.fetch_add(missed, Ordering::Relaxed);
+            eprintln!(
+                "vapord: retention removed events {} to {} before the trigger evaluator read them; they were not evaluated",
+                gap.from, gap.to
+            );
+        }
         if page.events.is_empty() && page.next <= cursor {
             return Ok(recorded);
         }
         let mut from = cursor;
         'decide: loop {
             let (generation, triggers) = armed(state, &db)?;
+            let open = unfinished(&db, &triggers)?;
             // After a refused chunk, decide again only what is not recorded yet.
             let rest: Vec<Event> = page
                 .events
@@ -324,7 +404,15 @@ fn pass(state: &DaemonState) -> Result<usize, String> {
                 .filter(|e| e.seq > from)
                 .cloned()
                 .collect();
-            for chunk in evaluate(&db, &triggers, &rest, page.next) {
+            let chunks = evaluate(&db, &triggers, &open, &rest, page.next);
+            #[cfg(test)]
+            TriggerNotes::hook(&notes.before_record, &db, &host);
+            for chunk in chunks {
+                // The store's lock is not fair: leave a gap a waiting append can use.
+                if !first {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                first = false;
                 match db.record_firings(
                     &host,
                     Some(generation),
@@ -343,7 +431,7 @@ fn pass(state: &DaemonState) -> Result<usize, String> {
                             .after_record
                             .lock()
                             .unwrap()
-                            .is_some_and(|stop| stop())
+                            .is_some_and(|stop| stop(chunk.firings.len()))
                         {
                             return Ok(recorded);
                         }
@@ -380,12 +468,26 @@ impl DaemonState {
         let state = self.clone();
         crate::spawn_background(async move {
             let mut head = state.event_log().follow();
+            let mut retry = None;
             loop {
                 head.mark_unchanged();
-                if let Err(err) = state.run_triggers().await {
-                    eprintln!("vapord: the trigger evaluator stopped a pass: {err}");
+                match state.run_triggers().await {
+                    Ok(_) => retry = None,
+                    Err(err) => {
+                        eprintln!("vapord: the trigger evaluator stopped a pass: {err}");
+                        let first = state.triggers().first_retry();
+                        retry =
+                            Some(retry.map_or(first, |wait: Duration| (wait * 2).min(RETRY_MAX)));
+                    }
                 }
-                if head.changed().await.is_err() {
+                // A failed pass runs again after its wait, or sooner if the log grows.
+                let changed = match retry {
+                    Some(wait) => tokio::time::timeout(wait, head.changed())
+                        .await
+                        .unwrap_or(Ok(())),
+                    None => head.changed().await,
+                };
+                if changed.is_err() {
                     return;
                 }
             }
@@ -418,6 +520,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/triggers", get(read))
         .route("/triggers/{*rest}", get(read).post(write))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
 }
 
 /// One request to a trigger route, as the store work that answers it needs it.
@@ -486,10 +589,13 @@ fn to_value<T: serde::Serialize>(row: &T) -> Result<Value, Refusal> {
 }
 
 fn dispatch(state: &DaemonState, db: &VaporStore, request: Request) -> Result<Value, Refusal> {
-    let rest = request.path.trim_start_matches("/triggers");
+    let rest = request.path.strip_prefix("/triggers").unwrap_or_default();
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     match (request.body, request.writer, parts.as_slice()) {
-        (None, _, []) => Ok(json!({ "triggers": db.triggers().map_err(store_error)?.1 })),
+        (None, _, []) => Ok(json!({
+            "triggers": db.triggers().map_err(store_error)?.1,
+            "skipped_events": state.triggers().skipped.load(Ordering::Relaxed),
+        })),
         (None, _, [id]) => to_value(&trigger_row(db, id)?),
         (None, _, [id, "firings"]) => {
             let limit = firings_limit(request.query.as_deref())?;
@@ -531,7 +637,7 @@ fn request_id(map: &serde_json::Map<String, Value>) -> Result<String, Refusal> {
 
 /// Reads a command body into a store command, taking the owner from the writer.
 // spec[impl trigger.owner.from-token]
-fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusal> {
+fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<String>), Refusal> {
     let map = body_object(body)?;
     let bad = |message: String| error(StatusCode::BAD_REQUEST, message);
     if field(&map, "owner").is_some() {
@@ -539,16 +645,29 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
             "owner comes from the token that sends the command; leave it out".into(),
         ));
     }
-    const KNOWN: &[&str] = &[
-        "request_id",
-        "command",
-        "trigger",
-        "expected_revision",
-        "definition",
-        "enabled",
-    ];
-    if let Some(extra) = map.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-        return Err(bad(format!("unknown key {extra:?}")));
+    // Each command takes only the keys that mean something to it; a key it would
+    // ignore is refused, so a mistaken request never looks accepted.
+    let command = field(&map, "command").and_then(Value::as_str).unwrap_or("");
+    let allowed: &[&str] = match command {
+        "create" => &["request_id", "command", "definition", "enabled"],
+        "update" => &[
+            "request_id",
+            "command",
+            "trigger",
+            "expected_revision",
+            "definition",
+        ],
+        "enable" | "disable" | "remove" => {
+            &["request_id", "command", "trigger", "expected_revision"]
+        }
+        _ => {
+            return Err(bad(
+                "command is create, update, enable, disable, or remove".into()
+            ));
+        }
+    };
+    if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(bad(format!("{command} does not take {extra:?}")));
     }
     let request_id = request_id(&map)?;
     let target = field(&map, "trigger")
@@ -561,16 +680,35 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
                 .ok_or_else(|| bad("expected_revision is a whole number".into()))?,
         ),
     };
+    let mut warnings = Vec::new();
     // The definition is stored as sent, once it parses; the evaluator parses it
     // again when it loads, so a former type name resolves the same way each time.
-    let definition = || -> Result<(String, Value), Refusal> {
+    let mut definition = || -> Result<(String, Value), Refusal> {
         let value =
             field(&map, "definition").ok_or_else(|| bad("send the trigger's definition".into()))?;
-        let name = Definition::parse(value).map_err(bad)?.name;
+        if value.to_string().len() > MAX_DEFINITION {
+            return Err(bad(format!(
+                "a definition is at most {MAX_DEFINITION} bytes of JSON"
+            )));
+        }
+        let parsed = Definition::parse(value).map_err(bad)?;
+        // A registered type this daemon does not record yet never fires; say so.
+        for source in &parsed.on {
+            if let vapor_triggers::Types::Exact(names) = &source.types {
+                for name in names {
+                    if vapor_events::lookup(name).is_some_and(|(_, spec)| !spec.emitted) {
+                        warnings.push(format!(
+                            "{name} is registered but this daemon does not record it yet, so the trigger will not fire on it"
+                        ));
+                    }
+                }
+            }
+        }
+        let name = parsed.name;
         Ok((name, value.clone()))
     };
-    let change = match field(&map, "command").and_then(Value::as_str) {
-        Some("create") => {
+    let change = match command {
+        "create" => {
             let (name, spec) = definition()?;
             let enabled = match field(&map, "enabled") {
                 None => true,
@@ -583,18 +721,13 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
                 enabled,
             }
         }
-        Some("update") => {
+        "update" => {
             let (name, spec) = definition()?;
             TriggerChange::Update { name, spec }
         }
-        Some("enable") => TriggerChange::Enable,
-        Some("disable") => TriggerChange::Disable,
-        Some("remove") => TriggerChange::Remove,
-        _ => {
-            return Err(bad(
-                "command is create, update, enable, disable, or remove".into()
-            ));
-        }
+        "enable" => TriggerChange::Enable,
+        "disable" => TriggerChange::Disable,
+        _ => TriggerChange::Remove,
     };
     let is_create = matches!(change, TriggerChange::Create { .. });
     if is_create == target.is_some() {
@@ -604,24 +737,29 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
             "name the trigger to change with \"trigger\"".into()
         }));
     }
-    Ok(TriggerCommand {
+    let cmd = TriggerCommand {
         request_id,
         owner: writer.owner.to_owned(),
         target,
         expected_revision,
         change,
         body: String::from_utf8_lossy(body).into_owned(),
-    })
+    };
+    Ok((cmd, warnings))
 }
 
 // spec[impl trigger.write.token]
+// The writer was admitted with the local token the daemon issues at each start,
+// or with the operator's `--auth-token` value when the daemon runs with one. The
+// operator chose that token rather than Vapor issuing it; the pull request lists
+// this as an open point against the statement.
 fn command(
     state: &DaemonState,
     db: &VaporStore,
     writer: &Writer,
     body: &Bytes,
 ) -> Result<Value, Refusal> {
-    let cmd = parse_command(writer, body)?;
+    let (cmd, warnings) = parse_command(writer, body)?;
     let written = db
         .trigger_command(&state.host_id().0, &cmd, now())
         .map_err(|err| match err {
@@ -632,41 +770,61 @@ fn command(
     if let Some(seq) = written.head {
         state.event_log().note_head(seq);
     }
-    Ok(written.response)
+    let mut response = written.response;
+    if !warnings.is_empty() {
+        response["warnings"] = json!(warnings);
+    }
+    Ok(response)
 }
 
 // spec[impl trigger.manual.fire]
 fn fire(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<Value, Refusal> {
     let key = FiringKey::Manual(request_id(&body_object(body)?)?);
     let row = trigger_row(db, id)?;
-    if !row.enabled {
-        return Err(error(
-            StatusCode::CONFLICT,
-            "the trigger is disabled; enable it to fire it",
-        ));
+    let firing_id = key.firing_id(&row.id);
+    // A request id already used answers with its firing, whatever changed since,
+    // and finishes it if its first attempt stopped before the actions ran.
+    let replayed = match db.firing(&firing_id).map_err(store_error)? {
+        Some(firing) => Some(firing),
+        None if !row.enabled => {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "the trigger is disabled; enable it to fire it",
+            ));
+        }
+        None => None,
+    };
+    if replayed.is_none() {
+        let trigger = arm(&row).map_err(store_error)?;
+        let firing = new_firing(&trigger, key, "manual".into(), None);
+        #[cfg(test)]
+        TriggerNotes::hook(&state.triggers().before_record, db, &state.host_id().0);
+        let (_, last) = db
+            .record_firings(
+                &state.host_id().0,
+                None,
+                None,
+                std::slice::from_ref(&firing),
+                now(),
+            )
+            .map_err(|e| store_error(format!("{e:?}")))?;
+        if let Some(seq) = last {
+            state.event_log().note_head(seq);
+        }
     }
-    let trigger = arm(&row).map_err(store_error)?;
-    let firing = new_firing(&trigger, key, "manual".into(), None);
-    let (rows, last) = db
-        .record_firings(
-            &state.host_id().0,
-            None,
-            None,
-            std::slice::from_ref(&firing),
-            now(),
-        )
-        .map_err(|e| store_error(format!("{e:?}")))?;
-    if let Some(seq) = last {
-        state.event_log().note_head(seq);
-    }
-    for row in &rows {
-        finish(state, db, row).map_err(store_error)?;
-    }
-    let row = db
-        .firing(&firing.id)
+    // Nothing is recorded for a trigger removed since it was read.
+    let firing = db
+        .firing(&firing_id)
         .map_err(store_error)?
-        .ok_or_else(|| store_error("the firing was not recorded".into()))?;
-    to_value(&row)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
+    if firing.state == "starting" {
+        finish(state, db, &firing).map_err(store_error)?;
+    }
+    let firing = db
+        .firing(&firing_id)
+        .map_err(store_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
+    to_value(&firing)
 }
 
 /// What a recorded event would do to a trigger, with nothing recorded or run. The
@@ -700,7 +858,7 @@ fn test(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<
     let mut trigger = arm(&row).map_err(store_error)?;
     trigger.enabled = true;
     trigger.since = 0;
-    let chain = chain_triggers(&event, |s| link_of(db, s));
+    let (chain, _) = chain_triggers(&event, |s| link_of(db, s));
     let (outcome, source, reason) = match decide(&trigger, &event, &chain, 0) {
         Outcome::NoMatch(miss) => ("no_match", None, Some(miss.as_str())),
         Outcome::Fire { source } => ("fire", Some(source), None),
@@ -770,29 +928,33 @@ mod tests {
     }
 
     fn create(state: &DaemonState, name: &str) {
-        let definition = Definition::parse(&json!({
-            "name": name,
-            "on": [{"event": "session.ended"}],
-            "do": [{"emit": "finished"}],
-        }))
-        .unwrap();
+        create_with(
+            state,
+            json!({"name": name, "on": [{"event": "session.ended"}], "do": [{"emit": "finished"}]}),
+        );
+    }
+
+    fn create_with(state: &DaemonState, spec: Value) -> String {
+        let definition = Definition::parse(&spec).unwrap();
+        let name = definition.name.clone();
         let cmd = TriggerCommand {
             request_id: format!("create-{name}"),
             owner: Writer::PERSON.owner.into(),
             target: None,
             expected_revision: None,
             change: TriggerChange::Create {
-                name: name.into(),
-                spec: definition.to_json(),
+                name: name.clone(),
+                spec,
                 enabled: true,
             },
-            body: name.into(),
+            body: name.clone(),
         };
-        state
+        let written = state
             .vapor_store()
             .unwrap()
             .trigger_command(&state.host_id().0, &cmd, now())
             .unwrap();
+        written.response["id"].as_str().unwrap().to_owned()
     }
 
     fn ended(state: &DaemonState) {
@@ -820,7 +982,7 @@ mod tests {
     // The daemon stops after a firing is recorded and before its action runs. The
     // next start finishes it from the stored firing: one emitted event, not zero,
     // and starting again after that adds none.
-    // spec[verify trigger.fire.effect-once]
+    // spec[ref trigger.fire.effect-once]
     #[tokio::test]
     async fn a_crash_between_a_firing_and_its_action_yields_one_effect() {
         let dir = temp_dir("crash");
@@ -828,7 +990,7 @@ mod tests {
         create(&first, "on-end");
         first.run_triggers().await.unwrap();
         ended(&first);
-        *first.triggers().after_record.lock().unwrap() = Some(|| true);
+        *first.triggers().after_record.lock().unwrap() = Some(|_| true);
         assert_eq!(first.run_triggers().await.unwrap(), 1);
         assert_eq!(count(&first, "trigger.fired"), 1);
         assert_eq!(
@@ -885,5 +1047,365 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    // One fire of a reentrant, parallel trigger with three emits would multiply
+    // without end; the per-root bound stops it however the passes split it.
+    // spec[verify trigger.loop.depth]
+    #[tokio::test]
+    async fn one_root_event_causes_a_bounded_number_of_firings() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let id = create_with(
+            &state,
+            json!({"name": "fan", "on": [{"event": "user.fan"}], "reentrant": true,
+                   "overlap": "parallel", "parallel": 64,
+                   "do": [{"emit": "fan"}, {"emit": "fan"}, {"emit": "fan"}]}),
+        );
+        state.run_triggers().await.unwrap();
+        let db = state.vapor_store().unwrap();
+        assert!(
+            fire(
+                &state,
+                &db,
+                &id,
+                &Bytes::from_static(br#"{"request_id": "go"}"#)
+            )
+            .is_ok()
+        );
+        let mut passes = 0;
+        while state.run_triggers().await.unwrap() > 0 {
+            passes += 1;
+            assert!(passes < 64, "the evaluator did not go quiet");
+        }
+        let bound = vapor_store::triggers::MAX_ROOT_FIRINGS;
+        let head = db.event_head().unwrap();
+        assert!(head <= (bound + 2) * 4 + 4, "the log grew to {head}");
+        let firings = db.firings(&id, 500).unwrap();
+        assert!(
+            firings.len() as u64 <= bound + 2,
+            "{} firings",
+            firings.len()
+        );
+        assert!(firings.iter().any(|f| {
+            f.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("already caused"))
+        }));
+    }
+
+    // A later build stored a definition this one cannot read, while one of its
+    // firings was starting. The firing fails with the reason, and the evaluator
+    // carries on: the healthy trigger keeps firing.
+    #[tokio::test]
+    async fn a_definition_this_build_cannot_read_fails_its_firing_and_the_rest_run() {
+        let dir = temp_dir("unreadable");
+        let first = file_state(&dir);
+        create(&first, "healthy");
+        let broken = create_with(
+            &first,
+            json!({"name": "broken", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}),
+        );
+        first.run_triggers().await.unwrap();
+        ended(&first);
+        *first.triggers().after_record.lock().unwrap() = Some(|_| true);
+        assert_eq!(first.run_triggers().await.unwrap(), 2);
+        drop(first);
+        rusqlite::Connection::open(dir.join("vapor.db"))
+            .unwrap()
+            .execute(
+                r#"UPDATE trigger_records SET spec = json_set(spec, '$.do', json('[{"run": "x"}]')) WHERE id = ?1"#,
+                [&broken],
+            )
+            .unwrap();
+
+        let second = file_state(&dir);
+        second.run_triggers().await.unwrap();
+        let db = second.vapor_store().unwrap();
+        let failed = &db.firings(&broken, 10).unwrap()[0];
+        assert_eq!(failed.state, "failed");
+        assert!(failed.reason.as_deref().unwrap().contains("could not run"));
+        assert_eq!(count(&second, "user.finished"), 1);
+        ended(&second);
+        assert_eq!(
+            second.run_triggers().await.unwrap(),
+            1,
+            "only the healthy one"
+        );
+        assert_eq!(count(&second, "user.finished"), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Writes one command for the trigger named `target`, as the person.
+    fn change_trigger(
+        db: &VaporStore,
+        host: &str,
+        request: &str,
+        target: &str,
+        change: TriggerChange,
+    ) {
+        let cmd = TriggerCommand {
+            request_id: request.into(),
+            owner: Writer::PERSON.owner.into(),
+            target: Some(target.into()),
+            expected_revision: None,
+            change,
+            body: request.into(),
+        };
+        db.trigger_command(host, &cmd, now()).unwrap();
+    }
+
+    fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
+        let db = state.vapor_store().unwrap();
+        let row = db.trigger(trigger).unwrap().unwrap();
+        db.firings(&row.id, 500).unwrap()
+    }
+
+    // The same events give the same firings whether one pass decides them or one
+    // pass each: with emit and notify nothing is unfinished when an event is
+    // decided, so even `skip` fires on every event.
+    // spec[verify trigger.overlap.policy]
+    #[tokio::test]
+    async fn firings_do_not_depend_on_how_passes_split_the_log() {
+        let spec = json!({"name": "once", "on": [{"event": "session.ended"}], "overlap": "skip", "do": [{"notify": "x"}]});
+        let together = DaemonState::new(RoutingPolicy::default(), None, None);
+        let apart = DaemonState::new(RoutingPolicy::default(), None, None);
+        for state in [&together, &apart] {
+            create_with(state, spec.clone());
+            state.run_triggers().await.unwrap();
+        }
+        ended(&together);
+        ended(&together);
+        together.run_triggers().await.unwrap();
+        for _ in 0..2 {
+            ended(&apart);
+            apart.run_triggers().await.unwrap();
+        }
+        let states = |state: &DaemonState| {
+            firings_of(state, "once")
+                .iter()
+                .map(|f| f.state.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states(&together), vec!["done", "done"]);
+        assert_eq!(states(&together), states(&apart));
+    }
+
+    static LARGEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    // A catch-up records at most CHUNK firings per transaction, so a publisher
+    // waiting on the store's lock is never held up for a whole backlog.
+    #[tokio::test]
+    async fn a_catch_up_records_in_small_transactions() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        for _ in 0..(CHUNK * 2 + 1) {
+            ended(&state);
+        }
+        *state.triggers().after_record.lock().unwrap() = Some(|n| {
+            LARGEST.fetch_max(n, Ordering::SeqCst);
+            false
+        });
+        assert_eq!(state.run_triggers().await.unwrap(), CHUNK * 2 + 1);
+        let largest = LARGEST.load(Ordering::SeqCst);
+        assert!(
+            largest > 0 && largest <= 32,
+            "{largest} firings in one transaction"
+        );
+    }
+
+    // A disable that commits after a firing's actions are built and before they
+    // are written leaves them unwritten, and the firing fails with the reason.
+    #[tokio::test]
+    async fn a_change_between_building_and_writing_actions_stops_them() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        *state.triggers().before_finish.lock().unwrap() = Some(|db, host| {
+            change_trigger(db, host, "off", "on-end", TriggerChange::Disable);
+        });
+        assert_eq!(state.run_triggers().await.unwrap(), 1);
+        assert_eq!(count(&state, "user.finished"), 0);
+        let firing = &firings_of(&state, "on-end")[0];
+        assert_eq!(firing.state, "failed");
+        assert!(firing.reason.as_deref().unwrap().contains("changed"));
+    }
+
+    // A trigger disabled after the pass read the triggers and before it records:
+    // the generation check refuses the chunk, and deciding again fires nothing.
+    #[tokio::test]
+    async fn a_trigger_changed_mid_pass_is_decided_again() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        *state.triggers().before_record.lock().unwrap() = Some(|db, host| {
+            change_trigger(db, host, "off", "on-end", TriggerChange::Disable);
+        });
+        assert_eq!(state.run_triggers().await.unwrap(), 0);
+        assert!(firings_of(&state, "on-end").is_empty());
+    }
+
+    // Another writer moved the cursor past the events this pass decided: its
+    // chunk is refused and nothing is recorded twice or out of order.
+    #[tokio::test]
+    async fn a_cursor_moved_by_another_writer_refuses_the_chunk() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        *state.triggers().before_record.lock().unwrap() = Some(|db, host| {
+            let cursor = db.event_cursor(EVALUATOR, now()).unwrap();
+            let head = db.event_head().unwrap();
+            db.record_firings(host, None, Some((cursor, head)), &[], now())
+                .unwrap();
+        });
+        assert_eq!(state.run_triggers().await.unwrap(), 0);
+        assert!(firings_of(&state, "on-end").is_empty());
+    }
+
+    // The emitted event's id is derived from its firing, so appending it again,
+    // as a retry after a crash would, records nothing.
+    #[tokio::test]
+    async fn an_emitted_event_keeps_its_derived_id() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let firing = &firings_of(&state, "on-end")[0];
+        let db = state.vapor_store().unwrap();
+        let filter = EventFilter {
+            event_type: Some("user.finished".into()),
+            subject: None,
+        };
+        let emitted = db.events_after("", 0, 10, &filter).unwrap().events;
+        assert_eq!(emitted[0].id, format!("{}/0", firing.id));
+        assert_eq!(emitted[0].source, format!("trigger/{}", firing.trigger));
+        let mut again = Append::built_in(
+            vapor_events::Draft {
+                event_type: "user.finished",
+                subject: emitted[0].subject.clone(),
+                refs: Refs::default(),
+                time: None,
+                data: json!({}),
+            },
+            &state.host_id().0,
+            vapor_events::Origin::INTERNAL,
+            now(),
+        )
+        .unwrap();
+        again.id = Some(emitted[0].id.clone());
+        again.source = emitted[0].source.clone();
+        assert_eq!(db.append_events(&[again], None).unwrap(), vec![None]);
+        assert_eq!(count(&state, "user.finished"), 1);
+    }
+
+    // The spawned evaluator: a pass that fails is retried on its timer, and a
+    // recorded event wakes it. It waits on the log's head, never on a sleep.
+    #[tokio::test]
+    async fn the_evaluator_retries_a_failed_pass_and_wakes_on_new_events() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        *state.triggers().retry.lock().unwrap() = Duration::from_millis(5);
+        state.triggers().fail_next.store(true, Ordering::SeqCst);
+        ended(&state);
+        let evaluator = state.spawn_trigger_evaluator();
+        let wait_for = |n: usize| {
+            let state = state.clone();
+            // Subscribed before the count is read, so no change is missed.
+            let mut head = state.event_log().follow();
+            async move {
+                while count(&state, "user.finished") < n {
+                    head.changed().await.unwrap();
+                }
+            }
+        };
+        // The first pass fails; the retry fires on the ending recorded before it.
+        tokio::time::timeout(Duration::from_secs(10), wait_for(1))
+            .await
+            .expect("the failed pass was not retried");
+        ended(&state);
+        tokio::time::timeout(Duration::from_secs(10), wait_for(2))
+            .await
+            .expect("a new event did not wake the evaluator");
+        evaluator.abort();
+    }
+
+    // spec[verify trigger.manual.fire]
+    #[tokio::test]
+    async fn a_manual_fire_replays_finishes_and_names_a_removed_trigger() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let id = create_with(
+            &state,
+            json!({"name": "hand", "on": [{"event": "session.ended"}], "do": [{"emit": "by-hand"}]}),
+        );
+        let db = state.vapor_store().unwrap();
+        let body = |request: &'static str| Bytes::from(format!(r#"{{"request_id": "{request}"}}"#));
+        let first = fire(&state, &db, &id, &body("a")).ok().unwrap();
+        // A replay after the trigger is disabled answers with the same firing.
+        change_trigger(
+            &db,
+            &state.host_id().0,
+            "off",
+            "hand",
+            TriggerChange::Disable,
+        );
+        let again = fire(&state, &db, &id, &body("a")).ok().unwrap();
+        assert_eq!(again["id"], first["id"]);
+        assert!(matches!(
+            fire(&state, &db, &id, &body("b")),
+            Err(Refusal(StatusCode::CONFLICT, _))
+        ));
+        change_trigger(&db, &state.host_id().0, "on", "hand", TriggerChange::Enable);
+        // A replay of a firing left starting finishes it.
+        let trigger = arm(&db.trigger(&id).unwrap().unwrap()).unwrap();
+        let stuck = new_firing(
+            &trigger,
+            FiringKey::manual("c").unwrap(),
+            "manual".into(),
+            None,
+        );
+        db.record_firings(&state.host_id().0, None, None, &[stuck], now())
+            .unwrap();
+        let finished = fire(&state, &db, &id, &body("c")).ok().unwrap();
+        assert_eq!(finished["state"], "done");
+        assert_eq!(count(&state, "user.by-hand"), 2);
+        // Removed between the read and the write: 404, not a store error.
+        *state.triggers().before_record.lock().unwrap() = Some(|db, host| {
+            change_trigger(db, host, "rm", "hand", TriggerChange::Remove);
+        });
+        assert!(matches!(
+            fire(&state, &db, &id, &body("d")),
+            Err(Refusal(StatusCode::NOT_FOUND, _))
+        ));
+    }
+
+    // Retention removed events before the evaluator read them: they are not
+    // evaluated, and the count of them is served with the triggers.
+    #[tokio::test]
+    async fn events_pruned_before_evaluation_are_counted_as_skipped() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        ended(&state);
+        let db = state.vapor_store().unwrap();
+        let keep_one = vapor_events::Retention {
+            max_age_ms: u64::MAX,
+            max_rows: 1,
+        };
+        assert!(db.prune_events(keep_one, now().millis()).unwrap() > 0);
+        state.run_triggers().await.unwrap();
+        let request = Request {
+            path: "/triggers".into(),
+            query: None,
+            body: None,
+            writer: None,
+        };
+        let listed = dispatch(&state, &db, request).ok().unwrap();
+        assert!(listed["skipped_events"].as_u64().unwrap() > 0, "{listed}");
     }
 }

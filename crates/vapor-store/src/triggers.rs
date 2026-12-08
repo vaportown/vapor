@@ -141,7 +141,17 @@ pub struct NewFiring {
     pub trust: Trust,
     pub depth: u32,
     pub refs: Refs,
+    /// The position of the earliest event in its cause chain, or `None` for a
+    /// firing by hand. Firings are counted per root against [`MAX_ROOT_FIRINGS`].
+    pub root: Option<u64>,
 }
+
+/// The most triggers one host holds.
+pub const MAX_TRIGGERS: u64 = 1000;
+
+/// The most firings one root event may cause, across every trigger and pass. The
+/// one after is recorded suppressed with the reason; the rest are not recorded.
+pub const MAX_ROOT_FIRINGS: u64 = 256;
 
 /// Why recording firings was refused without recording anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +276,27 @@ fn record(
     Ok(insert(conn, &append, &data)?.map(|event| event.seq))
 }
 
+/// Runs `apply` in one transaction that commits only on `Ok(Ok(..))`. A refusal,
+/// `Ok(Err(..))`, rolls back whatever `apply` wrote before it, as an error does.
+fn tx_or_refuse<T, E>(
+    conn: &SqliteConn,
+    apply: impl FnOnce(&SqliteConn) -> Result<Result<T, E>, String>,
+) -> Result<Result<T, E>, String> {
+    let mut refused = None;
+    let done = conn.with_tx(|conn| match apply(conn)? {
+        Ok(value) => Ok(value),
+        Err(refusal) => {
+            refused = Some(refusal);
+            Err(String::new())
+        }
+    });
+    match (done, refused) {
+        (_, Some(refusal)) => Ok(Err(refusal)),
+        (Ok(value), None) => Ok(Ok(value)),
+        (Err(err), None) => Err(err),
+    }
+}
+
 fn trigger_subject(id: &str) -> Result<Subject, String> {
     Subject::new("trigger", id)
 }
@@ -283,7 +314,7 @@ impl VaporStore {
         now: Timestamp,
     ) -> Result<Written, TriggerError> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = guard.conn.with_tx(|conn| {
+        let outcome = tx_or_refuse(&guard.conn, |conn| {
             let previous = conn.query(
                 "SELECT command, response FROM trigger_commands WHERE request_id = ?1",
                 &[cmd.request_id.as_str().into()],
@@ -318,7 +349,7 @@ impl VaporStore {
             )?;
             Ok(Ok(applied))
         });
-        // A refusal inside the transaction returns before commit, so nothing it wrote stays.
+        // A refusal rolls the transaction back, so nothing written before it stays.
         match outcome {
             Ok(result) => result,
             Err(err) => Err(TriggerError::Store(err)),
@@ -390,7 +421,7 @@ impl VaporStore {
         now: Timestamp,
     ) -> Result<(Vec<FiringRow>, Option<u64>), RecordError> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let result = guard.conn.with_tx(|conn| {
+        let result = tx_or_refuse(&guard.conn, |conn| {
             if let Some(seen) = generation_seen
                 && generation(conn)? != seen
             {
@@ -500,6 +531,24 @@ impl VaporStore {
             if open.is_empty() {
                 return Ok(None);
             }
+            // A change to the trigger after its firing was recorded (an update, an
+            // enable or disable) commits before this or waits for it: either way the
+            // replaced actions never run.
+            let current = conn.query(
+                "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
+                 WHERE f.id = ?1 AND t.revision = f.revision",
+                &[id.into()],
+            )?;
+            let nothing = json!([]);
+            let (effects, failed, result) = if current.is_empty() {
+                (
+                    &[][..],
+                    Some("the trigger changed before its actions ran"),
+                    &nothing,
+                )
+            } else {
+                (effects, failed, result)
+            };
             let mut last = None;
             for effect in effects {
                 effect.check()?;
@@ -542,15 +591,37 @@ fn insert_firing(
     if exists.is_empty() {
         return Ok((false, None));
     }
-    let state = if firing.suppressed.is_some() {
+    // spec[impl trigger.loop.depth]
+    // One root event causes at most MAX_ROOT_FIRINGS firings, whatever the overlap
+    // policy, across pages and restarts: the next is recorded suppressed, once, with
+    // the reason, and any after it are not recorded at all.
+    let mut suppressed = firing.suppressed.clone();
+    if let Some(root) = firing.root {
+        let caused = conn
+            .query(
+                "SELECT count(*) FROM trigger_firings WHERE root = ?1",
+                &[int(root)],
+            )?
+            .first()
+            .map_or(0, |row| row.get_u64(0));
+        if caused > MAX_ROOT_FIRINGS {
+            return Ok((false, None));
+        }
+        if caused == MAX_ROOT_FIRINGS {
+            suppressed = Some(format!(
+                "the event at position {root} already caused {MAX_ROOT_FIRINGS} firings"
+            ));
+        }
+    }
+    let state = if suppressed.is_some() {
         "suppressed"
     } else {
         "starting"
     };
     let fresh = conn.execute(
         "INSERT OR IGNORE INTO trigger_firings(id, trigger_id, firing_key, source, revision, state, \
-         reason, count, first_event, last_event, first_at, last_at, trust, depth, created, updated) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+         reason, count, first_event, last_event, first_at, last_at, trust, depth, root, created, updated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?15, ?15)",
         &[
             firing.id.as_str().into(),
             firing.trigger.as_str().into(),
@@ -558,7 +629,7 @@ fn insert_firing(
             firing.source.as_str().into(),
             int(firing.revision),
             state.into(),
-            firing.suppressed.as_deref().map_or(SqlVal::Null, SqlVal::from),
+            suppressed.as_deref().map_or(SqlVal::Null, SqlVal::from),
             int(firing.count),
             opt_int(firing.first_event),
             opt_int(firing.last_event),
@@ -567,6 +638,7 @@ fn insert_firing(
             firing.trust.as_str().into(),
             SqlVal::Int(i64::from(firing.depth)),
             int(now.millis()),
+            opt_int(firing.root),
         ],
     )?;
     if fresh == 0 {
@@ -581,11 +653,11 @@ fn insert_firing(
         "count": firing.count,
         "revision": firing.revision,
     });
-    if let Some(reason) = &firing.suppressed {
+    if let Some(reason) = &suppressed {
         data["reason"] = json!(reason);
     }
     let draft = Draft {
-        event_type: if firing.suppressed.is_some() {
+        event_type: if suppressed.is_some() {
             "trigger.suppressed"
         } else {
             "trigger.fired"
@@ -655,6 +727,15 @@ fn apply(
             },
             None,
         ) => {
+            let held = conn
+                .query("SELECT count(*) FROM trigger_records", &[])?
+                .first()
+                .map_or(0, |row| row.get_u64(0));
+            if held >= MAX_TRIGGERS {
+                return Ok(Err(TriggerError::Conflict(format!(
+                    "this host holds at most {MAX_TRIGGERS} triggers; remove one first"
+                ))));
+            }
             if name_taken(name, "")? {
                 return Ok(Err(TriggerError::Conflict(format!(
                     "a trigger named {name} exists"
@@ -732,11 +813,15 @@ fn apply(
         data,
     };
     let seq = record(conn, host, draft, Origin::INTERNAL, None, None, now)?;
-    // A new or enabled trigger matches only what happens after this write.
-    let starts = matches!(
-        cmd.change,
-        TriggerChange::Create { .. } | TriggerChange::Enable
-    );
+    // A new trigger, or one switched from disabled to enabled, matches only what
+    // happens after this write. Enabling one already enabled leaves `since` alone,
+    // so events the evaluator has not reached yet are still matched. An update does
+    // not move it either: those events are matched with the new definition.
+    let starts = match cmd.change {
+        TriggerChange::Create { .. } => true,
+        TriggerChange::Enable => current.as_ref().is_some_and(|row| !row.enabled),
+        _ => false,
+    };
     if starts && let Some(seq) = seq {
         conn.execute(
             "UPDATE trigger_records SET since = ?1 WHERE id = ?2",
@@ -799,7 +884,82 @@ mod tests {
             trust: Trust::Internal,
             depth: 0,
             refs: Refs::default(),
+            root: first_event,
         }
+    }
+
+    #[test]
+    fn one_root_event_causes_at_most_the_bound_of_firings() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let many: Vec<NewFiring> = (0..MAX_ROOT_FIRINGS + 10)
+            .map(|n| {
+                let mut f = firing(&row, &format!("event/{}", 100 + n), Some(100 + n));
+                f.root = Some(7);
+                f
+            })
+            .collect();
+        let (rows, _) = store
+            .record_firings(HOST, None, None, &many, now(2))
+            .unwrap();
+        assert_eq!(rows.len() as u64, MAX_ROOT_FIRINGS + 1);
+        let last = rows.last().unwrap();
+        assert_eq!(last.state, "suppressed");
+        assert!(last.reason.as_deref().unwrap().contains("position 7"));
+        // A later pass adds nothing for the same root.
+        let more = firing(&row, "event/999", Some(999));
+        let more = NewFiring {
+            root: Some(7),
+            ..more
+        };
+        let (rows, _) = store
+            .record_firings(HOST, None, None, &[more], now(3))
+            .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_rolls_back_what_its_transaction_wrote() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let guard = store.inner.lock().unwrap();
+        let refused: Result<Result<(), &str>, String> = tx_or_refuse(&guard.conn, |conn| {
+            conn.execute(
+                "INSERT INTO event_cursors(consumer, seq, updated) VALUES ('x', 1, 1)",
+                &[],
+            )?;
+            Ok(Err("refused"))
+        });
+        assert_eq!(refused, Ok(Err("refused")));
+        let rows = guard
+            .conn
+            .query("SELECT 1 FROM event_cursors WHERE consumer = 'x'", &[])
+            .unwrap();
+        assert!(rows.is_empty(), "the refused write stayed");
+    }
+
+    #[test]
+    fn enabling_an_enabled_trigger_keeps_its_since() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let change = |request: &str, change: TriggerChange| TriggerCommand {
+            request_id: request.into(),
+            owner: "user".into(),
+            target: Some(row.id.clone()),
+            expected_revision: None,
+            change,
+            body: request.into(),
+        };
+        store
+            .trigger_command(HOST, &change("e1", TriggerChange::Enable), now(20))
+            .unwrap();
+        assert_eq!(store.trigger("on-end").unwrap().unwrap().since, row.since);
+        store
+            .trigger_command(HOST, &change("d1", TriggerChange::Disable), now(21))
+            .unwrap();
+        store
+            .trigger_command(HOST, &change("e2", TriggerChange::Enable), now(22))
+            .unwrap();
+        assert!(store.trigger("on-end").unwrap().unwrap().since > row.since);
     }
 
     // spec[verify event.log.atomic]
@@ -930,7 +1090,7 @@ mod tests {
         assert_eq!(fired.events[0].data["firing"], json!(f.id));
     }
 
-    // spec[verify trigger.fire.effect-once]
+    // spec[ref trigger.fire.effect-once]
     #[test]
     fn finishing_a_firing_applies_its_effects_once() {
         let store = VaporStore::open_in_memory(HOST).unwrap();

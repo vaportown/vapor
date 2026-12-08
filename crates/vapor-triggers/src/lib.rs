@@ -265,9 +265,16 @@ impl Link {
 /// firing appears in the chain as its `trigger.fired` or `trigger.suppressed` event,
 /// which names its trigger as subject; what its actions record names that event as
 /// cause, so the walk reaches it. A cause retention has removed ends the walk.
-pub fn chain_triggers(event: &Event, mut cause_of: impl FnMut(u64) -> Option<Link>) -> Vec<String> {
+///
+/// Also returns the chain's root: the position of the earliest event the walk
+/// reached, which every firing the chain causes is counted against.
+pub fn chain_triggers(
+    event: &Event,
+    mut cause_of: impl FnMut(u64) -> Option<Link>,
+) -> (Vec<String>, u64) {
     let mut out = Vec::new();
     let mut link = Some(Link::of(event));
+    let mut root = event.seq;
     let mut steps = 0;
     while let Some(here) = link {
         if matches!(here.event_type.as_str(), FIRED | SUPPRESSED)
@@ -280,9 +287,15 @@ pub fn chain_triggers(event: &Event, mut cause_of: impl FnMut(u64) -> Option<Lin
         if steps > MAX_DEPTH {
             break;
         }
-        link = here.cause.and_then(&mut cause_of);
+        link = here.cause.and_then(|seq| {
+            let found = cause_of(seq);
+            if found.is_some() {
+                root = seq;
+            }
+            found
+        });
     }
-    out
+    (out, root)
 }
 
 #[cfg(test)]
@@ -472,8 +485,9 @@ mod tests {
         emitted.subject = Subject::new("trigger", "t-a").unwrap();
         emitted.cause = Some(2);
         emitted.depth = 2;
-        let chain = chain_triggers(&emitted, log);
+        let (chain, root) = chain_triggers(&emitted, log);
         assert_eq!(chain, vec!["t-a".to_owned()]);
+        assert_eq!(root, 1, "the session ending is the chain's root");
         assert_eq!(
             decide(&on_emitted(false), &emitted, &chain, 0),
             Outcome::NoMatch(Miss::OwnAction)
@@ -536,7 +550,7 @@ mod tests {
         };
         let mut start = deep.clone();
         start.cause = Some(1);
-        assert_eq!(chain_triggers(&start, looped), vec!["t-x".to_owned()]);
+        assert_eq!(chain_triggers(&start, looped).0, vec!["t-x".to_owned()]);
         assert_eq!(walked, MAX_DEPTH as usize);
     }
 

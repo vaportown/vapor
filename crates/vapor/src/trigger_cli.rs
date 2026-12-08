@@ -3,7 +3,8 @@
 //! The daemon checks every definition and answers in JSON; the CLI builds one
 //! request, prints the answer, and leaves the checking to the daemon.
 use crate::VaporClient;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 
 const HELP: &str = "Run actions when events happen on this host.
@@ -32,14 +33,9 @@ hand; repeating it with the same --id fires once. Answers print as JSON.";
 
 const USE: &str = "Run `vapor trigger --help` for the commands.";
 
-/// `text` as a JSON string.
-fn quote(text: &str) -> String {
-    Value::from(text).to_string()
-}
-
 /// Reads `vapor trigger ...` into the path it requests and the body of a write, or
 /// `None` for help.
-fn parse(args: &[String]) -> Result<Option<(String, Option<String>)>, String> {
+fn parse(args: &[String]) -> Result<Option<(String, Option<Value>)>, String> {
     let Some((verb, rest)) = args.split_first() else {
         return Ok(None);
     };
@@ -99,18 +95,18 @@ fn parse(args: &[String]) -> Result<Option<(String, Option<String>)>, String> {
     let path = |suffix: &str| format!("/v2/triggers/{trigger}{suffix}");
     let commands = "/v2/triggers/commands".to_owned();
     let command = |command: &str| {
-        let id = request_id();
-        let body =
-            format!(r#"{{"request_id":"{id}","command":"{command}","trigger":"{trigger}"}}"#);
+        let body = json!({"request_id": request_id(), "command": command, "trigger": trigger});
         Ok(Some((commands.clone(), Some(body))))
     };
     match verb.as_str() {
         "add" => {
             let definition = add(trigger, &flags)?;
-            let id = request_id();
-            let body = format!(
-                r#"{{"request_id":"{id}","command":"create","enabled":{enabled},"definition":{definition}}}"#
-            );
+            let body = json!({
+                "request_id": request_id(),
+                "command": "create",
+                "enabled": enabled,
+                "definition": definition,
+            });
             Ok(Some((commands, Some(body))))
         }
         "ls" | "list" => Ok(Some(("/v2/triggers".to_owned(), None))),
@@ -120,15 +116,11 @@ fn parse(args: &[String]) -> Result<Option<(String, Option<String>)>, String> {
         "disable" => command("disable"),
         "fire" => {
             let id = value("--id").map_or_else(request_id, str::to_owned);
-            let body = format!(r#"{{"request_id":{}}}"#, quote(&id));
-            Ok(Some((path("/fire"), Some(body))))
+            Ok(Some((path("/fire"), Some(json!({"request_id": id})))))
         }
         "test" => {
-            let event = number("--event", "")?;
-            Ok(Some((
-                path("/test"),
-                Some(format!(r#"{{"event":{event}}}"#)),
-            )))
+            let event: u64 = number("--event", "")?.parse().unwrap_or_default();
+            Ok(Some((path("/test"), Some(json!({"event": event})))))
         }
         "firings" => {
             let limit = number("--limit", "20")?;
@@ -138,36 +130,42 @@ fn parse(args: &[String]) -> Result<Option<(String, Option<String>)>, String> {
     }
 }
 
-/// The definition `add` sends as JSON text: a file as written, or one source and
-/// its actions from flags. The daemon checks it either way.
-fn add(name: &str, flags: &[(&str, &str)]) -> Result<String, String> {
+/// JSON text a flag or a file holds, parsed, so it becomes one value of the
+/// request and never adds keys to it.
+fn json_object(text: &str, what: &str) -> Result<Value, String> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        _ => Err(format!("{what} must hold one JSON object.")),
+    }
+}
+
+/// The definition `add` sends: a file as written, or one source and its actions
+/// from flags. The daemon checks it either way.
+fn add(name: &str, flags: &[(&str, &str)]) -> Result<Value, String> {
     if let Some((_, file)) = flags.iter().find(|(f, _)| *f == "--file") {
         if flags.len() > 1 || !name.is_empty() {
             return Err("Use --file alone, or a name and flags without it.".into());
         }
-        return std::fs::read_to_string(file).map_err(|e| format!("Could not read {file}: {e}."));
+        let text =
+            std::fs::read_to_string(file).map_err(|e| format!("Could not read {file}: {e}."))?;
+        return json_object(&text, file);
     }
-    let mut on = String::new();
-    let mut matching = String::new();
+    let mut source = json!({});
     let mut actions = Vec::new();
     for (flag, value) in flags {
         match *flag {
-            "--on" => on = quote(value),
-            "--match" => matching = format!(r#","match":{{"data":{value}}}"#),
-            "--emit" => actions.push(format!(r#"{{"emit":{}}}"#, quote(value))),
-            _ => actions.push(format!(r#"{{"notify":{}}}"#, quote(value))),
+            "--on" => source["event"] = json!(value),
+            "--match" => source["match"] = json!({"data": json_object(value, "--match")?}),
+            "--emit" => actions.push(json!({"emit": value})),
+            _ => actions.push(json!({"notify": value})),
         }
     }
-    if name.is_empty() || on.is_empty() || actions.is_empty() {
+    if name.is_empty() || source.get("event").is_none() || actions.is_empty() {
         return Err(format!(
             "add needs a name, --on <type>, and --emit or --notify. {USE}"
         ));
     }
-    Ok(format!(
-        r#"{{"name":{},"on":[{{"event":{on}{matching}}}],"do":[{}]}}"#,
-        quote(name),
-        actions.join(",")
-    ))
+    Ok(json!({"name": name, "on": [source], "do": actions}))
 }
 
 /// A request id the daemon has not seen: 16 random bytes in hex.
@@ -185,15 +183,19 @@ fn request_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The person's token for `/v2` writes: `VAPOR_AUTH_TOKEN` when set, else the local
-/// token the daemon writes beside its database at each start.
-fn token(client: &VaporClient) -> Result<String, String> {
-    if let Some(token) = client.bearer_token() {
-        return Ok(token.to_owned());
+/// The token for a trigger write. Writes go only to a daemon on this machine: the
+/// person's local token never leaves it, and a cloud token is never sent to it.
+/// The token is `VAPOR_AUTH_TOKEN` when set (the daemon's `--auth-token`), else
+/// the local token the daemon writes beside its database at each start.
+fn write_token(local: bool, auth: Option<String>, home: Option<&Path>) -> Result<String, String> {
+    if !local {
+        return Err("Triggers are written only on their own host, and the local token never leaves it. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
     }
-    let home =
-        std::env::var_os("HOME").ok_or("Set HOME so the CLI can find the daemon's local token.")?;
-    let path = std::path::Path::new(&home).join(".local/share/vapor/local-token");
+    if let Some(token) = auth.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
+        return Ok(token);
+    }
+    let home = home.ok_or("Set HOME so the CLI can find the daemon's local token.")?;
+    let path = home.join(".local/share/vapor/local-token");
     std::fs::read_to_string(&path)
         .ok()
         .map(|t| t.trim().to_owned())
@@ -206,13 +208,19 @@ fn token(client: &VaporClient) -> Result<String, String> {
         })
 }
 
+fn token(client: &VaporClient) -> Result<String, String> {
+    let local = client.endpoint().is_some_and(|e| e.is_local());
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    write_token(
+        local,
+        std::env::var("VAPOR_AUTH_TOKEN").ok(),
+        home.as_deref(),
+    )
+}
+
 /// Checks that the daemon serves triggers, then sends one request: a write with
 /// the person's token when there is a body, a read otherwise. Returns the answer.
-async fn exchange(
-    client: &VaporClient,
-    path: &str,
-    body: Option<String>,
-) -> Result<String, String> {
+async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Result<String, String> {
     let wait = Duration::from_secs(10);
     let (status, meta) = client.v2_get("/v2/meta", wait).await?;
     let meta = serde_json::from_slice::<Value>(&meta).unwrap_or(Value::Null);
@@ -231,6 +239,7 @@ async fn exchange(
     let (status, reply) = match body {
         Some(body) => {
             let token = token(client)?;
+            let body = body.to_string();
             client
                 .v2_send("POST", path, Some(body.as_bytes()), Some(&token), wait)
                 .await?
@@ -268,8 +277,7 @@ mod tests {
     }
 
     fn plan(text: &str) -> (String, Option<Value>) {
-        let (path, body) = parse(&args(text)).unwrap().unwrap();
-        (path, body.map(|b| serde_json::from_str(&b).unwrap()))
+        parse(&args(text)).unwrap().unwrap()
     }
 
     #[test]
@@ -278,7 +286,7 @@ mod tests {
         parts.push("{\"exit_code\":[0]}".into());
         parts.extend(args("--emit done --notify Ended --disabled"));
         let (path, body) = parse(&parts).unwrap().unwrap();
-        let body: Value = serde_json::from_str(&body.unwrap()).unwrap();
+        let body = body.unwrap();
         assert_eq!(path, "/v2/triggers/commands");
         assert_eq!(body["command"], "create");
         assert_eq!(body["enabled"], false);
@@ -295,8 +303,55 @@ mod tests {
         let mut quoted = args("add t --on session.ended --notify");
         quoted.push("say \"hi\"".into());
         let (_, body) = parse(&quoted).unwrap().unwrap();
-        let body: Value = serde_json::from_str(&body.unwrap()).unwrap();
-        assert_eq!(body["definition"]["do"][0]["notify"], "say \"hi\"");
+        assert_eq!(body.unwrap()["definition"]["do"][0]["notify"], "say \"hi\"");
+        // --match text is one value: it cannot add keys to the request.
+        let mut spliced = args("add t --on session.ended --notify x --match");
+        spliced.push(r#"{"a":1}},"command":"remove","trigger":"other"#.into());
+        assert!(parse(&spliced).is_err());
+        let mut list = args("add t --on session.ended --notify x --match");
+        list.push("[1]".into());
+        assert!(parse(&list).is_err());
+    }
+
+    #[test]
+    fn a_file_is_sent_as_one_parsed_definition() {
+        let dir = std::env::temp_dir().join(format!("vapor-trigger-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.json");
+        std::fs::write(&file, r#"{"name": "t"}, "command": "remove""#).unwrap();
+        let add = |file: &Path| parse(&args(&format!("add --file {}", file.display())));
+        assert!(add(&file).is_err(), "text past the object is refused");
+        std::fs::write(&file, r#"{"name": "t", "command": "remove"}"#).unwrap();
+        let body = add(&file).unwrap().unwrap().1.unwrap();
+        assert_eq!(body["command"], "create");
+        assert_eq!(
+            body["definition"]["command"], "remove",
+            "it stays inside the definition"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_local_token_goes_only_to_this_machine() {
+        let home = std::env::temp_dir().join(format!("vapor-trigger-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".local/share/vapor")).unwrap();
+        std::fs::write(
+            home.join(".local/share/vapor/local-token"),
+            "local-secret\n",
+        )
+        .unwrap();
+        let refused = write_token(false, None, Some(&home)).unwrap_err();
+        assert!(refused.contains("never leaves"), "{refused}");
+        assert!(write_token(false, Some("chosen".into()), Some(&home)).is_err());
+        assert_eq!(
+            write_token(true, None, Some(&home)).unwrap(),
+            "local-secret"
+        );
+        assert_eq!(
+            write_token(true, Some("chosen".into()), Some(&home)).unwrap(),
+            "chosen"
+        );
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

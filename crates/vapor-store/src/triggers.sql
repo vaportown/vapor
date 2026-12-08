@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS trigger_firings (
     recorded INTEGER,
     trust TEXT NOT NULL,
     depth INTEGER NOT NULL,
+    -- The earliest event in the cause chain; firings are counted per root.
+    root INTEGER,
     result TEXT,
     created INTEGER NOT NULL,
     updated INTEGER NOT NULL,
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS trigger_firings (
 );
 CREATE INDEX IF NOT EXISTS trigger_firings_starting ON trigger_firings(id) WHERE state = 'starting';
 CREATE INDEX IF NOT EXISTS trigger_firings_recent ON trigger_firings(trigger_id, created);
+CREATE INDEX IF NOT EXISTS trigger_firings_root ON trigger_firings(root) WHERE root IS NOT NULL;
 -- How far each named reader of the event log has handled it.
 CREATE TABLE IF NOT EXISTS event_cursors (
     consumer TEXT PRIMARY KEY,

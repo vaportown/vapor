@@ -522,3 +522,78 @@ async fn a_reentrant_loop_stops_at_the_depth_limit() {
         .unwrap();
     assert!(deepest <= vapor_triggers::MAX_DEPTH + 2, "{deepest}");
 }
+
+// Routes take a trigger's name whole, commands refuse keys they would ignore,
+// and the limits on a definition and a body are refused by name.
+#[tokio::test]
+async fn routes_name_triggers_exactly_and_commands_refuse_what_they_ignore() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    for (request, name) in [("c1", "foo"), ("c2", "triggersfoo"), ("c3", "triggers")] {
+        let mut spec = on_end_emit();
+        spec["name"] = json!(name);
+        create(addr, request, spec).await;
+    }
+    assert_eq!(
+        get(addr, "/v2/triggers/triggersfoo").await["name"],
+        "triggersfoo"
+    );
+    assert_eq!(get(addr, "/v2/triggers/triggers").await["name"], "triggers");
+    let fired = post(
+        addr,
+        "/v2/triggers/triggersfoo/fire",
+        json!({"request_id": "f"}),
+    )
+    .await;
+    assert_eq!(fired.1["key"], "manual/f");
+    assert!(firings(addr, "foo").await.is_empty());
+
+    for (body, key) in [
+        (
+            json!({"request_id": "x1", "command": "disable", "trigger": "foo", "definition": on_end_emit()}),
+            "definition",
+        ),
+        (
+            json!({"request_id": "x2", "command": "enable", "trigger": "foo", "enabled": false}),
+            "enabled",
+        ),
+        (
+            json!({"request_id": "x3", "command": "create", "definition": on_end_emit(), "expected_revision": 1}),
+            "expected_revision",
+        ),
+    ] {
+        let (status, answer) = post(addr, "/v2/triggers/commands", body).await;
+        assert_eq!(status, 400);
+        assert!(answer["error"].as_str().unwrap().contains(key), "{answer}");
+    }
+
+    let mut big = on_end_emit();
+    big["name"] = json!("big");
+    big["on"][0]["match"] = json!({"data": {"k": vec!["v".repeat(200); 100]}});
+    let (status, answer) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "b", "command": "create", "definition": big}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        answer["error"].as_str().unwrap().contains("16384 bytes"),
+        "{answer}"
+    );
+    let huge =
+        json!({"request_id": "h", "command": "create", "definition": {"name": "x".repeat(70_000)}});
+    assert_eq!(post(addr, "/v2/triggers/commands", huge).await.0, 413);
+
+    // A registered type this daemon does not record yet is accepted with a warning.
+    let later =
+        json!({"name": "later", "on": [{"event": "schedule.due"}], "do": [{"notify": "x"}]});
+    let created = create(addr, "l", later).await;
+    assert!(
+        created["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("schedule.due"),
+        "{created}"
+    );
+}

@@ -159,7 +159,7 @@ impl DaemonEndpoint {
         })
     }
 
-    fn is_local(&self) -> bool {
+    pub(crate) fn is_local(&self) -> bool {
         match self {
             #[cfg(unix)]
             Self::Unix { .. } => true,

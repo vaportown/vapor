@@ -20,8 +20,11 @@ use serde_json::{Map, Value};
 
 /// The deepest a pattern may nest.
 pub const MAX_DEPTH: usize = 8;
-/// The most list items a pattern may hold in all.
+/// The most list items a pattern may hold in all, `anything-but` lists included.
 pub const MAX_ITEMS: usize = 256;
+/// The longest string a pattern may hold, in bytes, so matching one event costs at
+/// most a constant whatever the definition's size.
+pub const MAX_STRING: usize = 256;
 
 const OPERATORS: &[&str] = &[
     "prefix",
@@ -64,7 +67,7 @@ fn check_object(
                     return Err(format!("a pattern holds at most {MAX_ITEMS} list items"));
                 }
                 for item in list {
-                    check_item(item, &here)?;
+                    check_item(item, &here, items)?;
                 }
             }
             _ => {
@@ -77,9 +80,16 @@ fn check_object(
     Ok(())
 }
 
-fn check_item(item: &Value, at: &str) -> Result<(), String> {
+fn check_item(item: &Value, at: &str, items: &mut usize) -> Result<(), String> {
+    let short = |v: &Value| v.as_str().is_none_or(|s| s.len() <= MAX_STRING);
     let Value::Object(op) = item else {
-        return Ok(());
+        return if short(item) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{at}: a pattern string is at most {MAX_STRING} bytes"
+            ))
+        };
     };
     let mut entries = op.iter();
     let (Some((name, arg)), None) = (entries.next(), entries.next()) else {
@@ -88,12 +98,20 @@ fn check_item(item: &Value, at: &str) -> Result<(), String> {
         ));
     };
     let ok = match name.as_str() {
-        "prefix" | "suffix" | "glob" => arg.as_str().is_some_and(|s| !s.is_empty()),
+        "prefix" | "suffix" | "glob" => arg
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= MAX_STRING),
         "exists" => arg.is_boolean(),
         "numeric" => numeric_terms(arg).is_some(),
         "anything-but" => match arg {
-            Value::Array(list) => !list.is_empty() && list.iter().all(is_literal),
-            other => is_literal(other),
+            Value::Array(list) => {
+                *items += list.len();
+                if *items > MAX_ITEMS {
+                    return Err(format!("a pattern holds at most {MAX_ITEMS} list items"));
+                }
+                !list.is_empty() && list.iter().all(|v| is_literal(v) && short(v))
+            }
+            other => is_literal(other) && short(other),
         },
         other => {
             return Err(format!(
@@ -295,6 +313,19 @@ mod tests {
         }
         let wide = json!({ "a": vec![1; MAX_ITEMS + 1] });
         assert!(check(&wide).is_err());
+        // Every string and every anything-but list counts toward the bounds, so
+        // matching one event costs at most a constant.
+        let long = "x".repeat(MAX_STRING + 1);
+        for refused in [
+            json!({"a": [{"prefix": long}]}),
+            json!({"a": [{"glob": long}]}),
+            json!({"a": [long]}),
+            json!({"a": [{"anything-but": [long]}]}),
+            json!({"a": [{"anything-but": vec![1; MAX_ITEMS]}]}),
+        ] {
+            assert!(check(&refused).is_err(), "{refused}");
+        }
+        assert!(check(&json!({"a": [{"prefix": "x".repeat(MAX_STRING)}]})).is_ok());
     }
 
     #[test]
