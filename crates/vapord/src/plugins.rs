@@ -2332,7 +2332,9 @@ with socket.socket(socket.AF_UNIX) as connection:
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let (mut connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        // The limit covers the Python start, which a loaded runner can stretch past
+        // two seconds; the fixture connects as soon as it runs.
+        let (mut connection, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
             .await
             .expect("owned descendant connects")
             .unwrap();
