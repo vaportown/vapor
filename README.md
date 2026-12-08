@@ -150,7 +150,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS. On Linux, run `vapord --state ~/.config/vapor/pool.json` (add `--sync` for Vapor Pro workspace replication). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
-| `vapor trail --help` | Inspect local session costs, token fuel, and account forecasts with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) CLI (Python 3.9+). |
+| `vapor trail --help` | Inspect local session costs, token fuel, and account forecasts with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local accounts in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
 
@@ -259,7 +259,7 @@ vapor pool status
 | --- | --- | --- |
 | **`vapor`** (this repo) | Pools your coding subscriptions and rotates sessions in place at a quota limit (`vapor` + `vapord`) | macOS and Linux, any terminal |
 | **[vapor-mac](https://github.com/vaportown/vapor-mac)** | Menu bar app (`⌘⇧V`), desktop session window (`⌘O`), and iOS companion | Apple silicon Mac (macOS 14+) and iOS 17+ |
-| **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Prices local coding transcripts in cents (`fuel`) and forecasts quota runway | macOS and Linux (Python 3.9+) |
+| **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Prices local coding transcripts in cents (`fuel`) and forecasts quota runway | macOS and Linux |
 | **[vapor-browser](https://github.com/vaportown/vapor-browser)** | Shared, isolated WebKit profiles with 2FA handoff, history, and workflows | Apple silicon Mac, macOS 14+ |
 | **[vapor-plugin-claude-reset](https://github.com/vaportown/vapor-plugin-claude-reset)** | Optional helper that clicks Claude's `Reset for free` button in an isolated store | Apple silicon Mac, macOS 14+ |
 | **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)** | Renders matching light and dark architecture SVGs from JSON specs | Node.js 24+, browsers, and Workers |

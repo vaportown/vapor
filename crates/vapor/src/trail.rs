@@ -50,16 +50,13 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         );
         return Ok(0);
     }
-    let path = vapor_providers::trail::archive_path().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new("python3");
-    cmd.arg("-I").arg(path).args(args);
+    let path = vapor_providers::trail::executable_path().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        Err(format!(
-            "cannot launch Vapor Trail with Python 3.9+: {}",
-            cmd.exec()
-        ))
+        Err(format!("cannot launch Vapor Trail: {}", cmd.exec()))
     }
     #[cfg(not(unix))]
     {
@@ -335,7 +332,7 @@ impl Observation {
 pub(crate) struct Tracker {
     previous: Option<Observation>,
     first_payer: Option<(vapor_proto::LeaseToken, String, bool)>,
-    archive: std::path::PathBuf,
+    executable: std::path::PathBuf,
 }
 
 impl Tracker {
@@ -343,7 +340,7 @@ impl Tracker {
         Some(Self {
             previous: None,
             first_payer: None,
-            archive: vapor_providers::trail::archive_path().ok()?,
+            executable: vapor_providers::trail::executable_path().ok()?,
         })
     }
 
@@ -478,10 +475,8 @@ impl Tracker {
 
     fn command(&self) -> std::process::Command {
         use std::process::Stdio;
-        let mut command = std::process::Command::new("python3");
+        let mut command = std::process::Command::new(&self.executable);
         command
-            .arg("-I")
-            .arg(&self.archive)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

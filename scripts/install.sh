@@ -151,7 +151,8 @@ main() {
 
     # Older Vapor releases predate the Trail bundle. A current archive must be complete.
     trail_name=""
-    for candidate in "${extract_dir}"/vapor-trail-*.pyz; do
+    # Older releases carry the Python zipapp (`.pyz`). Newer ones carry the trail binary.
+    for candidate in "${extract_dir}"/vapor-trail-*; do
         [ -f "$candidate" ] || continue
         [ -z "$trail_name" ] || err "release archive has multiple Vapor Trail companions"
         trail_name="${candidate##*/}"
@@ -175,7 +176,10 @@ main() {
     chmod 755 "$stage_dir/vapor" "$stage_dir/vapord"
     if [ -n "$trail_name" ]; then
         cp "$extract_dir/$trail_name" "$stage_dir/$trail_name"
-        chmod 644 "$stage_dir/$trail_name"
+        case "$trail_name" in
+            *.pyz) chmod 644 "$stage_dir/$trail_name" ;;
+            *) chmod 755 "$stage_dir/$trail_name" ;;
+        esac
     fi
     if [ -f "$extract_dir/vapor-plugin-host" ]; then
         cp "$extract_dir/vapor-plugin-host" "$stage_dir/vapor-plugin-host"

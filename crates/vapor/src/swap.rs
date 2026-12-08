@@ -423,7 +423,8 @@ impl LivePty {
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
         let mut cmd = CommandBuilder::new(&spec.program);
-        let collect = (vapor_providers::trail::archive_path().is_ok() || mission_run_id.is_some())
+        let collect = (vapor_providers::trail::executable_path().is_ok()
+            || mission_run_id.is_some())
             && (crate::trail::local_subscription(spec, provider)
                 || (mission_run_id.is_some() && provider == ProviderKind::Antigravity));
         let explicit_id = if collect && provider == ProviderKind::Claude {

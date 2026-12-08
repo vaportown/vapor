@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.1.3.pyz", "LICENSE", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.2.0", "LICENSE", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
         assert version == f"{name} {tag[1:]}", version
-    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.1.3"
+    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.2.0"
     subprocess.run(["python3", "scripts/test-trail.py", str(extracted)], check=True, timeout=50)
     subprocess.run(["python3", "scripts/test-mission-lifecycle.py", str(extracted)], check=True, timeout=180)
     plugins = root / "plugins"

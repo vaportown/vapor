@@ -46,7 +46,7 @@ pub(super) async fn permitted(
     let Some((key, observed)) = state.mission_capacity_binding(account, token).await else {
         return Ok(false);
     };
-    let Some(path) = crate::trail::archive() else {
+    let Some(path) = crate::trail::executable() else {
         return Ok(false);
     };
     let Some(budget) = run

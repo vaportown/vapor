@@ -103,12 +103,12 @@ jobs:
           STAGE="dist/vapor-${TAG}-${TARGET}"
           mkdir -p dist
           sh scripts/stage-runtime.sh "target/${TARGET}/release" "$STAGE"
-          bash scripts/stage-trail.sh "$STAGE"
+          bash scripts/stage-trail.sh "$STAGE" "$TARGET"
           cp LICENSE README.md "$STAGE/"
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.1.3.pyz" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.2.0" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries
