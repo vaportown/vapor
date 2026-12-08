@@ -12,9 +12,9 @@
 //! ```
 //!
 //! Parts of the design that are not built yet (schedules, checks, webhooks,
-//! conditions, flow control, mission triggers, and the `run`, `start`, `wake`,
-//! `call`, `deliver`, `send`, and `answer` actions) are refused by name, so a
-//! definition is never stored with a part the daemon would ignore.
+//! conditions, flow control, mission triggers, and the `start`, `wake`, `call`,
+//! `deliver`, `send`, and `answer` actions) are refused by name, so a definition is
+//! never stored with a part the daemon would ignore.
 
 use serde_json::{Map, Value, json};
 use vapor_events::Trust;
@@ -31,19 +31,31 @@ pub const MAX_EMIT_DATA: usize = 4096;
 pub const MAX_TITLE: usize = 200;
 /// The most firings `parallel` may let run together.
 pub const MAX_PARALLEL: u32 = 64;
+/// The most arguments a `run` command has, its program included.
+pub const MAX_ARGS: usize = 32;
+/// The longest one argument of a `run` command may be, in bytes.
+pub const MAX_ARG_BYTES: usize = 1024;
+/// The longest a `run` command may be in all, in bytes of its arguments.
+pub const MAX_ARGV_BYTES: usize = 4096;
+/// How long a `run` command may take when its action names no timeout.
+pub const DEFAULT_RUN_SECS: u32 = 60;
+/// The longest timeout a `run` action may name.
+pub const MAX_RUN_SECS: u32 = 600;
 
 /// What a firing does while an earlier firing of the same trigger has not finished
 /// its actions.
 // spec[impl trigger.overlap.policy]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overlap {
-    /// Merge into the unfinished firing, which reports how many it merged.
+    /// Merge into the unfinished firing that has not started its command, which
+    /// reports how many it merged; when every unfinished firing has started, the
+    /// event becomes the one firing that waits for them.
     #[default]
     Coalesce,
     /// Record a suppressed firing with the reason, and do nothing else.
     Skip,
-    /// Fire while fewer than this many are unfinished; past it, merge into the
-    /// newest unfinished firing.
+    /// Fire while fewer than this many are unfinished; past it, merge as
+    /// `Coalesce` does. Up to this many commands of the trigger run at once.
     Parallel(u32),
 }
 
@@ -281,9 +293,56 @@ pub enum Action {
     /// Record a notification with this title on the firing. Notification records
     /// and their delivery come later; until then the firing holds it.
     Notify { title: String },
+    /// Run a command in the plugin sandbox with the event on standard input.
+    Run {
+        /// The program and its arguments, never a shell string.
+        argv: Vec<String>,
+        /// How long the command may take before it is stopped.
+        timeout_secs: u32,
+        /// Whether the daemon may run the command again when it cannot tell whether
+        /// an earlier attempt finished.
+        safe_to_repeat: bool,
+    },
 }
 
-const LATER_ACTIONS: &[&str] = &["run", "start", "wake", "call", "deliver", "send", "answer"];
+const LATER_ACTIONS: &[&str] = &["start", "wake", "call", "deliver", "send", "answer"];
+
+/// Checks a `run` action's command: an argument list within the limits, with no
+/// control characters, so it is shown and passed exactly as written.
+fn parse_argv(value: &Value, at: &str) -> Result<Vec<String>, String> {
+    let list = value.as_array().ok_or_else(|| {
+        fail(
+            at,
+            "run is a list of the program and its arguments, such as [\"./notify.sh\", \"--quiet\"], never a shell string",
+        )
+    })?;
+    if list.is_empty() || list.len() > MAX_ARGS {
+        return Err(fail(at, "run is a list of 1 to 32 arguments"));
+    }
+    let mut argv = Vec::with_capacity(list.len());
+    for item in list {
+        let arg = item
+            .as_str()
+            .filter(|a| !a.chars().any(char::is_control))
+            .ok_or_else(|| {
+                fail(
+                    at,
+                    "each run argument is a string with no control characters",
+                )
+            })?;
+        if arg.len() > MAX_ARG_BYTES {
+            return Err(fail(at, "each run argument is at most 1024 bytes"));
+        }
+        argv.push(arg.to_owned());
+    }
+    if argv[0].is_empty() {
+        return Err(fail(at, "run names a program first"));
+    }
+    if argv.iter().map(String::len).sum::<usize>() > MAX_ARGV_BYTES {
+        return Err(fail(at, "a run command is at most 4096 bytes of arguments"));
+    }
+    Ok(argv)
+}
 
 impl Action {
     fn parse(value: &Value, at: &str) -> Result<Self, String> {
@@ -292,18 +351,41 @@ impl Action {
             .ok_or_else(|| fail(at, "is an object such as {\"emit\": \"name\"}"))?;
         if let Some(kind) = LATER_ACTIONS.iter().find(|k| field(map, k).is_some()) {
             return Err(format!(
-                "{at}: the {kind} action is not built yet; this daemon runs emit and notify"
+                "{at}: the {kind} action is not built yet; this daemon runs emit, notify, and run"
             ));
         }
         let allowed: &[&str] = if field(map, "emit").is_some() {
             &["emit", "data"]
         } else if field(map, "notify").is_some() {
             &["notify"]
+        } else if field(map, "run").is_some() {
+            &["run", "timeout_secs", "safe_to_repeat"]
         } else {
-            return Err(fail(at, "names no action; use emit or notify"));
+            return Err(fail(at, "names no action; use emit, notify, or run"));
         };
         if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
             return Err(fail(at, &format!("unknown key {extra:?}")));
+        }
+        if let Some(command) = field(map, "run") {
+            let argv = parse_argv(command, at)?;
+            let timeout_secs = match field(map, "timeout_secs") {
+                None => DEFAULT_RUN_SECS,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|n| (1..=u64::from(MAX_RUN_SECS)).contains(n))
+                    .ok_or_else(|| fail(at, "timeout_secs is a whole number from 1 to 600"))?
+                    as u32,
+            };
+            let safe_to_repeat = match field(map, "safe_to_repeat") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(fail(at, "safe_to_repeat is true or false")),
+            };
+            return Ok(Self::Run {
+                argv,
+                timeout_secs,
+                safe_to_repeat,
+            });
         }
         if let Some(name) = field(map, "emit") {
             // `deploy-done` and `user.deploy-done` name the same event.
@@ -347,6 +429,7 @@ impl Action {
         match self {
             Self::Emit { .. } => "emit",
             Self::Notify { .. } => "notify",
+            Self::Run { .. } => "run",
         }
     }
 
@@ -361,6 +444,17 @@ impl Action {
                 data: None,
             } => json!({ "emit": event_type }),
             Self::Notify { title } => json!({ "notify": title }),
+            Self::Run {
+                argv,
+                timeout_secs,
+                safe_to_repeat,
+            } => {
+                let mut out = json!({ "run": argv, "timeout_secs": timeout_secs });
+                if *safe_to_repeat {
+                    out["safe_to_repeat"] = json!(true);
+                }
+                out
+            }
         }
     }
 }
@@ -479,6 +573,23 @@ impl Definition {
             actions,
             reentrant,
         })
+    }
+
+    /// Whether an action runs a command. Such a trigger's firings stay unfinished
+    /// while the command runs, so its overlap policy decides what later events do.
+    pub fn runs(&self) -> bool {
+        self.actions.iter().any(|a| matches!(a, Action::Run { .. }))
+    }
+
+    /// The commands the trigger runs, in action order.
+    pub fn commands(&self) -> Vec<&[String]> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Run { argv, .. } => Some(argv.as_slice()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The definition as it is stored and shown: every part written out, defaults
@@ -668,7 +779,7 @@ mod tests {
         assert!(base(("mission", json!("deps"))).contains("not built yet"));
         assert!(base(("owner", json!("core"))).contains("comes from the token"));
         assert!(base(("colour", json!(1))).contains("unknown key"));
-        for action in ["run", "start", "wake"] {
+        for action in ["start", "wake", "call"] {
             let err = def(
                 json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{ action: "./x" }]}),
             )
@@ -683,9 +794,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("schedule sources are not built yet"), "{err}");
-        let err = def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}], "overlap": "queue"}))
-            .unwrap_err();
-        assert!(err.contains("not built yet"), "{err}");
+        for overlap in ["queue", "replace", "steer"] {
+            let err = def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}], "overlap": overlap}))
+                .unwrap_err();
+            assert!(err.contains("not built yet"), "{err}");
+        }
+    }
+
+    fn run_action(action: Value) -> Result<Definition, String> {
+        def(json!({"name": "r", "on": [{"event": "session.ended"}], "do": [action]}))
+    }
+
+    // spec[verify trigger.action.kinds]
+    #[test]
+    fn a_run_action_is_an_argument_list_within_its_limits() {
+        let parsed = run_action(json!({"run": ["./notify.sh", "--quiet"]})).unwrap();
+        assert_eq!(
+            parsed.actions[0],
+            Action::Run {
+                argv: vec!["./notify.sh".into(), "--quiet".into()],
+                timeout_secs: DEFAULT_RUN_SECS,
+                safe_to_repeat: false,
+            }
+        );
+        assert!(parsed.runs());
+        assert_eq!(
+            parsed.commands(),
+            vec![&["./notify.sh".to_owned(), "--quiet".to_owned()][..]]
+        );
+        assert_eq!(
+            def(parsed.to_json()).unwrap(),
+            parsed,
+            "it reads back the same"
+        );
+        let marked =
+            run_action(json!({"run": ["x"], "timeout_secs": 600, "safe_to_repeat": true})).unwrap();
+        assert_eq!(def(marked.to_json()).unwrap(), marked);
+        assert!(matches!(
+            marked.actions[0],
+            Action::Run {
+                timeout_secs: 600,
+                safe_to_repeat: true,
+                ..
+            }
+        ));
+        // Each limit is refused with a message that names it.
+        let refused = |action: Value| run_action(action).unwrap_err();
+        for (action, says) in [
+            (json!({"run": "./x.sh --flag"}), "never a shell string"),
+            (json!({"run": []}), "1 to 32 arguments"),
+            (json!({"run": vec!["a"; MAX_ARGS + 1]}), "1 to 32 arguments"),
+            (json!({"run": [""]}), "names a program first"),
+            (json!({"run": ["a", 1]}), "no control characters"),
+            (json!({"run": ["a\u{1b}[2J"]}), "no control characters"),
+            (json!({"run": ["a\nb"]}), "no control characters"),
+            (
+                json!({"run": ["x".repeat(MAX_ARG_BYTES + 1)]}),
+                "at most 1024 bytes",
+            ),
+            (
+                json!({"run": vec!["x".repeat(1000); 5]}),
+                "at most 4096 bytes",
+            ),
+            (json!({"run": ["x"], "timeout_secs": 0}), "1 to 600"),
+            (
+                json!({"run": ["x"], "timeout_secs": MAX_RUN_SECS + 1}),
+                "1 to 600",
+            ),
+            (
+                json!({"run": ["x"], "safe_to_repeat": "yes"}),
+                "true or false",
+            ),
+            (json!({"run": ["x"], "shell": true}), "unknown key"),
+        ] {
+            let err = refused(action.clone());
+            assert!(err.contains(says), "{action}: {err}");
+        }
+        let plain = run_action(json!({"notify": "x"})).unwrap();
+        assert!(!plain.runs() && plain.commands().is_empty());
     }
 
     #[test]

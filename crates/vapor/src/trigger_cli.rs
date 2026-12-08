@@ -255,13 +255,23 @@ async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Resu
         None => client.v2_get(path, wait).await?,
     };
     if (200..300).contains(&status) {
-        return Ok(String::from_utf8_lossy(&reply).into_owned());
+        return Ok(terminal_safe(&String::from_utf8_lossy(&reply)));
     }
     let value = serde_json::from_slice::<Value>(&reply).unwrap_or(Value::Null);
     let message = value["error"]
         .as_str()
-        .map_or_else(|| format!("status {status}"), str::to_owned);
+        .map_or_else(|| format!("status {status}"), terminal_safe);
     Err(format!("The daemon refused the request: {message}."))
+}
+
+/// Text the daemon sent, made safe to print: newlines and tabs stay, and every
+/// other C0 and C1 control character, ESC and DEL included, is dropped. Firings
+/// carry a command's output, and nothing a daemon or a command sends may drive the
+/// terminal.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c == '\n' || c == '\t' || !(c.is_control()))
+        .collect()
 }
 
 /// Runs `vapor trigger ...` and returns the exit code.
@@ -377,6 +387,17 @@ mod tests {
             "session"
         );
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    // A command's output reaches `firings` through the daemon's JSON; whatever the
+    // daemon sends, no control sequence reaches the terminal.
+    #[test]
+    fn daemon_text_loses_its_control_characters() {
+        let sent = "{\"stdout\": \"a\u{1b}]52;c;eA==\u{7}b\u{9b}2J\u{7f}\"}\n\tok\r";
+        assert_eq!(
+            terminal_safe(sent),
+            "{\"stdout\": \"a]52;c;eA==b2J\"}\n\tok"
+        );
     }
 
     #[test]

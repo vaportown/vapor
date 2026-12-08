@@ -25,6 +25,7 @@ pub mod sync;
 pub mod tasks;
 mod tokens;
 mod trail;
+mod trigger_runs;
 mod triggers_v2;
 mod workspace_http;
 #[cfg(target_os = "macos")]

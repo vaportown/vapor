@@ -465,6 +465,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     embedding_index.abort();
     mission_supervisor.abort();
     retention.abort();
+    // Running trigger commands are stopped and their firings recorded as stopped,
+    // never done, before the evaluator goes.
+    state.stop_trigger_runs().await;
     trigger_evaluator.abort();
     reaper.abort();
     if let Some(prober) = prober {

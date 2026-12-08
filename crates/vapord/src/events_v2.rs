@@ -176,9 +176,18 @@ impl EventLogNotes {
         self.head.subscribe()
     }
 
-    fn note_lost(&self, count: u64, at: Timestamp) {
+    pub(crate) fn note_lost(&self, count: u64, at: Timestamp) {
         self.lost.fetch_add(count, Ordering::Relaxed);
         self.last_lost_ms.store(at.millis(), Ordering::Relaxed);
+    }
+
+    /// Takes back a count [`Self::note_lost`] made for a report a repeat recorded.
+    pub(crate) fn note_found(&self, count: u64) {
+        let _ = self
+            .lost
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |lost| {
+                Some(lost.saturating_sub(count))
+            });
     }
 }
 
@@ -200,7 +209,8 @@ fn now() -> Timestamp {
 /// one recorded. `busy` bounds the wait for another process's write lock.
 ///
 /// A failure to record never holds up the broadcast: it is logged and counted, and
-/// `GET /v2/meta` reports the count.
+/// `GET /v2/meta` reports the count. A wrapper report, which carries `id`, is
+/// counted by the report route instead, once, however often its repeats fail.
 pub(crate) fn append_drafts(
     state: &DaemonState,
     drafts: Vec<Draft>,
@@ -243,7 +253,9 @@ pub(crate) fn append_drafts(
             last
         }
         Err(err) => {
-            state.event_log().note_lost(count, received);
+            if id.is_none() {
+                state.event_log().note_lost(count, received);
+            }
             eprintln!(
                 "vapord: the event log did not record {}: {err}",
                 types.join(", ")

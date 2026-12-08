@@ -453,7 +453,7 @@ async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
     assert_eq!((status, disabled["enabled"].clone()), (200, json!(false)));
     let mut run = on_end_emit();
     run["name"] = json!("runs");
-    run["do"] = json!([{"run": "./notify.sh"}]);
+    run["do"] = json!([{"start": "./notify.sh"}]);
     let (status, body) = post(
         addr,
         "/v2/triggers/commands",
@@ -683,4 +683,77 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
     assert_eq!(old["state"], "failed", "{old}");
     assert!(old["reason"].as_str().unwrap().contains("changed"), "{old}");
     assert!(events_of(addr, "user.session-finished").await.is_empty());
+}
+
+// A real command, through the plugin sandbox: the folder's script reads the event
+// on standard input and sees the firing id and no token; it cannot write beside its
+// folder, and can write its `data` folder; its output is kept up to the limit with
+// a mark; its exit status fails the firing; and its output never reaches an event.
+// The one test that starts a process: one helper and one shell, builtins only.
+// spec[verify plugin.isolation.sandbox]
+// spec[ref trigger.external.no-authority]
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() {
+    let dir = temp_dir("run");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+            .unwrap();
+    let addr = serve(state.clone()).await;
+    let trigger = create(
+        addr,
+        "create-run",
+        json!({"name": "runs", "on": [{"event": "session.ended"}],
+               "do": [{"run": ["./run.sh", "arg one"], "timeout_secs": 30}, {"emit": "after"}]}),
+    )
+    .await;
+    let shown = get(addr, "/v2/triggers/runs").await;
+    assert_eq!(shown["runs"], json!([["./run.sh", "arg one"]]));
+    let folder = PathBuf::from(shown["folder"].as_str().unwrap());
+    assert_eq!(folder, dir.join("triggers/runs"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let script = folder.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nread -r event\n\
+         printf '%s|%s|%s|' \"$VAPOR_FIRING\" \"${VAPOR_AUTH_TOKEN:-none}\" \"$1\"\n\
+         case \"$event\" in *'\"type\":\"session.ended\"'*) printf 'event|' ;; esac\n\
+         printf escaped > ../escaped 2>/dev/null || printf 'confined|'\n\
+         printf kept > data/kept && printf 'data|'\n\
+         i=0; while [ $i -lt 3000 ]; do printf x; i=$((i+1)); done\n\
+         exit 3\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    state.run_triggers().await.unwrap();
+    state.emit_event(session_ended());
+    state.run_triggers().await.unwrap();
+    state.runs_settled(0).await;
+    let firing = firings(addr, "runs").await[0].clone();
+    assert_eq!(firing["state"], "failed", "{firing}");
+    assert!(
+        firing["reason"].as_str().unwrap().contains("status 3"),
+        "{firing}"
+    );
+    let stdout = firing["result"][0]["stdout"].as_str().unwrap();
+    let id = firing["id"].as_str().unwrap();
+    assert!(
+        stdout.starts_with(&format!("{id}|none|arg one|event|confined|data|xxx")),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("more bytes not kept]"), "{stdout}");
+    assert!(!dir.join("triggers/escaped").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("data/kept")).unwrap(),
+        "kept"
+    );
+    assert!(events_of(addr, "user.after").await.is_empty());
+    let failed = events_of(addr, "trigger.action.failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].data["exit_code"], 3);
+    assert!(!failed[0].data.to_string().contains("xxx"));
+    assert_eq!(trigger["owner"], "user");
+    let _ = std::fs::remove_dir_all(dir);
 }

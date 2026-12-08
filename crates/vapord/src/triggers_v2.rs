@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use vapor_events::{Append, Class, Event, EventType, Origin, Refs, Subject, Timestamp};
+use vapor_events::{Append, Class, Event, EventType, Refs, Subject, Timestamp};
 use vapor_store::triggers::{
     EVALUATOR, FiringRow, NewFiring, RecordError, TriggerChange, TriggerCommand, TriggerError,
     TriggerRow,
@@ -62,6 +62,8 @@ pub(crate) struct TriggerNotes {
     /// Events retention removed before the evaluator read them, since the daemon
     /// started. They were never evaluated.
     skipped: AtomicU64,
+    /// The commands of `run` actions this process runs.
+    pub(crate) runs: crate::trigger_runs::RunNotes,
     /// The first wait before retrying a failed pass; zero means [`RETRY_FIRST`].
     #[cfg(test)]
     pub(crate) retry: StdMutex<Duration>,
@@ -102,7 +104,7 @@ impl TriggerNotes {
     }
 }
 
-fn now() -> Timestamp {
+pub(crate) fn now() -> Timestamp {
     Timestamp::from_millis(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -125,7 +127,7 @@ fn arm(row: &TriggerRow) -> Result<Armed, String> {
 /// The triggers parsed at the store's current generation, parsing them again only
 /// when a write changed them. A stored definition this build cannot read is skipped
 /// and logged, never guessed at.
-fn armed(
+pub(crate) fn armed(
     state: &DaemonState,
     db: &vapor_store::VaporStore,
 ) -> Result<(u64, Arc<Vec<Armed>>), String> {
@@ -191,9 +193,12 @@ struct Chunk {
 
 /// Decides every event of a page against every trigger and cuts the firings into
 /// chunks. The overlap policy reads each trigger's firings that are unfinished in
-/// the store (`unfinished`, by trigger position), never earlier decisions of this
-/// page: those finish before the next chunk is decided, so counting them would make
-/// the outcome depend on how the log was split into passes.
+/// the store (`unfinished`, by trigger position) and, for a trigger that runs a
+/// command, the firings this page decided before the event: those stay unfinished
+/// while their command waits or runs, as they would in the store had a pass ended
+/// between the two events. An `emit` or `notify` firing finishes in the pass that
+/// records it, before a later pass decides anything, so it is never counted. Either
+/// way the outcome does not depend on how the log was split into pages or passes.
 fn evaluate(
     db: &vapor_store::VaporStore,
     triggers: &[Armed],
@@ -203,20 +208,25 @@ fn evaluate(
 ) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut firings: Vec<NewFiring> = Vec::new();
+    let mut open = unfinished.to_vec();
     for event in events {
         let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
         for (index, trigger) in triggers.iter().enumerate() {
-            let (source, suppressed, merge) =
-                match decide(trigger, event, &chain, unfinished[index]) {
-                    Outcome::NoMatch(_) => continue,
-                    // The event joins the firing still starting and raises its count,
-                    // in the transaction that moves the cursor.
-                    Outcome::Merge { source } => (source, None, true),
-                    Outcome::Fire { source } => (source, None, false),
-                    Outcome::Suppress { source, reason } => {
-                        (source, Some(reason.as_str().to_owned()), false)
+            let (source, suppressed, merge) = match decide(trigger, event, &chain, open[index]) {
+                Outcome::NoMatch(_) => continue,
+                // The event joins the firing still starting and raises its count,
+                // in the transaction that moves the cursor.
+                Outcome::Merge { source } => (source, None, true),
+                Outcome::Fire { source } => {
+                    if trigger.definition.runs() {
+                        open[index] += 1;
                     }
-                };
+                    (source, None, false)
+                }
+                Outcome::Suppress { source, reason } => {
+                    (source, Some(reason.as_str().to_owned()), false)
+                }
+            };
             let mut firing = new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
             firing.suppressed = suppressed;
             firing.merge = merge;
@@ -237,56 +247,69 @@ fn evaluate(
     chunks
 }
 
-/// The events an action list records for one firing, and the result it reports.
-/// Each event's id is the firing id with the action's index, so it is recorded at
-/// most once.
-// spec[impl trigger.action.chain]
-fn effects(
+/// The event the action at `index` of a firing records. Its id is the firing id with
+/// the action's index, so it is recorded at most once; its source names the trigger,
+/// and its cause is the firing's event, which is how the loop guard finds the
+/// trigger in its chain. A `user.<name>` event carries the data as written.
+pub(crate) fn action_append(
     host: &str,
     firing: &FiringRow,
-    trigger: &TriggerRow,
-    definition: &Definition,
-) -> Result<(Vec<Append>, Value), String> {
+    index: usize,
+    event_type: &str,
+    data: Value,
+) -> Result<Append, String> {
     let at = now();
     let fired_depth = if firing.first_event.is_some() {
         firing.depth + 1
     } else {
         0
     };
-    let origin = Origin {
-        trust: firing.trust,
+    let append = Append {
+        id: Some(format!("{}/{index}", firing.id)),
+        source: format!("trigger/{}", firing.trigger),
+        event_type: EventType::parse(event_type)?,
+        class: Class::Fact,
+        time: at,
+        received: at,
+        host: host.to_owned(),
+        subject: Subject::new("trigger", &firing.trigger)?,
+        refs: Refs::default(),
         cause: firing.recorded,
         depth: fired_depth + 1,
+        trust: firing.trust,
+        data,
     };
+    append.check()?;
+    Ok(append)
+}
+
+/// The events an action list of `emit` and `notify` records for one firing, and the
+/// result it reports. A list with a `run` action runs on its own task instead (see
+/// `trigger_runs`), so its commands never run on the pass.
+// spec[impl trigger.action.chain]
+fn effects(
+    host: &str,
+    firing: &FiringRow,
+    definition: &Definition,
+) -> Result<(Vec<Append>, Value), String> {
     let mut appends = Vec::new();
     let mut results = Vec::new();
     for (index, action) in definition.actions.iter().enumerate() {
         match action {
             Action::Emit { event_type, data } => {
-                // A user.<name> event carries the data as written. Its source names
-                // the trigger, and its cause is the firing's event, which is how the
-                // loop guard finds the trigger in its chain.
-                appends.push(Append {
-                    id: Some(format!("{}/{index}", firing.id)),
-                    source: format!("trigger/{}", trigger.id),
-                    event_type: EventType::parse(event_type)?,
-                    class: Class::Fact,
-                    time: at,
-                    received: at,
-                    host: host.to_owned(),
-                    subject: Subject::new("trigger", &trigger.id)?,
-                    refs: Refs::default(),
-                    cause: origin.cause,
-                    depth: origin.depth,
-                    trust: origin.trust,
-                    data: data.clone().unwrap_or_else(|| json!({})),
-                });
-                appends.last().map_or(Ok(()), Append::check)?;
+                appends.push(action_append(
+                    host,
+                    firing,
+                    index,
+                    event_type,
+                    data.clone().unwrap_or_else(|| json!({})),
+                )?);
                 results.push(json!({ "emit": event_type }));
             }
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
             }
+            Action::Run { .. } => return Err("a command runs only on its own task".into()),
         }
     }
     Ok((appends, Value::Array(results)))
@@ -295,7 +318,7 @@ fn effects(
 /// Runs the actions of a firing that is still `starting`, and returns it finished.
 /// A firing whose trigger changed after it was recorded fails with that reason
 /// rather than running actions the person replaced.
-fn finish(
+pub(crate) fn finish(
     state: &DaemonState,
     db: &vapor_store::VaporStore,
     firing: &FiringRow,
@@ -314,7 +337,7 @@ fn finish(
         )
     } else {
         match Definition::parse(&trigger.definition)
-            .and_then(|definition| effects(&state.host_id().0, firing, &trigger, &definition))
+            .and_then(|definition| effects(&state.host_id().0, firing, &definition))
         {
             Ok((appends, result)) => (appends, result, None),
             Err(err) => (
@@ -335,11 +358,25 @@ fn finish(
     }))
 }
 
-/// Finishes every firing left `starting`: by a crash between recording a firing
-/// and running its actions, or by a pass that recorded and has not finished yet.
+/// Whether a firing's trigger runs a command, so its actions run on the command's
+/// own task rather than on the pass.
+fn runs_command(triggers: &[Armed], trigger: &str) -> bool {
+    triggers
+        .iter()
+        .any(|t| t.id == trigger && t.definition.runs())
+}
+
+/// Finishes every firing left `starting` whose trigger runs no command: by a crash
+/// between recording a firing and running its actions, or by a pass that recorded
+/// and has not finished yet. A firing of a trigger this build cannot read is
+/// finished here too, as failed.
 fn finish_starting(state: &DaemonState, db: &vapor_store::VaporStore) -> Result<usize, String> {
+    let (_, triggers) = armed(state, db)?;
     let mut done = 0;
     for firing in db.starting_firings()? {
+        if firing.state != "starting" || runs_command(&triggers, &firing.trigger) {
+            continue;
+        }
         if finish(state, db, &firing)?.is_some() {
             done += 1;
         }
@@ -360,7 +397,7 @@ fn unfinished(db: &VaporStore, triggers: &[Armed]) -> Result<Vec<usize>, String>
 /// then read the log from the cursor to its end, recording firings and running
 /// their actions. Returns how many firings it recorded.
 // spec[impl trigger.fire.once]
-fn pass(state: &DaemonState) -> Result<usize, String> {
+pub(crate) fn pass(state: &DaemonState) -> Result<usize, String> {
     let notes = state.triggers();
     let _one = notes.pass.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(test)]
@@ -433,7 +470,9 @@ fn pass(state: &DaemonState) -> Result<usize, String> {
                         {
                             return Ok(recorded);
                         }
-                        for row in rows.iter().filter(|row| row.state == "starting") {
+                        for row in rows.iter().filter(|row| {
+                            row.state == "starting" && !runs_command(&triggers, &row.trigger)
+                        }) {
                             finish(state, &db, row)?;
                         }
                     }
@@ -455,9 +494,13 @@ impl DaemonState {
     #[doc(hidden)]
     pub async fn run_triggers(&self) -> Result<usize, String> {
         let state = self.clone();
-        crate::blocking::run(move || pass(&state))
+        let recorded = crate::blocking::run(move || pass(&state))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        // Commands start off the pass, whether or not it recorded anything: one a
+        // firing by hand recorded, or one that waited for another to end.
+        self.start_runs().await;
+        recorded
     }
 
     /// Starts the evaluator: a pass at start, which also finishes firings a crash
@@ -604,21 +647,43 @@ fn dispatch(state: &DaemonState, db: &VaporStore, request: Request) -> Result<Va
     let rest = request.path.strip_prefix("/triggers").unwrap_or_default();
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     match (request.body, request.writer, parts.as_slice()) {
-        (None, _, []) => Ok(json!({
-            "triggers": db.triggers().map_err(store_error)?.1,
-            "skipped_events": state.triggers().skipped.load(Ordering::Relaxed),
-        })),
-        (None, _, [id]) => to_value(&trigger_row(db, id)?),
+        (None, _, []) => {
+            let rows = db.triggers().map_err(store_error)?.1;
+            let triggers = rows
+                .iter()
+                .map(|row| shown(state, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({
+                "triggers": triggers,
+                "skipped_events": state.triggers().skipped.load(Ordering::Relaxed),
+            }))
+        }
+        (None, _, [id]) => shown(state, &trigger_row(db, id)?),
         (None, _, [id, "firings"]) => {
             let limit = firings_limit(request.query.as_deref())?;
             let row = trigger_row(db, id)?;
             Ok(json!({ "firings": db.firings(&row.id, limit).map_err(store_error)? }))
         }
         (Some(body), Some(writer), ["commands"]) => command(state, db, &writer, &body),
-        (Some(body), Some(_), [id, "fire"]) => fire(state, db, id, &body),
+        (Some(body), Some(writer), [id, "fire"]) => fire(state, db, &writer, id, &body),
         (Some(body), Some(_), [id, "test"]) => test(state, db, id, &body),
         (None, _, _) | (Some(_), _, _) => Err(error(StatusCode::NOT_FOUND, "no such route")),
     }
+}
+
+/// A trigger as the routes show it. One that runs a command says so at the top
+/// level, with each command's arguments and the folder it runs in.
+fn shown(state: &DaemonState, row: &TriggerRow) -> Result<Value, Refusal> {
+    let mut value = to_value(row)?;
+    if let Ok(definition) = Definition::parse(&row.definition)
+        && definition.runs()
+    {
+        value["runs"] = json!(definition.commands());
+        if let Some(folder) = state.trigger_folder(&row.name) {
+            value["folder"] = json!(folder);
+        }
+    }
+    Ok(value)
 }
 
 fn trigger_row(db: &VaporStore, id: &str) -> Result<TriggerRow, Refusal> {
@@ -704,6 +769,17 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
             )));
         }
         let parsed = Definition::parse(value).map_err(bad)?;
+        // A command runs with the sandbox's permissions each time the trigger fires,
+        // so only the person writes one, whatever later versions let other writers do.
+        if parsed.runs() && *writer != Writer::Person {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{} cannot write a trigger that runs a command; only the person can",
+                    writer.kind()
+                ),
+            ));
+        }
         // A registered type this daemon does not record yet never fires; say so.
         for source in &parsed.on {
             if let vapor_triggers::Types::Exact(names) = &source.types {
@@ -796,9 +872,25 @@ fn command(
 }
 
 // spec[impl trigger.manual.fire]
-fn fire(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<Value, Refusal> {
+fn fire(
+    state: &DaemonState,
+    db: &VaporStore,
+    writer: &Writer,
+    id: &str,
+    body: &Bytes,
+) -> Result<Value, Refusal> {
     let key = FiringKey::Manual(request_id(&body_object(body)?)?);
     let row = trigger_row(db, id)?;
+    let runs = arm(&row).is_ok_and(|t| t.definition.runs());
+    if runs && *writer != Writer::Person {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} cannot fire a trigger that runs a command; only the person can",
+                writer.kind()
+            ),
+        ));
+    }
     let firing_id = key.firing_id(&row.id);
     // A request id already used answers with its firing, whatever changed since,
     // and finishes it if its first attempt stopped before the actions ran.
@@ -839,7 +931,9 @@ fn fire(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<
         .firing(&firing_id)
         .map_err(store_error)?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
-    if firing.state == "starting" {
+    // A command runs on its own task once the evaluator wakes for the firing's
+    // event: the answer says `starting`, and the firing's state shows the rest.
+    if firing.state == "starting" && !runs {
         finish(state, db, &firing).map_err(store_error)?;
     }
     let firing = db
@@ -931,17 +1025,17 @@ fn firings_limit(query: Option<&str>) -> Result<usize, Refusal> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use vapor_core::RoutingPolicy;
     use vapor_store::triggers::TriggerChange;
 
-    fn file_state(dir: &std::path::Path) -> DaemonState {
+    pub(crate) fn file_state(dir: &std::path::Path) -> DaemonState {
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
     }
 
-    fn temp_dir(label: &str) -> std::path::PathBuf {
+    pub(crate) fn temp_dir(label: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("vapord-trigger-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -956,7 +1050,7 @@ mod tests {
         );
     }
 
-    fn create_with(state: &DaemonState, spec: Value) -> String {
+    pub(crate) fn create_with(state: &DaemonState, spec: Value) -> String {
         let definition = Definition::parse(&spec).unwrap();
         let name = definition.name.clone();
         let cmd = TriggerCommand {
@@ -979,7 +1073,7 @@ mod tests {
         written.response["id"].as_str().unwrap().to_owned()
     }
 
-    fn ended(state: &DaemonState) {
+    pub(crate) fn ended(state: &DaemonState) {
         let fixtures: Value =
             serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
         state.emit_event(
@@ -987,7 +1081,7 @@ mod tests {
         );
     }
 
-    fn count(state: &DaemonState, event_type: &str) -> usize {
+    pub(crate) fn count(state: &DaemonState, event_type: &str) -> usize {
         let filter = EventFilter {
             event_type: Some(event_type.into()),
             subject: None,
@@ -1089,6 +1183,7 @@ mod tests {
             fire(
                 &state,
                 &db,
+                &Writer::Person,
                 &id,
                 &Bytes::from_static(br#"{"request_id": "go"}"#)
             )
@@ -1176,7 +1271,28 @@ mod tests {
         db.trigger_command(host, &cmd, now()).unwrap();
     }
 
-    fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
+    /// Writes a trigger command as `writer` would through the route.
+    pub(crate) fn command_as(
+        state: &DaemonState,
+        writer: &Writer,
+        body: &Bytes,
+    ) -> Result<Value, (StatusCode, String)> {
+        let db = state.vapor_store().unwrap();
+        command(state, &db, writer, body).map_err(|Refusal(status, m)| (status, m))
+    }
+
+    /// Fires a trigger by hand as `writer` would through the route.
+    pub(crate) fn fire_as(
+        state: &DaemonState,
+        writer: &Writer,
+        id: &str,
+        body: &Bytes,
+    ) -> Result<Value, (StatusCode, String)> {
+        let db = state.vapor_store().unwrap();
+        fire(state, &db, writer, id, body).map_err(|Refusal(status, m)| (status, m))
+    }
+
+    pub(crate) fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
         let db = state.vapor_store().unwrap();
         let row = db.trigger(trigger).unwrap().unwrap();
         db.firings(&row.id, 500).unwrap()
@@ -1366,7 +1482,9 @@ mod tests {
         );
         let db = state.vapor_store().unwrap();
         let body = |request: &'static str| Bytes::from(format!(r#"{{"request_id": "{request}"}}"#));
-        let first = fire(&state, &db, &id, &body("a")).ok().unwrap();
+        let first = fire(&state, &db, &Writer::Person, &id, &body("a"))
+            .ok()
+            .unwrap();
         // A replay after the trigger is disabled answers with the same firing.
         change_trigger(
             &db,
@@ -1375,10 +1493,12 @@ mod tests {
             "hand",
             TriggerChange::Disable,
         );
-        let again = fire(&state, &db, &id, &body("a")).ok().unwrap();
+        let again = fire(&state, &db, &Writer::Person, &id, &body("a"))
+            .ok()
+            .unwrap();
         assert_eq!(again["id"], first["id"]);
         assert!(matches!(
-            fire(&state, &db, &id, &body("b")),
+            fire(&state, &db, &Writer::Person, &id, &body("b")),
             Err(Refusal(StatusCode::CONFLICT, _))
         ));
         change_trigger(&db, &state.host_id().0, "on", "hand", TriggerChange::Enable);
@@ -1392,7 +1512,9 @@ mod tests {
         );
         db.record_firings(&state.host_id().0, None, None, &[stuck], now())
             .unwrap();
-        let finished = fire(&state, &db, &id, &body("c")).ok().unwrap();
+        let finished = fire(&state, &db, &Writer::Person, &id, &body("c"))
+            .ok()
+            .unwrap();
         assert_eq!(finished["state"], "done");
         assert_eq!(count(&state, "user.by-hand"), 2);
         // Removed between the read and the write: 404, not a store error.
@@ -1400,7 +1522,7 @@ mod tests {
             change_trigger(db, host, "rm", "hand", TriggerChange::Remove);
         });
         assert!(matches!(
-            fire(&state, &db, &id, &body("d")),
+            fire(&state, &db, &Writer::Person, &id, &body("d")),
             Err(Refusal(StatusCode::NOT_FOUND, _))
         ));
     }
@@ -1546,6 +1668,7 @@ mod tests {
                 let fired = fire(
                     &state,
                     &db,
+                    &Writer::Person,
                     &id,
                     &Bytes::from_static(br#"{"request_id": "m"}"#),
                 )

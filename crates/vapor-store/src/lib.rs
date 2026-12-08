@@ -566,6 +566,7 @@ impl VaporStore {
         conn.exec_batch(include_str!("missions.sql"))?;
         conn.exec_batch(include_str!("events.sql"))?;
         conn.exec_batch(include_str!("triggers.sql"))?;
+        triggers::migrate(&conn)?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {

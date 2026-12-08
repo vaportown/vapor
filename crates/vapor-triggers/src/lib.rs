@@ -184,7 +184,9 @@ pub fn filter_matches(filter: &Filter, event: &Event) -> bool {
 ///
 /// `chain` lists the triggers whose firings caused the event, from
 /// [`chain_triggers`]. `unfinished` is how many of the trigger's firings have not
-/// finished their actions.
+/// finished their actions: recorded and waiting, or running a command. Only a
+/// trigger with a `run` action has firings that stay unfinished while later events
+/// are decided; `emit` and `notify` finish in the pass that records them.
 // spec[impl trigger.match.no-legacy]
 // spec[impl trigger.loop.self]
 // spec[impl trigger.loop.depth]
@@ -239,6 +241,18 @@ pub fn decide(trigger: &Armed, event: &Event, chain: &[String], unfinished: usiz
         },
         Overlap::Parallel(n) if unfinished < n as usize => Outcome::Fire { source },
         Overlap::Parallel(_) => Outcome::Merge { source },
+    }
+}
+
+/// Whether a firing of a trigger with this overlap policy may start its command
+/// while `running` of the same trigger's commands run. `coalesce` and `skip` run one
+/// at a time, so a firing merged while one ran starts once it ends; `parallel` runs
+/// up to its number.
+// spec[impl trigger.overlap.policy]
+pub fn may_start(overlap: Overlap, running: usize) -> bool {
+    match overlap {
+        Overlap::Coalesce | Overlap::Skip => running == 0,
+        Overlap::Parallel(n) => running < n as usize,
     }
 }
 
@@ -437,6 +451,20 @@ mod tests {
         let parallel = on_end(json!({"overlap": "parallel", "parallel": 2}));
         assert_eq!(decide(&parallel, &ended, &[], 1), fire);
         assert_eq!(decide(&parallel, &ended, &[], 2), merge);
+        assert_eq!(decide(&parallel, &ended, &[], 3), merge);
+    }
+
+    // What waits starts only when its trigger's policy lets it: one command at a
+    // time for coalesce and skip, up to N for parallel.
+    // spec[verify trigger.overlap.policy]
+    #[test]
+    fn a_waiting_firing_starts_when_its_policy_allows() {
+        for one_at_a_time in [Overlap::Coalesce, Overlap::Skip] {
+            assert!(may_start(one_at_a_time, 0));
+            assert!(!may_start(one_at_a_time, 1));
+        }
+        assert!(may_start(Overlap::Parallel(3), 2));
+        assert!(!may_start(Overlap::Parallel(3), 3));
     }
 
     #[test]
