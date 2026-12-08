@@ -32,6 +32,7 @@ use crate::mission_panel;
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    Event(Vec<String>),
     Mission(Vec<String>),
     Routing(Vec<String>),
     Search {
@@ -146,6 +147,7 @@ where
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
         "trail" => Ok(Command::Trail(iter.collect())),
+        "event" | "events" => Ok(Command::Event(iter.collect())),
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "claude" => Ok(Command::RunProvider {
@@ -892,6 +894,7 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
+  vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
@@ -973,6 +976,7 @@ pub async fn run_from_env() -> ExitCode {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::Trail(args) => crate::trail::run(args).await,
+        Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Routing(args) => crate::mission::routing(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
