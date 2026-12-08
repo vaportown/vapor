@@ -136,7 +136,7 @@ fn dst_traces_pass_tla_validator() {
     let mut validated_files = 0usize;
     let mut validated_events = 0usize;
 
-    let mut trace_jobs = Vec::new();
+    let mut trace_files = Vec::new();
     for (label, seed, ticks, config) in scenarios {
         let report = run_seed(seed, ticks, config);
         for (sess_id, trace) in &report.session_traces {
@@ -145,39 +145,56 @@ fn dst_traces_pass_tla_validator() {
                 "expected non-empty trace for {label}/{}",
                 sess_id.0
             );
-            let trace_file = tmp.join(format!("vapor_dst_tla_{label}_{seed}_{}.jsonl", sess_id.0));
+            let trace_file = tmp.join(format!(
+                "vapor_dst_tla_{label}_{seed}_{}_{}.jsonl",
+                sess_id.0,
+                std::process::id()
+            ));
             write_trace_jsonl(&trace_file, trace).expect("write JSONL trace");
             validated_files += 1;
             validated_events += trace.len();
-            trace_jobs.push((label, sess_id.0.clone(), trace_file));
+            trace_files.push(trace_file);
         }
     }
+    // A broken trace goes last, so the run also shows that one bad file fails the
+    // validator and is named while every good file before it is still checked.
+    let broken = tmp.join(format!("vapor_dst_tla_broken_{}.jsonl", std::process::id()));
+    std::fs::write(&broken, "not json\n").expect("write broken trace");
 
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(trace_jobs.len());
-        for (label, sess_id, trace_file) in trace_jobs {
-            let validator = &validator_path;
-            handles.push(s.spawn(move || {
-                let output = Command::new("python3")
-                    .arg(validator)
-                    .arg(&trace_file)
-                    .output()
-                    .expect("failed to invoke python3 validate_trace.py");
-                let _ = std::fs::remove_file(&trace_file);
-                (label, sess_id, output)
-            }));
-        }
-        for h in handles {
-            let (label, sess_id, output) = h.join().expect("validator thread panicked");
-            assert!(
-                output.status.success(),
-                "validate_trace.py failed for {label}/{sess_id} (status={}):\nstdout: {}\nstderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
-    });
+    // One interpreter validates every trace: a Python start per file cost more than
+    // the validation itself on a four-CPU runner.
+    let output = Command::new("python3")
+        .arg(&validator_path)
+        .args(&trace_files)
+        .arg(&broken)
+        .output()
+        .expect("failed to invoke python3 validate_trace.py");
+    for file in trace_files.iter().chain([&broken]) {
+        let _ = std::fs::remove_file(file);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "only the broken trace may fail:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for file in &trace_files {
+        let ok = format!("OK: {} (", file.display());
+        assert!(
+            stdout.lines().any(|line| line.starts_with(&ok)),
+            "validate_trace.py did not pass {}:\nstdout: {stdout}\nstderr: {stderr}",
+            file.display()
+        );
+    }
+    assert_eq!(
+        stderr.trim(),
+        format!(
+            "TRACE VALIDATION FAILED: {}: step line 1: invariant TypeOK violated: invalid JSON: Expecting value: line 1 column 1 (char 0)",
+            broken.display()
+        ),
+        "stdout: {stdout}"
+    );
 
     assert_eq!(
         validated_files, 9,
