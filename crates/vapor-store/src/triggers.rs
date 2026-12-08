@@ -79,6 +79,17 @@ pub enum RunEnd {
     Finished(Box<FiringRow>),
 }
 
+/// What recording a `start` action's session found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartClaim {
+    /// The session record was written with its key, and the firing says so.
+    Recorded(Option<u64>),
+    /// A session record already holds the key: a session was started for it.
+    Exists,
+    /// The firing is not claimed, or its trigger changed; nothing was written.
+    NotClaimed,
+}
+
 /// One stored trigger.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TriggerRow {
@@ -653,6 +664,53 @@ impl VaporStore {
                 &[result.to_string().into(), int(now.millis()), id.into()],
             )?;
             Ok(read_firing(conn, id)?.map(|row| (row, last)))
+        })
+    }
+
+    /// Records the session a claimed firing's `start` action starts, before it is
+    /// launched: writes `task`, whose id is the key derived from the firing and the
+    /// action, appends the events of the actions before it, and records `result`
+    /// (which names the session), all in one transaction. A record that already
+    /// holds the key, removed ones included, is never written over, so one key
+    /// starts at most one session however often this runs. Writes nothing unless
+    /// the firing is claimed and its trigger unchanged.
+    // spec[impl trigger.fire.effect-once]
+    pub fn begin_start(
+        &self,
+        id: &str,
+        effects: &[Append],
+        result: &Value,
+        task: &vapor_proto::TaskRecord,
+        now: Timestamp,
+    ) -> Result<StartClaim, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let current = conn.query(
+                "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
+                 WHERE f.id = ?1 AND f.state = 'starting' AND f.phase = ?2 \
+                 AND t.revision = f.revision",
+                &[id.into(), RUNNING.into()],
+            )?;
+            if current.is_empty() {
+                return Ok(StartClaim::NotClaimed);
+            }
+            if !conn
+                .query(
+                    "SELECT 1 FROM core_tasks WHERE id = ?1",
+                    &[task.id.as_str().into()],
+                )?
+                .is_empty()
+            {
+                return Ok(StartClaim::Exists);
+            }
+            let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
+            super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;
+            let last = append_effects(conn, effects)?;
+            conn.execute(
+                "UPDATE trigger_firings SET result = ?1, updated = ?2 WHERE id = ?3",
+                &[result.to_string().into(), int(now.millis()), id.into()],
+            )?;
+            Ok(StartClaim::Recorded(last))
         })
     }
 
@@ -2240,6 +2298,56 @@ mod tests {
         store.trigger_command(HOST, &cmd, now(6)).unwrap();
         assert_eq!(store.claim_firing(&g.id, now(7)).unwrap(), Claim::Changed);
         assert_eq!(store.claim_firing("no-such", now(7)).unwrap(), Claim::Taken);
+    }
+
+    // A start writes its session record with the key only in a claimed firing, and
+    // a key that already has a record, removed or not, is never written again: one
+    // key starts at most one session.
+    // spec[verify trigger.fire.effect-once]
+    #[test]
+    fn a_start_key_records_at_most_one_session() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let f = firing(&row, "manual/a", None);
+        record(&store, &f);
+        let task = crate::tests::sample_task("trigger-k1", "t", 3);
+        let entry = json!([{"start": "starting", "session": "trigger-k1"}]);
+        assert_eq!(
+            store
+                .begin_start(&f.id, &[], &entry, &task, now(3))
+                .unwrap(),
+            StartClaim::NotClaimed
+        );
+        assert!(store.get_task("trigger-k1").unwrap().is_none());
+        assert_eq!(store.claim_firing(&f.id, now(3)).unwrap(), Claim::Claimed);
+        assert_eq!(
+            store
+                .begin_start(&f.id, &[], &entry, &task, now(3))
+                .unwrap(),
+            StartClaim::Recorded(None)
+        );
+        assert_eq!(
+            store.firing(&f.id).unwrap().unwrap().result,
+            Some(entry.clone())
+        );
+        let mut other = task.clone();
+        other.title = "replaced".into();
+        assert_eq!(
+            store
+                .begin_start(&f.id, &[], &json!([]), &other, now(4))
+                .unwrap(),
+            StartClaim::Exists
+        );
+        assert_eq!(store.get_task("trigger-k1").unwrap().unwrap().title, "t");
+        assert_eq!(store.firing(&f.id).unwrap().unwrap().result, Some(entry));
+        store.remove_task("trigger-k1", 5).unwrap();
+        assert_eq!(
+            store
+                .begin_start(&f.id, &[], &json!([]), &task, now(5))
+                .unwrap(),
+            StartClaim::Exists,
+            "a removed record still holds its key"
+        );
     }
 
     // Two processes opening an earlier build's file at once both see no column and

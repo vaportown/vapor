@@ -309,7 +309,9 @@ fn effects(
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
             }
-            Action::Run { .. } => return Err("a command runs only on its own task".into()),
+            Action::Run { .. } | Action::Start { .. } => {
+                return Err("a command or a session start runs only on its own task".into());
+            }
         }
     }
     Ok((appends, Value::Array(results)))
@@ -384,12 +386,28 @@ fn finish_starting(state: &DaemonState, db: &vapor_store::VaporStore) -> Result<
     Ok(done)
 }
 
-/// How many firings of each trigger, by position, are unfinished in the store.
-fn unfinished(db: &VaporStore, triggers: &[Armed]) -> Result<Vec<usize>, String> {
+/// How many firings of each trigger, by position, are unfinished in the store, and
+/// how many sessions each started that still run, beyond those of its unfinished
+/// firings. A trigger's session counts as its target, busy until the session ends.
+pub(crate) fn unfinished(
+    db: &VaporStore,
+    triggers: &[Armed],
+    sessions: &std::collections::HashMap<String, Vec<String>>,
+) -> Result<Vec<usize>, String> {
     let starting = db.starting_firings()?;
     Ok(triggers
         .iter()
-        .map(|t| starting.iter().filter(|f| f.trigger == t.id).count())
+        .map(|t| {
+            let open: Vec<&str> = starting
+                .iter()
+                .filter(|f| f.trigger == t.id)
+                .map(|f| f.id.as_str())
+                .collect();
+            let live = sessions.get(&t.id).map_or(0, |s| {
+                s.iter().filter(|f| !open.contains(&f.as_str())).count()
+            });
+            open.len() + live
+        })
         .collect())
 }
 
@@ -426,7 +444,7 @@ pub(crate) fn pass(state: &DaemonState) -> Result<usize, String> {
         let mut from = cursor;
         'decide: loop {
             let (generation, triggers) = armed(state, &db)?;
-            let open = unfinished(&db, &triggers)?;
+            let open = unfinished(&db, &triggers, &state.trigger_sessions())?;
             // After a refused chunk, decide again only what is not recorded yet.
             let rest: Vec<Event> = page
                 .events
@@ -672,16 +690,38 @@ fn dispatch(state: &DaemonState, db: &VaporStore, request: Request) -> Result<Va
 }
 
 /// A trigger as the routes show it. One that runs a command says so at the top
-/// level, with each command's arguments and the folder it runs in.
+/// level, with each command's arguments and the folder it runs in; one that starts
+/// a session lists each start's folder, provider, and prompt length in `starts`
+/// (the prompt itself is in the definition beside it).
 fn shown(state: &DaemonState, row: &TriggerRow) -> Result<Value, Refusal> {
     let mut value = to_value(row)?;
-    if let Ok(definition) = Definition::parse(&row.definition)
-        && definition.runs()
-    {
+    let Ok(definition) = Definition::parse(&row.definition) else {
+        return Ok(value);
+    };
+    if !definition.commands().is_empty() {
         value["runs"] = json!(definition.commands());
         if let Some(folder) = state.trigger_folder(&row.name) {
             value["folder"] = json!(folder);
         }
+    }
+    let starts: Vec<Value> = definition
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Start {
+                prompt,
+                project,
+                provider,
+            } => Some(json!({
+                "project": project,
+                "provider": provider.as_deref().unwrap_or("routing"),
+                "prompt_chars": prompt.chars().count(),
+            })),
+            _ => None,
+        })
+        .collect();
+    if !starts.is_empty() {
+        value["starts"] = json!(starts);
     }
     Ok(value)
 }
@@ -769,13 +809,14 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
             )));
         }
         let parsed = Definition::parse(value).map_err(bad)?;
-        // A command runs with the sandbox's permissions each time the trigger fires,
-        // so only the person writes one, whatever later versions let other writers do.
-        if parsed.runs() && *writer != Writer::Person {
+        // A command runs with the sandbox's permissions, and a started session with
+        // the person's, each time the trigger fires, so only the person writes one,
+        // whatever later versions let other writers do.
+        if parsed.acts_as_person() && *writer != Writer::Person {
             return Err(error(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "{} cannot write a trigger that runs a command; only the person can",
+                    "{} cannot write a trigger that runs a command or starts a session; only the person can",
                     writer.kind()
                 ),
             ));
@@ -853,16 +894,16 @@ fn command(
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
-    // Enabling a trigger that runs a command lets the command run, so only the
-    // person does it, as only the person writes or fires one. Disable and remove
-    // stop commands and follow the ordinary owner rule.
+    // Enabling a trigger that runs a command or starts a session lets it act as
+    // the person, so only the person does it, as only the person writes or fires
+    // one. Disable and remove stop it and follow the ordinary owner rule.
     if matches!(cmd.change, TriggerChange::Enable) && *writer != Writer::Person {
         let row = trigger_row(db, cmd.target.as_deref().unwrap_or(""))?;
-        if arm(&row).is_ok_and(|t| t.definition.runs()) {
+        if arm(&row).is_ok_and(|t| t.definition.acts_as_person()) {
             return Err(error(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "{} cannot enable a trigger that runs a command; only the person can",
+                    "{} cannot enable a trigger that runs a command or starts a session; only the person can",
                     writer.kind()
                 ),
             ));
@@ -896,16 +937,17 @@ fn fire(
 ) -> Result<Value, Refusal> {
     let key = FiringKey::Manual(request_id(&body_object(body)?)?);
     let row = trigger_row(db, id)?;
-    let runs = arm(&row).is_ok_and(|t| t.definition.runs());
-    if runs && *writer != Writer::Person {
+    let acts = arm(&row).is_ok_and(|t| t.definition.acts_as_person());
+    if acts && *writer != Writer::Person {
         return Err(error(
             StatusCode::FORBIDDEN,
             format!(
-                "{} cannot fire a trigger that runs a command; only the person can",
+                "{} cannot fire a trigger that runs a command or starts a session; only the person can",
                 writer.kind()
             ),
         ));
     }
+    let runs = arm(&row).is_ok_and(|t| t.definition.runs());
     let firing_id = key.firing_id(&row.id);
     // A request id already used answers with its firing, whatever changed since,
     // and finishes it if its first attempt stopped before the actions ran.
@@ -1307,6 +1349,16 @@ pub(crate) mod tests {
         fire(state, &db, writer, id, body).map_err(|Refusal(status, m)| (status, m))
     }
 
+    pub(crate) fn shown_of(state: &DaemonState, trigger: &str) -> Value {
+        let row = state
+            .vapor_store()
+            .unwrap()
+            .trigger(trigger)
+            .unwrap()
+            .unwrap();
+        shown(state, &row).unwrap_or_else(|_| panic!("{trigger} cannot be shown"))
+    }
+
     pub(crate) fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
         let db = state.vapor_store().unwrap();
         let row = db.trigger(trigger).unwrap().unwrap();
@@ -1625,7 +1677,7 @@ pub(crate) mod tests {
         let page = db
             .events_after(&host, cursor, PAGE, &EventFilter::default())
             .unwrap();
-        let open = unfinished(&db, &triggers).unwrap();
+        let open = unfinished(&db, &triggers, &Default::default()).unwrap();
         assert_eq!(open, vec![1]);
         for chunk in evaluate(&db, &triggers, &open, &page.events, page.next) {
             db.record_firings(

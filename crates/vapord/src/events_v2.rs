@@ -302,6 +302,10 @@ pub(crate) fn record(
     {
         return None;
     }
+    let origin = match origin.cause {
+        None => started_by_trigger(state, event, session, origin).unwrap_or(origin),
+        Some(_) => origin,
+    };
     append_drafts(
         state,
         vapor_events::map::from_pool_event(event, session),
@@ -309,6 +313,34 @@ pub(crate) fn record(
         Some(APPEND_BUSY),
         id,
     )
+}
+
+/// The origin of an event about a session a trigger started, when nothing else
+/// caused it: the firing's `trigger.fired` event, so the session's own events lead
+/// back to the trigger and it does not fire on them unless it is `reentrant`, and
+/// they count against the firing's root event. The record is read from the store,
+/// never the session table, whose lock this path must not wait on.
+fn started_by_trigger(
+    state: &DaemonState,
+    event: &PoolEvent,
+    session: Option<&str>,
+    origin: Origin,
+) -> Option<Origin> {
+    let stored;
+    let task = match event {
+        PoolEvent::TaskUpdated(task) => task,
+        _ => {
+            let id = session?;
+            stored = state.vapor_store().ok()?.get_task(id).ok()??;
+            &stored
+        }
+    };
+    let facet = task.facets.get(crate::tasks::TRIGGER_FACET)?;
+    Some(Origin {
+        trust: origin.trust,
+        cause: Some(facet["cause"].as_u64()?),
+        depth: u32::try_from(facet["depth"].as_u64()?).ok()?,
+    })
 }
 
 /// Records that a harness was removed from the pool.

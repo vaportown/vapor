@@ -10,6 +10,10 @@ use vapor_proto::{
     SessionId, TaskOrigin, TaskRecord, TaskState,
 };
 
+/// The facet a session record a trigger started carries: the trigger, the firing,
+/// the action's index, and the event the session's own events name as their cause.
+pub const TRIGGER_FACET: &str = "vapor.trigger";
+
 /// Tracks dispatched Rex tasks and updates their lifecycle from `PoolEvent`s.
 #[derive(Debug, Default)]
 pub struct TaskStore {
@@ -77,6 +81,34 @@ impl TaskStore {
             .values()
             .find(|t| t.session_id.as_ref().is_some_and(|s| s.0 == session_id))
             .map(|t| t.id.clone())
+    }
+
+    /// The sessions on `host` a trigger started that still run (neither exited nor
+    /// failed), as the firing that started each, by trigger. Read from the
+    /// `vapor.trigger` facet each such record carries from its first write.
+    pub fn started_by_triggers(
+        &self,
+        host: &HostId,
+    ) -> std::collections::HashMap<String, Vec<String>> {
+        let mut out: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for task in self.tasks.values() {
+            if task.host_id.as_ref() != Some(host)
+                || matches!(task.state, TaskState::Exited | TaskState::Failed)
+            {
+                continue;
+            }
+            let Some(facet) = task.facets.get(TRIGGER_FACET) else {
+                continue;
+            };
+            if let (Some(trigger), Some(firing)) =
+                (facet["trigger"].as_str(), facet["firing"].as_str())
+            {
+                out.entry(trigger.to_owned())
+                    .or_default()
+                    .push(firing.to_owned());
+            }
+        }
+        out
     }
 
     /// Looks up a task by ID.

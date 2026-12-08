@@ -12,9 +12,9 @@
 //! ```
 //!
 //! Parts of the design that are not built yet (schedules, checks, webhooks,
-//! conditions, flow control, mission triggers, and the `start`, `wake`, `call`,
-//! `deliver`, `send`, and `answer` actions) are refused by name, so a definition is
-//! never stored with a part the daemon would ignore.
+//! conditions, flow control, mission triggers, and the `wake`, `call`, `deliver`,
+//! `send`, and `answer` actions) are refused by name, so a definition is never
+//! stored with a part the daemon would ignore.
 
 use serde_json::{Map, Value, json};
 use vapor_events::Trust;
@@ -41,6 +41,12 @@ pub const MAX_ARGV_BYTES: usize = 4096;
 pub const DEFAULT_RUN_SECS: u32 = 60;
 /// The longest timeout a `run` action may name.
 pub const MAX_RUN_SECS: u32 = 600;
+/// The longest prompt a `start` action may hold, in bytes.
+pub const MAX_PROMPT_BYTES: usize = 8192;
+/// The longest project folder a `start` action may name, in bytes.
+pub const MAX_PROJECT_BYTES: usize = 1024;
+/// The providers a `start` action may name; routing picks one when it names none.
+pub const PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 
 /// What a firing does while an earlier firing of the same trigger has not finished
 /// its actions.
@@ -303,9 +309,119 @@ pub enum Action {
         /// an earlier attempt finished.
         safe_to_repeat: bool,
     },
+    /// Start a session through the daemon's dispatch path, with the person's
+    /// authority. The prompt is the definition's own text: nothing from the event
+    /// is ever placed in it.
+    Start {
+        /// The prompt, as written.
+        prompt: String,
+        /// The absolute path of the folder the session starts in.
+        project: String,
+        /// One of [`PROVIDERS`], or `None` for routing's choice.
+        provider: Option<String>,
+    },
 }
 
-const LATER_ACTIONS: &[&str] = &["start", "wake", "call", "deliver", "send", "answer"];
+const LATER_ACTIONS: &[&str] = &["wake", "call", "deliver", "send", "answer"];
+
+/// Keys of a `start` action that are not built, and what to say about each.
+const LATER_START_KEYS: &[(&str, &str)] = &[
+    (
+        "harness",
+        "choosing a harness is not built yet; routing picks it",
+    ),
+    (
+        "model",
+        "choosing a model is not built yet; routing picks it",
+    ),
+    (
+        "include_payload",
+        "an event's content never reaches a started session's prompt",
+    ),
+];
+
+/// Checks a `start` action's body: a fixed prompt, an absolute project folder
+/// written in its plain form, and an optional provider.
+fn parse_start(value: &Value, at: &str) -> Result<Action, String> {
+    let map = value.as_object().ok_or_else(|| {
+        fail(
+            at,
+            "start is an object such as {\"prompt\": \"...\", \"project\": \"/path\"}",
+        )
+    })?;
+    for (key, why) in LATER_START_KEYS {
+        if field(map, key).is_some() {
+            return Err(fail(at, &format!("start.{key}: {why}")));
+        }
+    }
+    if let Some(extra) = map
+        .keys()
+        .find(|k| !matches!(k.as_str(), "prompt" | "project" | "provider"))
+    {
+        return Err(fail(at, &format!("start takes no key {extra:?}")));
+    }
+    // Newlines and tabs only: an escape sequence in a prompt would reach the
+    // session's terminal as input.
+    let prompt = field(map, "prompt")
+        .and_then(Value::as_str)
+        .filter(|p| {
+            !p.trim().is_empty() && !p.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+        })
+        .ok_or_else(|| {
+            fail(
+                at,
+                "start.prompt is text with no control characters but newlines and tabs",
+            )
+        })?;
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(fail(at, "start.prompt is at most 8192 bytes"));
+    }
+    // Kept free so a later version can add placeholders without changing what an
+    // existing prompt says.
+    if prompt.contains("{{") {
+        return Err(fail(
+            at,
+            "start.prompt placeholders are not built yet: the prompt is used as written, so leave out {{",
+        ));
+    }
+    let project = field(map, "project")
+        .and_then(Value::as_str)
+        .filter(|p| is_plain_absolute(p))
+        .ok_or_else(|| {
+            fail(
+                at,
+                "start.project is a folder's absolute path with no ., .., empty part, or trailing /",
+            )
+        })?;
+    if project.len() > MAX_PROJECT_BYTES {
+        return Err(fail(at, "start.project is at most 1024 bytes"));
+    }
+    let provider = match field(map, "provider") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|p| PROVIDERS.contains(p))
+                .ok_or_else(|| fail(at, "start.provider is claude, codex, or agy"))?
+                .to_owned(),
+        ),
+    };
+    Ok(Action::Start {
+        prompt: prompt.to_owned(),
+        project: project.to_owned(),
+        provider,
+    })
+}
+
+/// An absolute path in its plain form: it starts at `/`, and no part is empty,
+/// `.`, or `..`, so it names one folder without resolving anything. Links are
+/// checked when the action runs.
+fn is_plain_absolute(path: &str) -> bool {
+    path == "/"
+        || path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+            && !path.chars().any(char::is_control)
+}
 
 /// Checks a `run` action's command: an argument list within the limits, with no
 /// control characters, so it is shown and passed exactly as written.
@@ -359,8 +475,22 @@ impl Action {
             .ok_or_else(|| fail(at, "is an object such as {\"emit\": \"name\"}"))?;
         if let Some(kind) = LATER_ACTIONS.iter().find(|k| field(map, k).is_some()) {
             return Err(format!(
-                "{at}: the {kind} action is not built yet; this daemon runs emit, notify, and run"
+                "{at}: the {kind} action is not built yet; this daemon runs emit, notify, run, and start"
             ));
+        }
+        if let Some(start) = field(map, "start") {
+            // The daemon knows whether it started a session, so a start is never
+            // repeated and never left unknown.
+            if field(map, "safe_to_repeat").is_some() {
+                return Err(fail(
+                    at,
+                    "safe_to_repeat is for run: the daemon knows whether it started a session, so a start never runs twice",
+                ));
+            }
+            if let Some(extra) = map.keys().find(|k| k.as_str() != "start") {
+                return Err(fail(at, &format!("unknown key {extra:?}")));
+            }
+            return parse_start(start, at);
         }
         let allowed: &[&str] = if field(map, "emit").is_some() {
             &["emit", "data"]
@@ -369,7 +499,7 @@ impl Action {
         } else if field(map, "run").is_some() {
             &["run", "timeout_secs", "safe_to_repeat"]
         } else {
-            return Err(fail(at, "names no action; use emit, notify, or run"));
+            return Err(fail(at, "names no action; use emit, notify, run, or start"));
         };
         if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
             return Err(fail(at, &format!("unknown key {extra:?}")));
@@ -438,6 +568,7 @@ impl Action {
             Self::Emit { .. } => "emit",
             Self::Notify { .. } => "notify",
             Self::Run { .. } => "run",
+            Self::Start { .. } => "start",
         }
     }
 
@@ -462,6 +593,17 @@ impl Action {
                     out["safe_to_repeat"] = json!(true);
                 }
                 out
+            }
+            Self::Start {
+                prompt,
+                project,
+                provider,
+            } => {
+                let mut start = json!({ "prompt": prompt, "project": project });
+                if let Some(provider) = provider {
+                    start["provider"] = json!(provider);
+                }
+                json!({ "start": start })
             }
         }
     }
@@ -583,10 +725,29 @@ impl Definition {
         })
     }
 
-    /// Whether an action runs a command. Such a trigger's firings stay unfinished
-    /// while the command runs, so its overlap policy decides what later events do.
+    /// Whether an action runs off the evaluator's pass: a command, or a session
+    /// start. Such a trigger's firings stay unfinished while that action waits or
+    /// runs, so its overlap policy decides what later events do.
     pub fn runs(&self) -> bool {
-        self.actions.iter().any(|a| matches!(a, Action::Run { .. }))
+        self.actions
+            .iter()
+            .any(|a| matches!(a, Action::Run { .. } | Action::Start { .. }))
+    }
+
+    /// Whether an action acts with the person's authority each time the trigger
+    /// fires: it runs a command or starts a session. Only the person writes,
+    /// enables, or fires such a trigger.
+    pub fn acts_as_person(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, Action::Run { .. } | Action::Start { .. }))
+    }
+
+    /// Whether an action starts a session.
+    pub fn starts(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, Action::Start { .. }))
     }
 
     /// The commands the trigger runs, in action order.
@@ -787,7 +948,7 @@ mod tests {
         assert!(base(("mission", json!("deps"))).contains("not built yet"));
         assert!(base(("owner", json!("core"))).contains("comes from the token"));
         assert!(base(("colour", json!(1))).contains("unknown key"));
-        for action in ["start", "wake", "call"] {
+        for action in ["wake", "call", "deliver"] {
             let err = def(
                 json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{ action: "./x" }]}),
             )
@@ -882,6 +1043,120 @@ mod tests {
         }
         let plain = run_action(json!({"notify": "x"})).unwrap();
         assert!(!plain.runs() && plain.commands().is_empty());
+    }
+
+    // A start action holds a fixed prompt, a plain absolute folder, and an optional
+    // provider; every limit is refused with a message that names it, and so are the
+    // keys this version does not build.
+    // spec[ref trigger.action.kinds]
+    #[test]
+    fn a_start_action_is_a_fixed_prompt_and_a_plain_folder_within_its_limits() {
+        let parsed = run_action(json!({"start": {"prompt": "Review the diff.\n\tThen stop.", "project": "/work/app", "provider": "codex"}})).unwrap();
+        assert_eq!(
+            parsed.actions[0],
+            Action::Start {
+                prompt: "Review the diff.\n\tThen stop.".into(),
+                project: "/work/app".into(),
+                provider: Some("codex".into()),
+            }
+        );
+        assert!(parsed.runs() && parsed.acts_as_person() && parsed.starts());
+        assert!(parsed.commands().is_empty());
+        assert_eq!(
+            def(parsed.to_json()).unwrap(),
+            parsed,
+            "it reads back the same"
+        );
+        let routed = run_action(json!({"start": {"prompt": "x", "project": "/"}})).unwrap();
+        assert_eq!(def(routed.to_json()).unwrap(), routed);
+        let refused = |action: Value| run_action(action).unwrap_err();
+        let start = |body: Value| json!({ "start": body });
+        for (action, says) in [
+            (json!({"start": "/work"}), "start is an object"),
+            (start(json!({"project": "/w"})), "start.prompt is text"),
+            (
+                start(json!({"prompt": " \n ", "project": "/w"})),
+                "start.prompt is text",
+            ),
+            (
+                start(json!({"prompt": "a\u{1b}[2J", "project": "/w"})),
+                "no control characters",
+            ),
+            (
+                start(json!({"prompt": "a\rb", "project": "/w"})),
+                "no control characters",
+            ),
+            (
+                start(json!({"prompt": "x".repeat(MAX_PROMPT_BYTES + 1), "project": "/w"})),
+                "at most 8192 bytes",
+            ),
+            (
+                start(json!({"prompt": "say {{event.title}}", "project": "/w"})),
+                "placeholders are not built yet",
+            ),
+            (start(json!({"prompt": "x"})), "absolute path"),
+            (
+                start(json!({"prompt": "x", "project": "work/app"})),
+                "absolute path",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/work/../etc"})),
+                "absolute path",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/work/./app"})),
+                "absolute path",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/work//app"})),
+                "absolute path",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/work/app/"})),
+                "absolute path",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/work\napp"})),
+                "absolute path",
+            ),
+            (
+                start(
+                    json!({"prompt": "x", "project": format!("/{}", "x".repeat(MAX_PROJECT_BYTES))}),
+                ),
+                "at most 1024 bytes",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/w", "provider": "gpt"})),
+                "claude, codex, or agy",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/w", "harness": "claude:work"})),
+                "start.harness: choosing a harness is not built yet",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/w", "model": "opus"})),
+                "start.model: choosing a model is not built yet",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/w", "include_payload": true})),
+                "never reaches",
+            ),
+            (
+                start(json!({"prompt": "x", "project": "/w", "cwd": "/w"})),
+                "start takes no key \"cwd\"",
+            ),
+            (
+                json!({"start": {"prompt": "x", "project": "/w"}, "safe_to_repeat": true}),
+                "never runs twice",
+            ),
+            (
+                json!({"start": {"prompt": "x", "project": "/w"}, "timeout_secs": 5}),
+                "unknown key",
+            ),
+        ] {
+            let err = refused(action.clone());
+            assert!(err.contains(says), "{action}: {err}");
+        }
     }
 
     #[test]

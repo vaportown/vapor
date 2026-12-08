@@ -39,13 +39,13 @@ The wrapper reports the session's start, activity, title, harness switches, limi
 - `name` is 1 to 64 lowercase letters, digits, `-`, `_`, or `.`, starting with a letter or digit, and is unique on the host. Commands take the name or the id the daemon gives the trigger.
 - `on` lists sources. Each names an event type, or every type under a family with `.*` (`harness.*`). A type the registry does not know is refused when the trigger is written; a former name of a type is read as the current one. Any well-formed `user.<name>` type is accepted, since that family is open. `id` names the source in firings and defaults to the type.
 - `match` narrows a source. `subject`, `source`, `session`, `mission`, `harness`, and `project` each take a list of accepted values. `trust` takes a list of trust marks. `data` takes a pattern over the event's `data`: each key names a field, a list matches when any item does, a nested object needs every key to match, and an item may be an operator: `prefix`, `suffix`, `glob`, `exists`, `numeric` (as in `[">", 0, "<=", 5]`), or `anything-but`.
-- `overlap` says what happens when the trigger matches while one of its firings is unfinished: `starting` (recorded, waiting to run) or `running` (its command runs). Only a trigger with a `run` action has such firings when an event is decided: `emit` and `notify` finish in the pass that records them, so for a trigger without `run` every matching event fires. See [overlap](#overlap) for what each policy does.
-- `do` lists actions, run in order, and a failed action stops the ones after it. `emit` records a `user.<name>` event (`"emit": "deploy-done"` and `"emit": "user.deploy-done"` both record `user.deploy-done`) with the optional `data` as its data, which other triggers can match with `"event": "user.deploy-done"`. The event's source is `trigger/<id>`, and its cause is the firing's `trigger.fired` event. `notify` records the title on the firing. `run` runs a command in the plugin sandbox (see [running a command](#running-a-command)).
+- `overlap` says what happens when the trigger matches while one of its firings is unfinished: `starting` (recorded, waiting to run) or `running` (its command runs), or while a session it started runs. Only a trigger with a `run` or `start` action has such firings when an event is decided: `emit` and `notify` finish in the pass that records them, so for a trigger without `run` or `start` every matching event fires. See [overlap](#overlap) for what each policy does.
+- `do` lists actions, run in order, and a failed action stops the ones after it. `emit` records a `user.<name>` event (`"emit": "deploy-done"` and `"emit": "user.deploy-done"` both record `user.deploy-done`) with the optional `data` as its data, which other triggers can match with `"event": "user.deploy-done"`. The event's source is `trigger/<id>`, and its cause is the firing's `trigger.fired` event. `notify` records the title on the firing. `run` runs a command in the plugin sandbox (see [running a command](#running-a-command)). `start` starts a session (see [starting a session](#starting-a-session)).
 - `reentrant: true` lets a trigger fire on events its own actions caused.
 
-The owner of a trigger comes from the token that wrote it, never from the definition. Every trigger written through the local token belongs to `user`. At this version only the local token, or the daemon's `--auth-token`, writes, fires, or tests a trigger: a wrapper token or a session token is refused with 403 and the reason. A trigger with a `run` action is created, updated (including a change that adds a `run` action), enabled, and fired only by the person, and that check stands on its own, so it holds when later versions let other tokens write triggers. Disabling and removing one follow the owner rule below, as for any trigger. The person changes and removes any trigger; a trigger another writer owns changes only through that writer or the person, and a built-in trigger is disabled, never removed.
+The owner of a trigger comes from the token that wrote it, never from the definition. Every trigger written through the local token belongs to `user`. At this version only the local token, or the daemon's `--auth-token`, writes, fires, or tests a trigger: a wrapper token or a session token is refused with 403 and the reason. A trigger with a `run` or `start` action acts with your authority each time it fires, so it is created, updated (including a change that adds such an action), enabled, and fired only by the person, and that check stands on its own, so it holds when later versions let other tokens write triggers. Disabling and removing one follow the owner rule below, as for any trigger. The person changes and removes any trigger; a trigger another writer owns changes only through that writer or the person, and a built-in trigger is disabled, never removed.
 
-These parts are refused with a message saying they are not built yet: the `start`, `wake`, `call`, `deliver`, `send`, and `answer` actions, schedule, check, and webhook sources, and the `mission`, `when`, `flow`, `catch_up`, `expires`, `fires_left`, and `include_payload` keys, and the `queue`, `replace`, and `steer` overlap policies.
+These parts are refused with a message saying they are not built yet: the `wake`, `call`, `deliver`, `send`, and `answer` actions, schedule, check, and webhook sources, and the `mission`, `when`, `flow`, `catch_up`, `expires`, `fires_left`, and `include_payload` keys, and the `queue`, `replace`, and `steer` overlap policies.
 
 ## Running a command
 
@@ -87,13 +87,70 @@ A command whose daemon stops while it runs cannot be asked whether it finished. 
 
 `"safe_to_repeat": true` on a `run` action says that command may run again in those cases. The firing goes back to `starting` and resumes at that command, with the same `VAPOR_FIRING`: the actions before it, which finished, keep their results and do not run again, and the command runs again from its start. So the command may run more than once for one firing, the earlier runs stopped partway. Mark a command safe only when that does no harm, for instance when it does its work once per `VAPOR_FIRING`. A safe command is interrupted at most 4 times. When the 4th interruption is a crash, the next start marks the firing `unknown`; when it is a shutdown, the daemon stopped the command itself, so the firing is marked `failed` with that reason. Either way the command does not run a fifth time, so a daemon that keeps crashing or restarting never runs it without end. Without the mark, a command runs at most once per firing.
 
+## Starting a session
+
+A `start` action starts a session through the same path as `vapor dispatch`, with a prompt and a project folder the definition holds:
+
+```json
+{
+  "name": "fix-on-failure",
+  "on": [{"event": "session.ended", "match": {"data": {"exit_code": [{"anything-but": 0}]}}}],
+  "do": [{"start": {"prompt": "Read the failing test's output and fix the cause.", "project": "/work/app", "provider": "codex"}}]
+}
+```
+
+```console
+$ vapor trigger show fix-on-failure
+{"id":"t-9a0e...","name":"fix-on-failure",...,"starts":[{"project":"/work/app","provider":"codex","prompt_chars":49}]}
+$ vapor trigger firings fix-on-failure
+{"firings":[{"id":"t-9a0e...:event/512","state":"done","result":[{"start":"started","session":"trigger-4be1c07d29a3e5f61b08"}],...}]}
+```
+
+- `prompt` is the session's first prompt: 1 to 8,192 bytes, not blank, with no control characters but newlines and tabs. It is used as written. It has no placeholders, and `{{` is refused so a later version can add some without changing what a prompt says.
+- `project` is the absolute path of the folder the session starts in, written without `.`, `..`, empty parts, or a trailing `/`, at most 1,024 bytes. When the action runs, the folder must exist and no part of the path may be a link, so a link placed or changed later cannot move the session elsewhere. `pwd -P` prints a folder's path without links. A folder that is missing, is a file, or goes through a link fails the firing with a reason naming the path as the definition wrote it, and starts nothing.
+- `provider` is `claude`, `codex`, or `agy`. Without it, routing picks the provider as it does for `vapor dispatch`. Your routing rules, and a routing plugin when one is active, apply as they do there, so a rule can send the session to another folder. `harness` and `model` are refused as not built yet; routing picks them.
+- `safe_to_repeat`, `timeout_secs`, and `include_payload` are refused on `start`: the daemon knows whether it started a session, and an event's content never reaches the prompt.
+- `show` and `ls` list each start's folder, provider (`routing` when the definition names none), and prompt length in `starts`. The prompt is in the definition printed beside it.
+
+The session needs Rex, as `vapor dispatch` does. When the daemon cannot reach Rex, the firing fails with the reason and no session record is written.
+
+### The prompt and the event
+
+An event can carry text an agent or another program influenced, such as a session's title, and a started session acts with your authority. So nothing from the event that fired the trigger is ever placed in the prompt: the session gets the definition's text, whatever the event says. The session's record names the trigger, the firing, and the action, and no part of the event.
+
+The prompt is kept where `vapor dispatch` keeps one: in the definition and in the session's record. No event, firing result, reason, or log line holds it: the `trigger.action.finished` or `trigger.action.failed` event of a start holds the session's id and the outcome (`started`, `failed`, or `interrupted`). Reading a definition, like every read of the daemon, needs no token, so any program you run, and on a TCP port bound to loopback any user of the machine, can read the prompt. Never put a secret in one.
+
+### Once per firing
+
+Each start writes its session's record before Rex opens the session's pane. The record's id derives from the firing's id and the action's position (`trigger-` and 20 hex digits), and the daemon writes it, the events of the actions before it, and the firing's note of the session in one transaction, which a record already holding that id refuses. So a firing's start starts at most one session, however often the daemon stops and starts, and a record you removed keeps its id taken.
+
+When the daemon stops during a start, the next start settles the firing from what `vapor.db` holds, and never starts a second session:
+
+| What the store holds | What happens |
+| --- | --- |
+| No record for the firing's start | The daemon starts the session |
+| A record whose pane Rex reported open, or whose session reported itself | The start counts as `started`, and the actions after it run |
+| A record whose pane was never reported open | The record is marked failed, the firing fails with the reason, and the actions after it do not run. If the pane did open, its session reports itself and the record shows it running |
+
+A start is never `unknown`. When Rex refuses to open the pane after the record is written, the record is marked failed and so is the firing, with a reason that names the kind of failure; the daemon's log has Rex's words.
+
+### Events from a started session
+
+A session a trigger started reports its start, activity, title, and end like any other. Each of those events names the firing's `trigger.fired` event as its `cause`, so the trigger that started the session does not fire on them unless it is `reentrant`, and they count toward the limit of 256 firings caused by the event that fired it. Other triggers fire on them as usual.
+
+### How many sessions
+
+A session a trigger started runs until its record ends: the session exits, its wrapper is lost, or you close it. Until then it keeps its trigger busy for [overlap](#overlap) as an unfinished firing would. A record removed from the session list, or one that ended, frees the trigger, and a daemon that starts again counts the sessions from the records it loads. To clear a session that will not end, close it, or remove it from the session list.
+
+At most 4 sessions that triggers started run at once on a host, across every trigger. A firing that would start another waits `starting` until one ends, and firings start in the order they were recorded.
+
 ## Overlap
 
-`overlap` applies while a firing of a trigger with a `run` action is `starting` or `running`:
+`overlap` applies while a firing of a trigger with a `run` or `start` action is `starting` or `running`, and while a session the trigger started runs:
 
-| Policy | A matching event while a firing is unfinished | Commands at once |
+| Policy | A matching event while a firing is unfinished | Commands or sessions at once |
 | --- | --- | --- |
-| `coalesce` (default) | Folds into the firing that has not started its command, raising its count and its last event; when every unfinished firing has started, it becomes that waiting firing. So at most one firing waits, and it runs once when the running one ends, with `VAPOR_FIRING_COUNT` saying how many events it stands for, the first of them on standard input, and `VAPOR_EVENT_SEQ` and `VAPOR_LAST_EVENT_SEQ` giving the log positions of the first and the last | 1 |
+| `coalesce` (default) | Folds into the firing that has not started its command or session, raising its count and its last event; when every unfinished firing has started, it becomes that waiting firing. So at most one firing waits, and it runs once when the running one ends, with `VAPOR_FIRING_COUNT` saying how many events it stands for, the first of them on standard input, and `VAPOR_EVENT_SEQ` and `VAPOR_LAST_EVENT_SEQ` giving the log positions of the first and the last | 1 |
 | `skip` | Recorded as a suppressed firing with the reason, and nothing runs for it | 1 |
 | `parallel` with `"parallel": N` | Fires while fewer than N are unfinished; past that, folds as `coalesce` does | N |
 
@@ -120,10 +177,10 @@ Events that retention removed before the daemon decided them are not evaluated. 
 
 | Command | Does |
 | --- | --- |
-| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger with one source. Also takes `--match <json>` and `--disabled`. `--file <definition.json>` writes any definition, with trust marks, emit data, the overlap policy, `reentrant`, and `run` actions. It asks nothing, so read a definition before you add one that runs a command |
-| `vapor trigger ls`, `show <trigger>` | Lists triggers, or prints one with its definition and revision; a trigger that runs a command also shows `runs` and `folder` |
+| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger with one source. Also takes `--match <json>` and `--disabled`. `--file <definition.json>` writes any definition, with trust marks, emit data, the overlap policy, `reentrant`, and `run` and `start` actions. It asks nothing, so read a definition before you add one that runs a command or starts a session |
+| `vapor trigger ls`, `show <trigger>` | Lists triggers, or prints one with its definition and revision; a trigger that runs a command also shows `runs` and `folder`, and one that starts a session shows `starts` |
 | `vapor trigger enable <trigger>`, `disable <trigger>`, `rm <trigger>` | Changes or removes a trigger. Removing it removes its firings |
-| `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent, and a repeat finishes a firing an earlier attempt left `starting`. A trigger that runs a command answers with its firing `starting`, and its command runs once the evaluator picks it up |
+| `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent, and a repeat finishes a firing an earlier attempt left `starting`. A trigger that runs a command or starts a session answers with its firing `starting`, and its command or start runs once the evaluator picks it up |
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger as if it were enabled and created before the event, with no firing in progress. Records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 
@@ -160,9 +217,12 @@ The routes follow the rules for [requests from web pages](events.md#requests-fro
 | `run` timeout | 1 to 600 seconds, 60 when not given |
 | Output kept per command | 2,048 bytes of standard output and of standard error |
 | Commands running at once | 4 on a host |
+| `start` prompt | 1 to 8,192 bytes with no control characters but newlines and tabs |
+| `start` project | An absolute path of at most 1,024 bytes |
+| Sessions started by triggers running at once | 4 on a host |
 | Chain depth | 16 |
 | Firings caused by one event | 256 |
 
 A write past a limit is refused with a message naming it. `GET /v2/triggers` returns every trigger, at most 1,000, in one answer, and the firings route returns the newest 500 at most; neither is paged at this version.
 
-The events triggers record hold ids, counts, names, and the data written in the trigger, and never prompt text or anything a session said. Firings hold the same, plus what a command printed, up to the limits above. A command can print text from its event, such as a session's title, so a firing's kept output can hold it; that output never goes into an event.
+The events triggers record hold ids, counts, names, and the data written in the trigger, and never a `start` prompt, other prompt text, or anything a session said. Firings hold the same, plus what a command printed, up to the limits above. A command can print text from its event, such as a session's title, so a firing's kept output can hold it; that output never goes into an event.

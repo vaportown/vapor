@@ -453,7 +453,7 @@ async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
     assert_eq!((status, disabled["enabled"].clone()), (200, json!(false)));
     let mut run = on_end_emit();
     run["name"] = json!("runs");
-    run["do"] = json!([{"start": "./notify.sh"}]);
+    run["do"] = json!([{"wake": "manager"}]);
     let (status, body) = post(
         addr,
         "/v2/triggers/commands",
