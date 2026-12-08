@@ -4,6 +4,7 @@
 mod support;
 
 mod event_log;
+mod triggers;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

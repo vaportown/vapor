@@ -259,8 +259,9 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
     server.abort();
 }
 
-// The feature list is the one capability probe: `events` is on it, with the log's
-// identity and its latest position, and no open name space is offered yet.
+// The feature list is the one capability probe: `events` and `triggers` are on it,
+// with the log's identity and its latest position, and no open name space is
+// offered yet.
 // spec[verify naming.compat.features]
 #[tokio::test]
 async fn the_meta_route_lists_the_events_feature_and_the_log() {
@@ -276,8 +277,8 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 1);
-    assert!(meta.has_feature("events"));
+    assert_eq!(meta.features.len(), 2);
+    assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert_eq!(meta.log.id.len(), 32);
     assert_eq!(meta.log.head, 1);
     assert_eq!((meta.log.lost, meta.log.last_lost), (0, None));

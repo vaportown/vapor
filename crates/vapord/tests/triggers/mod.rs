@@ -1,0 +1,518 @@
+//! Triggers over the daemon's own routes: a trigger on a session ending emits an
+//! event and records its firing; a forged report through the v1 emit route fires
+//! nothing; a web page cannot create or fire a trigger; the owner comes from the
+//! token; a repeated idempotency id fires once; a test runs nothing; a trigger does
+//! not fire on what its own action caused; and the cursor survives a restart.
+//!
+//! These run inside the `daemon_api` test binary, as the event log's tests do.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use vapor_core::RoutingPolicy;
+use vapor_events::{Event, Meta, Page};
+use vapor_proto::{EmitEventRequest, PoolEvent};
+use vapord::http::serve_tcp;
+use vapord::state::DaemonState;
+
+const V1: &str = include_str!("../../../vapor-proto/fixtures/v1.json");
+const TOKEN: &str = "local-secret";
+static DIRS: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "vapord-triggers-{label}-{}-{}",
+        std::process::id(),
+        DIRS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn session_ended() -> PoolEvent {
+    let fixtures: Value = serde_json::from_str(V1).unwrap();
+    serde_json::from_value(fixtures["pool_events"]["session_ended"].clone()).unwrap()
+}
+
+async fn serve(state: DaemonState) -> SocketAddr {
+    state.set_local_token(TOKEN.into());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_tcp(listener, state).await;
+    });
+    addr
+}
+
+async fn raw(addr: SocketAddr, head: &str, body: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+async fn get(addr: SocketAddr, path: &str) -> Value {
+    let (status, body) = raw(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}"), "").await;
+    assert_eq!(status, 200, "GET {path}: {body}");
+    body
+}
+
+/// A write as the person's own programs send it: JSON, loopback `Host`, the token.
+async fn post(addr: SocketAddr, path: &str, body: Value) -> (u16, Value) {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {TOKEN}"
+    );
+    raw(addr, &head, &body.to_string()).await
+}
+
+async fn create(addr: SocketAddr, request: &str, definition: Value) -> Value {
+    let (status, body) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": request, "command": "create", "definition": definition}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+async fn events_of(addr: SocketAddr, event_type: &str) -> Vec<Event> {
+    let body = get(
+        addr,
+        &format!("/v2/events?after=0&limit=500&type={event_type}"),
+    )
+    .await;
+    serde_json::from_value::<Page>(body).unwrap().events
+}
+
+async fn firings(addr: SocketAddr, trigger: &str) -> Vec<Value> {
+    get(addr, &format!("/v2/triggers/{trigger}/firings")).await["firings"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn on_end_emit() -> Value {
+    json!({
+        "name": "on-end",
+        "on": [{"id": "ended", "event": "session.ended"}],
+        "do": [{"emit": "session-finished", "data": {"kind": "build"}}, {"notify": "A session ended"}]
+    })
+}
+
+// The pull request's worked example: a trigger on a session ending emits an event,
+// and its firing shows what ran.
+// spec[verify trigger.action.chain]
+#[tokio::test]
+async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
+    assert!(meta.has_feature("triggers"));
+    let trigger = create(addr, "create-1", on_end_emit()).await;
+    assert_eq!(trigger["owner"], "user");
+    assert_eq!(trigger["revision"], 1);
+    state.run_triggers().await.unwrap();
+
+    state.emit_event(session_ended());
+    assert_eq!(state.run_triggers().await.unwrap(), 1);
+    let ended = events_of(addr, "session.ended").await;
+    let fired = events_of(addr, "trigger.fired").await;
+    let emitted = events_of(addr, "trigger.emitted").await;
+    assert_eq!((ended.len(), fired.len(), emitted.len()), (1, 1, 1));
+    assert_eq!(fired[0].cause, Some(ended[0].seq));
+    assert_eq!(emitted[0].cause, Some(fired[0].seq));
+    assert_eq!(emitted[0].data["name"], "session-finished");
+    assert_eq!(emitted[0].data["data"], json!({"kind": "build"}));
+    let list = firings(addr, "on-end").await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["state"], "done");
+    assert_eq!(list[0]["key"], format!("event/{}", ended[0].seq));
+    assert_eq!(
+        list[0]["result"],
+        json!([{"emit": "session-finished"}, {"notify": "A session ended", "recorded": true}])
+    );
+    // Nothing a session said reaches what the trigger wrote.
+    // spec[verify event.content.no-prompt-text]
+    for event in fired.iter().chain(&emitted) {
+        let text = event.data.to_string();
+        assert!(
+            !text.contains("transcript") && !text.contains("jsonl") && !text.contains("src/"),
+            "{text}"
+        );
+    }
+    // A second pass finds nothing new.
+    assert_eq!(state.run_triggers().await.unwrap(), 0);
+}
+
+// spec[verify trigger.match.no-legacy]
+#[tokio::test]
+async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    create(addr, "create-1", on_end_emit()).await;
+    let mut legacy = on_end_emit();
+    legacy["name"] = json!("accepts-legacy");
+    legacy["on"][0]["match"] = json!({"trust": ["legacy"]});
+    create(addr, "create-2", legacy).await;
+    state.run_triggers().await.unwrap();
+
+    let body = serde_json::to_string(&EmitEventRequest {
+        event: session_ended(),
+    })
+    .unwrap();
+    let head =
+        format!("POST /v1/events/emit HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 204"));
+
+    state.run_triggers().await.unwrap();
+    assert!(
+        firings(addr, "on-end").await.is_empty(),
+        "a legacy event fires no ordinary trigger"
+    );
+    assert_eq!(
+        firings(addr, "accepts-legacy").await.len(),
+        1,
+        "a trigger that names legacy fires"
+    );
+    let emitted = events_of(addr, "trigger.emitted").await;
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(
+        emitted[0].trust.as_str(),
+        "legacy",
+        "what a legacy event causes stays legacy"
+    );
+}
+
+// spec[verify trigger.write.page-guard]
+// spec[verify trigger.write.token]
+#[tokio::test]
+async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let trigger = create(addr, "create-1", on_end_emit()).await;
+    let id = trigger["id"].as_str().unwrap().to_owned();
+    let port = addr.port();
+    let writes = [
+        (
+            "/v2/triggers/commands".to_owned(),
+            json!({"request_id": "page-1", "command": "create", "definition": {"name": "evil", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}}),
+        ),
+        (
+            "/v2/triggers/commands".to_owned(),
+            json!({"request_id": "page-2", "command": "disable", "trigger": "on-end"}),
+        ),
+        (
+            format!("/v2/triggers/{id}/fire"),
+            json!({"request_id": "page-3"}),
+        ),
+    ];
+    let auth = format!("\r\nAuthorization: Bearer {TOKEN}");
+    let json_type = "\r\nContent-Type: application/json";
+    for (path, body) in &writes {
+        let cases = [
+            (
+                format!("Host: {addr}{json_type}{auth}\r\nOrigin: https://evil.example"),
+                403,
+            ),
+            (
+                format!("Host: {addr}{json_type}{auth}\r\nOrigin: null"),
+                403,
+            ),
+            (
+                format!("Host: {addr}{json_type}{auth}\r\nSec-Fetch-Site: cross-site"),
+                403,
+            ),
+            // DNS rebinding: the page's own name resolves to 127.0.0.1.
+            (format!("Host: evil.example:{port}{json_type}{auth}"), 403),
+            // A form post cannot set the JSON type without a preflight no route grants.
+            (
+                format!("Host: {addr}\r\nContent-Type: text/plain{auth}"),
+                403,
+            ),
+            (format!("Host: {addr}{json_type}"), 401),
+            (
+                format!("Host: {addr}{json_type}\r\nAuthorization: Bearer guessed"),
+                401,
+            ),
+        ];
+        for (headers, want) in cases {
+            let (status, reply) = raw(
+                addr,
+                &format!("POST {path} HTTP/1.1\r\n{headers}"),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(status, want, "{path} with {headers:?}: {reply}");
+        }
+    }
+    let list = get(addr, "/v2/triggers").await;
+    assert_eq!(list["triggers"].as_array().unwrap().len(), 1);
+    assert_eq!(list["triggers"][0]["enabled"], true);
+    assert!(firings(addr, "on-end").await.is_empty());
+    assert_eq!(
+        events_of(addr, "trigger.").await.len(),
+        1,
+        "only the person's create is recorded"
+    );
+}
+
+// spec[verify trigger.owner.from-token]
+// spec[verify trigger.owner.required]
+#[tokio::test]
+async fn the_owner_comes_from_the_token_and_never_from_the_request() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let (status, body) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "r1", "command": "create", "owner": "core", "definition": on_end_emit()}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("token"));
+    let mut inside = on_end_emit();
+    inside["owner"] = json!("plugin/forum");
+    let (status, _) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "r2", "command": "create", "definition": inside}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let created = create(addr, "r3", on_end_emit()).await;
+    assert_eq!(created["owner"], "user");
+    let created_event = &events_of(addr, "trigger.created").await[0];
+    assert_eq!(created_event.data["owner"], "user");
+}
+
+// spec[verify trigger.manual.fire]
+#[tokio::test]
+async fn a_repeated_idempotency_id_fires_once() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let trigger = create(addr, "create-1", on_end_emit()).await;
+    let path = format!("/v2/triggers/{}/fire", trigger["id"].as_str().unwrap());
+    let (status, first) = post(addr, &path, json!({"request_id": "fire-1"})).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["state"], "done");
+    assert_eq!(first["key"], "manual/fire-1");
+    let (status, second) = post(addr, &path, json!({"request_id": "fire-1"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(events_of(addr, "trigger.fired").await.len(), 1);
+    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 1);
+    // The evaluator sees the firing's own events and does nothing more with them.
+    state.run_triggers().await.unwrap();
+    assert_eq!(firings(addr, "on-end").await.len(), 1);
+    let (status, _) = post(addr, &path, json!({"request_id": "fire-2"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(firings(addr, "on-end").await.len(), 2);
+}
+
+// spec[verify trigger.manual.test]
+#[tokio::test]
+async fn a_test_evaluates_a_recorded_event_and_runs_nothing() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    state.emit_event(session_ended());
+    let ended = events_of(addr, "session.ended").await[0].seq;
+    // Created after the event, so the evaluator would never fire it on that event.
+    let trigger = create(addr, "create-1", on_end_emit()).await;
+    let id = trigger["id"].as_str().unwrap();
+    let head = get(addr, "/v2/meta").await["log"]["head"].clone();
+    let (status, answer) = post(
+        addr,
+        &format!("/v2/triggers/{id}/test"),
+        json!({"event": ended}),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["outcome"], "fire");
+    assert_eq!(answer["source"], "ended");
+    let (_, miss) = post(
+        addr,
+        &format!("/v2/triggers/{id}/test"),
+        json!({"event": 1 + ended}),
+    )
+    .await;
+    assert_eq!(miss["outcome"], "no_match");
+    assert_eq!(
+        get(addr, "/v2/meta").await["log"]["head"],
+        head,
+        "a test records nothing"
+    );
+    assert!(firings(addr, id).await.is_empty());
+}
+
+// spec[verify trigger.loop.self]
+#[tokio::test]
+async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let echo =
+        json!({"name": "echo", "on": [{"event": "trigger.emitted"}], "do": [{"emit": "echoed"}]});
+    let a = create(addr, "create-a", echo.clone()).await;
+    let mut other = echo.clone();
+    other["name"] = json!("listener");
+    other["do"] = json!([{"notify": "heard"}]);
+    create(addr, "create-b", other).await;
+    state.run_triggers().await.unwrap();
+    let (status, _) = post(
+        addr,
+        &format!("/v2/triggers/{}/fire", a["id"].as_str().unwrap()),
+        json!({"request_id": "go"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    state.run_triggers().await.unwrap();
+    // echo's emit is heard by listener, and never by echo itself.
+    assert_eq!(firings(addr, "echo").await.len(), 1);
+    assert_eq!(firings(addr, "listener").await.len(), 1);
+    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 1);
+    assert!(events_of(addr, "trigger.suppressed").await.is_empty());
+}
+
+// spec[verify trigger.fire.once]
+#[tokio::test]
+async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
+    let dir = temp_dir("restart");
+    let pool = dir.join("pool.json");
+    let first =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let addr = serve(first.clone()).await;
+    create(addr, "create-1", on_end_emit()).await;
+    first.run_triggers().await.unwrap();
+    first.emit_event(session_ended());
+    assert_eq!(first.run_triggers().await.unwrap(), 1);
+    // A second ending lands while the daemon is stopped, as far as the evaluator knows.
+    first.emit_event(session_ended());
+    drop(first);
+    let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    let addr = serve(second.clone()).await;
+    assert_eq!(
+        second.run_triggers().await.unwrap(),
+        1,
+        "only the event after the cursor fires"
+    );
+    assert_eq!(second.run_triggers().await.unwrap(), 0);
+    assert_eq!(firings(addr, "on-end").await.len(), 2);
+    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let first = create(addr, "create-1", on_end_emit()).await;
+    assert_eq!(
+        create(addr, "create-1", on_end_emit()).await["id"],
+        first["id"]
+    );
+    let (status, _) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "d1", "command": "disable", "trigger": "on-end", "expected_revision": 5}),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, disabled) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "d2", "command": "disable", "trigger": "on-end", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!((status, disabled["enabled"].clone()), (200, json!(false)));
+    let mut run = on_end_emit();
+    run["name"] = json!("runs");
+    run["do"] = json!([{"run": "./notify.sh"}]);
+    let (status, body) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "c2", "command": "create", "definition": run}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"].as_str().unwrap().contains("not built yet"),
+        "{body}"
+    );
+    let (status, _) = post(
+        addr,
+        "/v2/triggers/commands",
+        json!({"request_id": "rm", "command": "remove", "trigger": "on-end"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        get(addr, "/v2/triggers").await["triggers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        events_of(addr, "trigger.").await.len(),
+        3,
+        "created, updated, and removed"
+    );
+}
+
+// A reentrant trigger that fires on its own emitted events stops at the depth
+// limit with one suppressed firing, and the evaluator goes quiet.
+// spec[verify trigger.loop.depth]
+#[tokio::test]
+async fn a_reentrant_loop_stops_at_the_depth_limit() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let addr = serve(state.clone()).await;
+    let echo = create(
+        addr,
+        "create-1",
+        json!({"name": "echo", "on": [{"event": "trigger.emitted"}], "do": [{"emit": "again"}], "reentrant": true}),
+    )
+    .await;
+    state.run_triggers().await.unwrap();
+    let path = format!("/v2/triggers/{}/fire", echo["id"].as_str().unwrap());
+    assert_eq!(post(addr, &path, json!({"request_id": "go"})).await.0, 200);
+    let mut passes = 0;
+    while state.run_triggers().await.unwrap() > 0 {
+        passes += 1;
+        assert!(passes < 32, "the loop did not stop");
+    }
+    let suppressed = events_of(addr, "trigger.suppressed").await;
+    assert_eq!(suppressed.len(), 1);
+    assert!(
+        suppressed[0].data["reason"]
+            .as_str()
+            .unwrap()
+            .contains("16")
+    );
+    let deepest = events_of(addr, "trigger.")
+        .await
+        .iter()
+        .map(|e| e.depth)
+        .max()
+        .unwrap();
+    assert!(deepest <= vapor_triggers::MAX_DEPTH + 2, "{deepest}");
+}
