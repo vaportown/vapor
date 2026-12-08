@@ -173,7 +173,7 @@ async fn firings(addr: SocketAddr) -> usize {
 // spec[verify trigger.match.no-legacy]
 #[tokio::test]
 async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("reports"));
@@ -231,7 +231,7 @@ async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
 // spec[verify trigger.owner.from-token]
 #[tokio::test]
 async fn each_token_is_refused_where_it_may_not_write() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
@@ -359,7 +359,7 @@ fn shape(mut value: Value, session: &str) -> String {
 // spec[verify event.compat.released-readers]
 #[tokio::test]
 async fn a_report_drives_the_same_broadcast_as_the_v1_route() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
     adopt(&state, "s1").await;
     adopt(&state, "s2").await;
@@ -396,7 +396,8 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
     let dir = temp_dir("restart");
     let first =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-            .unwrap();
+            .unwrap()
+            .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let addr = serve(first.clone(), TOKEN).await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
@@ -404,7 +405,8 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
 
     let second =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-            .unwrap();
+            .unwrap()
+            .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let mut rx = second.subscribe();
     let addr = serve(second, "local-after-restart").await;
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 401);

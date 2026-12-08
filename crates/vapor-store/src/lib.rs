@@ -247,6 +247,10 @@ CREATE TABLE IF NOT EXISTS core_tasks (
     deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_core_tasks_updated ON core_tasks(deleted, updated_at_secs DESC);
+-- The wrapper session a trigger-started record attached, so the evaluator finds the
+-- record from a report the session table could not map, in one lookup.
+CREATE INDEX IF NOT EXISTS idx_core_tasks_started_session
+    ON core_tasks(json_extract(record_json,'$.session_id')) WHERE substr(id,1,8)='trigger-';
 -- A legacy row without host_id belongs only to the daemon that originally wrote its id.
 -- The id field clock is immutable across remote merges and newer edits to the row.
 CREATE VIEW IF NOT EXISTS task_history_origins AS
@@ -712,6 +716,51 @@ impl VaporStore {
     /// Looks up an active (non-deleted) [`TaskRecord`] by ID.
     pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        get_task_locked(&guard.conn, id)
+    }
+
+    /// The facet `namespace` of session record `id`, removed or not: a removed
+    /// record keeps its facets for as long as its row exists.
+    pub fn task_facet_any(&self, id: &str, namespace: &str) -> Result<Option<Value>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT facets_json FROM core_tasks WHERE id = ?1",
+            &[SqlVal::from(id)],
+        )?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.json::<BTreeMap<String, Value>>(0).ok())
+            .and_then(|mut facets| facets.remove(namespace)))
+    }
+
+    /// The facet `namespace` of the trigger-started session record, removed or not,
+    /// that wrapper session `session` attached to. One lookup on
+    /// `idx_core_tasks_started_session`.
+    pub fn started_facet_by_session(
+        &self,
+        session: &str,
+        namespace: &str,
+    ) -> Result<Option<Value>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT facets_json FROM core_tasks INDEXED BY idx_core_tasks_started_session \
+             WHERE substr(id,1,8)='trigger-' AND json_extract(record_json,'$.session_id') = ?1 \
+             LIMIT 1",
+            &[SqlVal::from(session)],
+        )?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.json::<BTreeMap<String, Value>>(0).ok())
+            .and_then(|mut facets| facets.remove(namespace)))
+    }
+
+    /// [`Self::get_task`], giving up at `deadline` when other work holds the store.
+    pub fn get_task_until(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Option<TaskRecord>, String> {
+        let guard = events::lock_until(&self.inner, deadline)?;
         get_task_locked(&guard.conn, id)
     }
 

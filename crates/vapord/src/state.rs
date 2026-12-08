@@ -260,6 +260,21 @@ pub enum RemoveAccountStateError {
     Io(io::Error),
 }
 
+/// Writes a keyed dispatch's session record durably, answering `false` when a
+/// record already holds the key.
+pub(crate) type RecordKeyed = Arc<dyn Fn(&TaskRecord) -> Result<bool, String> + Send + Sync>;
+
+/// A dispatch whose session record carries a caller's key: its id derives from the
+/// key, and `record` writes it durably, with the key, before the launch, on the
+/// blocking pool. Once it is written, a launch Rex does not acknowledge leaves the
+/// record as it is, launching: whether the pane opened is not known, and the
+/// caller settles it.
+pub(crate) struct Keyed {
+    pub(crate) id: String,
+    pub(crate) facets: BTreeMap<String, serde_json::Value>,
+    pub(crate) record: RecordKeyed,
+}
+
 /// Error returned by [`DaemonState::dispatch_task`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchError {
@@ -504,7 +519,7 @@ impl DaemonState {
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let tasks_path = derive_tasks_path(state_path.as_deref());
-        Self {
+        let state = Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(PoolLedger::new())),
@@ -523,7 +538,9 @@ impl DaemonState {
                 dispatch_lock: Arc::new(Mutex::new(())),
                 probe_lock: Arc::new(Mutex::new(())),
             }),
-        }
+        };
+        state.wake_on_freed_sessions();
+        state
     }
 
     /// The approval requests reported for the session with record or wrapper id `id`,
@@ -616,6 +633,22 @@ impl DaemonState {
         Ok(db)
     }
 
+    /// Reads the session table from the database, as a daemon does when it starts.
+    #[cfg(test)]
+    pub(crate) fn reload_tasks(&self) {
+        let db = self.vapor_store().unwrap();
+        *self.inner.tasks.write().unwrap() = TaskStore::from_database(&db).unwrap();
+        self.wake_on_freed_sessions();
+    }
+
+    /// Has the session table wake the trigger evaluator when a session a trigger
+    /// started stops running.
+    fn wake_on_freed_sessions(&self) {
+        if let Ok(mut tasks) = self.inner.tasks.write() {
+            tasks.set_wake(Arc::clone(&self.triggers().runs.freed));
+        }
+    }
+
     /// A new daemon in this test process that opens the same database as `self`,
     /// as a daemon started after `self` crashed would, without a file to reopen.
     #[cfg(test)]
@@ -695,6 +728,7 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
+        state.wake_on_freed_sessions();
         Ok(state)
     }
 
@@ -943,10 +977,13 @@ impl DaemonState {
                     .session_record(wrapper)
                     .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
+        // The origin the event is recorded with, which the change it causes follows:
+        // a started session's events lead back to the firing that started it.
+        let origin = crate::events_v2::effective_origin(self, &event, origin, record.as_deref());
         let seq = if event.is_host_local() {
-            crate::events_v2::record(self, &event, origin, record.as_deref(), id)
+            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, false)
         } else {
-            self.publish_as(event, origin, record.as_deref(), id)
+            self.publish_resolved(event, origin, record.as_deref(), id)
         };
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
@@ -1015,6 +1052,23 @@ impl DaemonState {
         self.broadcast(event, origin, session, id)
     }
 
+    /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
+    /// gave already, so the log does not look it up a second time.
+    fn publish_resolved(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+        id: Option<&str>,
+    ) -> Option<u64> {
+        let _order = matches!(
+            event,
+            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+        )
+        .then(|| self.publish_order());
+        self.broadcast_with(event, origin, session, id, false)
+    }
+
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.event_log()
             .order
@@ -1036,7 +1090,18 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record(self, &event, origin, session, id);
+        self.broadcast_with(event, origin, session, id, true)
+    }
+
+    fn broadcast_with(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+        id: Option<&str>,
+        resolve: bool,
+    ) -> Option<u64> {
+        let seq = crate::events_v2::record_with(self, &event, origin, session, id, resolve);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -1795,6 +1860,21 @@ impl DaemonState {
             vapor_proto::missions::WorkClass,
         )>,
     ) -> Result<DispatchResponse, DispatchError> {
+        self.dispatch_keyed(req, mission, None).await
+    }
+
+    /// [`Self::dispatch_with_run`] for a caller that gives the session record its
+    /// id and has `keyed.record` write it durably, with the caller's key, before the
+    /// launch. A record that already holds the key launches nothing.
+    pub(crate) async fn dispatch_keyed(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+        )>,
+        keyed: Option<&Keyed>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -1831,7 +1911,8 @@ impl DaemonState {
         let home = self.effective_home_dir();
         let default_cwd = home.to_string_lossy().into_owned();
         let rex_for_list = Arc::clone(&self.inner.rex_client);
-        let needs_claim = mission.is_some();
+        // A durable record waits on a launch that can happen: check Rex first.
+        let needs_claim = mission.is_some() || keyed.is_some();
         let mut rex_sessions = crate::blocking::run(move || {
             if needs_claim {
                 rex_for_list.check_launch_available()?;
@@ -1983,11 +2064,15 @@ impl DaemonState {
             }
         }
         let now = Self::now_secs();
-        let task_id = mission.map(|(run, _)| run.id.clone()).unwrap_or_else(|| {
-            let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            format!("task-{now}-{seq}")
-        });
-        let mut facets = BTreeMap::new();
+        let task_id = match (mission, keyed) {
+            (Some((run, _)), _) => run.id.clone(),
+            (None, Some(keyed)) => keyed.id.clone(),
+            (None, None) => {
+                let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("task-{now}-{seq}")
+            }
+        };
+        let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
         if let Some((run, work_class)) = mission {
             facets.insert(
                 "vapor.mission".into(),
@@ -2040,6 +2125,23 @@ impl DaemonState {
             if !claimed {
                 return Err(DispatchError::Failed(
                     "Mission pass already has a launch claim".into(),
+                ));
+            }
+            self.inner
+                .tasks
+                .write()
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+                .refresh_synced(&task_id, Some(initial_record.clone()));
+        } else if let Some(keyed) = keyed {
+            // The store's transaction runs on the blocking pool, never on this
+            // worker.
+            let (record, initial) = (Arc::clone(&keyed.record), initial_record.clone());
+            let written = crate::blocking::run(move || record(&initial))
+                .await
+                .map_err(|e| DispatchError::Failed(format!("writing the record failed: {e}")))?;
+            if !written.map_err(DispatchError::Failed)? {
+                return Err(DispatchError::Failed(
+                    "a session record already holds this key".into(),
                 ));
             }
             self.inner
@@ -2140,9 +2242,9 @@ impl DaemonState {
                 self.publish_if_present(updated.clone());
                 Ok(DispatchResponse { task: updated })
             }
-            Err(err) if mission.is_some() => Err(DispatchError::Failed(format!(
-                "Rex launch acknowledgement unavailable: {err}"
-            ))),
+            Err(err) if mission.is_some() || keyed.is_some() => Err(DispatchError::Failed(
+                format!("Rex launch acknowledgement unavailable: {err}"),
+            )),
             Err(err) => {
                 let failed = {
                     let mut store = self.inner.tasks.write().map_err(|_| {
@@ -2160,6 +2262,59 @@ impl DaemonState {
                 Err(DispatchError::Failed(err))
             }
         }
+    }
+
+    /// The sessions on this host that triggers started and that still run (listed,
+    /// and neither exited nor failed), as the firing that started each, by trigger.
+    pub(crate) fn trigger_sessions(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.inner
+            .tasks
+            .read()
+            .map(|store| store.started_by_triggers(&self.inner.host_id))
+            .unwrap_or_default()
+    }
+
+    /// Marks failed each session a trigger started on this host whose record has
+    /// been launching, with no session attached, for `deadline_secs` since it was
+    /// written or since this daemon started at `born_secs`, whichever is later, so
+    /// it stops holding its trigger. Returns when the next such record falls due,
+    /// in seconds. A late attach makes a failed record work again.
+    pub(crate) fn expire_trigger_launches(
+        &self,
+        now_secs: u64,
+        born_secs: u64,
+        deadline_secs: u64,
+    ) -> Option<u64> {
+        let db = self.vapor_store().ok()?;
+        let mut next: Option<u64> = None;
+        let mut expired = Vec::new();
+        {
+            let mut tasks = self.inner.tasks.write().ok()?;
+            for mut task in tasks.started_launching(&self.inner.host_id) {
+                let due = task
+                    .created_at_secs
+                    .max(born_secs)
+                    .saturating_add(deadline_secs);
+                if due > now_secs {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                    continue;
+                }
+                task.state = TaskState::Failed;
+                task.headline = crate::trigger_runs::LAUNCH_EXPIRED.into();
+                task.updated_at_secs = now_secs;
+                if let Err(err) = db.upsert_task(&task) {
+                    eprintln!("vapord: could not mark session {} failed: {err}", task.id);
+                    next = Some(now_secs.saturating_add(1));
+                    continue;
+                }
+                tasks.refresh_synced(&task.id.clone(), Some(task.clone()));
+                expired.push(task);
+            }
+        }
+        for task in expired {
+            self.publish_if_present(task);
+        }
+        next
     }
 
     /// Lists all tracked tasks ordered most-recently-updated first.

@@ -181,6 +181,10 @@ fn new_firing(trigger: &Armed, key: FiringKey, source: String, event: Option<&Ev
         refs: event.map_or_else(Refs::default, |e| e.refs.clone()),
         root: None,
         merge: false,
+        hourly: trigger
+            .definition
+            .starts()
+            .then_some(crate::trigger_runs::MAX_STARTS_PER_HOUR),
     }
 }
 
@@ -211,7 +215,13 @@ fn evaluate(
     let mut open = unfinished.to_vec();
     for event in events {
         let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
+        let starter = starts_on(triggers, event)
+            .then(|| started_by(db, event))
+            .flatten();
         for (index, trigger) in triggers.iter().enumerate() {
+            if own_session(trigger, starter.as_deref()) {
+                continue;
+            }
             let (source, suppressed, merge) = match decide(trigger, event, &chain, open[index]) {
                 Outcome::NoMatch(_) => continue,
                 // The event joins the firing left starting and raises its count,
@@ -245,6 +255,48 @@ fn evaluate(
         through: next,
     });
     chunks
+}
+
+/// The trigger whose `start` wrote the session record `event` is about, read from
+/// the record's stored `vapor.trigger` facet, whether or not the record was
+/// removed. `None` for an event about anything else, or when the store cannot say.
+///
+/// An event about a wrapper's session that the session table could not map to its
+/// record, as after the record was removed, is matched to the record that session
+/// attached to by its stored wrapper session id.
+fn started_by(db: &vapor_store::VaporStore, event: &Event) -> Option<String> {
+    let id = event.subject.id();
+    let facet = match event.subject.kind() {
+        "session" if id.starts_with(crate::trigger_runs::SESSION_PREFIX) => {
+            db.task_facet_any(id, crate::tasks::TRIGGER_FACET)
+        }
+        "wrapper-session" => db.started_facet_by_session(id, crate::tasks::TRIGGER_FACET),
+        _ => return None,
+    }
+    .ok()??;
+    facet["trigger"].as_str().map(str::to_owned)
+}
+
+/// Whether an enabled trigger that starts sessions listens for `event`'s type, so
+/// a pass reads a session's record for the self guard only when it can matter.
+fn starts_on(triggers: &[Armed], event: &Event) -> bool {
+    triggers.iter().any(|t| {
+        t.enabled
+            && t.definition.starts()
+            && t.definition
+                .on
+                .iter()
+                .any(|s| s.types.covers(event.event_type.as_str()))
+    })
+}
+
+/// Whether `trigger` starts sessions and `starter` says it started the session an
+/// event is about. Such a trigger never fires on its own session's events, whatever
+/// their trust or cause: a cause the log lost (a busy store, a removed record, or
+/// retention) would otherwise let it start a session for each of them.
+// spec[impl trigger.loop.self]
+fn own_session(trigger: &Armed, starter: Option<&str>) -> bool {
+    trigger.definition.starts() && starter == Some(trigger.id.as_str())
 }
 
 /// The event the action at `index` of a firing records. Its id is the firing id with
@@ -309,7 +361,9 @@ fn effects(
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
             }
-            Action::Run { .. } => return Err("a command runs only on its own task".into()),
+            Action::Run { .. } | Action::Start { .. } => {
+                return Err("a command or a session start runs only on its own task".into());
+            }
         }
     }
     Ok((appends, Value::Array(results)))
@@ -326,6 +380,16 @@ pub(crate) fn finish(
     let Some(trigger) = db.trigger(&firing.trigger)? else {
         return Ok(None);
     };
+    // A start whose session's record is written settles from that record, never
+    // as though nothing ran.
+    let why = if trigger.revision == firing.revision {
+        "the trigger's actions could not run"
+    } else {
+        "the trigger changed while its session started"
+    };
+    if crate::trigger_runs::settle_pending_start(state, db, firing, &trigger.name, why)? {
+        return db.firing(&firing.id);
+    }
     // A reason that will not change on a retry fails the firing, so one bad firing
     // never stops the evaluator: a definition this build cannot read (a later build
     // may have written it), or an action whose event the log would refuse.
@@ -384,12 +448,28 @@ fn finish_starting(state: &DaemonState, db: &vapor_store::VaporStore) -> Result<
     Ok(done)
 }
 
-/// How many firings of each trigger, by position, are unfinished in the store.
-fn unfinished(db: &VaporStore, triggers: &[Armed]) -> Result<Vec<usize>, String> {
+/// How many firings of each trigger, by position, are unfinished in the store, and
+/// how many sessions each started that still run, beyond those of its unfinished
+/// firings. A trigger's session counts as its target, busy until the session ends.
+pub(crate) fn unfinished(
+    db: &VaporStore,
+    triggers: &[Armed],
+    sessions: &std::collections::HashMap<String, Vec<String>>,
+) -> Result<Vec<usize>, String> {
     let starting = db.starting_firings()?;
     Ok(triggers
         .iter()
-        .map(|t| starting.iter().filter(|f| f.trigger == t.id).count())
+        .map(|t| {
+            let open: Vec<&str> = starting
+                .iter()
+                .filter(|f| f.trigger == t.id)
+                .map(|f| f.id.as_str())
+                .collect();
+            let live = sessions.get(&t.id).map_or(0, |s| {
+                s.iter().filter(|f| !open.contains(&f.as_str())).count()
+            });
+            open.len() + live
+        })
         .collect())
 }
 
@@ -426,7 +506,7 @@ pub(crate) fn pass(state: &DaemonState) -> Result<usize, String> {
         let mut from = cursor;
         'decide: loop {
             let (generation, triggers) = armed(state, &db)?;
-            let open = unfinished(&db, &triggers)?;
+            let open = unfinished(&db, &triggers, &state.trigger_sessions())?;
             // After a refused chunk, decide again only what is not recorded yet.
             let rest: Vec<Event> = page
                 .events
@@ -521,12 +601,18 @@ impl DaemonState {
                             Some(retry.map_or(first, |wait: Duration| (wait * 2).min(RETRY_MAX)));
                     }
                 }
-                // A failed pass runs again after its wait, or sooner if the log grows.
+                // A failed pass runs again after its wait, or sooner if the log grows
+                // or a session a trigger started stops running.
+                let freed = &state.triggers().runs.freed;
+                let next = async {
+                    tokio::select! {
+                        changed = head.changed() => changed,
+                        () = freed.notified() => Ok(()),
+                    }
+                };
                 let changed = match retry {
-                    Some(wait) => tokio::time::timeout(wait, head.changed())
-                        .await
-                        .unwrap_or(Ok(())),
-                    None => head.changed().await,
+                    Some(wait) => tokio::time::timeout(wait, next).await.unwrap_or(Ok(())),
+                    None => next.await,
                 };
                 if changed.is_err() {
                     return;
@@ -672,16 +758,38 @@ fn dispatch(state: &DaemonState, db: &VaporStore, request: Request) -> Result<Va
 }
 
 /// A trigger as the routes show it. One that runs a command says so at the top
-/// level, with each command's arguments and the folder it runs in.
+/// level, with each command's arguments and the folder it runs in; one that starts
+/// a session lists each start's folder, provider, and prompt length in `starts`
+/// (the prompt itself is in the definition beside it).
 fn shown(state: &DaemonState, row: &TriggerRow) -> Result<Value, Refusal> {
     let mut value = to_value(row)?;
-    if let Ok(definition) = Definition::parse(&row.definition)
-        && definition.runs()
-    {
+    let Ok(definition) = Definition::parse(&row.definition) else {
+        return Ok(value);
+    };
+    if !definition.commands().is_empty() {
         value["runs"] = json!(definition.commands());
         if let Some(folder) = state.trigger_folder(&row.name) {
             value["folder"] = json!(folder);
         }
+    }
+    let starts: Vec<Value> = definition
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Start {
+                prompt,
+                project,
+                provider,
+            } => Some(json!({
+                "project": project,
+                "provider": provider.as_deref().unwrap_or("routing"),
+                "prompt_chars": prompt.chars().count(),
+            })),
+            _ => None,
+        })
+        .collect();
+    if !starts.is_empty() {
+        value["starts"] = json!(starts);
     }
     Ok(value)
 }
@@ -769,13 +877,14 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
             )));
         }
         let parsed = Definition::parse(value).map_err(bad)?;
-        // A command runs with the sandbox's permissions each time the trigger fires,
-        // so only the person writes one, whatever later versions let other writers do.
-        if parsed.runs() && *writer != Writer::Person {
+        // A command runs with the sandbox's permissions, and a started session with
+        // the person's, each time the trigger fires, so only the person writes one,
+        // whatever later versions let other writers do.
+        if parsed.acts_as_person() && *writer != Writer::Person {
             return Err(error(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "{} cannot write a trigger that runs a command; only the person can",
+                    "{} cannot write a trigger that runs a command or starts a session; only the person can",
                     writer.kind()
                 ),
             ));
@@ -853,16 +962,16 @@ fn command(
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
-    // Enabling a trigger that runs a command lets the command run, so only the
-    // person does it, as only the person writes or fires one. Disable and remove
-    // stop commands and follow the ordinary owner rule.
+    // Enabling a trigger that runs a command or starts a session lets it act as
+    // the person, so only the person does it, as only the person writes or fires
+    // one. Disable and remove stop it and follow the ordinary owner rule.
     if matches!(cmd.change, TriggerChange::Enable) && *writer != Writer::Person {
         let row = trigger_row(db, cmd.target.as_deref().unwrap_or(""))?;
-        if arm(&row).is_ok_and(|t| t.definition.runs()) {
+        if arm(&row).is_ok_and(|t| t.definition.acts_as_person()) {
             return Err(error(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "{} cannot enable a trigger that runs a command; only the person can",
+                    "{} cannot enable a trigger that runs a command or starts a session; only the person can",
                     writer.kind()
                 ),
             ));
@@ -896,16 +1005,17 @@ fn fire(
 ) -> Result<Value, Refusal> {
     let key = FiringKey::Manual(request_id(&body_object(body)?)?);
     let row = trigger_row(db, id)?;
-    let runs = arm(&row).is_ok_and(|t| t.definition.runs());
-    if runs && *writer != Writer::Person {
+    let acts = arm(&row).is_ok_and(|t| t.definition.acts_as_person());
+    if acts && *writer != Writer::Person {
         return Err(error(
             StatusCode::FORBIDDEN,
             format!(
-                "{} cannot fire a trigger that runs a command; only the person can",
+                "{} cannot fire a trigger that runs a command or starts a session; only the person can",
                 writer.kind()
             ),
         ));
     }
+    let runs = arm(&row).is_ok_and(|t| t.definition.runs());
     let firing_id = key.firing_id(&row.id);
     // A request id already used answers with its firing, whatever changed since,
     // and finishes it if its first attempt stopped before the actions ran.
@@ -990,7 +1100,12 @@ fn test(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<
     trigger.enabled = true;
     trigger.since = 0;
     let (chain, _) = chain_triggers(&event, |s| link_of(db, s));
-    let (outcome, source, reason) = match decide(&trigger, &event, &chain, 0) {
+    let decided = if own_session(&trigger, started_by(db, &event).as_deref()) {
+        Outcome::NoMatch(vapor_triggers::Miss::OwnAction)
+    } else {
+        decide(&trigger, &event, &chain, 0)
+    };
+    let (outcome, source, reason) = match decided {
         Outcome::NoMatch(miss) => ("no_match", None, Some(miss.as_str())),
         Outcome::Fire { source } => ("fire", Some(source), None),
         Outcome::Merge { source } => ("merge", Some(source), None),
@@ -1307,10 +1422,52 @@ pub(crate) mod tests {
         fire(state, &db, writer, id, body).map_err(|Refusal(status, m)| (status, m))
     }
 
+    pub(crate) fn shown_of(state: &DaemonState, trigger: &str) -> Value {
+        let row = state
+            .vapor_store()
+            .unwrap()
+            .trigger(trigger)
+            .unwrap()
+            .unwrap();
+        shown(state, &row).unwrap_or_else(|_| panic!("{trigger} cannot be shown"))
+    }
+
+    // Only a trigger that starts a session carries the hourly bound to the store.
+    #[test]
+    fn a_start_triggers_firing_carries_the_hourly_bound() {
+        let armed = |action: Value| Armed {
+            id: "t".into(),
+            definition: Definition::parse(
+                &json!({"name": "t", "on": [{"event": "session.ended"}], "do": [action]}),
+            )
+            .unwrap(),
+            enabled: true,
+            since: 0,
+            revision: 1,
+        };
+        let start = armed(json!({"start": {"prompt": "x", "project": "/w"}}));
+        let emit = armed(json!({"emit": "x.y"}));
+        let key = || FiringKey::Manual("k".into());
+        assert_eq!(
+            new_firing(&start, key(), "manual".into(), None).hourly,
+            Some(crate::trigger_runs::MAX_STARTS_PER_HOUR)
+        );
+        assert_eq!(new_firing(&emit, key(), "manual".into(), None).hourly, None);
+    }
+
+    /// A trigger's firings, newest first. No test ever reaches a session start
+    /// without a fake Rex client: a firing that says it did fails the test.
     pub(crate) fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
         let db = state.vapor_store().unwrap();
         let row = db.trigger(trigger).unwrap().unwrap();
-        db.firings(&row.id, 500).unwrap()
+        let firings = db.firings(&row.id, 500).unwrap();
+        assert!(
+            firings
+                .iter()
+                .all(|f| f.reason.as_deref() != Some(crate::trigger_runs::NO_FAKE_LAUNCH)),
+            "a test reached a session start without a fake Rex client"
+        );
+        firings
     }
 
     // The same events give the same firings whether one pass decides them or one
@@ -1625,7 +1782,7 @@ pub(crate) mod tests {
         let page = db
             .events_after(&host, cursor, PAGE, &EventFilter::default())
             .unwrap();
-        let open = unfinished(&db, &triggers).unwrap();
+        let open = unfinished(&db, &triggers, &Default::default()).unwrap();
         assert_eq!(open, vec![1]);
         for chunk in evaluate(&db, &triggers, &open, &page.events, page.next) {
             db.record_firings(

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, Request, State};
@@ -287,6 +287,20 @@ pub(crate) fn record(
     session: Option<&str>,
     id: Option<&str>,
 ) -> Option<u64> {
+    record_with(state, event, origin, session, id, true)
+}
+
+/// [`record`], looking up the origin of an event about a session a trigger started
+/// only when `resolve` is set: a caller that already did ([`effective_origin`])
+/// passes the result, so each event is looked up once.
+pub(crate) fn record_with(
+    state: &DaemonState,
+    event: &PoolEvent,
+    origin: Origin,
+    session: Option<&str>,
+    id: Option<&str>,
+    resolve: bool,
+) -> Option<u64> {
     match event {
         PoolEvent::TaskUpdated(task) => state
             .event_log()
@@ -302,6 +316,11 @@ pub(crate) fn record(
     {
         return None;
     }
+    let origin = if resolve {
+        effective_origin(state, event, origin, session)
+    } else {
+        origin
+    };
     append_drafts(
         state,
         vapor_events::map::from_pool_event(event, session),
@@ -309,6 +328,59 @@ pub(crate) fn record(
         Some(APPEND_BUSY),
         id,
     )
+}
+
+/// The origin an event about a session is recorded with: `origin`, unless nothing
+/// caused the event and the session is one a trigger started on this host. Then
+/// it is the firing's: its cause is the firing's `trigger.fired` event and its
+/// depth one past that event's, so the session's own events lead back to the
+/// trigger, never fire it, and count against the firing's root event and depth.
+///
+/// Only the stored record says so, read under the append's deadline: never the
+/// event's own payload, which the released emit route lets any local program
+/// write, and never for an event that route sent. Only record ids that begin
+/// with [`crate::trigger_runs::SESSION_PREFIX`] are looked up; only the `start`
+/// action writes such a record.
+pub(crate) fn effective_origin(
+    state: &DaemonState,
+    event: &PoolEvent,
+    origin: Origin,
+    session: Option<&str>,
+) -> Origin {
+    if origin.cause.is_some() || origin.trust == vapor_events::Trust::Legacy {
+        return origin;
+    }
+    started_by_trigger(state, event, session, origin).unwrap_or(origin)
+}
+
+fn started_by_trigger(
+    state: &DaemonState,
+    event: &PoolEvent,
+    session: Option<&str>,
+    origin: Origin,
+) -> Option<Origin> {
+    let id = match event {
+        PoolEvent::TaskUpdated(task) => task.id.as_str(),
+        PoolEvent::TaskRemoved { task_id } => task_id.as_str(),
+        _ => session?,
+    };
+    if !id.starts_with(crate::trigger_runs::SESSION_PREFIX) {
+        return None;
+    }
+    let task = state
+        .vapor_store()
+        .ok()?
+        .get_task_until(id, Instant::now() + APPEND_BUSY)
+        .ok()??;
+    if task.host_id.as_ref() != Some(state.host_id()) {
+        return None;
+    }
+    let facet = task.facets.get(crate::tasks::TRIGGER_FACET)?;
+    Some(Origin {
+        trust: origin.trust,
+        cause: Some(facet["cause"].as_u64()?),
+        depth: u32::try_from(facet["depth"].as_u64()?).ok()?,
+    })
 }
 
 /// Records that a harness was removed from the pool.

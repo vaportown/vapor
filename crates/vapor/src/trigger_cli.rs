@@ -26,7 +26,8 @@ selects every type under it; run `vapor event types` to list them. Each firing r
 its actions in order: --emit <name> records a user.<name> event other triggers can
 match, and --notify records a title on the firing. add --disabled writes a trigger
 switched off. A definition file also sets the overlap policy, trust marks, emit
-data, and reentrant; see docs/triggers.md.
+data, reentrant, and actions that run a command or start a session; see
+docs/triggers.md.
 
 `test` shows what a recorded event would do, and runs nothing. `fire` fires by
 hand; repeating it with the same --id fires once. Answers print as JSON.";

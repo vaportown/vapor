@@ -155,7 +155,19 @@ pub fn plugin_name(
     context: Value,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
     let value = invoke(db, RenderAction::Name { context })?;
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    name_answer(value)
+}
+
+/// A naming plugin's answer, less any facet in the daemon's own `vapor.` namespace
+/// (`vapor.trigger`, `vapor.mission`, `vapor.routing`): those say what started a
+/// session and how it is counted, which only the daemon writes.
+fn name_answer(value: Value) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
+    let mut answer: Option<vapor_proto::NameTaskOutput> =
+        serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if let Some(answer) = &mut answer {
+        answer.facets.retain(|key, _| !key.starts_with("vapor."));
+    }
+    Ok(answer)
 }
 
 pub(crate) struct GeneratedArt {
@@ -312,5 +324,28 @@ mod art_tests {
             .unwrap()
             .unwrap();
         assert_eq!(blob.ref_count, 1);
+    }
+
+    // A naming plugin may write its own facets, never the daemon's: a forged
+    // `vapor.trigger` would make a session count against a trigger, or lead its
+    // events back to a firing that never started it.
+    #[test]
+    fn a_naming_answer_never_carries_the_daemons_own_facets() {
+        let answer = name_answer(serde_json::json!({
+            "title": "Review",
+            "facets": {
+                "vapor.trigger": {"trigger": "t", "firing": "f", "cause": 1, "depth": 0},
+                "vapor.mission": {"id": "m"},
+                "vapor.routing": {"tier": "x"},
+                "session-art": {"fallback_glyph": "R"},
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(answer.title.as_deref(), Some("Review"));
+        assert_eq!(
+            answer.facets.keys().collect::<Vec<_>>(),
+            vec!["session-art"]
+        );
     }
 }
