@@ -31,6 +31,15 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 
 ---
 
+## Names and required behaviour (`vapor-spec`)
+
+- [`vaportown/vapor-spec`](https://github.com/vaportown/vapor-spec) defines the name of each Vapor concept and the behaviour each product must show. `.spec/` pins one commit of it, and `.spec/repo.json` lists the components this repository implements: core, tui, plugins, trail, forum, ui, and trail-ui. Use the glossary's words in new code, interface text, and documents: a harness is one AI subscription set up on a machine, a session is one conversation with a harness, a trail is the portable record of a session, and fuel is the normalized cost.
+- CI runs the spec check on every pull request, in the `changes` job that `Required` depends on. It fails when a change adds a use of a name the glossary retired (the counts in `.spec/ledger.json` may only fall), cites a statement that does not exist, or edits the pinned copy. Run it before pushing, with a clone of vapor-spec beside this repository: `VAPOR_SPEC_DIR=../vapor-spec sh ../vapor-spec/tool/ci-check.sh origin/main`.
+- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form, and `python3 ../vapor-spec/tool/vapor_spec show <id>` prints a statement or a term.
+- Never edit `.spec/index.json` or `.spec/lock.json` by hand, and never raise a count in `.spec/ledger.json`. An exception in `.spec/repo.json` needs a reason a reviewer would accept. The exceptions for `crates/`, `scripts/`, `proofs/`, the TLA+ models and their trace validator, and the example plugins end when the rename plan reaches their identifiers and wire names; documents stay counted.
+
+---
+
 ## Verification & architecture
 
 | Crate / directory | Required verification | Explicitly out of scope |
