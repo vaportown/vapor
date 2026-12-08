@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 use vapor_proto::ApprovalRecord;
@@ -73,24 +73,49 @@ impl ApprovalHistory {
     }
 }
 
-/// Whether the `trail` binary at `path` has `record-approvals`, asked once per daemon.
-async fn records_approvals(path: &std::path::Path) -> bool {
-    static ANSWER: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
-    *ANSWER
-        .get_or_init(|| async {
-            let has = has_record_approvals(path).await;
-            if !has {
-                eprintln!(
-                    "vapord: the bundled Trail has no record-approvals; approvals are kept in memory only"
-                );
-            }
-            has
-        })
-        .await
+/// What a probe of the `trail` binary found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Has,
+    Lacks,
+    /// The probe timed out or could not start: asked again after [`PROBE_RETRY`].
+    Unknown,
 }
 
-/// Whether `trail record-approvals --help` succeeds at `path`.
-async fn has_record_approvals(path: &std::path::Path) -> bool {
+/// How long after a probe that found nothing Vapor asks again.
+const PROBE_RETRY: Duration = Duration::from_secs(60);
+
+/// The answer a probe made at `at` still gives at `now`, if it still stands.
+fn settled(probe: Option<(Probe, Instant)>, now: Instant) -> Option<bool> {
+    match probe? {
+        (Probe::Has, _) => Some(true),
+        (Probe::Lacks, _) => Some(false),
+        (Probe::Unknown, at) => (now.saturating_duration_since(at) < PROBE_RETRY).then_some(false),
+    }
+}
+
+/// Whether the `trail` binary at `path` has `record-approvals`. A clear answer is kept for
+/// the daemon's life; a probe that timed out is tried again later.
+async fn records_approvals(path: &std::path::Path) -> bool {
+    static ANSWER: Mutex<Option<(Probe, Instant)>> = Mutex::new(None);
+    let last = ANSWER.lock().ok().and_then(|answer| *answer);
+    if let Some(answer) = settled(last, Instant::now()) {
+        return answer;
+    }
+    let probe = has_record_approvals(path).await;
+    if probe == Probe::Lacks {
+        eprintln!(
+            "vapord: the bundled Trail has no record-approvals; approvals are kept in memory only"
+        );
+    }
+    if let Ok(mut answer) = ANSWER.lock() {
+        *answer = Some((probe, Instant::now()));
+    }
+    probe == Probe::Has
+}
+
+/// What `trail record-approvals --help` says at `path`.
+async fn has_record_approvals(path: &std::path::Path) -> Probe {
     let probe = Command::new(path)
         .args(["record-approvals", "--help"])
         .stdin(Stdio::null())
@@ -98,10 +123,11 @@ async fn has_record_approvals(path: &std::path::Path) -> bool {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), probe).await,
-        Ok(Ok(status)) if status.success()
-    )
+    match tokio::time::timeout(Duration::from_secs(5), probe).await {
+        Ok(Ok(status)) if status.success() => Probe::Has,
+        Ok(Ok(_)) => Probe::Lacks,
+        Ok(Err(_)) | Err(_) => Probe::Unknown,
+    }
 }
 
 /// Hands `record` to Trail. Best effort: a missing binary or command, a refusal or a
@@ -192,9 +218,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(!has_record_approvals(&old).await);
-        assert!(has_record_approvals(&new).await);
+        assert_eq!(has_record_approvals(&old).await, Probe::Lacks);
+        assert_eq!(has_record_approvals(&new).await, Probe::Has);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Regression: a probe that timed out once left approvals out of Trail for the daemon's
+    // life.
+    #[test]
+    fn a_probe_that_timed_out_is_asked_again_later() {
+        let then = Instant::now();
+        let soon = then + Duration::from_secs(1);
+        let later = then + PROBE_RETRY;
+        assert_eq!(settled(None, then), None);
+        assert_eq!(settled(Some((Probe::Unknown, then)), soon), Some(false));
+        assert_eq!(settled(Some((Probe::Unknown, then)), later), None);
+        assert_eq!(settled(Some((Probe::Lacks, then)), later), Some(false));
+        assert_eq!(settled(Some((Probe::Has, then)), later), Some(true));
     }
 
     #[test]

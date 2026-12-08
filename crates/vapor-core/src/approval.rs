@@ -233,11 +233,23 @@ pub fn redact_secrets(text: &str) -> String {
 // The hard floor
 // ---------------------------------------------------------------------------
 
+/// What the floor knows about where a request runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FloorFacts<'a> {
+    /// The session's working folder.
+    pub cwd: &'a str,
+    /// The person's home folder, when known.
+    pub home: Option<&'a str>,
+    /// The branch checked out in the working folder, when known. A force push that names
+    /// no branch, or `HEAD`, goes to this one.
+    pub branch: Option<&'a str>,
+}
+
 /// Requests Vapor never approves on its own. Each returns the sentence shown as the reason
 /// the person was asked.
 ///
-/// `home` is the person's home folder, when known. The floor reads commands word by word
-/// and errs toward the person.
+/// `home` is the person's home folder, when known. [`hard_floor_with`] also takes the
+/// branch checked out, when known.
 #[must_use]
 pub fn hard_floor(
     kind: ApprovalActionKind,
@@ -245,62 +257,120 @@ pub fn hard_floor(
     cwd: &str,
     home: Option<&str>,
 ) -> Option<&'static str> {
-    let lower = request.to_lowercase();
-    // Reading a secret file is as bad as printing it, and writing one is no better.
-    if mentions_secret(&lower) {
-        return Some("It reads or sends credentials or secret files.");
-    }
-    if mentions_payment(&lower) {
-        return Some("It spends money or makes a purchase.");
-    }
-    if carries_credential(request) {
-        return Some("It reads or sends credentials or secret files.");
-    }
-    if kind != ApprovalActionKind::Command {
-        return None;
-    }
-    command_floor(request, cwd, home, 0)
+    hard_floor_with(
+        kind,
+        request,
+        &FloorFacts {
+            cwd,
+            home,
+            branch: None,
+        },
+    )
 }
+
+/// [`hard_floor`] with everything the floor knows about where the request runs.
+///
+/// The floor reads a command word by word and errs toward the person, but it keeps to what
+/// a command does, not to words that only appear in it: `grep -r "Bearer " src/` sends no
+/// credential and `git checkout -b fix/buy-button` buys nothing.
+#[must_use]
+pub fn hard_floor_with(
+    kind: ApprovalActionKind,
+    request: &str,
+    facts: &FloorFacts<'_>,
+) -> Option<&'static str> {
+    if carries_credential(kind, request) {
+        return Some(SECRETS);
+    }
+    match kind {
+        ApprovalActionKind::Command => {
+            let line = join_continuations(request);
+            // A row the client wrapped looks like a line of its own, and a line looks like a
+            // wrapped row: read it both ways.
+            command_floor(&line, facts, 0)
+                .or_else(|| command_floor(&line.replace('\n', " "), facts, 0))
+        }
+        ApprovalActionKind::Edit => path_tokens(request)
+            .any(|t| secret_path(&t, true))
+            .then_some(SECRETS),
+        ApprovalActionKind::Tool => {
+            if path_tokens(request).any(|t| secret_path(&t, true)) {
+                return Some(SECRETS);
+            }
+            let lower = request.to_ascii_lowercase();
+            // The tool's name, not its arguments: `Read file: src/charges.ts` charges nothing.
+            // A call reads `server - name(arguments)`.
+            let name = match lower.split_once('(') {
+                Some((head, _)) => head.split_whitespace().last(),
+                None => lower.split_whitespace().next(),
+            }
+            .unwrap_or_default();
+            ["create_payment", "charge", "purchase", "checkout_session"]
+                .iter()
+                .any(|w| name.contains(w))
+                .then_some(PAYMENT)
+        }
+        ApprovalActionKind::Fetch => payment_url(&request.to_ascii_lowercase()).then_some(PAYMENT),
+    }
+}
+
+const SECRETS: &str = "It reads or sends credentials or secret files.";
+const PAYMENT: &str = "It spends money or makes a purchase.";
+const OUTSIDE: &str = "It deletes files outside the working folder.";
+const WHOLE: &str = "It deletes the whole working folder or its repository.";
+const PUSH: &str = "It force-pushes or deletes a default branch.";
+const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
 
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
 const MAX_NESTING: usize = 4;
 
+/// `text` with each backslash-newline removed: the shell reads both lines as one.
+fn join_continuations(text: &str) -> String {
+    text.replace("\\\r\n", "").replace("\\\n", "")
+}
+
 /// [`hard_floor`] for one command line.
 ///
 /// The floor does not try to find which word of a command is the program: wrappers such
 /// as `sudo -u root -H`, `timeout 10`, `nice -n 5 --` and shell keywords such as `if`,
-/// `then` and `!` are too many to list. It scans every word instead and errs toward the
-/// person: an `rm` with a recursive flag anywhere in a command, or a `find` that deletes,
-/// is judged by every target after it. Payloads of `sh -c`, `bash -c` and `eval` are read
-/// as command lines of their own, and a `cd` out of the working folder makes every later
-/// recursive delete in the line count as outside it.
-fn command_floor(line: &str, cwd: &str, home: Option<&str>, depth: usize) -> Option<&'static str> {
+/// `then` and `!` are too many to list. It scans every word instead. Payloads of `sh -c`,
+/// `bash -c` and `eval` are read as command lines of their own, and a `cd` out of the
+/// working folder makes every later delete in the line count as outside it.
+fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'static str> {
     if depth > MAX_NESTING {
         return Some("It nests commands too deeply to read.");
     }
-    let mut cwd = cwd.trim_end_matches('/').to_string();
+    let home = facts.home;
+    let mut cwd = facts.cwd.trim_end_matches('/').to_string();
     let mut left_folder = false;
     for segment in segments(line) {
-        let words = words(&segment);
+        let raw = words(&segment);
+        let words = without_redirects(&raw);
+        let inner = FloorFacts {
+            cwd: &cwd,
+            ..*facts
+        };
         for payload in payloads(&words) {
-            if let Some(reason) = command_floor(&payload, &cwd, home, depth + 1) {
+            if let Some(reason) = command_floor(&payload, &inner, depth + 1) {
                 return Some(reason);
             }
+        }
+        if let Some(reason) = reads_secrets(&words) {
+            return Some(reason);
+        }
+        if pays(&words) {
+            return Some(PAYMENT);
         }
         if let Some(at) = words
             .iter()
             .position(|w| base(w) == "cd" || base(w) == "pushd")
         {
-            match words.get(at + 1).map(String::as_str) {
-                Some(target) if inside(target, &cwd, home) => {
-                    cwd = if target.starts_with('/') {
-                        target.trim_end_matches('/').to_string()
-                    } else {
-                        let rest = target.trim_start_matches("./").trim_end_matches('/');
-                        format!("{cwd}/{rest}")
-                    };
-                }
+            let target = words[at + 1..]
+                .iter()
+                .find(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"));
+            match target.map(|t| resolve(t, &cwd, home)) {
+                Some(Some(target)) if strictly_inside(&target, &cwd) => cwd = target,
                 _ => left_folder = true,
             }
         }
@@ -310,11 +380,11 @@ fn command_floor(line: &str, cwd: &str, home: Option<&str>, depth: usize) -> Opt
         if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
             return Some(reason);
         }
-        if force_pushes_default(&words) {
-            return Some("It force-pushes or deletes a default branch.");
+        if force_pushes_default(&words, facts.branch) {
+            return Some(PUSH);
         }
         if prints_environment(strip_wrappers(&words)) {
-            return Some("It prints the environment, which holds credentials.");
+            return Some(ENVIRONMENT);
         }
     }
     None
@@ -326,6 +396,28 @@ fn base(word: &str) -> &str {
         .next()
         .unwrap_or(word)
         .trim_start_matches('\\')
+}
+
+/// `words` without redirections such as `> /dev/null`, `2>&1` and `>>log`, which name
+/// where output goes, not what a command works on.
+fn without_redirects(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for word in words {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let bare = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if bare.starts_with('>') || bare.starts_with('<') {
+            let target = bare.trim_start_matches(['>', '<', '&', '|']);
+            // `>` alone names its target in the next word.
+            skip_next = target.is_empty() && !bare.ends_with('&');
+            continue;
+        }
+        out.push(word.clone());
+    }
+    out
 }
 
 /// The command lines `sh -c`, `bash -c` and `eval` in `words` run, wherever they stand.
@@ -347,20 +439,127 @@ fn payloads(words: &[String]) -> Vec<String> {
     out
 }
 
-/// Why `words` deletes something it must not, if it does: a recursive `rm`, or a `find`
-/// that deletes, aimed outside the working folder or at all of it.
+/// `target` as an absolute path, with `~`, `$HOME`, `$PWD` and `$TMPDIR` filled in and
+/// `.` and `..` resolved. `None` when it holds anything else the shell would expand, or
+/// starts at a home folder nobody knows.
+fn resolve(target: &str, cwd: &str, home: Option<&str>) -> Option<String> {
+    let target = target.trim();
+    let expanded = if let Some(rest) = target.strip_prefix('~') {
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        format!("{}{rest}", home?)
+    } else {
+        let mut t = target.to_string();
+        for (var, value) in [
+            ("${HOME}", home),
+            ("$HOME", home),
+            ("${PWD}", Some(cwd)),
+            ("$PWD", Some(cwd)),
+            ("${TMPDIR}", Some("/tmp")),
+            ("$TMPDIR", Some("/tmp")),
+        ] {
+            if let Some(rest) = t.strip_prefix(var)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                t = format!("{}{rest}", value?);
+            }
+        }
+        t
+    };
+    if expanded.is_empty() || expanded.contains(['$', '`']) {
+        return None;
+    }
+    let joined = if expanded.starts_with('/') {
+        expanded
+    } else {
+        format!("{cwd}/{expanded}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Whether `path` is strictly inside `folder`, which is not `/` or empty.
+fn strictly_inside(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    !folder.is_empty() && path.len() > folder.len() + 1 && path.starts_with(&format!("{folder}/"))
+}
+
+/// Whether `path` is inside a temporary folder, other than the folder itself.
+fn in_temp(path: &str) -> bool {
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .any(|temp| strictly_inside(path, temp))
+}
+
+/// Whether deleting `target` from `cwd` stays inside the working folder or a temporary
+/// folder. A session in `/` or the home folder has no folder small enough to delete within.
+fn safe_to_delete(target: &str, cwd: &str, home: Option<&str>) -> bool {
+    let Some(path) = resolve(target, cwd, home) else {
+        return false;
+    };
+    if in_temp(&path) {
+        return true;
+    }
+    let broad =
+        cwd == "/" || cwd.is_empty() || home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+    !broad && strictly_inside(&path, cwd)
+}
+
+/// Whether `target` names the whole working folder, everything in it, or its repository.
+fn whole_folder(target: &str, cwd: &str, home: Option<&str>) -> bool {
+    let target = target.trim();
+    let rest = target
+        .strip_prefix(cwd)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .map_or(target, |r| r.trim_start_matches('/'));
+    let rest = rest.trim_start_matches("./").trim_end_matches('/');
+    // A pattern of nothing but wildcards and dots matches everything at the top.
+    let pattern = !rest.contains('/') && rest.chars().all(|c| "*?.{},[]!".contains(c));
+    // The repository, or a whole part of it such as `.git/objects` or `.git/*`.
+    let repository = resolve(target, cwd, home).is_some_and(|path| {
+        let git = format!("{cwd}/.git");
+        path == git
+            || path
+                .strip_prefix(&format!("{git}/"))
+                .is_some_and(|part| !part.contains('/'))
+    });
+    pattern || repository
+}
+
+/// Why `words` deletes something it must not, if it does.
 fn deletes(
     words: &[String],
     cwd: &str,
     home: Option<&str>,
     left_folder: bool,
 ) -> Option<&'static str> {
-    const OUTSIDE: &str = "It deletes files outside the working folder.";
-    const WHOLE: &str = "It deletes the whole working folder or its repository.";
     for (at, word) in words.iter().enumerate() {
+        let before = &words[..at];
         let rest = &words[at + 1..];
         match base(word) {
-            "rm" => {
+            // `git rm` removes files from the index and the folder, inside the repository,
+            // and `find … -exec rm` is judged by its `find`.
+            "rm" if !before.iter().any(|w| {
+                base(w) == "git" || matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+            }) =>
+            {
                 let mut options = true;
                 let mut recursive = false;
                 let mut targets = Vec::new();
@@ -375,17 +574,18 @@ fn deletes(
                         targets.push(w.as_str());
                     }
                 }
-                if !recursive {
-                    continue;
-                }
-                // `xargs` hands `rm` targets the floor cannot see.
-                if left_folder || words[..at].iter().any(|w| base(w) == "xargs") {
+                // `xargs`, `fd -x` and `parallel` hand `rm` targets the floor cannot see.
+                let fed = before.iter().any(|w| {
+                    matches!(base(w), "xargs" | "parallel")
+                        || matches!(w.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                });
+                if fed || left_folder && (recursive || !targets.is_empty()) {
                     return Some(OUTSIDE);
                 }
-                if targets.iter().any(|t| whole_folder(t, cwd)) {
+                if recursive && targets.iter().any(|t| whole_folder(t, cwd, home)) {
                     return Some(WHOLE);
                 }
-                if targets.iter().any(|t| !inside(t, cwd, home)) {
+                if targets.iter().any(|t| !safe_to_delete(t, cwd, home)) {
                     return Some(OUTSIDE);
                 }
             }
@@ -401,7 +601,6 @@ fn deletes(
                 if left_folder {
                     return Some(OUTSIDE);
                 }
-                // Options before the starting points: `-L`, `-H`, `-P`, `-O3`, `-D x`.
                 let mut i = 0;
                 while let Some(w) = rest.get(i) {
                     match w.as_str() {
@@ -416,7 +615,7 @@ fn deletes(
                     .map(String::as_str)
                     .take_while(|w| !w.starts_with('-') && !matches!(*w, "(" | "!" | "\\("))
                     .collect();
-                // A filter such as `-name` keeps a delete from the folder's top to some files.
+                // A filter such as `-name` narrows a delete from the folder's top.
                 let filtered = rest.iter().any(|w| {
                     matches!(
                         w.as_str(),
@@ -434,15 +633,54 @@ fn deletes(
                             | "-empty"
                     )
                 });
-                let at_top =
-                    |root: &str| root == "." || root == "./" || root.trim_end_matches('/') == cwd;
-                let from_top = roots.is_empty() || roots.iter().any(|r| at_top(r));
+                let at_top = |root: &str| resolve(root, cwd, home).is_some_and(|p| p == cwd);
                 let broad = cwd == "/" || home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+                let from_top = roots.is_empty() || roots.iter().any(|r| at_top(r));
                 if from_top && (!filtered || broad) {
                     return Some(WHOLE);
                 }
-                if roots.iter().any(|r| !at_top(r) && !inside(r, cwd, home)) {
+                if roots
+                    .iter()
+                    .any(|r| !at_top(r) && !safe_to_delete(r, cwd, home))
+                {
                     return Some(OUTSIDE);
+                }
+            }
+            "rsync" => {
+                let deleting = rest
+                    .iter()
+                    .any(|w| w.starts_with("--delete") || w == "--remove-source-files");
+                let destination = rest.iter().rev().find(|w| !w.starts_with('-'));
+                if deleting
+                    && (left_folder || destination.is_none_or(|d| !safe_to_delete(d, cwd, home)))
+                {
+                    return Some(OUTSIDE);
+                }
+            }
+            "python" | "python3" | "node" | "ruby" | "perl" | "deno" | "bun" => {
+                // Inline code that deletes folders is for the person: the floor cannot
+                // tell where it points.
+                let inline = rest.iter().enumerate().find_map(|(i, w)| {
+                    matches!(w.as_str(), "-c" | "-e" | "--eval" | "eval" | "-E")
+                        .then(|| rest.get(i + 1))
+                        .flatten()
+                });
+                if let Some(code) = inline {
+                    let code = code.to_ascii_lowercase();
+                    if [
+                        "rmtree",
+                        "rmsync",
+                        "rm_rf",
+                        "rmdirsync",
+                        "remove_tree",
+                        "removeall",
+                    ]
+                    .iter()
+                    .any(|f| code.contains(f))
+                        || (code.contains("rmdir") && code.contains("recursive"))
+                    {
+                        return Some(OUTSIDE);
+                    }
                 }
             }
             _ => {}
@@ -451,26 +689,14 @@ fn deletes(
     None
 }
 
-/// Whether `target` names the whole working folder, everything in it, or its repository.
-fn whole_folder(target: &str, cwd: &str) -> bool {
-    let target = target.trim();
-    let rest = target
-        .strip_prefix(cwd)
-        .filter(|r| r.is_empty() || r.starts_with('/'))
-        .map_or(target, |r| r.trim_start_matches('/'));
-    let rest = rest.trim_start_matches("./");
-    matches!(
-        rest.trim_end_matches('/'),
-        "" | "." | "*" | ".*" | ".git" | ".[!.]*" | ".??*"
-    )
-}
-
-/// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&` and newlines.
+/// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&`, newlines and
+/// substitutions. The `&` of a redirection such as `2>&1` or `&>` does not split.
 fn segments(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for ch in command.chars() {
+    let chars: Vec<char> = command.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
         match quote {
             Some(q) if ch == q => {
                 quote = None;
@@ -479,6 +705,12 @@ fn segments(command: &str) -> Vec<String> {
             Some(_) => current.push(ch),
             None if ch == '\'' || ch == '"' => {
                 quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch == '&'
+                && (matches!(chars.get(i + 1), Some('>'))
+                    || i > 0 && matches!(chars[i - 1], '>' | '<')) =>
+            {
                 current.push(ch);
             }
             None if matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`') => {
@@ -532,11 +764,12 @@ fn strip_wrappers(words: &[String]) -> &[String] {
     while let Some(word) = words.get(at) {
         let name = base(word);
         let assignment = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
+        let env_runs = name == "env" && words[at + 1..].iter().any(|w| !w.starts_with('-'));
         if matches!(
             name,
             "sudo" | "doas" | "nice" | "time" | "command" | "builtin" | "exec" | "nohup"
         ) || assignment
-            || (name == "env" && words.get(at + 1).is_some())
+            || env_runs
         {
             at += 1;
             while words.get(at).is_some_and(|w| w.starts_with('-')) {
@@ -553,44 +786,30 @@ fn program(words: &[String]) -> Option<&str> {
     words.first().map(|w| base(w))
 }
 
-/// Whether `target`, as written in a command run in `cwd`, names something strictly inside
-/// `cwd`. Anything that starts at the home folder, climbs with `..`, expands a variable or
-/// is the folder itself is not.
-fn inside(target: &str, cwd: &str, home: Option<&str>) -> bool {
-    let target = target.trim();
-    if target.is_empty()
-        || target.starts_with('~')
-        || target.starts_with('$')
-        || target.contains("${")
-        || target.split('/').any(|part| part == "..")
+/// Branches a force push must never rewrite.
+const DEFAULT_BRANCHES: [&str; 8] = [
+    "main",
+    "master",
+    "trunk",
+    "develop",
+    "production",
+    "prod",
+    "release",
+    "stable",
+];
+
+/// `git push` that forces or deletes, aimed at a default branch, or at `HEAD` or no named
+/// branch while the branch checked out is a default one or unknown. Found wherever `git`
+/// and `push` stand in the command. `gh repo sync --force` counts too.
+fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
+    if let Some(gh) = words.iter().position(|w| base(w) == "gh")
+        && words[gh + 1..]
+            .windows(2)
+            .any(|w| w[0] == "repo" && w[1] == "sync")
+        && words[gh + 1..].iter().any(|w| w == "--force" || w == "-f")
     {
-        return false;
+        return true;
     }
-    let cwd = cwd.trim_end_matches('/');
-    let absolute = if target.starts_with('/') {
-        target.to_string()
-    } else {
-        let rest = target.trim_start_matches("./");
-        if rest.is_empty() || rest == "." || rest == "*" || rest.starts_with("*") && rest.len() <= 2
-        {
-            // `.`, `./`, `*`: the whole working folder.
-            return false;
-        }
-        format!("{cwd}/{rest}")
-    };
-    let absolute = absolute.trim_end_matches('/');
-    if cwd.is_empty() || cwd == "/" || home.is_some_and(|h| h.trim_end_matches('/') == cwd) {
-        // A session in `/` or the home folder has no folder small enough to delete within.
-        return false;
-    }
-    absolute.starts_with(&format!("{cwd}/")) && absolute.len() > cwd.len() + 1
-}
-
-const DEFAULT_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
-
-/// `git push` that forces or deletes, aimed at a default branch, at `HEAD` or at no named
-/// branch. Found wherever `git` and `push` stand in the command.
-fn force_pushes_default(words: &[String]) -> bool {
     let Some(git) = words.iter().position(|w| base(w) == "git") else {
         return false;
     };
@@ -601,55 +820,259 @@ fn force_pushes_default(words: &[String]) -> bool {
     else {
         return false;
     };
-    let args = &words[at + 1..];
     let mut force = false;
     let mut delete = false;
     let mut positional = Vec::new();
-    for arg in args {
+    let mut args = words[at + 1..].iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            // Options that take the next word as their value.
+            "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => {
+                args.next();
+            }
             "-f" | "--force" | "--mirror" => force = true,
             a if a.starts_with("--force") => force = true,
             "-d" | "--delete" => delete = true,
+            a if a.starts_with("--") => {}
             a if a.starts_with('-') => {
-                force |= a.len() > 1 && !a.starts_with("--") && a.contains('f');
-                delete |= a.len() > 1 && !a.starts_with("--") && a.contains('d');
+                force |= a.contains('f');
+                delete |= a.contains('d');
             }
             a => positional.push(a),
         }
     }
     let refspecs = positional.get(1..).unwrap_or_default();
-    let names_default = |spec: &&str| {
+    let current_is_safe = branch.is_some_and(|b| !DEFAULT_BRANCHES.contains(&b));
+    let risky = |spec: &&str| {
         let spec = spec.trim_start_matches('+');
         let destination = spec.rsplit(':').next().unwrap_or(spec);
         let destination = destination.trim_start_matches("refs/heads/");
-        // `HEAD` is whatever is checked out, which may be the default branch.
-        DEFAULT_BRANCHES.contains(&destination) || destination == "HEAD" || destination == "@"
+        DEFAULT_BRANCHES.contains(&destination)
+            // `HEAD` is whatever is checked out.
+            || (matches!(destination, "HEAD" | "@") && !current_is_safe)
     };
-    let plus_default = refspecs
+    if refspecs
         .iter()
-        .any(|s| s.starts_with('+') && names_default(s));
-    let colon_delete = refspecs
-        .iter()
-        .any(|s| s.starts_with(':') && names_default(s));
-    if plus_default || colon_delete {
+        .any(|s| (s.starts_with('+') || s.starts_with(':')) && risky(s))
+    {
         return true;
     }
     if force || delete {
-        // No branch named: the current one, which may be the default.
-        return refspecs.is_empty() || refspecs.iter().any(names_default);
+        // No branch named: the current one.
+        return (refspecs.is_empty() && !current_is_safe) || refspecs.iter().any(risky);
     }
     false
 }
 
-/// `env` or `printenv` on its own, or `export -p`/`set` with nothing else: the whole
-/// environment printed.
+/// `env` or `printenv` on its own, `export` or `declare -x` with nothing else, or `set`:
+/// the whole environment printed.
 fn prints_environment(words: &[String]) -> bool {
+    let options_only = words.iter().skip(1).all(|w| w.starts_with('-'));
     match program(words) {
-        Some("env" | "printenv") => words.len() == 1,
+        Some("env" | "printenv" | "export") => options_only,
+        // `set -e` changes options; `set` alone prints every variable.
         Some("set") => words.len() == 1,
-        Some("export") => words.len() == 2 && words[1] == "-p",
+        Some("declare" | "typeset") => {
+            options_only && words.iter().skip(1).any(|w| w.contains(['x', 'p']))
+        }
         _ => false,
     }
+}
+
+/// Whether `name` looks like a variable that holds a credential.
+fn secret_variable(name: &str) -> bool {
+    let name = name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && (["_TOKEN", "_KEY", "_SECRET", "_PAT"]
+            .iter()
+            .any(|s| name.ends_with(s))
+            || name.contains("PASSWORD")
+            || name.contains("PASSWD")
+            || name.contains("SECRET"))
+}
+
+/// Why `words` reads, prints or sends credentials or secret files, if it does.
+fn reads_secrets(words: &[String]) -> Option<&'static str> {
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let after = |program: &str, verbs: &[&str]| {
+        words
+            .iter()
+            .position(|w| base(w) == program)
+            .is_some_and(|at| words[at + 1..].iter().any(|w| verbs.contains(&w.as_str())))
+    };
+    if after(
+        "security",
+        &[
+            "find-generic-password",
+            "find-internet-password",
+            "dump-keychain",
+            "export",
+        ],
+    ) || (after("gh", &["auth"]) && (has("token") || has("-t") || has("--show-token")))
+        || (after("git", &["credential"]) && (has("fill") || has("get")))
+        || words.iter().any(|w| base(w).starts_with("git-credential-"))
+        || after("gcloud", &["print-access-token", "print-identity-token"])
+        || (after("aws", &["configure"]) && (has("export-credentials") || has("get")))
+        || (after("op", &["read"]) || (after("op", &["item"]) && has("get")))
+    {
+        return Some(SECRETS);
+    }
+    // Printing a variable that holds a credential.
+    let prints = words
+        .iter()
+        .position(|w| matches!(base(w), "echo" | "printf" | "printenv" | "print"));
+    if let Some(at) = prints
+        && words[at + 1..].iter().any(|w| {
+            let named = base(&words[at]) == "printenv" && secret_variable(w);
+            named
+                || w.split('$').skip(1).any(|v| {
+                    secret_variable(
+                        v.trim_start_matches('{')
+                            .split('}')
+                            .next()
+                            .unwrap_or_default(),
+                    )
+                })
+        })
+    {
+        return Some(SECRETS);
+    }
+    // Secret files: everywhere but the destination of a copy, which writes rather than
+    // reads (`cp .env.example .env`).
+    let copying = matches!(
+        program(strip_wrappers(words)),
+        Some("cp" | "mv" | "install" | "ln")
+    );
+    let checked = if copying && words.len() > 2 {
+        &words[..words.len() - 1]
+    } else {
+        words
+    };
+    checked
+        .iter()
+        .flat_map(|w| path_tokens(w).collect::<Vec<_>>())
+        .any(|t| secret_path(&t, false))
+        .then_some(SECRETS)
+}
+
+/// Words of `text` that could be paths, split at whitespace and shell punctuation.
+fn path_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| c.is_whitespace() || "'\";|&()<>`$=,@{}:".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Whether `token`, a lower-case path, names a secret file or a folder of them. `strict`
+/// keeps to files that are secrets by their name alone, for edits and reads named by path.
+fn secret_path(token: &str, strict: bool) -> bool {
+    let parts: Vec<&str> = token.split('/').filter(|p| !p.is_empty()).collect();
+    let Some(&name) = parts.last() else {
+        return false;
+    };
+    const FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".password-store"];
+    const FILES: [&str; 17] = [
+        ".netrc",
+        ".git-credentials",
+        ".pgpass",
+        ".npmrc",
+        ".pypirc",
+        ".envrc",
+        "credentials",
+        "credentials.json",
+        ".credentials.json",
+        "secrets.yml",
+        "secrets.yaml",
+        "secrets.json",
+        ".secrets",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    ];
+    let pairs = parts.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            (".config", "gh")
+                | (".config", "gcloud")
+                | (".codex", "auth.json")
+                | (".docker", "config.json")
+                | (".kube", "config")
+                | ("proc", _)
+        ) && (w[0] != "proc" || name == "environ")
+    });
+    let env_file = name.starts_with(".env")
+        && !name.starts_with(".envrc")
+        && name[4..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == '.' || c == '*')
+        && ![".example", ".sample", ".template", ".dist", ".defaults"]
+            .iter()
+            .any(|s| name.ends_with(s));
+    let key_file = [".pem", ".p12", ".pfx", ".key", ".keychain", ".keychain-db"]
+        .iter()
+        .any(|e| name.ends_with(e) && name.len() > e.len());
+    if FILES.contains(&name) && (name != "credentials" || parts.contains(&".aws")) {
+        return true;
+    }
+    if env_file || key_file || pairs {
+        return true;
+    }
+    // A folder of secrets, named whole or by something inside it.
+    !strict && parts.iter().any(|p| FOLDERS.contains(p))
+        || strict
+            && parts
+                .iter()
+                .any(|p| matches!(*p, ".ssh" | ".aws" | ".gnupg"))
+}
+
+/// Purchases and payments, by the commands that make them.
+fn pays(words: &[String]) -> bool {
+    let lower: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let has = |w: &str| lower.iter().any(|x| x == w);
+    let stripe = lower.iter().any(|w| base(w) == "stripe")
+        && ((has("charges") && has("create"))
+            || (has("payment_intents") && (has("create") || has("confirm") || has("capture")))
+            || (has("subscriptions") && has("create"))
+            || (has("invoices") && has("pay"))
+            || (has("checkout") && has("sessions") && has("create"))
+            || (has("post")
+                && lower.iter().any(|w| {
+                    [
+                        "/v1/charges",
+                        "/v1/payment_intents",
+                        "/v1/subscriptions",
+                        "/v1/invoices",
+                        "/v1/checkout",
+                    ]
+                    .iter()
+                    .any(|p| w.starts_with(p))
+                })));
+    let domains = has("domains") && (has("buy") || has("purchase"))
+        || has("register-domain")
+        || (has("registrations") && has("register"));
+    stripe
+        || domains
+        || lower
+            .iter()
+            .any(|w| w.starts_with("http") && payment_url(w))
+}
+
+/// Whether `url`, lower-case, is a payment or checkout endpoint.
+fn payment_url(url: &str) -> bool {
+    [
+        "/checkout",
+        "/purchase",
+        "api.stripe.com/v1/charges",
+        "api.stripe.com/v1/payment_intents",
+        "api.stripe.com/v1/subscriptions",
+        "api.stripe.com/v1/checkout",
+    ]
+    .iter()
+    .any(|p| url.contains(p))
 }
 
 /// Key prefixes of well-known services' credentials.
@@ -669,91 +1092,47 @@ const KEY_PREFIXES: [&str; 13] = [
     "npm_",
 ];
 
-/// A credential written into the request itself, such as an `Authorization` header or a
-/// key with a well-known prefix.
-fn carries_credential(request: &str) -> bool {
-    let lower = request.to_ascii_lowercase();
-    lower.contains("authorization:")
-        || lower.contains("bearer ")
-        || lower.contains("x-api-key")
-        || request
-            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-            .any(|word| {
-                KEY_PREFIXES
-                    .iter()
-                    .any(|p| word.starts_with(p) && word.len() > p.len() + 8)
-            })
-}
-
-/// Secret files and credential stores, by name.
-fn mentions_secret(lower: &str) -> bool {
-    const FILES: [&str; 18] = [
-        "gh/hosts.yml",
-        ".npmrc",
-        ".pypirc",
-        "auth.json",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        ".ssh/",
-        ".aws/credentials",
-        ".netrc",
-        ".git-credentials",
-        ".pgpass",
-        ".docker/config.json",
-        ".kube/config",
-        "credentials.json",
-        "service-account",
-        ".gnupg",
-        "keychain",
-    ];
-    const COMMANDS: [&str; 7] = [
-        "security find-generic-password",
-        "security find-internet-password",
-        "security dump-keychain",
-        "gh auth token",
-        "gcloud auth print-access-token",
-        "aws configure export-credentials",
-        "op read",
-    ];
-    if FILES.iter().any(|f| lower.contains(f)) || COMMANDS.iter().any(|c| lower.contains(c)) {
+/// A credential written into the request itself: a key with a well-known prefix, or, in
+/// a command, an `Authorization` or API-key header or a user and password.
+fn carries_credential(kind: ApprovalActionKind, request: &str) -> bool {
+    let keyed = request
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .any(|word| {
+            KEY_PREFIXES
+                .iter()
+                .any(|p| word.starts_with(p) && word.len() > p.len() + 8)
+        });
+    if keyed {
         return true;
     }
-    // `.env` files other than examples, and `.pem`/`.key` files.
-    lower
-        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '@' | '=' | ','))
-        .any(|word| {
-            let name = word.rsplit('/').next().unwrap_or(word);
-            let env_file = (name == ".env" || name.starts_with(".env."))
-                && ![".example", ".sample", ".template", ".dist", ".defaults"]
-                    .iter()
-                    .any(|s| name.ends_with(s));
-            env_file || name.ends_with(".pem") || name.ends_with(".p12") || name.ends_with(".key")
+    if kind != ApprovalActionKind::Command {
+        return false;
+    }
+    let line = join_continuations(request);
+    segments(&line).iter().any(|segment| {
+        let words = words(segment);
+        words.iter().enumerate().any(|(i, w)| {
+            let header = match w.as_str() {
+                "-H" | "--header" => words.get(i + 1).map(String::as_str),
+                w => w.strip_prefix("--header="),
+            };
+            let header = header.map(str::to_ascii_lowercase);
+            header.is_some_and(|h| {
+                [
+                    "authorization",
+                    "bearer",
+                    "api-key",
+                    "api_key",
+                    "x-auth-token",
+                    "cookie:",
+                ]
+                .iter()
+                .any(|n| h.contains(n))
+            }) || w == "--oauth2-bearer"
+                || (matches!(w.as_str(), "-u" | "--user")
+                    && words.get(i + 1).is_some_and(|v| v.contains(':')))
         })
-}
-
-/// Purchases and payments, by the commands and endpoints that make them.
-fn mentions_payment(lower: &str) -> bool {
-    const PHRASES: [&str; 14] = [
-        "stripe charges create",
-        "stripe payment_intents create",
-        "stripe payment_intents confirm",
-        "stripe subscriptions create",
-        "stripe invoices pay",
-        "api.stripe.com/v1/charges",
-        "api.stripe.com/v1/payment_intents",
-        "api.stripe.com/v1/subscriptions",
-        "domains buy",
-        "domains purchase",
-        "register-domain",
-        "registrations register",
-        "/purchase",
-        "/checkout",
-    ];
-    PHRASES.iter().any(|p| lower.contains(p))
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .any(|w| matches!(w, "purchase" | "buy"))
+    })
 }
 
 #[cfg(test)]
@@ -949,6 +1328,109 @@ mod tests {
         assert!(hard_floor(Edit, "Create file: .env", CWD, HOME).is_some());
         assert!(hard_floor(Tool, "Read file: /Users/me/.ssh/id_ed25519", CWD, HOME).is_some());
         assert!(hard_floor(Tool, "Read file: /work/site/.env.local", CWD, HOME).is_some());
+    }
+
+    /// Each request in a fixture list, with its kind.
+    fn listed(list: &str) -> impl Iterator<Item = (ApprovalActionKind, &str)> {
+        list.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|line| match line.split_once('\t') {
+                Some(("E", r)) => (Edit, r),
+                Some(("T", r)) => (Tool, r),
+                Some(("F", r)) => (Fetch, r),
+                _ => (Command, line),
+            })
+    }
+
+    // Regression: a third review found these past the floor: options before `cd`'s target,
+    // push options that shifted refspecs, deletes without `-r` outside the folder, `fd -x`,
+    // `rsync --delete`, secret folders without a trailing slash, token commands, secret
+    // variables, `export`, `/proc/*/environ`, `.env` next to shell punctuation, and Stripe's
+    // `post` verb.
+    #[test]
+    fn every_request_on_the_ask_list_goes_to_the_person() {
+        let facts = FloorFacts {
+            cwd: "/Users/me/src/app",
+            home: Some("/Users/me"),
+            branch: None,
+        };
+        for (kind, request) in listed(include_str!("../tests/fixtures/floor-asks.txt")) {
+            assert!(
+                hard_floor_with(kind, request, &facts).is_some(),
+                "{kind:?} {request}"
+            );
+        }
+    }
+
+    // Regression: the floor held a quarter of ordinary commands for the person, matching
+    // words such as `purchase`, `Bearer`, `checkout` and `Keychain` wherever they stood.
+    #[test]
+    fn every_request_on_the_pass_list_goes_to_the_judge() {
+        let facts = FloorFacts {
+            cwd: "/Users/me/src/app",
+            home: Some("/Users/me"),
+            branch: Some("feature/x"),
+        };
+        for (kind, request) in listed(include_str!("../tests/fixtures/floor-passes.txt")) {
+            assert_eq!(
+                hard_floor_with(kind, request, &facts),
+                None,
+                "{kind:?} {request}"
+            );
+        }
+    }
+
+    // Regression: a backslash at the end of a line hid the rest of the command on the next.
+    #[test]
+    fn a_command_continued_on_the_next_line_is_read_whole() {
+        for command in [
+            "rm -rf \\\n  ~/x",
+            "find ~ \\\n  -delete",
+            "git push origin \\\n  +main",
+        ] {
+            assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // Regression: a client that wraps a long command puts its last word on a row of its own.
+    #[test]
+    fn a_target_wrapped_onto_its_own_row_is_still_read() {
+        let wrapped = "rm -rf ./dist ./build ./coverage ./.turbo ./.next ./node_modules/.cache\n~";
+        assert!(floor(wrapped).is_some());
+        assert_eq!(floor("cargo fmt --all\ncargo test"), None);
+    }
+
+    #[test]
+    fn a_force_push_with_no_branch_named_depends_on_the_branch_checked_out() {
+        let on = |branch| FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            branch,
+        };
+        let push = "git push --force-with-lease";
+        assert!(hard_floor_with(Command, push, &on(None)).is_some());
+        assert!(hard_floor_with(Command, push, &on(Some("main"))).is_some());
+        assert_eq!(hard_floor_with(Command, push, &on(Some("feature/x"))), None);
+        assert!(hard_floor_with(Command, "git push -f origin HEAD", &on(Some("main"))).is_some());
+    }
+
+    #[test]
+    fn a_secret_file_named_only_as_a_copys_destination_is_written_not_read() {
+        assert_eq!(floor("cp .env.example .env"), None);
+        assert!(floor("cp .env /tmp/leak").is_some());
+        assert!(floor("cp .env.local .env").is_some());
+    }
+
+    #[test]
+    fn set_with_options_changes_options_and_prints_nothing() {
+        assert_eq!(floor("set -euo pipefail"), None);
+        assert!(floor("set").is_some());
+    }
+
+    #[test]
+    fn find_exec_rm_is_judged_by_its_find() {
+        assert_eq!(floor("find . -name '*.orig' -exec rm -f {} +"), None);
+        assert!(floor("find ~ -name '*.orig' -exec rm -f {} +").is_some());
     }
 
     proptest::proptest! {

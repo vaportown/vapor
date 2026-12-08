@@ -95,15 +95,18 @@ fn cannot_judge(provider: ProviderKind) -> Option<&'static str> {
     }
 }
 
-/// The harness a judge runs on for `provider`: a ready one, other than `session` when
-/// there is another.
+/// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
+/// than `session` when there is another. `local` says whether a harness is enrolled here.
 fn harness_for<'a>(
     provider: ProviderKind,
     accounts: &'a [AccountRecord],
     session: Option<&AccountId>,
+    local: impl Fn(&AccountRecord) -> bool,
 ) -> Option<&'a AccountRecord> {
     let ready = |account: &&AccountRecord| {
-        account.provider == provider && matches!(account.readiness, AccountReadiness::Ready)
+        account.provider == provider
+            && matches!(account.readiness, AccountReadiness::Ready)
+            && local(account)
     };
     accounts
         .iter()
@@ -124,6 +127,12 @@ pub fn run_judge(
     session: Option<&AccountId>,
     prompt: &str,
 ) -> Result<(Verdict, ApprovalJudge), String> {
+    let installation = std::env::var_os("HOME")
+        .and_then(|home| crate::host_identity::load_host_id(std::path::Path::new(&home)));
+    let hostname = crate::host_identity::local_hostname();
+    let local = |account: &AccountRecord| {
+        crate::host_identity::local_enrollment(account, installation.as_ref(), &hostname)
+    };
     let mut failures = Vec::new();
     for choice in &config.judges {
         let name = choice.provider.as_str();
@@ -131,7 +140,7 @@ pub fn run_judge(
             failures.push(format!("{name}: {reason}"));
             continue;
         }
-        let Some(account) = harness_for(choice.provider, accounts, session) else {
+        let Some(account) = harness_for(choice.provider, accounts, session, local) else {
             failures.push(format!("{name}: no ready harness"));
             continue;
         };
@@ -184,10 +193,28 @@ fn run_one(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
+    if let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR")) {
+        command.env("CLAUDE_CONFIG_DIR", dir);
+    }
     let stdout =
         run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
     let output = String::from_utf8_lossy(&stdout);
     parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())
+}
+
+/// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session
+/// on a harness that names no folder would use. A harness that names one overrides it.
+fn inherited_config_dir(
+    harness_env: &[(String, String)],
+    inherited: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if harness_env
+        .iter()
+        .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+    {
+        return None;
+    }
+    inherited.filter(|dir| !dir.is_empty())
 }
 
 /// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
@@ -364,10 +391,26 @@ mod tests {
             account("claude:home", ProviderKind::Claude),
         ];
         let own = AccountId("claude:work".into());
-        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own)).unwrap();
+        let here = |_: &AccountRecord| true;
+        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own), here).unwrap();
         assert_eq!(chosen.id.0, "claude:home");
-        let alone = harness_for(ProviderKind::Claude, &accounts[..1], Some(&own)).unwrap();
+        let alone = harness_for(ProviderKind::Claude, &accounts[..1], Some(&own), here).unwrap();
         assert_eq!(alone.id.0, "claude:work");
+    }
+
+    // Regression: a judge could run on a harness pinned to another host, whose login is
+    // not on this one.
+    #[test]
+    fn a_judge_runs_only_on_a_harness_enrolled_on_this_host() {
+        let mut elsewhere = account("claude:remote", ProviderKind::Claude);
+        elsewhere.pinned_host = Some(vapor_proto::HostId("another-host".into()));
+        let accounts = [elsewhere, account("claude:work", ProviderKind::Claude)];
+        let own = AccountId("claude:work".into());
+        let local =
+            |a: &AccountRecord| crate::host_identity::local_enrollment(a, None, "this-host");
+        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own), local).unwrap();
+        assert_eq!(chosen.id.0, "claude:work");
+        assert!(harness_for(ProviderKind::Claude, &accounts[..1], None, local).is_none());
     }
 
     #[test]
@@ -416,6 +459,20 @@ mod tests {
         ] {
             assert!(API_KEY_VARS.contains(&key), "{key}");
         }
+    }
+
+    // Regression: a judge on a harness that names no folder lost the `CLAUDE_CONFIG_DIR`
+    // its sessions use and ran on `~/.claude` instead.
+    #[test]
+    fn a_judge_on_a_harness_without_a_folder_keeps_the_inherited_one() {
+        let inherited = Some(std::ffi::OsString::from("/profiles/work"));
+        assert_eq!(inherited_config_dir(&[], inherited.clone()), inherited);
+        let named = [(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/profiles/home".to_string(),
+        )];
+        assert_eq!(inherited_config_dir(&named, inherited), None);
+        assert_eq!(inherited_config_dir(&[], Some("".into())), None);
     }
 
     #[test]

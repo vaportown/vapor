@@ -232,6 +232,26 @@ fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
     (out.chars().count() <= MAX_TEXT).then_some(out)
 }
 
+/// Columns a client may keep free at the right of its box, with room to spare: a row
+/// read as wrapped when it was not costs only a question to the person.
+const BOX_MARGIN: usize = 10;
+
+/// Whether a client may have word-wrapped `rows`: a row ends short of the edge, but too
+/// close to it for the next row's first word to have fit. Such rows read as lines of their
+/// own and as one line alike.
+fn word_wrapped(rows: &[&str], cols: usize) -> bool {
+    let rows: Vec<&str> = rows
+        .iter()
+        .copied()
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    rows.windows(2).any(|pair| {
+        let next = pair[1].split_whitespace().next().unwrap_or_default();
+        let end = reach(pair[0]);
+        end < cols && end + 1 + reach(next) + BOX_MARGIN > cols
+    })
+}
+
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 
@@ -329,6 +349,9 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
+        if word_wrapped(&command, cols) {
+            unclear = unclear.or(Some(AMBIGUOUS));
+        }
         let summary = command_lines(&command, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command, cols)
@@ -440,6 +463,9 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     };
     let (kind, summary, reason) = if question == "Would you like to run the following command?" {
         let command = fields.iter().find(|(label, _)| label == "$")?;
+        if word_wrapped(&command.1, cols) {
+            unclear = unclear.or(Some(AMBIGUOUS));
+        }
         let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command.1, cols)
@@ -647,6 +673,21 @@ mod tests {
             ],
         );
         assert_eq!(forged.unwrap().unclear, Some(AMBIGUOUS));
+    }
+
+    // Regression: a client that word-wrapped a long command put its last word, `~`, on a
+    // row of its own, which read as a command of its own.
+    #[test]
+    fn a_command_the_client_may_have_word_wrapped_is_unclear() {
+        let long = "rm -rf ./dist ./build ./coverage ./.turbo ./.next ./node_modules/.cache \
+                    ./storybook-static ./playwright-report";
+        let claude = claude_bash("Bash command", &[long, "~"]).unwrap();
+        assert_eq!(claude.unclear, Some(AMBIGUOUS));
+        let codex = codex_command(&[&format!("$ {long}"), "~"]).unwrap();
+        assert_eq!(codex.unclear, Some(AMBIGUOUS));
+        // Short lines are lines.
+        let lines = claude_bash("Bash command", &["cargo fmt --all", "cargo test"]).unwrap();
+        assert_eq!(lines.unclear, None);
     }
 
     #[test]

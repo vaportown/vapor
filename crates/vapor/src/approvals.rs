@@ -21,7 +21,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use vapor_core::approval::{ApprovalContext, Verdict, hard_floor, judge_prompt, redact_secrets};
+use vapor_core::approval::{
+    ApprovalContext, FloorFacts, Verdict, hard_floor_with, judge_prompt, redact_secrets,
+};
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
     SessionId,
@@ -218,6 +220,31 @@ pub struct SessionFacts {
     pub home: Option<String>,
     /// What the session works on: its title or first prompt.
     pub task: Option<String>,
+}
+
+/// The branch checked out in the repository holding `folder`, read from its `HEAD`. `None`
+/// outside a repository, on a detached `HEAD`, or when `HEAD` cannot be read: the floor
+/// then treats a force push with no branch named as aimed at a default branch.
+pub fn checked_out_branch(folder: &Path) -> Option<String> {
+    let dot_git = folder
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|p| p.exists())?;
+    let git_dir = if dot_git.is_file() {
+        // A worktree or submodule: `.git` names the folder that holds `HEAD`.
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        let target = PathBuf::from(pointer.strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            dot_git.parent()?.join(target)
+        }
+    } else {
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// Answers a client's requests for permission, one at a time.
@@ -526,7 +553,16 @@ impl Approver {
             requested_at_secs: now_secs,
             decided_at_secs: None,
         };
-        let floor = hard_floor(kind, &request.summary, &facts.cwd, facts.home.as_deref());
+        let branch = checked_out_branch(Path::new(&facts.cwd));
+        let floor = hard_floor_with(
+            kind,
+            &request.summary,
+            &FloorFacts {
+                cwd: &facts.cwd,
+                home: facts.home.as_deref(),
+                branch: branch.as_deref(),
+            },
+        );
         let (phase, judge) = match (self.mode, floor) {
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
@@ -935,6 +971,38 @@ mod tests {
                 .unwrap()
                 .starts_with("No judge could decide")
         );
+    }
+
+    #[test]
+    fn the_branch_checked_out_is_read_from_head_in_a_repository_or_a_worktree() {
+        let root =
+            std::env::temp_dir().join(format!("vapor-approvals-branch-{}", std::process::id()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(
+            checked_out_branch(&repo.join("src/deep")).as_deref(),
+            Some("feature/x")
+        );
+        let worktree = root.join("worktree");
+        let admin = repo.join(".git/worktrees/w");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        assert_eq!(checked_out_branch(&worktree).as_deref(), Some("main"));
+        std::fs::write(
+            admin.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(checked_out_branch(&worktree), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
