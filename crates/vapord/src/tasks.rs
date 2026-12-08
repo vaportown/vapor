@@ -214,6 +214,22 @@ impl TaskStore {
         Some(task)
     }
 
+    /// Settles a task whose Rex pane was closed: it finished, it did not fail, and it stays
+    /// listed (as closed) whatever started it, so old sessions can be found again.
+    /// Returns the task when it changed.
+    pub fn close(&mut self, id: &str, headline: &str, now_secs: u64) -> Option<TaskRecord> {
+        let task = self.tasks.get_mut(id)?;
+        if task.state == TaskState::Exited && task.headline == headline {
+            return None;
+        }
+        task.state = TaskState::Exited;
+        task.attention = None;
+        task.headline = headline.to_string();
+        task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
+        Some(task.clone())
+    }
+
     /// Removes a task by ID, returning `true` if it existed.
     pub fn remove(&mut self, id: &str) -> bool {
         let removed = self.tasks.remove(id).is_some();
@@ -344,6 +360,12 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                // Closed (from Vapor or in Rex), then the wrapper reported the hangup that
+                // closing sent it: keep what the person did, not the signal's status. Any
+                // other settled state may still be corrected by the real exit.
+                if is_closed(task) {
+                    return None;
+                }
                 task.state = if *exit_code == 0 {
                     TaskState::Exited
                 } else {
@@ -358,6 +380,16 @@ impl TaskStore {
             _ => None,
         }
     }
+}
+
+/// The lines a closed session shows, from `DaemonState`.
+pub const CLOSED_IN_REX: &str = "Closed in Rex";
+pub const CLOSED_FROM_VAPOR: &str = "Closed from Vapor";
+
+/// Whether a person closed this session's pane (in Rex or from Vapor).
+pub fn is_closed(task: &TaskRecord) -> bool {
+    task.state == TaskState::Exited
+        && (task.headline == CLOSED_IN_REX || task.headline == CLOSED_FROM_VAPOR)
 }
 
 /// The pid to watch for a registering wrapper: its own, when it says it runs on this
@@ -622,6 +654,36 @@ mod tests {
             .expect("needs you");
         assert_eq!(asked.state, TaskState::Waiting);
         assert_eq!(asked.origin, TaskOrigin::Terminal);
+    }
+
+    #[test]
+    fn a_closed_pane_keeps_its_task_as_finished_and_a_late_exit_cannot_fail_it() {
+        let mut store = TaskStore::new();
+        let task = store.adopt(
+            &adopt_request("sess-1", "claude:a"),
+            Some(this_host()),
+            None,
+            100,
+        );
+        let closed = store.close(&task.id, "Closed in Rex", 200).expect("closed");
+        assert_eq!(closed.state, TaskState::Exited);
+        assert_eq!(closed.origin, TaskOrigin::Terminal);
+        assert_eq!(closed.headline, "Closed in Rex");
+        assert!(store.close(&task.id, "Closed in Rex", 201).is_none());
+
+        let hangup = PoolEvent::SessionEnded {
+            session_id: SessionId("sess-1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work".into(),
+            exit_code: 129,
+            transcript_path: None,
+            duration_secs: 3,
+        };
+        assert!(store.apply_pool_event(&hangup, 202).is_none());
+        let kept = store.get(&task.id).expect("still listed");
+        assert_eq!(kept.state, TaskState::Exited);
+        assert_eq!(kept.headline, "Closed in Rex");
     }
 
     #[test]

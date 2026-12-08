@@ -133,6 +133,8 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/tasks/{id}/rename", post(rename_task))
+        .route("/v1/tasks/{id}/close", post(close_task))
+        .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
@@ -647,6 +649,47 @@ async fn rename_task(
         .await
         .map_err(internal_error)?
     {
+        Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+fn task_control_error(err: crate::state::TaskControlError) -> (StatusCode, String) {
+    use crate::state::TaskControlError;
+    match err {
+        TaskControlError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+        TaskControlError::Rex(msg) => (StatusCode::BAD_GATEWAY, msg),
+        TaskControlError::Store(err) => internal_error(err),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct CloseTaskQuery {
+    /// When the task last changed as the client saw it; a changed task is refused.
+    #[serde(default)]
+    updated_at: Option<u64>,
+}
+
+async fn close_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CloseTaskQuery>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    match state
+        .close_task(&id, query.updated_at)
+        .await
+        .map_err(task_control_error)?
+    {
+        Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+async fn stop_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    match state.stop_task(&id).await.map_err(task_control_error)? {
         Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
     }

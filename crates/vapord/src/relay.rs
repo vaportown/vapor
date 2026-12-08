@@ -634,7 +634,7 @@ pub async fn execute_rpc(
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
-        | ("POST", ["", "v1", "tasks", id, "focus" | "rename"])
+        | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])
         | ("DELETE", ["", "v1", "tasks", id]) => !id.is_empty(),
         _ => false,
     };
