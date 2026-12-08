@@ -17,10 +17,9 @@ pub const TRIGGERS_FEATURE: &str = "triggers";
 /// a trigger. An event deeper than this suppresses the firing and says so.
 pub const MAX_DEPTH: u32 = 16;
 
-/// The event types a firing and its actions record. Each has the trigger as subject.
+/// The event types a firing records. Each has the trigger as subject.
 pub const FIRED: &str = "trigger.fired";
 pub const SUPPRESSED: &str = "trigger.suppressed";
-pub const EMITTED: &str = "trigger.emitted";
 
 /// What makes a firing unique within its trigger. A second firing with the same key
 /// is the same firing, so a repeated delivery or a restart cannot fire twice.
@@ -264,14 +263,14 @@ impl Link {
 /// The triggers whose firings are in `event`'s cause chain: the event itself and
 /// each cause before it, read with `cause_of`, for at most [`MAX_DEPTH`] steps. A
 /// firing appears in the chain as its `trigger.fired` or `trigger.suppressed` event,
-/// and an action's result as `trigger.emitted`; each names its trigger as subject.
-/// A cause retention has removed ends the walk.
+/// which names its trigger as subject; what its actions record names that event as
+/// cause, so the walk reaches it. A cause retention has removed ends the walk.
 pub fn chain_triggers(event: &Event, mut cause_of: impl FnMut(u64) -> Option<Link>) -> Vec<String> {
     let mut out = Vec::new();
     let mut link = Some(Link::of(event));
     let mut steps = 0;
     while let Some(here) = link {
-        if matches!(here.event_type.as_str(), FIRED | SUPPRESSED | EMITTED)
+        if matches!(here.event_type.as_str(), FIRED | SUPPRESSED)
             && here.subject.kind() == "trigger"
             && !out.iter().any(|id| id == here.subject.id())
         {
@@ -450,7 +449,7 @@ mod tests {
         let on_emitted = |reentrant: bool| {
             armed(
                 "t-a",
-                json!({"name": "a", "on": [{"id": "e", "event": "trigger.emitted"}], "do": [{"emit": "again"}], "reentrant": reentrant}),
+                json!({"name": "a", "on": [{"id": "e", "event": "user.again"}], "do": [{"emit": "again"}], "reentrant": reentrant}),
             )
         };
         // t-a fired on event 1 (trigger.fired at 2), and its emit recorded event 3.
@@ -469,7 +468,7 @@ mod tests {
                 _ => None,
             }
         };
-        let mut emitted = event(3, EMITTED, Trust::Internal, json!({}));
+        let mut emitted = event(3, "user.again", Trust::Internal, json!({}));
         emitted.subject = Subject::new("trigger", "t-a").unwrap();
         emitted.cause = Some(2);
         emitted.depth = 2;
@@ -486,7 +485,7 @@ mod tests {
         // Another trigger fires on it.
         let other = armed(
             "t-b",
-            json!({"name": "b", "on": [{"event": "trigger.emitted"}], "do": [{"notify": "x"}]}),
+            json!({"name": "b", "on": [{"event": "user.again"}], "do": [{"notify": "x"}]}),
         );
         assert!(matches!(
             decide(&other, &emitted, &chain, 0),

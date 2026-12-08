@@ -22,7 +22,7 @@ const HELP: &str = "Run actions when events happen on this host.
 A trigger fires when an event of its type is recorded and its data matches the
 --match pattern, a JSON object such as '{\"exit_code\": [0]}'. A type ending in .*
 selects every type under it; run `vapor event types` to list them. Each firing runs
-its actions in order: --emit records a trigger.emitted event other triggers can
+its actions in order: --emit <name> records a user.<name> event other triggers can
 match, and --notify records a title on the firing. add --disabled writes a trigger
 switched off. A definition file also sets the overlap policy, trust marks, emit
 data, and reentrant; see docs/triggers.md.

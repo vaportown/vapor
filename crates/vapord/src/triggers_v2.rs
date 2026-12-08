@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use vapor_events::{Append, Draft, Event, Origin, Refs, Subject, Timestamp};
+use vapor_events::{Append, Class, Event, EventType, Origin, Refs, Subject, Timestamp};
 use vapor_store::triggers::{
     EVALUATOR, FiringRow, NewFiring, RecordError, TriggerChange, TriggerCommand, TriggerError,
     TriggerRow,
@@ -225,29 +225,26 @@ fn effects(
     let mut results = Vec::new();
     for (index, action) in definition.actions.iter().enumerate() {
         match action {
-            Action::Emit { name, data } => {
-                let mut body = json!({
-                    "name": name,
-                    "trigger": trigger.id,
-                    "trigger_name": trigger.name,
-                    "firing": firing.id,
-                    "count": firing.count,
-                });
-                if let Some(data) = data {
-                    body["data"] = data.clone();
-                }
-                let draft = Draft {
-                    event_type: vapor_triggers::EMITTED,
+            Action::Emit { event_type, data } => {
+                // A user.<name> event carries the data as written. Its source names
+                // the trigger, and its cause is the firing's event, which is how the
+                // loop guard finds the trigger in its chain.
+                appends.push(Append {
+                    id: Some(format!("{}/{index}", firing.id)),
+                    source: format!("trigger/{}", trigger.id),
+                    event_type: EventType::parse(event_type)?,
+                    class: Class::Fact,
+                    time: at,
+                    received: at,
+                    host: host.to_owned(),
                     subject: Subject::new("trigger", &trigger.id)?,
                     refs: Refs::default(),
-                    time: None,
-                    data: body,
-                };
-                let mut append = Append::built_in(draft, host, origin, at)?;
-                append.id = Some(format!("{}/{index}", firing.id));
-                append.source = "trigger".into();
-                appends.push(append);
-                results.push(json!({ "emit": name }));
+                    cause: origin.cause,
+                    depth: origin.depth,
+                    trust: origin.trust,
+                    data: data.clone().unwrap_or_else(|| json!({})),
+                });
+                results.push(json!({ "emit": event_type }));
             }
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
@@ -835,7 +832,7 @@ mod tests {
         assert_eq!(first.run_triggers().await.unwrap(), 1);
         assert_eq!(count(&first, "trigger.fired"), 1);
         assert_eq!(
-            count(&first, "trigger.emitted"),
+            count(&first, "user.finished"),
             0,
             "the crash came before the action"
         );
@@ -848,7 +845,7 @@ mod tests {
             "the cursor moved with the firing"
         );
         assert_eq!(count(&second, "trigger.fired"), 1);
-        assert_eq!(count(&second, "trigger.emitted"), 1);
+        assert_eq!(count(&second, "user.finished"), 1);
         let db = second.vapor_store().unwrap();
         assert!(db.starting_firings().unwrap().is_empty());
         drop(second);
@@ -856,7 +853,7 @@ mod tests {
         let third = file_state(&dir);
         third.run_triggers().await.unwrap();
         assert_eq!(count(&third, "trigger.fired"), 1);
-        assert_eq!(count(&third, "trigger.emitted"), 1);
+        assert_eq!(count(&third, "user.finished"), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -39,7 +39,7 @@ Every event has the same envelope:
 - `cause` is the position of the event that led to this one, when there is one.
 - `data` holds ids, states, counts, and times. It never holds prompt text, session titles, attention messages, working folders, transcript paths, harness labels, or model output. Released clients and plugins receive those through the v1 socket and plugin payloads, in the same bytes as before.
 
-`GET /v2/meta` lists every registered type with its family, whether it is a `fact` or a `state` report, and when the daemon records it relative to the change. Types marked "not emitted yet" are reserved for later producers.
+`GET /v2/meta` lists every registered type with its family, whether it is a `fact` or a `state` report, and when the daemon records it relative to the change. Types marked "not emitted yet" are reserved for later producers. `open_families` lists the families whose names are open, today `user.`, with their class and guarantee.
 
 ## Today's events
 
@@ -53,7 +53,8 @@ Every event has the same envelope:
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
 | `trigger.created`, `trigger.updated`, `trigger.removed` | A trigger is written, changed, enabled, disabled, or removed |
-| `trigger.fired`, `trigger.suppressed`, `trigger.emitted` | A trigger fires or is held back, and its `emit` action records an event. See [triggers](triggers.md) |
+| `trigger.fired`, `trigger.suppressed` | A trigger fires or is held back. See [triggers](triggers.md) |
+| `user.<name>` | A trigger's `emit` action records it. The `user.` family is open: any well-formed name under it is a type |
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 

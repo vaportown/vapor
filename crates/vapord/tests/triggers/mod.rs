@@ -122,6 +122,8 @@ async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("triggers"));
+    assert!(meta.open_families.iter().any(|f| f.prefix == "user."));
+    assert!(!meta.event_types.iter().any(|t| t.name == "trigger.emitted"));
     let trigger = create(addr, "create-1", on_end_emit()).await;
     assert_eq!(trigger["owner"], "user");
     assert_eq!(trigger["revision"], 1);
@@ -131,19 +133,23 @@ async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
     assert_eq!(state.run_triggers().await.unwrap(), 1);
     let ended = events_of(addr, "session.ended").await;
     let fired = events_of(addr, "trigger.fired").await;
-    let emitted = events_of(addr, "trigger.emitted").await;
+    let emitted = events_of(addr, "user.session-finished").await;
     assert_eq!((ended.len(), fired.len(), emitted.len()), (1, 1, 1));
     assert_eq!(fired[0].cause, Some(ended[0].seq));
     assert_eq!(emitted[0].cause, Some(fired[0].seq));
-    assert_eq!(emitted[0].data["name"], "session-finished");
-    assert_eq!(emitted[0].data["data"], json!({"kind": "build"}));
+    assert_eq!(emitted[0].depth, fired[0].depth + 1);
+    assert_eq!(
+        emitted[0].source,
+        format!("trigger/{}", trigger["id"].as_str().unwrap())
+    );
+    assert_eq!(emitted[0].data, json!({"kind": "build"}));
     let list = firings(addr, "on-end").await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["state"], "done");
     assert_eq!(list[0]["key"], format!("event/{}", ended[0].seq));
     assert_eq!(
         list[0]["result"],
-        json!([{"emit": "session-finished"}, {"notify": "A session ended", "recorded": true}])
+        json!([{"emit": "user.session-finished"}, {"notify": "A session ended", "recorded": true}])
     );
     // Nothing a session said reaches what the trigger wrote.
     // spec[verify event.content.no-prompt-text]
@@ -196,7 +202,7 @@ async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
         1,
         "a trigger that names legacy fires"
     );
-    let emitted = events_of(addr, "trigger.emitted").await;
+    let emitted = events_of(addr, "user.session-finished").await;
     assert_eq!(emitted.len(), 1);
     assert_eq!(
         emitted[0].trust.as_str(),
@@ -322,7 +328,7 @@ async fn a_repeated_idempotency_id_fires_once() {
     assert_eq!(status, 200);
     assert_eq!(second["id"], first["id"]);
     assert_eq!(events_of(addr, "trigger.fired").await.len(), 1);
-    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 1);
+    assert_eq!(events_of(addr, "user.session-finished").await.len(), 1);
     // The evaluator sees the firing's own events and does nothing more with them.
     state.run_triggers().await.unwrap();
     assert_eq!(firings(addr, "on-end").await.len(), 1);
@@ -372,7 +378,7 @@ async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     let addr = serve(state.clone()).await;
     let echo =
-        json!({"name": "echo", "on": [{"event": "trigger.emitted"}], "do": [{"emit": "echoed"}]});
+        json!({"name": "echo", "on": [{"event": "user.echoed"}], "do": [{"emit": "echoed"}]});
     let a = create(addr, "create-a", echo.clone()).await;
     let mut other = echo.clone();
     other["name"] = json!("listener");
@@ -390,7 +396,7 @@ async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
     // echo's emit is heard by listener, and never by echo itself.
     assert_eq!(firings(addr, "echo").await.len(), 1);
     assert_eq!(firings(addr, "listener").await.len(), 1);
-    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 1);
+    assert_eq!(events_of(addr, "user.echoed").await.len(), 1);
     assert!(events_of(addr, "trigger.suppressed").await.is_empty());
 }
 
@@ -418,7 +424,7 @@ async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     );
     assert_eq!(second.run_triggers().await.unwrap(), 0);
     assert_eq!(firings(addr, "on-end").await.len(), 2);
-    assert_eq!(events_of(addr, "trigger.emitted").await.len(), 2);
+    assert_eq!(events_of(addr, "user.session-finished").await.len(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -489,7 +495,7 @@ async fn a_reentrant_loop_stops_at_the_depth_limit() {
     let echo = create(
         addr,
         "create-1",
-        json!({"name": "echo", "on": [{"event": "trigger.emitted"}], "do": [{"emit": "again"}], "reentrant": true}),
+        json!({"name": "echo", "on": [{"event": "user.again"}], "do": [{"emit": "again"}], "reentrant": true}),
     )
     .await;
     state.run_triggers().await.unwrap();

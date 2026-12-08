@@ -942,7 +942,7 @@ mod tests {
         let effect = |n: u64| {
             let mut append = Append::built_in(
                 Draft {
-                    event_type: "trigger.emitted",
+                    event_type: "user.done",
                     subject: trigger_subject(&row.id).unwrap(),
                     refs: Refs::default(),
                     time: None,
@@ -975,7 +975,7 @@ mod tests {
                 0,
                 10,
                 &EventFilter {
-                    event_type: Some("trigger.emitted".into()),
+                    event_type: Some("user.done".into()),
                     subject: None,
                 },
             )

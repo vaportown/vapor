@@ -18,7 +18,7 @@
 
 use serde_json::{Map, Value, json};
 use vapor_events::Trust;
-use vapor_events::registry::{FAMILIES, V1_ALIASES, lookup};
+use vapor_events::registry::{FAMILIES, OPEN_FAMILIES, V1_ALIASES, lookup, open_family};
 
 use crate::pattern;
 
@@ -89,6 +89,8 @@ pub enum Types {
     Exact(Vec<&'static str>),
     /// Every type under a prefix, written `session.*` and kept as `session.`.
     Prefix(String),
+    /// One type of an open family, such as `user.deploy-done`.
+    Open(String),
 }
 
 impl Types {
@@ -98,10 +100,11 @@ impl Types {
         if let Some(stem) = value.strip_suffix(".*") {
             let prefix = format!("{stem}.");
             let known = !stem.is_empty()
-                && FAMILIES
+                && (FAMILIES
                     .iter()
                     .flat_map(|f| f.types)
-                    .any(|t| t.name.starts_with(&prefix));
+                    .any(|t| t.name.starts_with(&prefix))
+                    || OPEN_FAMILIES.iter().any(|f| prefix.starts_with(f.prefix)));
             return if known {
                 Ok(Self::Prefix(prefix))
             } else {
@@ -116,8 +119,11 @@ impl Types {
         if let Some((_, targets)) = V1_ALIASES.iter().find(|(alias, _)| *alias == value) {
             return Ok(Self::Exact(targets.to_vec()));
         }
+        if open_family(value).is_some() {
+            return Ok(Self::Open(value.to_owned()));
+        }
         Err(format!(
-            "{value:?} is not an event type or a former name of one; run `vapor event types` to list them"
+            "{value:?} is not an event type, a former name of one, or a user.<name> type; run `vapor event types` to list them"
         ))
     }
 
@@ -125,6 +131,7 @@ impl Types {
         match self {
             Self::Exact(names) => names.contains(&event_type),
             Self::Prefix(prefix) => event_type.starts_with(prefix.as_str()),
+            Self::Open(name) => event_type == name,
         }
     }
 }
@@ -265,9 +272,12 @@ pub struct Source {
 /// One step of a trigger's action list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// Record a `trigger.emitted` event with this name and data, which other
-    /// triggers can match.
-    Emit { name: String, data: Option<Value> },
+    /// Record a `user.<name>` event with this data, which other triggers can
+    /// match. `event_type` is the full type, `user.` included.
+    Emit {
+        event_type: String,
+        data: Option<Value>,
+    },
     /// Record a notification with this title on the firing. Notification records
     /// and their delivery come later; until then the firing holds it.
     Notify { title: String },
@@ -296,12 +306,17 @@ impl Action {
             return Err(fail(at, &format!("unknown key {extra:?}")));
         }
         if let Some(name) = field(map, "emit") {
-            let name = name.as_str().filter(|n| is_name(n)).ok_or_else(|| {
-                fail(
-                    at,
-                    "emit names the event with 1 to 64 of a-z, 0-9, -, _, and .",
-                )
-            })?;
+            // `deploy-done` and `user.deploy-done` name the same event.
+            let event_type = name
+                .as_str()
+                .map(|n| format!("user.{}", n.strip_prefix("user.").unwrap_or(n)))
+                .filter(|t| open_family(t).is_some())
+                .ok_or_else(|| {
+                    fail(
+                        at,
+                        "emit names a user.<name> event: segments of a-z, 0-9, -, and _ joined by dots",
+                    )
+                })?;
             let data = match field(map, "data") {
                 None => None,
                 Some(Value::Object(data)) => {
@@ -313,10 +328,7 @@ impl Action {
                 }
                 Some(_) => return Err(fail(at, "emit data is an object")),
             };
-            return Ok(Self::Emit {
-                name: name.to_owned(),
-                data,
-            });
+            return Ok(Self::Emit { event_type, data });
         }
         let title = map["notify"]
             .as_str()
@@ -341,10 +353,13 @@ impl Action {
     fn to_json(&self) -> Value {
         match self {
             Self::Emit {
-                name,
+                event_type,
                 data: Some(data),
-            } => json!({ "emit": name, "data": data }),
-            Self::Emit { name, data: None } => json!({ "emit": name }),
+            } => json!({ "emit": event_type, "data": data }),
+            Self::Emit {
+                event_type,
+                data: None,
+            } => json!({ "emit": event_type }),
             Self::Notify { title } => json!({ "notify": title }),
         }
     }
@@ -573,6 +588,13 @@ mod tests {
         assert_eq!(parsed.on[1].id, "harness");
         assert_eq!(parsed.on[1].types, Types::Prefix("harness.".into()));
         assert_eq!(parsed.actions.len(), 2);
+        assert_eq!(
+            parsed.actions[0],
+            Action::Emit {
+                event_type: "user.build.finished".into(),
+                data: Some(json!({"n": 1}))
+            }
+        );
         // spec[verify trigger.overlap.policy]
         assert_eq!(
             parsed.overlap,
@@ -600,7 +622,7 @@ mod tests {
 
     // spec[verify trigger.match.unknown-type]
     #[test]
-    fn an_unknown_event_type_is_refused_and_a_former_name_resolves() {
+    fn an_unknown_event_type_is_refused_and_a_former_name_or_user_name_resolves() {
         let err = def(
             json!({"name": "x", "on": [{"event": "session.exploded"}], "do": [{"notify": "x"}]}),
         )
@@ -617,6 +639,21 @@ mod tests {
                 .unwrap()
                 .covers("session.titled")
         );
+        // Any well-formed user.<name> is a type; a mistyped built-in name is not.
+        let user = Types::parse("user.deploy-done").unwrap();
+        assert!(user.covers("user.deploy-done") && !user.covers("user.deploy"));
+        assert_eq!(
+            Types::parse("user.*").unwrap(),
+            Types::Prefix("user.".into())
+        );
+        for refused in ["sesion.ended", "user.", "user.Deploy", "user..x"] {
+            assert!(Types::parse(refused).is_err(), "{refused}");
+        }
+        for bad in ["", "user.", "a..b", "Big"] {
+            let action =
+                json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"emit": bad}]});
+            assert!(def(action).is_err(), "emit {bad:?}");
+        }
     }
 
     #[test]

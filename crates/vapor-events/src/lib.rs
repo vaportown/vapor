@@ -11,7 +11,8 @@ pub mod registry;
 pub use envelope::{Class, Event, EventType, MAX_DATA_BYTES, Refs, Subject, Timestamp, Trust};
 pub use query::PageQuery;
 pub use registry::{
-    EVENTS_FEATURE, FAMILIES, Family, Feature, Guarantee, RESERVED_PREFIXES, TypeSpec, lookup,
+    EVENTS_FEATURE, FAMILIES, Family, Feature, Guarantee, OPEN_FAMILIES, OpenFamily,
+    RESERVED_PREFIXES, TypeSpec, class_of, lookup, open_family,
 };
 
 use serde::{Deserialize, Serialize};
@@ -92,13 +93,13 @@ impl Append {
         origin: Origin,
         received: Timestamp,
     ) -> Result<Self, String> {
-        let (_, spec) = lookup(draft.event_type)
+        let class = class_of(draft.event_type)
             .ok_or_else(|| format!("unregistered event type {}", draft.event_type))?;
         let append = Self {
             id: None,
             source: DAEMON_SOURCE.to_owned(),
             event_type: EventType::parse(draft.event_type)?,
-            class: spec.class,
+            class,
             time: draft.time.unwrap_or(received),
             received,
             host: host.to_owned(),
@@ -117,10 +118,10 @@ impl Append {
     /// differs from the registry's, data that is not a small JSON object, or an id or
     /// source in the wrong form.
     pub fn check(&self) -> Result<(), String> {
-        let (_, spec) = lookup(self.event_type.as_str())
+        let class = class_of(self.event_type.as_str())
             .ok_or_else(|| format!("unregistered event type {}", self.event_type))?;
-        if spec.class != self.class {
-            return Err(format!("{} is a {} event", spec.name, spec.class.as_str()));
+        if class != self.class {
+            return Err(format!("{} is a {} event", self.event_type, class.as_str()));
         }
         if !self.data.is_object() {
             return Err("event data must be a JSON object".into());
@@ -381,6 +382,14 @@ pub struct MetaType {
     pub emitted: bool,
 }
 
+/// An open family as `GET /v2/meta` lists it: any well-formed type under `prefix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaOpenFamily {
+    pub prefix: String,
+    pub class: Class,
+    pub guarantee: String,
+}
+
 /// The state of this host's log as `GET /v2/meta` reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogStatus {
@@ -405,6 +414,8 @@ pub struct Meta {
     pub log: LogStatus,
     #[serde(default)]
     pub event_types: Vec<MetaType>,
+    #[serde(default)]
+    pub open_families: Vec<MetaOpenFamily>,
     #[serde(default)]
     pub reserved_prefixes: Vec<String>,
     #[serde(default)]
@@ -437,6 +448,14 @@ impl Meta {
                         guarantee: guarantee(family.guarantee),
                         emitted: spec.emitted,
                     })
+                })
+                .collect(),
+            open_families: OPEN_FAMILIES
+                .iter()
+                .map(|family| MetaOpenFamily {
+                    prefix: family.prefix.to_owned(),
+                    class: family.class,
+                    guarantee: guarantee(family.guarantee),
                 })
                 .collect(),
             reserved_prefixes: RESERVED_PREFIXES.iter().map(|p| (*p).to_owned()).collect(),

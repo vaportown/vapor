@@ -4,13 +4,14 @@ A trigger runs actions when an event it listens for is recorded in [the event lo
 
 ```console
 $ vapor trigger add on-end --on session.ended --match '{"exit_code": [0]}' --emit session-finished
-Added trigger on-end (t-5f1c0a2b9e3d4471).
+{"id":"t-5f1c0a2b9e3d4471","name":"on-end","owner":"user","enabled":true,"revision":1,...}
 $ vapor event ls --type trigger.
      418  2026-12-08T10:12:03.551Z  trigger.created             trigger/t-5f1c0a2b9e3d4471   internal
      422  2026-12-08T10:14:40.207Z  trigger.fired               trigger/t-5f1c0a2b9e3d4471   internal
-     423  2026-12-08T10:14:40.209Z  trigger.emitted             trigger/t-5f1c0a2b9e3d4471   internal
+$ vapor event ls --type user.
+     423  2026-12-08T10:14:40.209Z  user.session-finished       trigger/t-5f1c0a2b9e3d4471   internal
 $ vapor trigger firings on-end
-2026-12-08T10:14:40.207Z  done        x1    event/421               1 action
+{"firings":[{"id":"t-5f1c0a2b9e3d4471:event/421","key":"event/421","state":"done","count":1,...}]}
 ```
 
 ## What a trigger holds
@@ -32,10 +33,10 @@ $ vapor trigger firings on-end
 ```
 
 - `name` is 1 to 64 lowercase letters, digits, `-`, `_`, or `.`, starting with a letter or digit, and is unique on the host. Commands take the name or the id the daemon gives the trigger.
-- `on` lists sources. Each names an event type, or every type under a family with `.*` (`harness.*`). A type the registry does not know is refused when the trigger is written; a former name of a type is read as the current one. `id` names the source in firings and defaults to the type.
+- `on` lists sources. Each names an event type, or every type under a family with `.*` (`harness.*`). A type the registry does not know is refused when the trigger is written; a former name of a type is read as the current one. Any well-formed `user.<name>` type is accepted, since that family is open. `id` names the source in firings and defaults to the type.
 - `match` narrows a source. `subject`, `source`, `session`, `mission`, `harness`, and `project` each take a list of accepted values. `trust` takes a list of trust marks. `data` takes a pattern over the event's `data`: each key names a field, a list matches when any item does, a nested object needs every key to match, and an item may be an operator: `prefix`, `suffix`, `glob`, `exists`, `numeric` (as in `[">", 0, "<=", 5]`), or `anything-but`.
 - `overlap` says what happens when the trigger matches again before a firing has run its actions: `coalesce` (the default) folds the new event into that firing and raises its count, `skip` records a suppressed firing, and `parallel` with `"parallel": N` allows up to N at once.
-- `do` lists actions, run in order. `emit` records a `trigger.emitted` event with the name and optional `data`, which other triggers can match. `notify` records the title on the firing.
+- `do` lists actions, run in order. `emit` records a `user.<name>` event (`"emit": "deploy-done"` and `"emit": "user.deploy-done"` both record `user.deploy-done`) with the optional `data` as its data, which other triggers can match with `"event": "user.deploy-done"`. The event's source is `trigger/<id>`, and its cause is the firing's `trigger.fired` event. `notify` records the title on the firing.
 - `reentrant: true` lets a trigger fire on events its own actions caused.
 
 The owner of a trigger comes from the token that wrote it, never from the definition. Every trigger written through the local token belongs to `user`.
@@ -57,14 +58,14 @@ The daemon evaluates triggers after it records an event and never while a sessio
 
 | Command | Does |
 | --- | --- |
-| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger. Also takes `--match <json>`, `--trust <mark>`, `--data <json>` after an `--emit`, `--overlap coalesce\|skip\|parallel:<n>`, `--reentrant`, and `--disabled`, or `--file <definition.json>` |
+| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger with one source. Also takes `--match <json>` and `--disabled`. `--file <definition.json>` writes any definition, with trust marks, emit data, the overlap policy, and `reentrant` |
 | `vapor trigger ls`, `show <trigger>` | Lists triggers, or prints one with its definition and revision |
 | `vapor trigger enable <trigger>`, `disable <trigger>`, `rm <trigger>` | Changes or removes a trigger. Removing it removes its firings |
 | `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent |
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger, and records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 
-The CLI sends writes with the daemon's local token, read from `~/.local/share/vapor/local-token`, or with `VAPOR_AUTH_TOKEN` when it is set.
+Each command prints the daemon's answer as JSON. The CLI sends writes with the daemon's local token, read from `~/.local/share/vapor/local-token`, or with `VAPOR_AUTH_TOKEN` when it is set.
 
 ## Routes
 
