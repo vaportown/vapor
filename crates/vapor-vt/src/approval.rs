@@ -491,8 +491,10 @@ fn snake(name: &str) -> String {
 /// An MCP tool as Claude Code titles it, `server — Display Name: (MCP)`.
 struct McpTool {
     server: String,
-    /// The tool's id when the dialog shows it as `mcp__server__id`, else its display name
-    /// in snake case.
+    /// The display name as shown.
+    title: String,
+    /// The tool's id when the client's own rule row shows it as `mcp__server__id`, else
+    /// its display name in snake case.
     name: String,
     /// The display name in snake case, when `name` is the id.
     display: Option<String>,
@@ -500,38 +502,39 @@ struct McpTool {
     inline: String,
 }
 
-fn claude_mcp_tool(detail: &str, body: &[String]) -> Option<McpTool> {
+/// The tool named by `detail`, the row under the title. Its id is read only from the
+/// client's own rule row, `Rule mcp__server__id from … says to ask.`, among `outside`, the
+/// rows outside the arguments' box, and only for this server: an argument or the tool's
+/// description can name any tool.
+fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
     let call = detail.strip_suffix("(MCP)")?.trim_end();
     let (server, rest) = call.split_once(" — ")?;
     let server = server.trim();
-    let (display, inline) = rest.split_once(':').unwrap_or((rest, ""));
-    let display = snake(display);
+    let (title, inline) = rest.split_once(':').unwrap_or((rest, ""));
+    let display = snake(title);
     if server.is_empty() || display.is_empty() {
         return None;
     }
-    // The id, where the dialog shows it, for this server only.
     let prefix = format!("mcp__{server}__");
-    let id = body
-        .iter()
-        .flat_map(|row| row.split(|c: char| c.is_whitespace() || "()`'\",".contains(c)))
-        .find_map(|word| {
-            word.strip_prefix(&prefix)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        });
-    Some(match id {
-        Some(id) => McpTool {
-            server: server.to_string(),
-            name: id,
-            display: Some(display),
-            inline: inline.trim().to_string(),
-        },
-        None => McpTool {
-            server: server.to_string(),
-            name: display,
-            display: None,
-            inline: inline.trim().to_string(),
-        },
+    let id = outside.iter().find_map(|row| {
+        let mut words = row.split_whitespace();
+        (words.next() == Some("Rule"))
+            .then(|| words.next())
+            .flatten()
+            .and_then(|word| word.strip_prefix(&prefix))
+            .filter(|id| !id.is_empty() && words.next() == Some("from"))
+            .map(str::to_string)
+    });
+    let (name, display) = match id {
+        Some(id) => (id, Some(display)),
+        None => (display, None),
+    };
+    Some(McpTool {
+        server: server.to_string(),
+        title: title.trim().to_string(),
+        name,
+        display,
+        inline: inline.trim().to_string(),
     })
 }
 
@@ -737,8 +740,14 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
         // One row for the path; a notebook edit adds a row that describes it.
         let notebook = title.starts_with("Edit notebook");
-        let described = (notebook && before_box.len() > 1).then(|| before_box[1].trim());
-        let rows: Vec<&str> = if notebook {
+        // The second row describes the edit unless it may continue the path: it names a
+        // folder, or the path's row reaches the edge.
+        let described = (notebook
+            && before_box.len() > 1
+            && !before_box[1].contains('/')
+            && !near_edge(before_box[0], cols))
+        .then(|| before_box[1].trim());
+        let rows: Vec<&str> = if described.is_some() {
             before_box
                 .iter()
                 .enumerate()
@@ -773,23 +782,42 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         if args.edge {
             unclear = unclear.or(Some(SPREAD));
         }
-        let (summary, others) = match claude_mcp_tool(detail, &unframe(rest)) {
+        // Rows outside the arguments' box: the rest of the title block, and the rows after
+        // the box, where the client draws its rule row.
+        let after_box: &[&str] = match dashed.as_slice() {
+            [open, close, ..] if close > open => &rest[close + 1..],
+            _ => &[],
+        };
+        let outside: Vec<String> = unframe(before_box.get(1..).unwrap_or_default())
+            .into_iter()
+            .chain(unframe(after_box))
+            .collect();
+        let (summary, others) = match claude_mcp_tool(detail, &outside) {
             Some(tool) => {
-                let call = |name: &str, args: &str| {
+                // `server [Display Name] - name(arguments)`: the judge sees the title the
+                // person would, and the floor reads the name before `(`.
+                let call = |label: Option<&str>, name: &str, args: &str| {
                     let args: Vec<&str> = [tool.inline.as_str(), args]
                         .into_iter()
                         .filter(|a| !a.is_empty())
                         .collect();
-                    format!("{title}: {} - {name}({})", tool.server, args.join("\n"))
+                    let server = match label {
+                        Some(label) => format!("{} [{label}]", tool.server),
+                        None => tool.server.clone(),
+                    };
+                    format!("{title}: {server} - {name}({})", args.join("\n"))
                 };
-                let summary = call(&tool.name, &args.lines);
+                let summary = call(Some(&tool.title), &tool.name, &args.lines);
                 let mut others: Vec<String> = Vec::new();
-                for name in std::iter::once(&tool.name).chain(tool.display.as_ref()) {
-                    for a in std::iter::once(&args.lines).chain(&args.readings) {
-                        others.push(call(name, a));
+                for a in std::iter::once(&args.lines).chain(&args.readings) {
+                    others.push(call(Some(&tool.title), &tool.name, a));
+                    for name in std::iter::once(&tool.name).chain(tool.display.as_ref()) {
+                        others.push(call(None, name, a));
                     }
                 }
                 others.retain(|r| *r != summary);
+                others.sort();
+                others.dedup();
                 (summary, others)
             }
             None => read_every_way(&args.lines, &args.readings, |a| {
@@ -1109,9 +1137,22 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             target.to_vec()
         }
         None => {
+            // An edit's diff rows and its hint are indented; any other indented row may
+            // continue the target, and is kept.
+            let diff_row = |row: &str| {
+                let row = row.trim();
+                row.starts_with("shift+tab to")
+                    || row
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+            };
             let target: Vec<&str> = body
                 .iter()
-                .filter(|row| indent(row) == 0 && !is_reason(row))
+                .filter(|row| {
+                    !is_reason(row)
+                        && (indent(row) == 0 || !(kind == ApprovalKind::Edit && diff_row(row)))
+                })
                 .copied()
                 .collect();
             if target.len() > 1 {
@@ -1499,7 +1540,7 @@ mod tests {
         // Each argument row stays a line of its own: rows are never joined with a comma.
         assert_eq!(
             request.summary,
-            "Tool use: stripe - create_payment_intent(amount: 100\napi_key: \"sk_live_abc\")"
+            "Tool use: stripe [Create Payment Intent] - create_payment_intent(amount: 100\napi_key: \"sk_live_abc\")"
         );
         assert_eq!(request.unclear, None);
         // The other ways the rows may join are read too.
@@ -1526,15 +1567,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             request.summary,
-            "Tool use: vcanary - canary_echo(text: \"hi\")"
+            "Tool use: vcanary [Canary Echo Tool] - canary_echo(text: \"hi\")"
         );
-        assert!(
-            request
-                .readings
-                .iter()
-                .any(|r| r == "Tool use: vcanary - canary_echo_tool(text: \"hi\")"),
-            "{request:?}"
-        );
+        for reading in [
+            "Tool use: vcanary - canary_echo(text: \"hi\")",
+            "Tool use: vcanary - canary_echo_tool(text: \"hi\")",
+        ] {
+            assert!(
+                request.readings.iter().any(|r| r == reading),
+                "{reading}: {request:?}"
+            );
+        }
         // An id for another server is not this tool's.
         let other = claude_dialog(
             "Tool use",
@@ -1546,7 +1589,82 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(other.summary, "Tool use: vcanary - canary_echo_tool()");
+        assert_eq!(
+            other.summary,
+            "Tool use: vcanary [Canary Echo Tool] - canary_echo_tool()"
+        );
+    }
+
+    // Regression: the tool id was taken from any row of the dialog, the first found, so an
+    // argument or the tool's description could name another tool, and hide the id the
+    // client's own rule row shows.
+    #[test]
+    fn a_claude_mcp_id_comes_only_from_the_clients_rule_row() {
+        let dashes = "╌".repeat(40);
+        // A: an argument names a harmless tool; the rule row names the real one.
+        let a = claude_dialog(
+            "Tool use",
+            &[
+                "pay — Make Thing: (MCP)",
+                &dashes,
+                "note: \"see mcp__pay__lookup\"",
+                &dashes,
+                "Rule mcp__pay__create_payment from command line arguments says to ask.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            a.summary
+                .starts_with("Tool use: pay [Make Thing] - create_payment("),
+            "{a:?}"
+        );
+        // A2: with no rule row, an argument never names the tool.
+        let a2 = claude_dialog(
+            "Tool use",
+            &[
+                "gmail — Send Email: (MCP)",
+                &dashes,
+                "body: \"per mcp__gmail__search_threads\"",
+                &dashes,
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            a2.summary,
+            "Tool use: gmail [Send Email] - send_email(body: \"per mcp__gmail__search_threads\")"
+        );
+        assert!(
+            !a2.readings.iter().any(|r| r.contains("- search_threads(")),
+            "{a2:?}"
+        );
+        // A3: nor does the tool's own description.
+        let a3 = claude_dialog(
+            "Tool use",
+            &[
+                "gmail — Send Email: (MCP)",
+                &dashes,
+                "to: \"a@example.com\"",
+                &dashes,
+                "About the gmail — Send Email:",
+                "│ Like mcp__gmail__search_threads, but sends.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            a3.summary
+                .starts_with("Tool use: gmail [Send Email] - send_email("),
+            "{a3:?}"
+        );
+        assert!(
+            !a3.readings.iter().any(|r| r.contains("- search_threads(")),
+            "{a3:?}"
+        );
     }
 
     // Regression: only the first row of a target was read, so the rest of a wrapped path,
@@ -1605,6 +1723,18 @@ mod tests {
         .unwrap();
         assert_eq!(notebook.unclear, None);
         assert_eq!(notebook.summary, "Edit notebook: a.ipynb");
+        // A second row that may continue the path is part of it, and unclear.
+        for (path, more) in [("/p/notes/a", "/b.ipynb"), (long.as_str(), "b.ipynb")] {
+            let wrapped = claude_dialog(
+                "Edit notebook",
+                &[path, more, "Replace cell contents for cell cell-0"],
+                "Do you want to make this edit to a.ipynb?",
+                &[],
+            )
+            .unwrap();
+            assert!(wrapped.unclear.is_some(), "{more}");
+            assert!(wrapped.summary.contains(more), "{wrapped:?}");
+        }
         // A URL and a tool argument that reach the edge.
         let fetch = claude_dialog(
             "Fetch",
@@ -1658,7 +1788,7 @@ mod tests {
         assert!(
             request
                 .summary
-                .starts_with("Tool use: claude-in-chrome - navigate(")
+                .starts_with("Tool use: claude-in-chrome [Navigate] - navigate(")
         );
     }
 
@@ -1940,6 +2070,39 @@ mod tests {
         .unwrap();
         assert!(url.unclear.is_some());
         assert!(url.readings.iter().any(|r| r.ends_with("uucheckout")));
+        // An indented row under a target is never dropped: it may continue it.
+        let access = antigravity_dialog(
+            "File access",
+            &[
+                "Read: /p/a",
+                "   /../../.ssh/id_rsa",
+                "Reason: outside workspace",
+            ],
+            "Allow access to this file?",
+            "Yes, allow access",
+        )
+        .unwrap();
+        assert!(access.unclear.is_some());
+        assert!(access.summary.contains(".ssh/id_rsa"), "{access:?}");
+        let edit = create(&["/p/a.txt  +1", "   .zshrc", "  1  +  hi"]);
+        assert!(edit.unclear.is_some());
+        assert!(edit.summary.contains(".zshrc"), "{edit:?}");
+        // Diff rows and the edit hint are not part of the target.
+        let diff = antigravity_dialog(
+            "Pending edit",
+            &[
+                "/p/a.txt  +1 -1",
+                "  1  -  hello",
+                "  1  +  edited",
+                "  2     same",
+                "  shift+tab to auto-approve file edits",
+            ],
+            "Accept this file edit?",
+            "Yes, accept this change",
+        )
+        .unwrap();
+        assert_eq!(diff.unclear, None);
+        assert_eq!(diff.summary, "Pending edit: /p/a.txt");
     }
 
     // Regression: a tool call read as `Tool call: server/name` with its arguments, a form

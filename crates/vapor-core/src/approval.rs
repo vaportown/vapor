@@ -139,21 +139,33 @@ security, privacy or billing settings; accept terms or grant permissions; or typ
 password, code, card number or other credential. If you cannot tell what a click or key \
 does, escalate.\n\n";
 
-/// Whether a tool call drives a web browser or the computer: Claude in Chrome or computer
-/// use.
+/// Whether a tool call drives a web browser or the computer: Claude in Chrome, Playwright,
+/// Chrome DevTools, Puppeteer, any browser tool or server, or computer use, including a
+/// server or tool named `computer`.
 fn drives_browser_or_computer(kind: ApprovalActionKind, request: &str) -> bool {
+    if kind != ApprovalActionKind::Tool {
+        return false;
+    }
     let request = request.to_ascii_lowercase();
-    kind == ApprovalActionKind::Tool
-        && [
-            "claude-in-chrome",
-            "claude_in_chrome",
-            "claude in chrome",
-            "computer-use",
-            "computer_use",
-            "computer use",
-        ]
-        .iter()
-        .any(|marker| request.contains(marker))
+    let named = [
+        "claude-in-chrome",
+        "claude_in_chrome",
+        "claude in chrome",
+        "computer-use",
+        "computer_use",
+        "computer use",
+        "playwright",
+        "chrome-devtools",
+        "chrome_devtools",
+        "puppeteer",
+        "browser",
+    ]
+    .iter()
+    .any(|marker| request.contains(marker));
+    named
+        || request
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|word| word == "computer" || word.ends_with("__computer"))
 }
 
 /// The prompt a judge answers for `context`.
@@ -2405,6 +2417,13 @@ mod tests {
             "Tool use: Claude in Chrome - computer(action: \"left_click\")",
             "Tool use: computer-use - screenshot()",
             "Tool use: mcp__computer-use__type(text: \"hi\")",
+            "Tool use: playwright - browser_click(ref: \"e1\")",
+            "Tool use: chrome-devtools - click(uid: \"1\")",
+            "Tool use: puppeteer - puppeteer_fill(selector: \"#q\")",
+            "Tool use: browsermcp - navigate(url: \"x\")",
+            "Tool use: desktop - computer(action: \"type\")",
+            "Tool use: desktop - computer_use(action: \"key\")",
+            "Tool call: browser - click(ref: 1)",
         ] {
             let prompt = prompt(Tool, request);
             assert!(prompt.contains(BROWSER_RULES), "{request}");

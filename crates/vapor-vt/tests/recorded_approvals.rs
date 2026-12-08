@@ -302,7 +302,7 @@ fn claude_mcp_tool_keeps_its_arguments() {
     assert_eq!(request.kind, ApprovalKind::Tool);
     assert_eq!(
         request.summary,
-        "Tool use: vcanary - canary_echo(text: \"vapor-ok\")"
+        "Tool use: vcanary [Canary Echo Tool] - canary_echo(text: \"vapor-ok\")"
     );
     assert!(
         request
