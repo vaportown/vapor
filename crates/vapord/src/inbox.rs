@@ -1,0 +1,426 @@
+//! The session inbox: one-line messages the daemon holds until a session's wrapper
+//! types them at an empty prompt.
+//!
+//! The daemon has no way to type into a session. A sender calls
+//! [`DaemonState::queue_session_message`] with a key of its own; the wrapper asks
+//! `GET /v1/sessions/{id}/inbox` while its session is idle, types what it gets
+//! through its own guards, and reports the result to
+//! `POST /v1/sessions/{id}/inbox/{message}`. Both routes are local only: the cloud
+//! relay does not serve them.
+//!
+//! Delivery is at least once. A claim the wrapper never settles returns to the
+//! queue after two minutes, and a key is stored once, so a sender that repeats
+//! itself after a restart sends one message.
+
+use std::io;
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use vapor_proto::{InboxMessage, InboxSettle, TaskState};
+use vapor_store::landings::InboxPut;
+
+use crate::DaemonState;
+
+/// The longest text a message keeps, in characters.
+const MAX_TEXT: usize = 1_000;
+/// The longest key, in bytes.
+const MAX_KEY: usize = 200;
+/// The longest outcome a wrapper reports, in bytes.
+const MAX_OUTCOME: usize = 64;
+
+/// What queueing a message did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queued {
+    /// The message waits for the session's wrapper.
+    Queued,
+    /// A message was already stored under the key. Nothing was added.
+    AlreadyQueued,
+    /// The record is unknown, its session ended, or no wrapper runs it. Nothing
+    /// was stored.
+    NoSession,
+}
+
+/// `text` as one line that is safe to type: control characters and line
+/// separators become spaces, runs of spaces collapse, and the rest is cut at
+/// [`MAX_TEXT`] characters.
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for word in text
+        .split(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+        })
+        .filter(|word| !word.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+            count += 1;
+        }
+        for c in word.chars() {
+            if count >= MAX_TEXT {
+                return out;
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+    out
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
+}
+
+impl DaemonState {
+    /// Queues `text` for the wrapper of session record `record_id` to type at its
+    /// next empty prompt.
+    ///
+    /// `key` names the event the message reports, such as
+    /// `landing/<id>/failed/<sha>/1`: a second call with the same key stores
+    /// nothing. Its first segment is recorded as the message's source. The text is
+    /// stored as one line with no control characters.
+    pub fn queue_session_message(
+        &self,
+        record_id: &str,
+        key: &str,
+        text: &str,
+    ) -> io::Result<Queued> {
+        let text = one_line(text);
+        if !valid_key(key) || text.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a session message needs a key and a line of text",
+            ));
+        }
+        let Some(task) = self.get_task(record_id) else {
+            return Ok(Queued::NoSession);
+        };
+        let wrapper = match task.session_id {
+            Some(wrapper) if !matches!(task.state, TaskState::Exited | TaskState::Failed) => {
+                wrapper.0
+            }
+            _ => return Ok(Queued::NoSession),
+        };
+        let put = InboxPut {
+            id: key,
+            session: record_id,
+            wrapper_session: &wrapper,
+            text: &text,
+            source: key.split('/').next().unwrap_or(key),
+        };
+        let added = self
+            .vapor_store()?
+            .inbox_put(&put, Self::now_secs())
+            .map_err(io::Error::other)?;
+        Ok(if added {
+            Queued::Queued
+        } else {
+            Queued::AlreadyQueued
+        })
+    }
+
+    fn claim_session_message(&self, wrapper_session: &str) -> io::Result<Option<InboxMessage>> {
+        let claimed = self
+            .vapor_store()?
+            .inbox_claim(wrapper_session, Self::now_secs())
+            .map_err(io::Error::other)?;
+        Ok(claimed.map(|(id, text)| InboxMessage { id, text }))
+    }
+
+    fn settle_session_message(
+        &self,
+        wrapper_session: &str,
+        message: &str,
+        outcome: &str,
+    ) -> io::Result<bool> {
+        self.vapor_store()?
+            .inbox_settle(wrapper_session, message, outcome, Self::now_secs())
+            .map_err(io::Error::other)
+    }
+}
+
+fn store_error(err: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+/// `GET /v1/sessions/{id}/inbox`: claims the next message for wrapper session
+/// `id` and answers with it, or with `null` when none waits or one is being typed.
+pub(crate) async fn claim(
+    State(state): State<DaemonState>,
+    Path(session): Path<String>,
+) -> Result<Json<Option<InboxMessage>>, (StatusCode, String)> {
+    crate::blocking::run(move || state.claim_session_message(&session))
+        .await
+        .map_err(store_error)?
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// `POST /v1/sessions/{id}/inbox/{message}`: records what became of a message the
+/// wrapper session `id` claimed. 404 when that session has no such message waiting.
+pub(crate) async fn settle(
+    State(state): State<DaemonState>,
+    Path((session, message)): Path<(String, String)>,
+    Json(body): Json<InboxSettle>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let outcome = body.outcome;
+    if outcome.is_empty() || outcome.len() > MAX_OUTCOME || outcome.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("outcome must be 1 to {MAX_OUTCOME} bytes with no control characters"),
+        ));
+    }
+    let settled =
+        crate::blocking::run(move || state.settle_session_message(&session, &message, &outcome))
+            .await
+            .map_err(store_error)?
+            .map_err(store_error)?;
+    if settled {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "this session has no such message waiting".to_owned(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    use vapor_proto::{
+        AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, PoolEvent, ProviderKind,
+        SessionId,
+    };
+
+    const KEY: &str = "landing/l1/failed/aaa1/1";
+
+    /// A daemon with one harness and one session adopted from wrapper `wrapper`.
+    async fn adopted(wrapper: &str) -> (DaemonState, String) {
+        let state = DaemonState::new(Default::default(), None, None);
+        state
+            .upsert_account(AccountRecord {
+                facets: Default::default(),
+                id: AccountId("claude:work".into()),
+                label: "work".into(),
+                provider: ProviderKind::Claude,
+                host_id: None,
+                pinned_host: None,
+                config_dir: None,
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: Default::default(),
+            })
+            .await
+            .unwrap();
+        let record = state
+            .adopt_session(AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(wrapper.into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        (state, record)
+    }
+
+    async fn call(router: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn get(path: &str) -> Request<Body> {
+        Request::get(path).body(Body::empty()).unwrap()
+    }
+
+    fn post(path: &str, body: &str) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[test]
+    fn text_is_stored_as_one_line_with_no_control_characters() {
+        assert_eq!(one_line("  a check\tfailed \n"), "a check failed");
+        assert_eq!(
+            one_line("build\u{1b}[31m failed\r\nrun: rm\u{0}-rf\u{2028}x\u{7f}y"),
+            "build [31m failed run: rm -rf x y"
+        );
+        assert_eq!(one_line("\n\u{1b}\t "), "");
+        let long = one_line(&"é ".repeat(2_000));
+        assert_eq!(long.chars().count(), MAX_TEXT);
+        assert!(!long.contains("  "));
+        assert!(valid_key(KEY));
+        assert!(!valid_key("") && !valid_key("a\nb") && !valid_key(&"k".repeat(MAX_KEY + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_is_claimed_and_settled_by_its_wrapper_over_http() {
+        let (state, record) = adopted("wrapper-1").await;
+        let router = crate::http::router(state.clone());
+
+        // Nothing waits, and a session the daemon never saw gets the same answer.
+        for path in ["/v1/sessions/wrapper-1/inbox", "/v1/sessions/unknown/inbox"] {
+            assert_eq!(
+                call(&router, get(path)).await,
+                (StatusCode::OK, "null".into())
+            );
+        }
+
+        let queued = state.queue_session_message(&record, KEY, "A check\nfailed.");
+        assert_eq!(queued.unwrap(), Queued::Queued);
+        // The same event again, as after a daemon restart: still one message.
+        let again = state.queue_session_message(&record, KEY, "A check failed again.");
+        assert_eq!(again.unwrap(), Queued::AlreadyQueued);
+        let second = state.queue_session_message(&record, "landing/l1/merged", "Merged.");
+        assert_eq!(second.unwrap(), Queued::Queued);
+
+        // Another wrapper session gets nothing.
+        let other = call(&router, get("/v1/sessions/wrapper-2/inbox")).await;
+        assert_eq!(other, (StatusCode::OK, "null".into()));
+
+        let (status, body) = call(&router, get("/v1/sessions/wrapper-1/inbox")).await;
+        assert_eq!(status, StatusCode::OK);
+        let message: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (message.id.as_str(), message.text.as_str()),
+            (KEY, "A check failed.")
+        );
+        // One at a time: the second waits until the first is settled.
+        let held = call(&router, get("/v1/sessions/wrapper-1/inbox")).await;
+        assert_eq!(held, (StatusCode::OK, "null".into()));
+
+        // The key holds slashes, so the wrapper sends it as one encoded segment.
+        let settle_path = "/v1/sessions/wrapper-1/inbox/landing%2Fl1%2Ffailed%2Faaa1%2F1";
+        for (path, body, status) in [
+            (settle_path, r#"{"outcome":""}"#, StatusCode::BAD_REQUEST),
+            (
+                settle_path,
+                r#"{"outcome":"a\nb"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/sessions/wrapper-2/inbox/landing%2Fl1%2Ffailed%2Faaa1%2F1",
+                r#"{"outcome":"sent"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "/v1/sessions/wrapper-1/inbox/unknown",
+                r#"{"outcome":"sent"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (settle_path, r#"{"outcome":"sent"}"#, StatusCode::NO_CONTENT),
+            // Settled already.
+            (settle_path, r#"{"outcome":"sent"}"#, StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                call(&router, post(path, body)).await.0,
+                status,
+                "{path} {body}"
+            );
+        }
+
+        let (_, body) = call(&router, get("/v1/sessions/wrapper-1/inbox")).await;
+        let message: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(message.text, "Merged.");
+        let left = post(
+            "/v1/sessions/wrapper-1/inbox/landing%2Fl1%2Fmerged",
+            r#"{"outcome":"left_in_editor"}"#,
+        );
+        assert_eq!(call(&router, left).await.0, StatusCode::NO_CONTENT);
+
+        let rows = state.vapor_store().unwrap().inbox(&record).unwrap();
+        let seen: Vec<(&str, &str, &str, Option<&str>)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_str(),
+                    r.source.as_str(),
+                    r.state.as_str(),
+                    r.outcome.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (KEY, "landing", "delivered", Some("sent")),
+                (
+                    "landing/l1/merged",
+                    "landing",
+                    "delivered",
+                    Some("left_in_editor")
+                ),
+            ]
+        );
+        assert_eq!(rows[0].wrapper_session, "wrapper-1");
+    }
+
+    #[tokio::test]
+    async fn a_message_for_no_running_session_is_not_stored() {
+        let (state, record) = adopted("wrapper-1").await;
+        let unknown = state.queue_session_message("no-such-record", KEY, "A check failed.");
+        assert_eq!(unknown.unwrap(), Queued::NoSession);
+        for (key, text) in [("", "text"), (KEY, " \n\t"), ("a\u{7}b", "text")] {
+            let refused = state.queue_session_message(&record, key, text).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        state.emit_event(PoolEvent::SessionEnded {
+            session_id: SessionId("wrapper-1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/project".into(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 1,
+        });
+        let ended = state.queue_session_message(&record, KEY, "A check failed.");
+        assert_eq!(ended.unwrap(), Queued::NoSession);
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .inbox(&record)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_relay_does_not_serve_the_inbox() {
+        let (state, record) = adopted("wrapper-1").await;
+        state
+            .queue_session_message(&record, KEY, "A check failed.")
+            .unwrap();
+        let relay = crate::http::relay_router(state.clone());
+        let claim = call(&relay, get("/v1/sessions/wrapper-1/inbox")).await;
+        assert_eq!(claim.0, StatusCode::NOT_FOUND);
+        let settle = post("/v1/sessions/wrapper-1/inbox/k", r#"{"outcome":"sent"}"#);
+        assert_eq!(call(&relay, settle).await.0, StatusCode::NOT_FOUND);
+        // The message is still there for the local wrapper.
+        let local = crate::http::router(state);
+        let (_, body) = call(&local, get("/v1/sessions/wrapper-1/inbox")).await;
+        assert!(body.contains(KEY), "{body}");
+    }
+}

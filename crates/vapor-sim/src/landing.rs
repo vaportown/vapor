@@ -1,0 +1,465 @@
+//! Seeded simulation of one landing: a model forge with pushes, slow and flaky
+//! checks, refused merges, unreadable polls, and a daemon that restarts or crashes
+//! between carrying out a step's effects and storing its state.
+//!
+//! The run drives `vapor_core::landing::step` on virtual time and checks every
+//! decision twice: with `verify_step`, and against what the model forge knows to
+//! be true, which the reducer never sees.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use vapor_core::landing::{
+    ADVISORY_SECS, Bucket, Check, Effect, LandingState, MAX_AGE_SECS, NotifyKind, Observation,
+    PrState, PrView, next_poll_secs, step, verify_step,
+};
+use vapor_proto::LandingPhase;
+
+/// How often each fault strikes, per step unless said otherwise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LandingFaults {
+    /// A poll cannot read the forge.
+    pub forge_error: f64,
+    /// A new head commit is pushed.
+    pub push: f64,
+    /// The forge refuses a queued merge.
+    pub refuse_merge: f64,
+    /// The daemon dies after carrying out the effects and before storing the state.
+    pub crash: f64,
+    /// The daemon is down for up to two hours.
+    pub stall: f64,
+    /// A person closes or merges the pull request by hand.
+    pub person: f64,
+    /// The landing is cancelled.
+    pub cancel: f64,
+    /// A check of a new head fails or is cancelled, per check.
+    pub check_fails: f64,
+}
+
+impl LandingFaults {
+    /// Every fault, often.
+    #[must_use]
+    pub fn aggressive() -> Self {
+        Self {
+            forge_error: 0.10,
+            push: 0.03,
+            refuse_merge: 0.30,
+            crash: 0.08,
+            stall: 0.01,
+            person: 0.004,
+            cancel: 0.002,
+            check_fails: 0.12,
+        }
+    }
+
+    /// A forge that answers and a daemon that stays up. Checks still fail.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            forge_error: 0.0,
+            push: 0.0,
+            refuse_merge: 0.0,
+            crash: 0.0,
+            stall: 0.0,
+            person: 0.0,
+            cancel: 0.0,
+            check_fails: 0.05,
+        }
+    }
+}
+
+/// What one seeded landing did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingReport {
+    pub steps: usize,
+    pub final_phase: LandingPhase,
+    pub detail: String,
+    /// Merges the forge accepted.
+    pub merges_queued: u32,
+    pub merges_refused: u32,
+    pub forge_merged: bool,
+    pub was_advisory: bool,
+    pub pushes: u32,
+    pub forge_errors: u32,
+    pub crashes: u32,
+    /// The messages the session received, by key.
+    pub inbox: BTreeMap<String, NotifyKind>,
+    /// One line per step, for comparing two runs of a seed.
+    pub trace: Vec<String>,
+}
+
+/// One check of a head as the model forge will play it out.
+struct Planned {
+    check: Check,
+    appears: u64,
+    finishes: u64,
+    /// A status that reads failed until this time and then settles.
+    flaky_until: u64,
+}
+
+struct Forge {
+    rng: ChaCha8Rng,
+    faults: LandingFaults,
+    head: u32,
+    plan: Vec<Planned>,
+    /// The names the repository requires, empty when it requires none.
+    required: Vec<String>,
+    state: PrState,
+    draft: bool,
+    hold: bool,
+    auto_merge: bool,
+    pushes: u32,
+}
+
+const NAMES: [&str; 5] = ["build", "test", "lint", "docs", "deploy"];
+
+impl Forge {
+    fn hit(&mut self, prob: f64) -> bool {
+        prob > 0.0 && self.rng.random_bool(prob.min(1.0))
+    }
+
+    fn sha(&self) -> String {
+        format!("{:07x}", 0xabc_0000u32 + self.head)
+    }
+
+    fn push(&mut self, now: u64) {
+        self.head += 1;
+        let count = if self.hit(0.06) {
+            0
+        } else {
+            self.rng.random_range(1..=NAMES.len())
+        };
+        self.plan = (0..count)
+            .map(|index| {
+                let workflow = !self.hit(0.25);
+                let roll: f64 = self.rng.random();
+                let bucket = if roll < self.faults.check_fails {
+                    if self.hit(0.25) {
+                        Bucket::Cancel
+                    } else {
+                        Bucket::Fail
+                    }
+                } else if roll < self.faults.check_fails + 0.07 {
+                    Bucket::Skipping
+                } else {
+                    Bucket::Pass
+                };
+                let appears = now + self.rng.random_range(0..90);
+                let finishes = appears + self.rng.random_range(0..1_500);
+                // Only a status with no log flickers: the reducer waits a poll for those.
+                let flaky = !workflow && bucket == Bucket::Pass && self.hit(0.3);
+                Planned {
+                    check: Check {
+                        name: NAMES[index].to_owned(),
+                        bucket,
+                        workflow: if workflow { "CI".into() } else { String::new() },
+                        link: if workflow {
+                            format!(
+                                "https://github.com/o/r/actions/runs/{}/job/{index}",
+                                self.head
+                            )
+                        } else {
+                            "https://ci.example/status".into()
+                        },
+                    },
+                    appears,
+                    finishes,
+                    flaky_until: if flaky { finishes + 15 } else { 0 },
+                }
+            })
+            .collect();
+    }
+
+    fn checks(&self, now: u64) -> Vec<Check> {
+        self.plan
+            .iter()
+            .filter(|p| p.appears <= now)
+            .map(|p| Check {
+                bucket: if now < p.finishes {
+                    Bucket::Pending
+                } else if now < p.flaky_until {
+                    Bucket::Fail
+                } else {
+                    p.check.bucket
+                },
+                ..p.check.clone()
+            })
+            .collect()
+    }
+
+    /// The forge's own merge gate: its required checks, or nothing at all.
+    fn mergeable(&self, now: u64) -> bool {
+        let checks = self.checks(now);
+        self.required.iter().all(|name| {
+            checks
+                .iter()
+                .any(|c| c.name == *name && matches!(c.bucket, Bucket::Pass | Bucket::Skipping))
+        })
+    }
+
+    /// Moves the world on to `now`.
+    fn advance(&mut self, now: u64) {
+        if self.state != PrState::Open {
+            return;
+        }
+        if self.auto_merge && !self.draft && self.mergeable(now) {
+            self.state = PrState::Merged;
+        } else if self.hit(self.faults.person) {
+            self.state = if self.hit(0.5) {
+                PrState::Closed
+            } else {
+                PrState::Merged
+            };
+        } else if self.pushes < 6 && self.hit(self.faults.push) {
+            self.pushes += 1;
+            self.push(now);
+            self.auto_merge = self.auto_merge && self.hit(0.5);
+        }
+        self.draft = self.draft && !self.hit(0.02);
+        self.hold = self.hold && !self.hit(0.02);
+    }
+
+    fn observe(&self, now: u64) -> Observation {
+        let checks = self.checks(now);
+        let required = self
+            .required
+            .iter()
+            .filter(|name| checks.iter().any(|c| c.name == **name))
+            .cloned()
+            .collect();
+        Observation::Poll {
+            pr: PrView {
+                state: self.state,
+                draft: self.draft,
+                head_sha: self.sha(),
+                labels: if self.hold {
+                    vec!["hold".into()]
+                } else {
+                    Vec::new()
+                },
+                auto_merge: self.auto_merge,
+            },
+            checks,
+            required,
+        }
+    }
+}
+
+/// The set a repository with no required checks gates on, when all of it passed.
+/// Written apart from the reducer's own rule, to check it.
+fn complete_set(checks: &[Check]) -> Option<BTreeSet<String>> {
+    let live: Vec<&Check> = checks
+        .iter()
+        .filter(|c| c.bucket != Bucket::Skipping)
+        .collect();
+    let of_workflows: Vec<&Check> = live
+        .iter()
+        .copied()
+        .filter(|c| !c.workflow.is_empty())
+        .collect();
+    let gate = if of_workflows.is_empty() {
+        live
+    } else {
+        of_workflows
+    };
+    (!gate.is_empty() && gate.iter().all(|c| c.bucket == Bucket::Pass))
+        .then(|| gate.iter().map(|c| c.name.clone()).collect())
+}
+
+/// Runs one landing to its end under `faults` and panics on any broken invariant.
+#[must_use]
+pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
+    let start = 1_700_000_000u64;
+    let mut now = start;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let merge = rng.random_bool(0.85);
+    let required = match rng.random_range(0..3) {
+        0 => Vec::new(),
+        1 => vec!["build".to_owned()],
+        _ => vec!["build".to_owned(), "test".to_owned()],
+    };
+    let mut forge = Forge {
+        draft: rng.random_bool(0.1),
+        hold: rng.random_bool(0.1),
+        rng,
+        faults: faults.clone(),
+        head: 0,
+        plan: Vec::new(),
+        required,
+        state: PrState::Open,
+        auto_merge: false,
+        pushes: 0,
+    };
+    forge.push(now);
+
+    let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", merge, now);
+    let mut report = LandingReport {
+        steps: 0,
+        final_phase: state.phase,
+        detail: String::new(),
+        merges_queued: 0,
+        merges_refused: 0,
+        forge_merged: false,
+        was_advisory: false,
+        pushes: 0,
+        forge_errors: 0,
+        crashes: 0,
+        inbox: BTreeMap::new(),
+        trace: Vec::new(),
+    };
+    // A refusal the forge gave, handed to the reducer on the next step.
+    let mut refused: Option<String> = None;
+    // The head and complete set of the poll before this one, when it had one.
+    let mut last_complete: Option<(String, BTreeSet<String>)> = None;
+    let mut stopped = false;
+
+    while !stopped {
+        report.steps += 1;
+        assert!(
+            report.steps < 50_000,
+            "seed {seed}: the landing never ended"
+        );
+        forge.advance(now);
+        let seen = if let Some(sha) = refused.take() {
+            Observation::MergeFailed { sha }
+        } else if forge.hit(faults.cancel) {
+            Observation::Cancelled
+        } else if forge.hit(faults.forge_error) {
+            report.forge_errors += 1;
+            Observation::ForgeError
+        } else {
+            forge.observe(now)
+        };
+
+        // The stored state is all a restarted daemon has.
+        let stored = serde_json::to_string(&state).expect("state serializes");
+        let before: LandingState = serde_json::from_str(&stored).expect("state reloads");
+        assert_eq!(before, state, "seed {seed}: the state changed in storage");
+
+        let effects = step(&mut state, seen.clone(), now);
+        if let Err(broken) = verify_step(&before, &seen, &state, &effects) {
+            panic!(
+                "seed {seed} step {}: {broken}\n{seen:?}\n{before:?}",
+                report.steps
+            );
+        }
+        report.trace.push(format!(
+            "{} {:?} {} {effects:?}",
+            now - start,
+            state.phase,
+            state.head_sha
+        ));
+
+        let truth = forge.checks(now);
+        let truth_fails = truth.iter().any(|c| c.bucket.failed());
+        for effect in &effects {
+            match effect {
+                Effect::QueueMerge { sha } => {
+                    assert_eq!(*sha, forge.sha(), "seed {seed}: merge of a stale head");
+                    assert!(merge, "seed {seed}: merge for a landing that only watches");
+                    assert!(!truth_fails, "seed {seed}: merge with a failed check");
+                    assert!(
+                        forge.state == PrState::Open && !forge.draft && !forge.hold,
+                        "seed {seed}: merge of a draft, held, or closed pull request"
+                    );
+                    if forge.required.is_empty() {
+                        let complete = complete_set(&truth).map(|set| (forge.sha(), set));
+                        assert!(
+                            complete.is_some(),
+                            "seed {seed}: merge before checks passed"
+                        );
+                        assert_eq!(
+                            complete, last_complete,
+                            "seed {seed}: merge without two identical complete polls"
+                        );
+                    } else {
+                        // A required check the forge has not listed yet is the
+                        // forge's to wait for: it holds the queued merge until then.
+                        let mut listed = truth.iter().filter(|c| forge.required.contains(&c.name));
+                        assert!(
+                            listed.all(|c| matches!(c.bucket, Bucket::Pass | Bucket::Skipping)),
+                            "seed {seed}: required check not passed"
+                        );
+                    }
+                    if forge.hit(faults.refuse_merge) {
+                        report.merges_refused += 1;
+                        refused = Some(sha.clone());
+                    } else {
+                        report.merges_queued += 1;
+                        forge.auto_merge = true;
+                    }
+                }
+                Effect::Notify { key, kind } => {
+                    match kind {
+                        NotifyKind::Merged => assert_eq!(forge.state, PrState::Merged),
+                        NotifyKind::Failed | NotifyKind::AdvisoryFailed => assert!(truth_fails),
+                        NotifyKind::NoChecks => assert!(truth.is_empty()),
+                        NotifyKind::MergeFailed => {}
+                    }
+                    // The inbox keeps the first message under a key, as the store does.
+                    let kept = *report.inbox.entry(key.clone()).or_insert(*kind);
+                    assert_eq!(kept, *kind, "seed {seed}: {key} changed its kind");
+                }
+                Effect::FetchLog { check } => assert!(truth.contains(check)),
+                Effect::Stop => stopped = true,
+            }
+        }
+        if let Observation::Poll { pr, checks, .. } = &seen {
+            last_complete = complete_set(checks).map(|set| (pr.head_sha.clone(), set));
+        }
+        report.was_advisory |= state.phase == LandingPhase::Advisory;
+
+        // The daemon died before it stored the step: it starts again from `before`,
+        // and what it already carried out happens a second time.
+        if !stopped && forge.hit(faults.crash) {
+            report.crashes += 1;
+            state = before;
+        }
+        let Some(wait) = next_poll_secs(&state, now) else {
+            assert!(stopped, "seed {seed}: no next poll for a running landing");
+            break;
+        };
+        assert!(!stopped, "seed {seed}: a stopped landing asked for a poll");
+        now += wait + forge.rng.random_range(0..5);
+        if forge.hit(faults.stall) {
+            now += forge.rng.random_range(0..7_200);
+        }
+    }
+
+    let limit = start + MAX_AGE_SECS + ADVISORY_SECS + 2 * (600 + 5 + 7_200);
+    assert!(now <= limit, "seed {seed}: the landing outlived its limits");
+    let merged_messages = report
+        .inbox
+        .values()
+        .filter(|kind| **kind == NotifyKind::Merged)
+        .count();
+    match state.phase {
+        LandingPhase::Merged => {
+            assert_eq!(
+                forge.state,
+                PrState::Merged,
+                "seed {seed}: merged in name only"
+            );
+            assert_eq!(merged_messages, 1, "seed {seed}: one merged message");
+        }
+        LandingPhase::Abandoned => {
+            // A daemon that died after sending the merged message and before
+            // storing the step can still be cancelled or time out from the state
+            // it had. The message was true when it went out.
+            assert!(
+                merged_messages == 0 || (report.crashes > 0 && forge.state == PrState::Merged),
+                "seed {seed}: abandoned yet reported merged"
+            );
+            if state.detail == "closed without merging" {
+                assert_eq!(forge.state, PrState::Closed);
+            }
+        }
+        other => panic!("seed {seed}: ended in {other:?}"),
+    }
+    report.final_phase = state.phase;
+    report.detail = state.detail.clone();
+    report.forge_merged = forge.state == PrState::Merged;
+    report.pushes = forge.pushes;
+    report
+}
