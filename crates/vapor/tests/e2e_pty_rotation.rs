@@ -1,4 +1,230 @@
 //! Real-PTY end-to-end integration tests for `PtySessionRunner` in-place rotation.
+//!
+//! Each test drives real shells through a PTY and spends most of its time waiting on the
+//! session's pacing timers, not on the CPU. libtest runs at most one test per CPU at a
+//! time, so on a four-CPU runner these tests queued behind each other and the binary's
+//! time grew with every test added. This file therefore has its own small harness
+//! (`harness = false` in Cargo.toml) that starts every selected test at once. It takes
+//! libtest's usual arguments (name filters, `--exact`, `--skip`, `--list`,
+//! `--test-threads`, `RUST_TEST_THREADS`) and prints libtest's summary line.
+//!
+//! A new test is a plain `fn real_pty_...()` in `unix_e2e` added to [`unix_e2e::TRIALS`].
+//! Do not mark it `#[test]`: this harness would never run it, so the harness refuses to
+//! start while this file holds such an attribute or an unlisted `real_pty_` function.
+
+fn main() {
+    #[cfg(unix)]
+    std::process::exit(harness::run(unix_e2e::TRIALS));
+    #[cfg(not(unix))]
+    println!(
+        "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+    );
+}
+
+#[cfg(unix)]
+mod harness {
+    use std::collections::HashMap;
+    use std::panic;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    pub type Trial = (&'static str, fn());
+
+    const SOURCE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/e2e_pty_rotation.rs"
+    ));
+
+    /// Every `real_pty_` function in this file is listed, and no `#[test]` attribute is
+    /// left for libtest, which does not run this binary.
+    fn check_registry(trials: &[Trial]) -> Result<(), String> {
+        let attribute = concat!("#[", "test]");
+        if SOURCE.lines().any(|line| line.trim() == attribute) {
+            return Err(format!(
+                "{attribute} has no effect in this file; list the test in unix_e2e::TRIALS"
+            ));
+        }
+        for line in SOURCE.lines() {
+            let Some(rest) = line.trim().strip_prefix("fn real_pty_") else {
+                continue;
+            };
+            let name = format!(
+                "unix_e2e::real_pty_{}",
+                rest.split('(').next().unwrap_or_default()
+            );
+            if !trials.iter().any(|(listed, _)| *listed == name) {
+                return Err(format!(
+                    "{name} is not listed in unix_e2e::TRIALS, so it would never run"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    struct Args {
+        filters: Vec<String>,
+        skips: Vec<String>,
+        exact: bool,
+        list: bool,
+        terse: bool,
+        ignored_only: bool,
+        threads: Option<usize>,
+    }
+
+    fn parse_args() -> Args {
+        let mut args = Args {
+            filters: Vec::new(),
+            skips: Vec::new(),
+            exact: false,
+            list: false,
+            terse: false,
+            ignored_only: false,
+            threads: std::env::var("RUST_TEST_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+        };
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => {
+                    (flag.to_string(), Some(value.to_string()))
+                }
+                _ => (arg.clone(), None),
+            };
+            let mut value = || inline.clone().or_else(|| it.next()).unwrap_or_default();
+            match flag.as_str() {
+                "--exact" => args.exact = true,
+                "--list" => args.list = true,
+                "--ignored" => args.ignored_only = true,
+                "--skip" => args.skips.push(value()),
+                "--test-threads" => args.threads = value().parse().ok(),
+                "--format" => args.terse |= value() == "terse",
+                "--color" | "--logfile" | "-Z" => {
+                    value();
+                }
+                _ if flag.starts_with('-') => {}
+                _ => args.filters.push(arg),
+            }
+        }
+        args
+    }
+
+    fn matches(name: &str, pattern: &str, exact: bool) -> bool {
+        if exact {
+            name == pattern
+        } else {
+            name.contains(pattern)
+        }
+    }
+
+    pub fn run(trials: &'static [Trial]) -> i32 {
+        if let Err(problem) = check_registry(trials) {
+            eprintln!("e2e_pty_rotation: {problem}");
+            return 101;
+        }
+        let args = parse_args();
+        let selected: Vec<Trial> = trials
+            .iter()
+            .copied()
+            .filter(|_| !args.ignored_only)
+            .filter(|(name, _)| {
+                args.filters.is_empty() || args.filters.iter().any(|f| matches(name, f, args.exact))
+            })
+            .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
+            .collect();
+        let filtered_out = trials.len() - selected.len();
+        if args.list {
+            for (name, _) in &selected {
+                println!("{name}: test");
+            }
+            if !args.terse {
+                println!("\n{} tests, 0 benchmarks", selected.len());
+            }
+            return 0;
+        }
+
+        // Panic messages from a test's own thread are kept and printed with its failure, as
+        // libtest does. Panics on other threads keep the default report.
+        let messages: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let default_hook = panic::take_hook();
+        let kept = Arc::clone(&messages);
+        let names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+        panic::set_hook(Box::new(move |info| {
+            match std::thread::current()
+                .name()
+                .filter(|name| names.contains(name))
+            {
+                Some(name) => {
+                    kept.lock()
+                        .unwrap()
+                        .entry(name.to_string())
+                        .or_default()
+                        .push_str(&format!("{info}\n"));
+                }
+                None => default_hook(info),
+            }
+        }));
+
+        println!("\nrunning {} tests", selected.len());
+        let started = Instant::now();
+        let limit = args.threads.unwrap_or(selected.len()).max(1);
+        let slots = Arc::new((Mutex::new(limit), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        for &(name, test) in &selected {
+            let slots = Arc::clone(&slots);
+            let tx = tx.clone();
+            {
+                let (free, wake) = &*slots;
+                let mut free = wake.wait_while(free.lock().unwrap(), |n| *n == 0).unwrap();
+                *free -= 1;
+            }
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    let passed = panic::catch_unwind(test).is_ok();
+                    let (free, wake) = &*slots;
+                    *free.lock().unwrap() += 1;
+                    wake.notify_one();
+                    let _ = tx.send((name, passed));
+                })
+                .expect("spawn test thread");
+        }
+        drop(tx);
+        let mut failed = Vec::new();
+        let mut passed = 0;
+        for (name, ok) in rx {
+            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+            if ok {
+                passed += 1;
+            } else {
+                failed.push(name);
+            }
+        }
+        failed.sort_unstable();
+        if !failed.is_empty() {
+            println!("\nfailures:\n");
+            let messages = messages.lock().unwrap();
+            for name in &failed {
+                println!(
+                    "---- {name} stdout ----\n{}",
+                    messages.get(*name).map_or("", String::as_str)
+                );
+            }
+            println!("\nfailures:");
+            for name in &failed {
+                println!("    {name}");
+            }
+        }
+        println!(
+            "\ntest result: {}. {passed} passed; {} failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s\n",
+            if failed.is_empty() { "ok" } else { "FAILED" },
+            failed.len(),
+            started.elapsed().as_secs_f64(),
+        );
+        if failed.is_empty() { 0 } else { 101 }
+    }
+}
 
 #[cfg(unix)]
 mod unix_e2e {
@@ -115,7 +341,6 @@ mod unix_e2e {
         }
     }
 
-    #[test]
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");
@@ -267,7 +492,6 @@ mod unix_e2e {
     /// Enter as part of the text, so the prompt sat unsent in the editor and the session
     /// waited on nobody. This mock does the same: a read that holds text and Enter together
     /// only adds to the draft; only an Enter of its own sends it.
-    #[test]
     fn real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own() {
         let dir = unique_temp_dir("rotation-enter");
         let cfg_a = dir.join("cfg-a");
@@ -387,12 +611,10 @@ mod unix_e2e {
     /// A replacement that answers the handoff with Claude's limit menu, whose last choice
     /// moves the account onto usage credits. Enter would answer that menu, so Vapor must
     /// send nothing more once it is on screen.
-    #[test]
     fn real_pty_rotation_sends_no_key_into_a_paid_usage_menu() {
         check_paid_handoff(false);
     }
 
-    #[test]
     fn real_pty_rotation_reports_the_paid_choice_returned_after_enter() {
         check_paid_handoff(true);
     }
@@ -462,7 +684,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
         let dir = unique_temp_dir("rotation-draft");
         let idle = frame_file(
@@ -538,7 +759,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing() {
         let dir = unique_temp_dir("rotation-redraw");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
@@ -570,7 +790,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_rotation_reports_a_limit_after_enter_without_another_redraw() {
         check_handoff_response(
             ProviderKind::Claude,
@@ -579,7 +798,6 @@ mod unix_e2e {
         );
     }
 
-    #[test]
     fn real_pty_rotation_reports_a_codex_refusal_after_enter() {
         check_handoff_response(
             ProviderKind::Codex,
@@ -588,7 +806,6 @@ mod unix_e2e {
         );
     }
 
-    #[test]
     fn real_pty_rotation_keeps_an_unknown_response_unconfirmed() {
         check_handoff_response(
             ProviderKind::Claude,
@@ -597,7 +814,6 @@ mod unix_e2e {
         );
     }
 
-    #[test]
     fn real_pty_rotation_leaves_a_new_question_alone_before_first_enter() {
         check_handoff_response(
             ProviderKind::Claude,
@@ -606,7 +822,6 @@ mod unix_e2e {
         );
     }
 
-    #[test]
     fn real_pty_rotation_sends_no_more_keys_into_a_different_draft() {
         let other = samples::CLAUDE_IDLE.replace(
             "❯ ",
@@ -675,7 +890,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes() {
         let dir = unique_temp_dir("rotation-before-typing");
         let idle = frame_file(
@@ -882,7 +1096,6 @@ mod unix_e2e {
 
     /// Regression: the replacement's folder question used to be answered with a blind Enter.
     /// Claude Code opens that question with the pointer on "No, exit", so Enter declined it.
-    #[test]
     fn real_pty_answers_the_replacements_folder_question_with_arrow_then_enter() {
         let dir = unique_temp_dir("trust-dialog");
         let cfg_a = dir.join("cfg-a");
@@ -956,7 +1169,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_answers_the_launch_folder_question_for_its_own_folder() {
         let dir = unique_temp_dir("launch-question");
         let cfg = dir.join("cfg");
@@ -1006,7 +1218,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
         let dir = unique_temp_dir("window-title");
         let cfg = dir.join("cfg");
@@ -1074,7 +1285,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
         let dir = unique_temp_dir("other-folder");
         let cfg = dir.join("cfg");
@@ -1142,7 +1352,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
@@ -1217,7 +1426,6 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn real_pty_types_nothing_when_auto_continue_is_off() {
         let dir = unique_temp_dir("auto-continue-off");
         let cfg = dir.join("cfg");
@@ -1277,4 +1485,81 @@ mod unix_e2e {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Every test in this file. The harness at the top refuses to run while a
+    /// `real_pty_` function here is missing from this list.
+    pub(crate) const TRIALS: &[crate::harness::Trial] = &[
+        (
+            "unix_e2e::real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff",
+            real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own",
+            real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_sends_no_key_into_a_paid_usage_menu",
+            real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_reports_the_paid_choice_returned_after_enter",
+            real_pty_rotation_reports_the_paid_choice_returned_after_enter,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it",
+            real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing",
+            real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_reports_a_limit_after_enter_without_another_redraw",
+            real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_reports_a_codex_refusal_after_enter",
+            real_pty_rotation_reports_a_codex_refusal_after_enter,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_keeps_an_unknown_response_unconfirmed",
+            real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_leaves_a_new_question_alone_before_first_enter",
+            real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_sends_no_more_keys_into_a_different_draft",
+            real_pty_rotation_sends_no_more_keys_into_a_different_draft,
+        ),
+        (
+            "unix_e2e::real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes",
+            real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        ),
+        (
+            "unix_e2e::real_pty_answers_the_replacements_folder_question_with_arrow_then_enter",
+            real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
+        ),
+        (
+            "unix_e2e::real_pty_answers_the_launch_folder_question_for_its_own_folder",
+            real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        ),
+        (
+            "unix_e2e::real_pty_reports_the_clients_window_title_without_its_animated_glyph",
+            real_pty_reports_the_clients_window_title_without_its_animated_glyph,
+        ),
+        (
+            "unix_e2e::real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you",
+            real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        ),
+        (
+            "unix_e2e::real_pty_continues_a_turn_that_failed_transiently_and_only_once",
+            real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        ),
+        (
+            "unix_e2e::real_pty_types_nothing_when_auto_continue_is_off",
+            real_pty_types_nothing_when_auto_continue_is_off,
+        ),
+    ];
 }
