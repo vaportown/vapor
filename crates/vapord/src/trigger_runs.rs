@@ -3684,12 +3684,14 @@ mod tests {
 
     // A trigger that starts sessions never fires on an event about a session it
     // started, whatever the event's cause or trust: when the store was too busy to
-    // link the event to its firing, when the person removed the session's record,
-    // or when the event came through the released emit route.
+    // link the event to its firing, when the person removed the session's record
+    // and the wrapper then reported its end, when the table could not map the
+    // wrapper's session to its record, or when the event came through the released
+    // emit route.
     // spec[verify trigger.loop.self]
     #[tokio::test]
     async fn a_start_trigger_never_fires_on_its_own_sessions_events_when_their_cause_is_lost() {
-        for case in ["unlinked", "removed", "legacy"] {
+        for case in ["unlinked", "removed", "unmapped", "legacy"] {
             let label = format!("start-own-{case}");
             let rex = Arc::new(FakeRex::default());
             let state = fake(
@@ -3736,7 +3738,31 @@ mod tests {
                     .unwrap();
                     assert_eq!(event_at(&state, seq).cause, None);
                 }
-                "removed" => assert!(state.dismiss_task(&key).await.unwrap()),
+                // The person removes the record, then the wrapper reports its end
+                // the way a wrapper does: the table has forgotten which record the
+                // wrapper attached to, so the event is about the wrapper's own session.
+                "removed" => {
+                    assert!(state.dismiss_task(&key).await.unwrap());
+                    let (seq, filed) = state.emit_report(end, "wrapper-removed-end");
+                    assert_eq!(filed, None);
+                    assert_eq!(event_at(&state, seq.unwrap()).cause, None);
+                }
+                // The record exists, and the event names the wrapper's session as
+                // its subject, as one the table could not map would.
+                "unmapped" => {
+                    let seq = crate::events_v2::record_with(
+                        &state,
+                        &end,
+                        vapor_events::Origin::INTERNAL,
+                        None,
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                    let event = event_at(&state, seq);
+                    assert_eq!(event.subject.id(), format!("wrapper-{case}"));
+                    assert_eq!(event.cause, None);
+                }
                 _ => state.emit_event_as(
                     end,
                     vapor_events::Origin {

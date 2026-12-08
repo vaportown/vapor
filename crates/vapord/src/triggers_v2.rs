@@ -215,7 +215,9 @@ fn evaluate(
     let mut open = unfinished.to_vec();
     for event in events {
         let (chain, root) = chain_triggers(event, |seq| link_of(db, seq));
-        let starter = started_by(db, event);
+        let starter = starts_on(triggers, event)
+            .then(|| started_by(db, event))
+            .flatten();
         for (index, trigger) in triggers.iter().enumerate() {
             if own_session(trigger, starter.as_deref()) {
                 continue;
@@ -258,13 +260,34 @@ fn evaluate(
 /// The trigger whose `start` wrote the session record `event` is about, read from
 /// the record's stored `vapor.trigger` facet, whether or not the record was
 /// removed. `None` for an event about anything else, or when the store cannot say.
+///
+/// An event about a wrapper's session that the session table could not map to its
+/// record, as after the record was removed, is matched to the record that session
+/// attached to by its stored wrapper session id.
 fn started_by(db: &vapor_store::VaporStore, event: &Event) -> Option<String> {
     let id = event.subject.id();
-    if event.subject.kind() != "session" || !id.starts_with(crate::trigger_runs::SESSION_PREFIX) {
-        return None;
+    let facet = match event.subject.kind() {
+        "session" if id.starts_with(crate::trigger_runs::SESSION_PREFIX) => {
+            db.task_facet_any(id, crate::tasks::TRIGGER_FACET)
+        }
+        "wrapper-session" => db.started_facet_by_session(id, crate::tasks::TRIGGER_FACET),
+        _ => return None,
     }
-    let facet = db.task_facet_any(id, crate::tasks::TRIGGER_FACET).ok()??;
+    .ok()??;
     facet["trigger"].as_str().map(str::to_owned)
+}
+
+/// Whether an enabled trigger that starts sessions listens for `event`'s type, so
+/// a pass reads a session's record for the self guard only when it can matter.
+fn starts_on(triggers: &[Armed], event: &Event) -> bool {
+    triggers.iter().any(|t| {
+        t.enabled
+            && t.definition.starts()
+            && t.definition
+                .on
+                .iter()
+                .any(|s| s.types.covers(event.event_type.as_str()))
+    })
 }
 
 /// Whether `trigger` starts sessions and `starter` says it started the session an
