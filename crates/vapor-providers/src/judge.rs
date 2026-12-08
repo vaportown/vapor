@@ -441,7 +441,9 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30 & cat >/dev/null; sleep 30"]);
         let started = Instant::now();
-        let err = run_process(command, "prompt", Duration::from_millis(300)).unwrap_err();
+        // The shell starts its background sleep before it reads, within milliseconds,
+        // so the judge's time can end at 150 ms with both sleeps running.
+        let err = run_process(command, "prompt", Duration::from_millis(150)).unwrap_err();
         assert!(err.starts_with("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
