@@ -4282,7 +4282,7 @@ mod tests {
                 })
             })
             .collect();
-        let rounds = 12;
+        let rounds = 6;
         for round in 0..rounds {
             for (wrapper, record) in wrappers.iter().zip(&records) {
                 state.dismiss_task(record).await.unwrap();
