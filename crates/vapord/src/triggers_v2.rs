@@ -853,6 +853,21 @@ fn command(
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
+    // Enabling a trigger that runs a command lets the command run, so only the
+    // person does it, as only the person writes or fires one. Disable and remove
+    // stop commands and follow the ordinary owner rule.
+    if matches!(cmd.change, TriggerChange::Enable) && *writer != Writer::Person {
+        let row = trigger_row(db, cmd.target.as_deref().unwrap_or(""))?;
+        if arm(&row).is_ok_and(|t| t.definition.runs()) {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{} cannot enable a trigger that runs a command; only the person can",
+                    writer.kind()
+                ),
+            ));
+        }
+    }
     let written = db
         .trigger_command(&state.host_id().0, &cmd, now())
         .map_err(|err| match err {

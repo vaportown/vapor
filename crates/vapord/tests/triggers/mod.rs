@@ -704,12 +704,10 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
         "-D",
         "PACKAGE=/",
     ];
-    // The daemon finds the sandbox helper beside its own executable, as installed.
-    #[cfg(target_os = "macos")]
-    let _slot = crate::NATIVE_FIXTURES.acquire().await.unwrap();
-    if crate::support::rerun_in_installed_layout(
-        "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
-    ) {
+    // The daemon finds the sandbox helper beside its own executable, as installed:
+    // `dispatch_persists_model_title_and_content_addressed_icon` runs this test in
+    // the copy of this binary it starts in that layout.
+    if !crate::support::in_installed_layout() {
         return;
     }
     let dir = temp_dir("run");
@@ -764,7 +762,7 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
          case \"$event\" in *'\"type\":\"session.ended\"'*) printf 'event|' ;; esac\n\
          printf escaped > ../escaped 2>/dev/null || printf 'confined|'\n\
          printf kept > data/kept && printf 'data|'\n\
-         i=0; while [ $i -lt 3000 ]; do printf x; i=$((i+1)); done\n\
+         x=x; for n in 1 2 3 4 5 6 7 8 9 10 11 12; do x=$x$x; done; printf %s \"$x\"\n\
          exit 3\n",
     )
     .unwrap();

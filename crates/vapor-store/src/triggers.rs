@@ -1075,12 +1075,14 @@ fn insert_firing(
         return Ok((false, None));
     }
     if firing.merge {
-        // A firing whose command runs has read its event already: the event waits in
-        // a firing that has not started, or becomes one.
+        // A firing whose command runs has read its event already, and one that ran
+        // any action (it waits to resume) has done part of its work for the events it
+        // holds: the event waits in a firing that has not started, or becomes one.
         let folded = conn.execute(
             "UPDATE trigger_firings SET count = count + 1, last_event = ?2, last_at = ?3, updated = ?4 \
              WHERE rowid = (SELECT rowid FROM trigger_firings WHERE trigger_id = ?1 \
-                            AND state = 'starting' AND phase IS NULL ORDER BY rowid LIMIT 1)",
+                            AND state = 'starting' AND phase IS NULL \
+                            AND (result IS NULL OR result = '[]') ORDER BY rowid LIMIT 1)",
             &[
                 firing.trigger.as_str().into(),
                 opt_int(firing.last_event),
@@ -2015,6 +2017,43 @@ mod tests {
             store.starting_firings().unwrap().len(),
             2,
             "both are unfinished"
+        );
+    }
+
+    // A firing waiting to resume has run some of its actions for the events it
+    // holds, so a merged event never folds into it: it waits in a new firing.
+    #[test]
+    fn a_merge_never_folds_into_a_firing_waiting_to_resume() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let first = firing(&row, "event/1", Some(1));
+        record(&store, &first);
+        store.claim_firing(&first.id, now(3)).unwrap();
+        store
+            .begin_run(&first.id, &[], &json!([{"run": "running"}]), now(3))
+            .unwrap()
+            .unwrap();
+        store
+            .end_run(&first.id, &[], None, &json!([{"run": "exited"}]), now(4))
+            .unwrap()
+            .unwrap();
+        assert!(store.requeue_firing(&first.id, None, now(5)).unwrap());
+        let merged = |seq: u64| NewFiring {
+            merge: true,
+            ..firing(&row, &format!("event/{seq}"), Some(seq))
+        };
+        record(&store, &merged(2));
+        record(&store, &merged(3));
+        let states: Vec<(String, u64)> = store
+            .firings(&row.id, 10)
+            .unwrap()
+            .iter()
+            .map(|f| (f.state.clone(), f.count))
+            .collect();
+        assert_eq!(
+            states,
+            vec![("starting".into(), 2), ("starting".into(), 1)],
+            "the resuming firing keeps its one event"
         );
     }
 

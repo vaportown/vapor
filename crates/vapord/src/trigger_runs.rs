@@ -14,7 +14,7 @@
 //! holds no lock: not these, the pass lock, the report lock, or the publish order
 //! lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -46,9 +46,14 @@ pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(2);
 /// so a daemon that keeps crashing never runs it without end.
 pub(crate) const MAX_INTERRUPTIONS: u64 = 3;
 /// The first wait before a firing whose store work failed is tried again, doubled
-/// up to [`RETRY_MAX`], as the evaluator waits after a failed pass.
+/// at each failed attempt up to [`RETRY_MAX`], as the evaluator waits after a
+/// failed pass.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// How many times a firing's store work may fail before the firing is settled as
+/// failed with the reason, so its trigger is not held for ever. A settle that
+/// cannot be written either is tried again every [`RETRY_MAX`].
+pub(crate) const MAX_ATTEMPTS: u32 = 5;
 /// The sandbox policy every trigger command runs under: its folder readable, the
 /// folder's `data` writable, nothing else written.
 const POLICY: &str = "private-data";
@@ -122,14 +127,14 @@ struct Live {
 }
 
 struct Running {
-    trigger: String,
     stop: watch::Sender<bool>,
 }
 
 struct Trouble {
     reason: String,
     until: Instant,
-    wait: Duration,
+    /// Failed attempts so far, kept across claims until the firing settles.
+    attempts: u32,
 }
 
 /// What the daemon keeps about running commands.
@@ -182,6 +187,35 @@ impl RunNotes {
         Box::pin(run_in_sandbox(job))
     }
 
+    /// Notes a failed attempt at a firing's store work: one more attempt, a
+    /// doubled wait, and `err` as the reason in [`store_trouble`]'s words. Returns
+    /// the wait.
+    fn note_trouble(&self, id: &str, err: &str) -> Duration {
+        self.note_trouble_reason(id, store_trouble(err))
+    }
+
+    fn note_trouble_reason(&self, id: &str, reason: String) -> Duration {
+        let first = self.first_retry();
+        let mut live = self.live();
+        let attempts = live.troubled.get(id).map_or(0, |t| t.attempts) + 1;
+        let wait = if attempts > MAX_ATTEMPTS {
+            RETRY_MAX
+        } else {
+            first
+                .saturating_mul(1 << (attempts - 1).min(16))
+                .min(RETRY_MAX)
+        };
+        live.troubled.insert(
+            id.to_owned(),
+            Trouble {
+                reason,
+                until: Instant::now() + wait,
+                attempts,
+            },
+        );
+        wait
+    }
+
     fn first_retry(&self) -> Duration {
         #[cfg(test)]
         if let Some(wait) = *self.retry.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -195,16 +229,24 @@ impl RunNotes {
 const KEEP: crate::plugins::Keep = crate::plugins::Keep::Truncate(KEEP_OUTPUT);
 
 /// Makes the trigger's folder, readable only by the daemon's user, and checks that
-/// it and `triggers/` are real folders that user owns. The helper takes the folder
-/// as the sandbox's root, so a link placed there would move the root elsewhere.
+/// it and `triggers/` are real folders that user owns and that no other user can
+/// write to. The helper takes the folder as the sandbox's root, so a link placed
+/// there would move the root elsewhere, and a folder others can write to would let
+/// them change the program. A folder the person made keeps its mode. Reasons name
+/// the folders as `triggers/<name>`, since any local program can read them.
 fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let shown = format!("triggers/{name}");
     // `triggers/` and then the folder, each made and checked before anything is
     // made inside it, so nothing is ever made through a link.
-    for (path, recursive) in dir
+    for (path, recursive, shown) in dir
         .parent()
-        .map(|p| (p, true))
+        .map(|p| (p, true, "triggers"))
         .into_iter()
-        .chain([(dir, false)])
+        .chain([(dir, false, shown.as_str())])
     {
         let mut folder = std::fs::DirBuilder::new();
         folder.recursive(recursive);
@@ -212,16 +254,15 @@ fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
         match folder.create(path) {
             Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(format!("could not make the trigger's folder: {err}"));
+                return Err(format!("could not make {shown}: {}", err.kind()));
             }
             _ => {}
         }
         let meta = std::fs::symlink_metadata(path)
-            .map_err(|err| format!("could not check the trigger's folder: {err}"))?;
+            .map_err(|err| format!("could not check {shown}: {}", err.kind()))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
-                "{} is a link or a file, not a folder, so the command did not run",
-                path.display()
+                "{shown} is a link or a file, not a folder, so the command did not run"
             ));
         }
         #[cfg(unix)]
@@ -230,8 +271,12 @@ fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
             // SAFETY: geteuid has no preconditions.
             if meta.uid() != unsafe { nix::libc::geteuid() } {
                 return Err(format!(
-                    "{} belongs to another user, so the command did not run",
-                    path.display()
+                    "{shown} belongs to another user, so the command did not run"
+                ));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{shown} can be written by other users, so the command did not run; run `chmod go-w` on it"
                 ));
             }
         }
@@ -435,6 +480,8 @@ fn interrupted(n: u64) -> Value {
 ///   that command, keeping what the actions before it did.
 /// - Otherwise the firing finishes as unknown, its chain stops, and a
 ///   `trigger.action.failed` event with the outcome `unknown` reports it.
+///
+/// Returns whether the firing was settled; `false` when it waits again.
 // spec[impl trigger.fire.unknown-reported]
 // spec[impl trigger.fire.unknown-no-repeat]
 // spec[impl trigger.action.chain-stops]
@@ -444,7 +491,7 @@ fn recover(
     triggers: &[Armed],
     firing: &FiringRow,
     trouble: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut results = match &firing.result {
         Some(Value::Array(list)) => list.clone(),
         _ => Vec::new(),
@@ -452,7 +499,7 @@ fn recover(
     let in_flight = results.last().is_some_and(|r| r["run"] == "running");
     if !in_flight {
         db.requeue_firing(&firing.id, None, now())?;
-        return Ok(());
+        return Ok(false);
     }
     let index = results.len() - 1;
     let times = results[index]["interrupted"].as_u64().unwrap_or(0) + 1;
@@ -461,7 +508,7 @@ fn recover(
     if safe && times <= MAX_INTERRUPTIONS {
         results[index] = interrupted(times);
         db.requeue_firing(&firing.id, Some(&Value::Array(results)), now())?;
-        return Ok(());
+        return Ok(false);
     }
     let reason = match (safe, trouble) {
         (true, _) => format!(
@@ -492,7 +539,7 @@ fn recover(
     if let Some((_, Some(seq))) = done {
         state.event_log().note_head(seq);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// One admission: settles what this process does not run and the store holds as
@@ -501,54 +548,78 @@ fn recover(
 ///
 /// A firing is claimed in the store, marked live, and given its task with nothing
 /// between that can fail, so a live firing always has a task. A store error stops
-/// the scan; the firings started before it run.
+/// the scan; the firings started before it run. A trigger's overlap policy counts
+/// every firing of it the store holds as claimed (live ones, and troubled ones
+/// waiting to be tried again); only live ones take one of the [`MAX_RUNS`] slots.
 fn admit(state: &DaemonState) -> usize {
     let notes = &state.triggers().runs;
     let _admitting = notes.admitting.lock().unwrap_or_else(|e| e.into_inner());
     let at = Instant::now();
-    let (live_ids, mut running, troubled, mut free) = {
+    let (live_ids, troubled, mut free) = {
         let live = notes.live();
         if live.stopping {
             return 0;
         }
-        let mut running: HashMap<String, usize> = HashMap::new();
-        for run in live.firings.values() {
-            *running.entry(run.trigger.clone()).or_default() += 1;
-        }
-        let troubled: HashMap<String, (String, bool)> = live
+        let troubled: HashMap<String, (String, bool, u32)> = live
             .troubled
             .iter()
-            .map(|(id, t)| (id.clone(), (t.reason.clone(), t.until > at)))
+            .map(|(id, t)| (id.clone(), (t.reason.clone(), t.until > at, t.attempts)))
             .collect();
-        let ids: std::collections::HashSet<String> = live.firings.keys().cloned().collect();
-        (
-            ids,
-            running,
-            troubled,
-            MAX_RUNS.saturating_sub(live.firings.len()),
-        )
+        let ids: HashSet<String> = live.firings.keys().cloned().collect();
+        (ids, troubled, MAX_RUNS.saturating_sub(live.firings.len()))
     };
-    let waiting = |id: &str| troubled.get(id).is_some_and(|(_, wait)| *wait);
+    let waiting = |id: &str| troubled.get(id).is_some_and(|(_, wait, _)| *wait);
     let mut started = 0;
+    let mut running: HashMap<String, usize> = HashMap::new();
+    let mut open: HashSet<String> = HashSet::new();
     let scanned = (|| -> Result<(), String> {
         let db = state.vapor_store().map_err(|e| e.to_string())?;
         let (_, triggers) = armed(state, &db)?;
         // Each left firing is settled on its own: one that cannot be is tried
-        // again at the next admission, and the others go on.
+        // again after a wait, and the others go on.
         for firing in db.running_firings()? {
-            if live_ids.contains(&firing.id) || waiting(&firing.id) {
-                continue;
-            }
-            let trouble = troubled.get(&firing.id).map(|(reason, _)| reason.as_str());
-            if let Err(err) = recover(state, &db, &triggers, &firing, trouble) {
-                eprintln!("vapord: could not settle firing {}: {err}", firing.id);
+            open.insert(firing.id.clone());
+            let claimed = if live_ids.contains(&firing.id) || waiting(&firing.id) {
+                true
+            } else {
+                let trouble = troubled.get(&firing.id);
+                let settled = match trouble {
+                    Some((reason, _, attempts)) if *attempts >= MAX_ATTEMPTS => {
+                        give_up(state, &db, &triggers, &firing, reason)
+                    }
+                    _ => recover(
+                        state,
+                        &db,
+                        &triggers,
+                        &firing,
+                        trouble.map(|(reason, ..)| reason.as_str()),
+                    ),
+                };
+                match settled {
+                    Ok(true) => {
+                        notes.live().troubled.remove(&firing.id);
+                        false
+                    }
+                    Ok(false) => false,
+                    Err(err) => {
+                        eprintln!("vapord: could not settle firing {}: {err}", firing.id);
+                        let wait = notes.note_trouble(&firing.id, &err);
+                        state.start_runs_after(wait);
+                        true
+                    }
+                }
+            };
+            if claimed {
+                *running.entry(firing.trigger.clone()).or_default() += 1;
             }
         }
         for firing in db.starting_firings()? {
+            open.insert(firing.id.clone());
             if free == 0 {
-                break;
+                continue;
             }
-            if firing.state != "starting" || waiting(&firing.id) {
+            // A live firing is its task's own, whatever the store says of it.
+            if firing.state != "starting" || live_ids.contains(&firing.id) || waiting(&firing.id) {
                 continue;
             }
             let Some(trigger) = triggers
@@ -577,28 +648,89 @@ fn admit(state: &DaemonState) -> usize {
             free -= 1;
             let stopped = {
                 let mut live = notes.live();
-                live.troubled.remove(&firing.id);
                 // A shutdown that began during this admission stops it at once.
                 let (stop, stopped) = watch::channel(live.stopping);
-                live.firings.insert(
-                    firing.id.clone(),
-                    Running {
-                        trigger: firing.trigger.clone(),
-                        stop,
-                    },
-                );
+                live.firings.insert(firing.id.clone(), Running { stop });
                 stopped
             };
             let task = state.clone();
             crate::spawn_background(async move { task.run_firing(firing.id, stopped).await });
             started += 1;
         }
+        // A troubled firing that finished, or whose trigger went, is not tried again.
+        let mut live = notes.live();
+        let Live {
+            firings, troubled, ..
+        } = &mut *live;
+        troubled.retain(|id, _| open.contains(id) || firings.contains_key(id));
         Ok(())
     })();
     if let Err(err) = scanned {
         eprintln!("vapord: could not start trigger commands: {err}");
     }
     started
+}
+
+/// A short, fixed account of a store error for a firing's reason, which any local
+/// program can read: the kind of failure, never the error's own text, which can
+/// name a file. The full text goes to the daemon's log.
+fn store_trouble(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    let kind = if lower.contains("locked") || lower.contains("busy") {
+        "the database was busy"
+    } else if lower.contains("full") {
+        "the disk was full"
+    } else if lower.contains("disk") || lower.contains("i/o") {
+        "a disk error"
+    } else if lower.contains("constraint") {
+        "a constraint failed"
+    } else {
+        "a database error"
+    };
+    format!("the daemon could not record the firing ({kind})")
+}
+
+/// Settles a firing whose store work failed [`MAX_ATTEMPTS`] times, so its trigger
+/// is not held for ever: failed with the reason, or unknown when a command was in
+/// flight. Returns whether it was settled.
+fn give_up(
+    state: &DaemonState,
+    db: &VaporStore,
+    triggers: &[Armed],
+    firing: &FiringRow,
+    trouble: &str,
+) -> Result<bool, String> {
+    let reason = format!("{trouble} {MAX_ATTEMPTS} times; it is not tried again");
+    let mut results = match &firing.result {
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    let mut effects = Vec::new();
+    if results.last().is_some_and(|r| r["run"] == "running") {
+        let index = results.len() - 1;
+        results[index] = json!({ "run": "unknown" });
+        let trigger = triggers.iter().find(|t| t.id == firing.trigger);
+        let name = trigger.map_or("", |t| t.definition.name.as_str());
+        effects.push(ended_event(
+            &state.host_id().0,
+            firing,
+            name,
+            index,
+            true,
+            json!({ "outcome": "unknown" }),
+        )?);
+    }
+    let done = db.finish_firing(
+        &firing.id,
+        &effects,
+        Some(&reason),
+        &Value::Array(results),
+        now(),
+    )?;
+    if let Some((_, Some(seq))) = done {
+        state.event_log().note_head(seq);
+    }
+    Ok(true)
 }
 
 /// Runs `work` on the blocking pool.
@@ -621,7 +753,7 @@ struct Loaded {
 
 /// Takes a firing's task out of the live map however the task ends: done, failed
 /// (`trouble`), or dropped without finishing (a panic, or the runtime closing),
-/// then lets the next firing start.
+/// then lets the next firing start, after a wait when it failed.
 struct Leaving {
     state: DaemonState,
     id: String,
@@ -635,37 +767,21 @@ impl Drop for Leaving {
             (!self.done).then(|| "the task running the firing's actions failed".to_owned())
         });
         let notes = &self.state.triggers().runs;
-        let (stopping, wait) = {
+        let stopping = {
             let mut live = notes.live();
             live.firings.remove(&self.id);
-            let wait = trouble.map(|reason| {
-                let wait = live
-                    .troubled
-                    .get(&self.id)
-                    .map_or_else(|| notes.first_retry(), |t| (t.wait * 2).min(RETRY_MAX));
-                live.troubled.insert(
-                    self.id.clone(),
-                    Trouble {
-                        reason,
-                        until: Instant::now() + wait,
-                        wait,
-                    },
-                );
-                wait
-            });
-            (live.stopping, wait)
+            if trouble.is_none() {
+                // It ended cleanly: settled, finished, or put back to wait by shutdown.
+                live.troubled.remove(&self.id);
+            }
+            live.stopping
         };
+        let wait = trouble.map(|reason| notes.note_trouble_reason(&self.id, reason));
         notes.ended.notify_waiters();
-        if stopping || tokio::runtime::Handle::try_current().is_err() {
+        if stopping {
             return;
         }
-        let state = self.state.clone();
-        crate::spawn_background(async move {
-            if let Some(wait) = wait {
-                tokio::time::sleep(wait).await;
-            }
-            state.start_runs().await;
-        });
+        self.state.start_runs_after(wait.unwrap_or_default());
     }
 }
 
@@ -683,6 +799,20 @@ impl DaemonState {
             })
     }
 
+    /// Starts the firings whose turn has come after `wait`, on a task of its own.
+    fn start_runs_after(&self, wait: Duration) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let state = self.clone();
+        crate::spawn_background(async move {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            state.start_runs().await;
+        });
+    }
+
     /// The folder a trigger's commands run in: `triggers/<name>` beside `vapor.db`.
     pub(crate) fn trigger_folder(&self, name: &str) -> Option<PathBuf> {
         let db = self.database_path()?;
@@ -698,9 +828,11 @@ impl DaemonState {
         };
         if let Err(err) = self.run_chain(&id, stop).await {
             // The firing stays as the store last recorded it, claimed: the next
-            // admission after the wait settles it with this reason.
+            // admission after the wait settles it with this reason. The reason is
+            // readable by any local program, so it names the kind of failure; the
+            // log has the full text.
             eprintln!("vapord: trigger firing {id} stopped: {err}");
-            leaving.trouble = Some(format!("the daemon could not record the firing: {err}"));
+            leaving.trouble = Some(store_trouble(&err));
         }
         leaving.done = true;
     }
@@ -1361,6 +1493,58 @@ mod tests {
         assert!(
             crate::triggers_v2::tests::command_as(&state, &Writer::Person, &create("mine")).is_ok()
         );
+        // Enable and update are covered on their own: a wrapper may change its own
+        // triggers, so a disabled command trigger it owns (written here straight to
+        // the store) is still not its to enable, and a trigger of its own that runs
+        // no command is not its to change into one.
+        let wrapper = Writer::Wrapper {
+            session: "s1".into(),
+        };
+        let db = state.vapor_store().unwrap();
+        for (name, spec) in [
+            ("theirs-runs", runner_spec("theirs-runs", json!({}))),
+            (
+                "theirs-plain",
+                chain("theirs-plain", json!([{"emit": "plain"}])),
+            ),
+        ] {
+            let cmd = vapor_store::triggers::TriggerCommand {
+                request_id: format!("seed-{name}"),
+                owner: "wrapper/s1".into(),
+                target: None,
+                expected_revision: None,
+                change: vapor_store::triggers::TriggerChange::Create {
+                    name: name.into(),
+                    spec,
+                    enabled: false,
+                },
+                body: name.into(),
+            };
+            db.trigger_command("h", &cmd, now()).unwrap();
+        }
+        let enable = Bytes::from_static(
+            br#"{"request_id": "on", "command": "enable", "trigger": "theirs-runs"}"#,
+        );
+        let (status, message) =
+            crate::triggers_v2::tests::command_as(&state, &wrapper, &enable).unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        assert!(message.contains("cannot enable"), "{message}");
+        let plain_on = Bytes::from_static(
+            br#"{"request_id": "on2", "command": "enable", "trigger": "theirs-plain"}"#,
+        );
+        assert!(
+            crate::triggers_v2::tests::command_as(&state, &wrapper, &plain_on).is_ok(),
+            "its own trigger that runs nothing is its to enable"
+        );
+        let update = Bytes::from(
+            json!({"request_id": "up", "command": "update", "trigger": "theirs-plain",
+                   "definition": runner_spec("theirs-plain", json!({}))})
+            .to_string(),
+        );
+        let (status, message) =
+            crate::triggers_v2::tests::command_as(&state, &wrapper, &update).unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        assert!(message.contains("runs a command"), "{message}");
     }
 
     fn chain(name: &str, actions: Value) -> Value {
@@ -1597,7 +1781,7 @@ mod tests {
         {
             let mut live = state.triggers().runs.live();
             let trouble = live.troubled.values_mut().next().unwrap();
-            assert_eq!(trouble.wait, RETRY_FIRST);
+            assert_eq!(trouble.attempts, 1);
             trouble.until = Instant::now();
         }
         state.start_runs().await;
@@ -1608,6 +1792,176 @@ mod tests {
         assert!(!reason.contains("daemon stopped"), "{reason}");
         assert!(started.try_recv().is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // R1: a firing waiting to resume after shutdown takes no new events; they wait
+    // in a firing of their own, which runs every action for them.
+    #[tokio::test]
+    async fn events_after_a_firing_ran_part_of_its_actions_wait_in_a_new_firing() {
+        let dir = temp_dir("resume-merge");
+        let first = file_state(&dir);
+        let (tx, _polled) = mpsc::unbounded_channel();
+        *first.triggers().runs.runner.lock().unwrap() =
+            Some(Arc::new(StopsAsItEnds(first.clone(), tx)));
+        create_with(
+            &first,
+            chain("r", json!([{"run": ["./a.sh"]}, {"run": ["./b.sh"]}])),
+        );
+        first.run_triggers().await.unwrap();
+        ended(&first);
+        first.run_triggers().await.unwrap();
+        first.runs_settled(0).await;
+        assert_eq!(states(&first, "r"), vec![("starting".into(), 1)]);
+        let second = file_state(&dir);
+        let mut started = held(&second);
+        ended(&second);
+        ended(&second);
+        second.run_triggers().await.unwrap();
+        let (job, b) = started.recv().await.unwrap();
+        assert_eq!(job.argv, vec!["./b.sh"]);
+        let env: HashMap<_, _> = job.env.iter().cloned().collect();
+        assert_eq!(env["VAPOR_FIRING_COUNT"], "1");
+        assert_eq!(
+            states(&second, "r"),
+            vec![("running".into(), 1), ("starting".into(), 2)]
+        );
+        b.send(exited(0, "")).unwrap();
+        let (job, a) = started.recv().await.unwrap();
+        assert_eq!(job.argv, vec!["./a.sh"], "the new firing runs every action");
+        a.send(exited(0, "")).unwrap();
+        let (_, b) = started.recv().await.unwrap();
+        b.send(exited(0, "")).unwrap();
+        second.runs_settled(0).await;
+        drop(first);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // R2: a firing claimed in the store and waiting to be tried again after a store
+    // error still counts for its trigger's overlap policy, so a one-at-a-time
+    // trigger starts nothing else meanwhile; it holds none of the host's slots.
+    #[tokio::test]
+    async fn a_troubled_firing_counts_for_its_triggers_overlap() {
+        let (state, mut started) = with_trigger(runner_spec("r", json!({}))).await;
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        let a = firings_of(&state, "r")[0].id.clone();
+        let db = state.vapor_store().unwrap();
+        assert_eq!(db.claim_firing(&a, now()).unwrap(), Claim::Claimed);
+        state.triggers().runs.note_trouble(&a, "database is locked");
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        assert_eq!(state.start_runs().await, 0, "b waits for a");
+        assert!(started.try_recv().is_err());
+        assert_eq!(
+            states(&state, "r"),
+            vec![("running".into(), 1), ("starting".into(), 1)]
+        );
+        // Another trigger still has all the host's slots.
+        create_with(&state, runner_spec("other", json!({})));
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (job, _other) = started.recv().await.unwrap();
+        assert_eq!(job.env[1], ("VAPOR_TRIGGER_NAME".into(), "other".into()));
+    }
+
+    // R3: each failed attempt at a firing's store work doubles the wait before the
+    // next, the count is kept across claims, and after MAX_ATTEMPTS the firing is
+    // settled as failed with a reason that names the kind of failure and no path,
+    // so its trigger is not held for ever. The test moves each wait's end instead
+    // of sleeping.
+    #[tokio::test]
+    async fn a_firing_whose_store_work_keeps_failing_waits_longer_then_fails() {
+        let dir = temp_dir("backoff");
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        sql(
+            &state,
+            "CREATE TRIGGER no_start BEFORE UPDATE OF result ON trigger_firings \
+             WHEN NEW.result LIKE '%\"running\"%' \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let mut waits = Vec::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            state.runs_settled(0).await;
+            {
+                let mut live = state.triggers().runs.live();
+                let trouble = live.troubled.values_mut().next().unwrap();
+                assert_eq!(trouble.attempts, attempt);
+                let left = trouble.until.saturating_duration_since(Instant::now());
+                waits.push(left.as_secs_f64().ceil() as u64);
+                trouble.until = Instant::now();
+            }
+            state.start_runs().await;
+        }
+        assert_eq!(waits, vec![1, 2, 4, 8, 16]);
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "failed");
+        assert_eq!(
+            firing.reason.as_deref(),
+            Some(
+                "the daemon could not record the firing (a database error) 5 times; it is not tried again"
+            )
+        );
+        assert!(started.try_recv().is_err(), "the command never started");
+        assert!(state.triggers().runs.live().troubled.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // R3: a left firing that cannot be settled is tried again on the same timer,
+    // not only at the next event.
+    #[tokio::test]
+    async fn a_firing_that_cannot_be_settled_is_tried_again_after_a_wait() {
+        let dir = temp_dir("settle-error");
+        let state = file_state(&dir);
+        let _started = held(&state);
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        let id = firings_of(&state, "r")[0].id.clone();
+        // Claimed by a process that crashed before its first action.
+        let db = state.vapor_store().unwrap();
+        assert_eq!(db.claim_firing(&id, now()).unwrap(), Claim::Claimed);
+        sql(
+            &state,
+            "CREATE TRIGGER no_requeue BEFORE UPDATE OF phase ON trigger_firings \
+             WHEN NEW.phase IS NULL \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        state.start_runs().await;
+        let live = state.triggers().runs.live();
+        let trouble = live.troubled.get(&id).expect("waits to be tried again");
+        assert_eq!(trouble.attempts, 1);
+        assert!(trouble.until > Instant::now());
+        drop(live);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // R4: a firing this process runs is its task's own: an admission never claims
+    // it again, even when the store shows it waiting (its task put it back to wait
+    // and has not yet left the live map).
+    #[tokio::test]
+    async fn an_admission_never_claims_a_live_firing() {
+        let (state, mut started) = with_trigger(runner_spec("r", json!({}))).await;
+        ended(&state);
+        crate::triggers_v2::pass(&state).unwrap();
+        let id = firings_of(&state, "r")[0].id.clone();
+        let (stop, _stopped) = watch::channel(false);
+        state
+            .triggers()
+            .runs
+            .live()
+            .firings
+            .insert(id.clone(), Running { stop });
+        assert_eq!(state.start_runs().await, 0);
+        assert_eq!(firings_of(&state, "r")[0].state, "starting");
+        assert!(started.try_recv().is_err());
+        state.triggers().runs.live().firings.remove(&id);
     }
 
     // The cap applies where a command's output is read: 2048 bytes of each stream
@@ -1647,6 +2001,10 @@ mod tests {
             panic!("{:?}", ran.ended)
         };
         assert!(reason.contains("a link or a file"), "{reason}");
+        assert!(
+            reason.starts_with("triggers/r "),
+            "no machine path: {reason}"
+        );
         // The same for a link at `triggers/` itself.
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
@@ -1659,6 +2017,25 @@ mod tests {
             "made through a link"
         );
         assert!(prepare_folder(&base.join("triggers/fresh")).is_ok());
+        // A folder the person made that others can write to is refused, with how
+        // to fix it, and keeps its mode.
+        use std::os::unix::fs::PermissionsExt;
+        let open = base.join("triggers/open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ran = run_in_sandbox(job(open.clone())).await;
+        assert!(
+            matches!(&ran.ended, Ended::Failed(r) if r == "triggers/open can be written by other users, so the command did not run; run `chmod go-w` on it"),
+            "{:?}",
+            ran.ended
+        );
+        let mode = std::fs::metadata(&open).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o777, "a folder the person made keeps its mode");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            prepare_folder(&open).is_ok(),
+            "readable by others is the person's choice"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

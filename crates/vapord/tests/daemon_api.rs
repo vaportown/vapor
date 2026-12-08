@@ -3172,9 +3172,12 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    if support::rerun_in_installed_layout(
+    // The trigger command test needs the installed layout too and shares this
+    // copy of the binary, so the suite starts one.
+    if support::rerun_tests_in_installed_layout(&[
         "dispatch_persists_model_title_and_content_addressed_icon",
-    ) {
+        "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
+    ]) {
         return;
     }
     use axum::{Json, Router, routing::post};
