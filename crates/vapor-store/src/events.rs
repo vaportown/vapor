@@ -450,6 +450,57 @@ impl VaporStore {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    /// Removes the producer ids of `source` that start with `prefix` and were first
+    /// seen before `before_ms`, in transactions of at most [`PRUNE_BATCH`] rows with a
+    /// gap between them, and returns how many went. `stop` ends the run between
+    /// batches. Other producers' ids, other ids of `source`, and the id of an event the
+    /// log still holds stay.
+    ///
+    /// The daemon prunes its wrapper reports' ids this way once they are older than
+    /// the log keeps events: a wrapper repeats a report within seconds, never weeks.
+    pub fn prune_event_ids_until(
+        &self,
+        source: &str,
+        prefix: &str,
+        before_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        // Every id with the prefix sorts in [prefix, end): `end` is the prefix with its
+        // last byte raised by one.
+        let Some(last) = prefix.chars().last() else {
+            return Err("a producer id prefix is never empty".into());
+        };
+        let end = char::from_u32(last as u32 + 1)
+            .map(|next| format!("{}{next}", &prefix[..prefix.len() - last.len_utf8()]))
+            .ok_or("a producer id prefix ends in a character with no successor")?;
+        let mut removed = 0;
+        loop {
+            let gone = {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.conn.execute(
+                    "DELETE FROM event_ids WHERE source = ?1 AND id IN \
+                     (SELECT id FROM event_ids WHERE source = ?1 AND id >= ?2 AND id < ?3 \
+                      AND seen < ?4 AND NOT EXISTS (SELECT 1 FROM events \
+                        WHERE events.source = ?1 AND events.id = event_ids.id) \
+                      LIMIT ?5)",
+                    &[
+                        source.into(),
+                        prefix.into(),
+                        end.as_str().into(),
+                        int(before_ms),
+                        int(PRUNE_BATCH),
+                    ],
+                )? as u64
+            };
+            removed += gone;
+            if gone < PRUNE_BATCH || stop() {
+                return Ok(removed);
+            }
+            // The store's lock is not fair: leave a gap a waiting append can use.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// One retention batch: removes the rows in `(?1, ?2]` except the newest state row of
@@ -589,6 +640,95 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 2);
         assert_eq!(store.append_event(&keyed).unwrap(), None);
+    }
+
+    // Report ids older than the cut go, in batches, and nothing else does: a recent
+    // report id, another id of the daemon's, and another producer's id with the same
+    // prefix stay. A pruned id no longer stops its producer id from being recorded.
+    #[test]
+    fn old_report_ids_are_pruned_and_other_ids_are_kept() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let keyed = |source: &str, id: &str, at_ms: u64| {
+            let mut append = Append::built_in(
+                draft("harness.usage.observed", "a", 1),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(at_ms),
+            )
+            .unwrap();
+            append.id = Some(id.into());
+            append.source = source.into();
+            append
+        };
+        let old: Vec<Append> = (0..PRUNE_BATCH + 5)
+            .map(|n| keyed("daemon", &format!("report/s1/r{n}"), 10))
+            .collect();
+        store.append_events(&old, None).unwrap();
+        for append in [
+            keyed("daemon", "report/s1/new", 1_000),
+            keyed("daemon", "reporter-7", 10),
+            keyed("daemon", "change-7", 10),
+            keyed("trail/t1", "report/s1/r0", 10),
+            keyed("daemon", "report/s1/held", 10),
+        ] {
+            store.append_event(&append).unwrap().expect("recorded");
+        }
+        // The log keeps only the newest event, whose id is old but stays with it.
+        let newest = Retention {
+            max_age_ms: u64::MAX,
+            max_rows: 1,
+        };
+        store.prune_events(newest, 20).unwrap();
+        let ids = || -> Vec<(String, String)> {
+            let guard = store.inner.lock().unwrap();
+            guard
+                .conn
+                .query("SELECT source, id FROM event_ids ORDER BY source, id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| (row.get_string(0), row.get_string(1)))
+                .filter(|(_, id)| !id.starts_with("report/s1/r") || id == "report/s1/r0")
+                .collect()
+        };
+        let stops = std::cell::Cell::new(0);
+        let first = store
+            .prune_event_ids_until("daemon", "report/", 500, &|| {
+                stops.set(stops.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            (first, stops.get()),
+            (PRUNE_BATCH, 1),
+            "stops between batches"
+        );
+        let rest = store
+            .prune_event_ids_until("daemon", "report/", 500, &|| false)
+            .unwrap();
+        assert_eq!(rest, 5);
+        assert_eq!(
+            ids(),
+            [
+                ("daemon", "change-7"),
+                ("daemon", "report/s1/held"),
+                ("daemon", "report/s1/new"),
+                ("daemon", "reporter-7"),
+                ("trail/t1", "report/s1/r0"),
+            ]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
+        assert!(
+            store
+                .append_event(&keyed("daemon", "report/s1/r3", 600))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .append_event(&keyed("daemon", "report/s1/new", 600))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

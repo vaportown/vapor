@@ -3,8 +3,9 @@
 //! in its memory and uses for that session's lifecycle reports, and a session token
 //! for the agent inside the session.
 //!
-//! Both are issued in the answer to a report sent with the local token and live in
-//! the daemon's memory only. A daemon that restarts forgets them; the wrapper finds
+//! Both are issued in the answer to the first report sent with the local token for a
+//! session, and again only to a repeat of that same report, and live in the daemon's
+//! memory only, until it restarts or drops the pair for room. A daemon that restarts forgets them; the wrapper finds
 //! out from the 401 on its next report and presents the local token again, which
 //! the daemon writes afresh at each start, and receives a new pair. Holding them in
 //! memory means no copy of a token is ever on disk.
@@ -58,6 +59,8 @@ struct Pair {
     session: String,
     used: u64,
     reports: VecDeque<String>,
+    /// The report whose answer carried the pair. Only its repeat receives it again.
+    issued_for: String,
 }
 
 /// What a token id points at.
@@ -67,11 +70,24 @@ struct Entry {
     wrapper: bool,
 }
 
+/// A report the daemon applied to the session table and broadcast, whose log event
+/// the store did not take. Its repeat records the event and changes nothing else.
+pub(crate) struct Unlogged {
+    pub(crate) event: vapor_proto::PoolEvent,
+    /// The session record the event was filed under when it was applied.
+    pub(crate) record: Option<String>,
+}
+
+/// The most reports held for a repeat to record. Past it the oldest goes, and its
+/// repeat is applied afresh.
+const MAX_UNLOGGED: usize = 256;
+
 #[derive(Default)]
 struct Tokens {
     by_id: HashMap<String, Entry>,
     pairs: HashMap<String, Pair>,
     clock: u64,
+    unlogged: VecDeque<(String, String, Unlogged)>,
 }
 
 impl Tokens {
@@ -119,13 +135,21 @@ impl TokenNotes {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The wrapper and session tokens for `session`: the pair it holds, or a new one.
-    /// Only a report sent with the person's token asks for them.
-    pub(crate) fn issue(&self, session: &str) -> std::io::Result<(String, String)> {
+    /// The wrapper and session tokens for `session`, for the person's report `report`:
+    /// a new pair when the session has none, the pair again when `report` is the one
+    /// it was issued to (a repeat after a lost answer), and nothing otherwise, so a
+    /// second program holding the local token cannot fetch a live session's tokens.
+    pub(crate) fn issue(
+        &self,
+        session: &str,
+        report: &str,
+    ) -> std::io::Result<Option<(String, String)>> {
         let mut tokens = self.lock();
         tokens.touch(session);
         if let Some(pair) = tokens.pairs.get(session) {
-            return Ok((pair.wrapper.clone(), pair.session.clone()));
+            return Ok(
+                (pair.issued_for == report).then(|| (pair.wrapper.clone(), pair.session.clone()))
+            );
         }
         if tokens.pairs.len() >= MAX_SESSIONS
             && let Some(oldest) = tokens
@@ -145,6 +169,7 @@ impl TokenNotes {
             session_id: session_id.clone(),
             used: tokens.clock,
             reports: VecDeque::new(),
+            issued_for: report.to_owned(),
         };
         let answer = (pair.wrapper.clone(), pair.session.clone());
         for (id, secret, wrapper) in [
@@ -161,7 +186,28 @@ impl TokenNotes {
             );
         }
         tokens.pairs.insert(session.to_owned(), pair);
-        Ok(answer)
+        Ok(Some(answer))
+    }
+
+    /// Holds a report whose log event the store did not take, for its repeat.
+    pub(crate) fn hold_unlogged(&self, session: &str, id: &str, unlogged: Unlogged) {
+        let mut tokens = self.lock();
+        if tokens.unlogged.len() >= MAX_UNLOGGED {
+            tokens.unlogged.pop_front();
+        }
+        tokens
+            .unlogged
+            .push_back((session.to_owned(), id.to_owned(), unlogged));
+    }
+
+    /// Takes the held report `id` of `session`, if the daemon holds it.
+    pub(crate) fn take_unlogged(&self, session: &str, id: &str) -> Option<Unlogged> {
+        let mut tokens = self.lock();
+        let at = tokens
+            .unlogged
+            .iter()
+            .position(|(s, i, _)| s == session && i == id)?;
+        tokens.unlogged.remove(at).map(|(_, _, held)| held)
     }
 
     /// The writer a presented token stands for, if the daemon issued it. The public
@@ -224,7 +270,7 @@ mod tests {
     #[test]
     fn a_token_resolves_only_to_the_writer_and_session_it_was_issued_for() {
         let notes = TokenNotes::default();
-        let (wrapper, session) = notes.issue("s1").unwrap();
+        let (wrapper, session) = notes.issue("s1", "r1").unwrap().unwrap();
         assert_ne!(wrapper, session);
         assert_eq!(
             notes.resolve(&wrapper),
@@ -238,12 +284,14 @@ mod tests {
                 session: "s1".into()
             })
         );
-        // The same session asked again gets the same pair; another gets its own.
+        // A repeat of the report the pair was issued to gets the same pair; any other
+        // report for the session gets none; another session gets its own.
         assert_eq!(
-            notes.issue("s1").unwrap(),
-            (wrapper.clone(), session.clone())
+            notes.issue("s1", "r1").unwrap(),
+            Some((wrapper.clone(), session.clone()))
         );
-        let (other, _) = notes.issue("s2").unwrap();
+        assert_eq!(notes.issue("s1", "r2").unwrap(), None);
+        let (other, _) = notes.issue("s2", "r1").unwrap().unwrap();
         assert_eq!(
             notes.resolve(&other),
             Some(Writer::Wrapper {
@@ -272,17 +320,19 @@ mod tests {
     #[test]
     fn past_the_limit_the_least_recently_used_pair_goes() {
         let notes = TokenNotes::default();
-        let (first, _) = notes.issue("s0").unwrap();
-        let (second, _) = notes.issue("s1").unwrap();
+        let (first, _) = notes.issue("s0", "r").unwrap().unwrap();
+        let (second, _) = notes.issue("s1", "r").unwrap().unwrap();
         for n in 2..MAX_SESSIONS {
-            notes.issue(&format!("s{n}")).unwrap();
+            notes.issue(&format!("s{n}"), "r").unwrap();
         }
         // s0 was used last, so s1 is the oldest when one more arrives.
         assert!(notes.resolve(&first).is_some());
-        notes.issue("one-more").unwrap();
+        notes.issue("one-more", "r").unwrap();
         assert_eq!(notes.sessions(), MAX_SESSIONS);
         assert!(notes.resolve(&first).is_some());
         assert_eq!(notes.resolve(&second), None);
+        // The evicted session's next report with the local token gets a new pair.
+        assert!(notes.issue("s1", "r9").unwrap().is_some());
         assert!(!notes.applied("s1", "r"));
         notes.note_applied("s0", "r");
         assert!(notes.applied("s0", "r"));

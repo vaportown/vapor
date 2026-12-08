@@ -1405,11 +1405,13 @@ mod tests {
         ));
     }
 
-    // Retention removes a firing once the evaluator has passed its event, and a pass
-    // after that never fires on the event again.
-    // spec[verify trigger.fire.once]
+    // Retention removes a firing once the evaluator has passed its event, and the
+    // next pass, which starts after that event, records nothing more. A pass never
+    // decides an event behind its cursor again, so this does not show what keeps a
+    // firing the cursor has not passed: the store's
+    // `retention_keeps_every_firing_whose_key_could_be_recorded_again` does.
     #[tokio::test]
-    async fn a_pruned_firing_never_fires_again() {
+    async fn retention_after_a_pass_removes_its_firings_and_the_next_pass_adds_none() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         create(&state, "on-end");
         state.run_triggers().await.unwrap();

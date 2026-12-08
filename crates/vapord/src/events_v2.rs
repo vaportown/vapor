@@ -38,6 +38,9 @@ const STREAM_BATCH: usize = 256;
 /// as lost instead of holding up the caller.
 pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
 
+/// The start of every producer id the daemon gives a wrapper report's event.
+pub(crate) const REPORT_ID_PREFIX: &str = "report/";
+
 /// What the daemon keeps in memory for the log: the latest position, which wakes
 /// waiting readers, the person's local token, the count of broadcasts the log
 /// failed to record, whether the daemon is shutting down, which session record each
@@ -405,6 +408,15 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         .map_err(|e| format!("event retention failed: {e}")),
                     db.prune_triggers_until(TriggerRetention::DEFAULT, at, &stop)
                         .map_err(|e| format!("trigger retention failed: {e}")),
+                    // A wrapper repeats a report within seconds; its id is kept as long
+                    // as the log keeps events, and never while the log holds its event.
+                    db.prune_event_ids_until(
+                        vapor_events::DAEMON_SOURCE,
+                        REPORT_ID_PREFIX,
+                        at.saturating_sub(Retention::DEFAULT.max_age_ms),
+                        &stop,
+                    )
+                    .map_err(|e| format!("report id retention failed: {e}")),
                 ]
             })
             .await;

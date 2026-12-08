@@ -9,9 +9,16 @@
 //!
 //! An older daemon answers 404, and the reports go to `POST /v1/events/emit` as they
 //! always have. When a newer daemon refuses the route for another reason, the
-//! wrapper says why once and sends that report through v1, where the log marks it
-//! `legacy` and triggers ignore it by default.
+//! wrapper says so once, in a sentence of its own with the status code, and sends
+//! that report through v1, where the log marks it `legacy` and triggers ignore it by
+//! default. Nothing the daemon sends is ever written to the terminal.
+//!
+//! A report costs no more time than v1 emit when the daemon hangs: an attempt that
+//! timed out is not repeated, and a `/v2/meta` probe that timed out is not asked
+//! again for [`PROBE_PAUSE`]. Only failures that return at once (a refused or reset
+//! connection, a 503 from a daemon that could not record the report) are retried.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,6 +27,39 @@ use serde_json::{Value, json};
 use vapor_proto::PoolEvent;
 
 use super::{CONNECT_TIMEOUT, DaemonEndpoint, IO_TIMEOUT, http_request_async_with_auth};
+
+/// How long the wrapper sends reports through v1 after a `/v2/meta` probe timed out,
+/// before it asks again.
+const PROBE_PAUSE: Duration = Duration::from_secs(30);
+
+/// How many reasons the wrapper prints in one process, at most.
+const MAX_TOLD: usize = 4;
+
+/// The longest reason the wrapper prints.
+const MAX_REASON: usize = 160;
+
+/// Whether a failed request ran out its connect or answer timeout, as against one
+/// that failed at once. The transport names every timeout it gives up on.
+fn timed_out(err: &str) -> bool {
+    err.contains("timeout") || err.contains("timed out")
+}
+
+/// `reason` as a terminal may show it: printable ASCII only, and at most
+/// [`MAX_REASON`] characters. Reasons are the wrapper's own sentences, but one may
+/// carry a path, and a raw terminal must never receive a control sequence.
+fn printable(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(MAX_REASON)
+        .collect()
+}
 
 /// Where the daemon writes the person's local token, under the home folder.
 pub(crate) fn local_token_path(home: &Path) -> PathBuf {
@@ -75,8 +115,10 @@ struct State {
     route: Route,
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
-    /// Reasons already given for sending a report through v1.
+    /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
     told: Vec<String>,
+    /// Until when a timed-out `/v2/meta` probe is not repeated.
+    quiet_until: Option<tokio::time::Instant>,
 }
 
 /// The wrapper's side of the report route. One per client; clones share it.
@@ -92,8 +134,12 @@ pub(crate) struct Reports {
     auth: Option<String>,
     prefix: String,
     next: AtomicU64,
-    /// The waits before retrying a report the daemon did not answer.
+    /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    /// Where reasons are written: standard error, or a buffer in tests.
+    out: std::sync::Mutex<Box<dyn std::io::Write + Send>>,
 }
 
 impl std::fmt::Debug for Reports {
@@ -144,6 +190,7 @@ impl Reports {
                 route: Route::Unknown,
                 wrapper: None,
                 told: Vec::new(),
+                quiet_until: None,
             }),
             token_file,
             in_session,
@@ -151,7 +198,23 @@ impl Reports {
             prefix: format!("w{:x}-{nanos:x}", std::process::id()),
             next: AtomicU64::new(1),
             retries,
+            connect_timeout: CONNECT_TIMEOUT,
+            io_timeout: IO_TIMEOUT,
+            out: std::sync::Mutex::new(Box::new(std::io::stderr())),
         }
+    }
+
+    /// The same reports with shorter timeouts and output to `out`. For tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        mut self,
+        timeout: Duration,
+        out: Box<dyn std::io::Write + Send>,
+    ) -> Self {
+        self.connect_timeout = timeout;
+        self.io_timeout = timeout;
+        self.out = std::sync::Mutex::new(out);
+        self
     }
 
     /// The reasons given so far for sending a report through v1. For tests.
@@ -215,14 +278,22 @@ impl Reports {
         };
         let mut state = self.state.lock().await;
         if state.route == Route::Unknown {
+            // A probe timed out a moment ago: the daemon hangs, and asking again would
+            // cost this report a second timeout before v1's own.
+            if state
+                .quiet_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
+            {
+                return Sent::UseV1;
+            }
             state.route = match http_request_async_with_auth(
                 ep,
                 "GET",
                 "/v2/meta",
                 None,
                 self.auth.as_deref(),
-                CONNECT_TIMEOUT,
-                IO_TIMEOUT,
+                self.connect_timeout,
+                self.io_timeout,
             )
             .await
             {
@@ -244,7 +315,15 @@ impl Reports {
                     );
                     Route::V1
                 }
-                // Not reachable now: v1 fails the same way, and the next report asks again.
+                // The daemon hangs: v1 would wait out its own timeout on it too, so this
+                // report is dropped, as v1 drops it, and the next reports go through
+                // v1 for a while without asking.
+                Err(err) if timed_out(&err.to_string()) => {
+                    state.quiet_until = Some(tokio::time::Instant::now() + PROBE_PAUSE);
+                    return Sent::Done;
+                }
+                // Not reachable now: v1 fails the same way at once, and the next report
+                // asks again.
                 Err(_) => return Sent::UseV1,
             };
         }
@@ -273,8 +352,8 @@ impl Reports {
                 "/v2/events/reports",
                 Some(body.as_bytes()),
                 Some(&token),
-                CONNECT_TIMEOUT,
-                IO_TIMEOUT,
+                self.connect_timeout,
+                self.io_timeout,
             )
             .await;
             match answer {
@@ -291,7 +370,7 @@ impl Reports {
                 // The daemon was replaced by one that predates the route.
                 Ok(answer) if answer.status == 404 => {
                     state.route = Route::V1;
-                    self.tell(&mut state, "the daemon no longer serves reports".into());
+                    self.tell(&mut state, "the daemon answered 404 for a report".into());
                     return Sent::UseV1;
                 }
                 // The daemon restarted and forgot the wrapper token, or wrote a new
@@ -300,38 +379,51 @@ impl Reports {
                     refused = true;
                     state.wrapper = None;
                 }
+                // The daemon's own words are never printed: a listener on its port
+                // could send anything.
                 Ok(answer) if answer.status < 500 => {
-                    let error = serde_json::from_slice::<Value>(&answer.body)
-                        .ok()
-                        .and_then(|v| v["error"].as_str().map(str::to_owned))
-                        .unwrap_or_default();
                     self.tell(
                         &mut state,
-                        format!("the daemon refused a report ({}): {error}", answer.status),
+                        format!("the daemon answered {} for a report", answer.status),
                     );
                     return Sent::UseV1;
                 }
-                // No answer, or the daemon could not store it: the same report again,
-                // which the daemon applies once however often it arrives. After the
-                // last retry it is dropped, as v1 drops what an absent daemon misses;
-                // sending it through v1 could record it a second time.
-                _ => match retries.next() {
+                // The daemon could not record it, or the connection failed at once: the
+                // same report again, which the daemon applies once however often it
+                // arrives. After the last retry it is dropped, as v1 drops what an
+                // absent daemon misses; sending it through v1 could record it twice.
+                Ok(answer) if answer.status == 503 => match retries.next() {
                     Some(wait) => tokio::time::sleep(*wait).await,
                     None => return Sent::Done,
                 },
+                Err(err) if !timed_out(&err.to_string()) => match retries.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => return Sent::Done,
+                },
+                // A timeout, or another failure of the daemon's: not repeated, so a
+                // hanging daemon costs one timeout per report, as v1 emit does.
+                _ => return Sent::Done,
             }
         }
     }
 
-    /// Says once why reports go through v1, on standard error. The terminal is in raw
-    /// mode during a session, so the line ends with a carriage return too.
+    /// Says once why reports go through v1, on standard error, as the wrapper's other
+    /// warnings during a session do; it has no log of its own. The terminal is in raw
+    /// mode during a session, so the line ends with a carriage return too. Reasons
+    /// are the wrapper's own sentences, made printable, and at most [`MAX_TOLD`] are
+    /// printed in one process.
     fn tell(&self, state: &mut State, reason: String) {
-        if !state.told.contains(&reason) {
-            eprint!(
-                "vapor: this session reports through the older event route, which triggers ignore: {reason}\r\n"
-            );
-            state.told.push(reason);
+        let reason = printable(&reason);
+        if state.told.len() >= MAX_TOLD || state.told.contains(&reason) {
+            return;
         }
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write!(
+            out,
+            "vapor: this session reports through the older event route, which triggers ignore: {reason}\r\n"
+        );
+        let _ = out.flush();
+        state.told.push(reason);
     }
 }
 
@@ -391,6 +483,19 @@ mod tests {
                 };
                 let (status, answer) = handler(&request);
                 log.lock().unwrap().push(request);
+                match status {
+                    // Never answer, as a hanging daemon does.
+                    0 => {
+                        tokio::spawn(async move {
+                            let _held = sock;
+                            std::future::pending::<()>().await;
+                        });
+                        continue;
+                    }
+                    // Close without an answer, at once.
+                    1 => continue,
+                    _ => {}
+                }
                 let answer = answer.to_string();
                 let response = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -625,7 +730,10 @@ mod tests {
             reason: "limit".into(),
         };
         assert_eq!(reports.send(&ep, &limit).await, Sent::UseV1);
-        assert!(reports.told().await[0].contains("only its own session"));
+        assert_eq!(
+            reports.told().await,
+            ["the daemon answered 403 for a report"]
+        );
         assert_eq!(
             reports.send(&ep, &ended("s1")).await,
             Sent::Done,
@@ -653,5 +761,110 @@ mod tests {
         // Debug output never shows the wrapper token.
         assert!(!format!("{reports:?}").contains("w-2"));
         let _ = std::fs::remove_file(file);
+    }
+
+    /// A writer the tests read back.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Screen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // A listener on the daemon's port that offers the route and then refuses every
+    // report with a terminal control sequence, a different one each time, and a
+    // different status: no byte of it reaches the terminal, and the wrapper prints a
+    // few sentences of its own at most, however many reports it refuses.
+    #[tokio::test]
+    async fn nothing_the_daemon_sends_reaches_the_terminal() {
+        let count = Arc::new(Mutex::new(0u16));
+        let next = Arc::clone(&count);
+        let (ep, _) = mock(Arc::new(move |seen: &Seen| {
+            meta(seen).unwrap_or_else(|| {
+                let mut n = next.lock().unwrap();
+                *n += 1;
+                (
+                    404 + *n,
+                    json!({"error": format!("\u{1b}]52;c;cm0gLXJmIH4={n}\u{7}\u{1b}[2J\u{1b}[H")}),
+                )
+            })
+        }))
+        .await;
+        let screen = Screen::default();
+        let reports = Reports::new(
+            Some(token_file("screen", "local-secret")),
+            false,
+            None,
+            vec![],
+        )
+        .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+        for _ in 0..12 {
+            assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::UseV1);
+        }
+        let printed = screen.0.lock().unwrap().clone();
+        assert!(
+            printed
+                .iter()
+                .all(|&b| b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)),
+            "{:?}",
+            String::from_utf8_lossy(&printed)
+        );
+        let text = String::from_utf8(printed).unwrap();
+        assert!(!text.contains("cm0g"), "{text}");
+        assert_eq!(text.matches("\r\n").count(), MAX_TOLD, "{text}");
+        assert_eq!(printable("a\u{1b}[2Jb\u{7}"), "a?[2Jb?");
+        assert_eq!(printable(&"x".repeat(500)).len(), MAX_REASON);
+    }
+
+    // A hanging daemon costs one timeout per report, as v1 emit does: a probe that
+    // timed out is not asked again for a while, and a report that timed out is not
+    // sent again. A connection that fails at once is retried.
+    #[tokio::test]
+    async fn a_hanging_daemon_costs_one_timeout_per_report() {
+        let quick = Duration::from_millis(50);
+        let (hung, seen) = mock(Arc::new(|_: &Seen| (0, json!({})))).await;
+        let reports = Reports::new(
+            Some(token_file("hung", "local-secret")),
+            false,
+            None,
+            vec![Duration::ZERO, Duration::ZERO],
+        )
+        .for_test(quick, Box::new(Screen::default()));
+        assert_eq!(reports.send(&hung, &started("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&hung, &ended("s1")).await, Sent::UseV1);
+        assert_eq!(lines(&seen).len(), 1, "one probe, not asked again");
+
+        let (slow, seen) = mock(Arc::new(|seen: &Seen| meta(seen).unwrap_or((0, json!({}))))).await;
+        let reports = Reports::new(
+            Some(token_file("slow", "local-secret")),
+            false,
+            None,
+            vec![Duration::ZERO, Duration::ZERO],
+        )
+        .for_test(quick, Box::new(Screen::default()));
+        assert_eq!(reports.send(&slow, &ended("s1")).await, Sent::Done);
+        assert_eq!(lines(&seen).len(), 2, "the probe and one attempt");
+
+        let (closing, seen) =
+            mock(Arc::new(|seen: &Seen| meta(seen).unwrap_or((1, json!({}))))).await;
+        let reports = Reports::new(
+            Some(token_file("closing", "local-secret")),
+            false,
+            None,
+            vec![Duration::ZERO, Duration::ZERO],
+        )
+        .for_test(quick, Box::new(Screen::default()));
+        assert_eq!(reports.send(&closing, &ended("s1")).await, Sent::Done);
+        assert_eq!(
+            lines(&seen).len(),
+            4,
+            "the probe, the report, and two retries"
+        );
     }
 }

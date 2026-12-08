@@ -16,7 +16,7 @@ $ vapor event ls --type user.
      433  2026-12-08T10:14:40.236Z  user.session-failed         trigger/t-5f1c0a2b9e3d4471   internal
 ```
 
-The wrapper reports the session's start, activity, title, harness switches, limits, and end to `vapord` with a token the daemon gave it for that session, so those events are `internal`. A wrapper from a release before this one, or one that cannot read the local token, reports through `POST /v1/events/emit`, and a trigger ignores those `legacy` events unless it asks for them (see [the event log](events.md#tokens)).
+The wrapper reports the session's start, activity, title, harness switches, limits, and end to `vapord` with a token the daemon gave it for that session, so those events are `internal`. When the store cannot record a session's ending after the wrapper's tries, that ending is not in the log, no trigger fires on it, and `/v2/meta` counts it in `log.lost`. A wrapper from a release before this one, or one that cannot read the local token, reports through `POST /v1/events/emit`, and a trigger ignores those `legacy` events unless it asks for them (see [the event log](events.md#tokens)).
 
 ## What a trigger holds
 
@@ -73,7 +73,7 @@ Events that retention removed before the daemon decided them are not evaluated. 
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger as if it were enabled and created before the event, with no firing in progress. Records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 
-Each command prints the daemon's answer as JSON. The CLI sends writes only to a daemon on this machine. When `VAPOR_SESSION_TOKEN` is set it sends that token and never reads the local token, which the daemon refuses for trigger writes at this version. Otherwise it uses `VAPOR_AUTH_TOKEN` when set, for a daemon started with `--auth-token`, and else the local token the daemon writes to `~/.local/share/vapor/local-token` at each start. It never sends a cloud token, and refuses a write when `VAPOR_DAEMON_URL` names another host. A daemon run with a non-default state path keeps its token elsewhere, so the CLI's writes to it are refused with 401 unless `VAPOR_AUTH_TOKEN` is set. `--match` and `--file` must hold one JSON object each.
+Each command prints the daemon's answer as JSON. The CLI sends writes only to the configured local address, a loopback port or a Unix socket (see [tokens](events.md#tokens) for what that does and does not protect). When `VAPOR_SESSION_TOKEN` is set it sends that token and never reads the local token, which the daemon refuses for trigger writes at this version. Otherwise it uses `VAPOR_AUTH_TOKEN` when set, for a daemon started with `--auth-token`, and else the local token the daemon writes to `~/.local/share/vapor/local-token` at each start. It never sends a cloud token, and refuses a write when `VAPOR_DAEMON_URL` names another host. A daemon run with a non-default state path keeps its token elsewhere, so the CLI's writes to it are refused with 401 unless `VAPOR_AUTH_TOKEN` is set. `--match` and `--file` must hold one JSON object each.
 
 When a trigger listens for a registered type this daemon does not record yet, the write succeeds and its answer lists a warning in `warnings`. Such a trigger does not fire until a later version records the type.
 

@@ -844,13 +844,37 @@ impl DaemonState {
     /// arrived with a wrapper token or the person's local token. Its log event is
     /// `internal` and carries `id`, so the log records it at most once however often
     /// the wrapper repeats it.
-    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) {
-        self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id));
+    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) -> (Option<u64>, Option<String>) {
+        self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id))
+    }
+
+    /// Records the log event of a report already applied to the session table and
+    /// broadcast, whose append the store did not take, under the session record it was
+    /// filed under then. Changes nothing else. Returns its position when recorded.
+    pub(crate) fn record_report(
+        &self,
+        event: &PoolEvent,
+        record: Option<&str>,
+        id: &str,
+    ) -> Option<u64> {
+        crate::events_v2::record(
+            self,
+            event,
+            vapor_events::Origin::INTERNAL,
+            record,
+            Some(id),
+        )
     }
 
     /// [`Self::emit_event_as`], giving the event the broadcast stands for the
-    /// producer id `id` when there is one.
-    fn emit_event_with(&self, event: PoolEvent, origin: vapor_events::Origin, id: Option<&str>) {
+    /// producer id `id` when there is one. Returns the event's position in the log,
+    /// when the log took it, and the session record it was filed under.
+    fn emit_event_with(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        id: Option<&str>,
+    ) -> (Option<u64>, Option<String>) {
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -890,7 +914,7 @@ impl DaemonState {
         } else {
             self.publish_as(event, origin, record.as_deref(), id)
         };
-        let origin = seq.map_or(origin, |seq| origin.caused_by(seq));
+        let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -910,9 +934,9 @@ impl DaemonState {
                 }
                 // The row goes away, but plugins still hear that the session ended.
                 self.note_lifecycle(&task);
-                self.publish_removal(&task.id, origin);
+                self.publish_removal(&task.id, caused);
             } else {
-                self.publish_session(&task.id, origin);
+                self.publish_session(&task.id, caused);
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
@@ -923,6 +947,7 @@ impl DaemonState {
                 });
             }
         }
+        (seq, record)
     }
 
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins

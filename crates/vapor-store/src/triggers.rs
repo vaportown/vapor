@@ -596,7 +596,9 @@ impl VaporStore {
 
     /// Removes finished firings and stored commands beyond `policy`, in transactions
     /// of at most [`PRUNE_BATCH`] rows with a gap between them, and returns how many
-    /// rows went. `stop` ends the run between batches, as at shutdown.
+    /// rows went. `stop` ends the run between batches, as at shutdown. A failure in one
+    /// trigger's batch skips the rest of that trigger, never the other triggers or the
+    /// commands; the run then answers with every failure and the count it removed.
     ///
     /// A firing is never removed while its key could be recorded again: a firing of
     /// an event is removed only once the evaluator's cursor has passed that event, and
@@ -612,14 +614,19 @@ impl VaporStore {
     ) -> Result<u64, String> {
         let aged = now_ms.saturating_sub(policy.max_age_ms);
         let settled = now_ms.saturating_sub(policy.min_age_ms);
+        let mut failures = Vec::new();
         let triggers: Vec<String> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            match guard
                 .conn
-                .query("SELECT id FROM trigger_records ORDER BY id", &[])?
-                .iter()
-                .map(|row| row.get_string(0))
-                .collect()
+                .query("SELECT id FROM trigger_records ORDER BY id", &[])
+            {
+                Ok(rows) => rows.iter().map(|row| row.get_string(0)).collect(),
+                Err(err) => {
+                    failures.push(format!("listing triggers: {err}"));
+                    Vec::new()
+                }
+            }
         };
         let mut removed = 0;
         let mut first = true;
@@ -629,41 +636,70 @@ impl VaporStore {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         };
+        let answer = |removed: u64, failures: Vec<String>| {
+            if failures.is_empty() {
+                Ok(removed)
+            } else {
+                Err(format!("removed {removed} rows; {}", failures.join("; ")))
+            }
+        };
         for trigger in &triggers {
             loop {
                 if stop() {
-                    return Ok(removed);
+                    return answer(removed, failures);
                 }
                 pause(&mut first);
-                let gone = {
+                let batch = {
                     let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .conn
-                        .with_tx(|conn| prune_firings(conn, trigger, policy, aged, settled))?
+                    guard.conn.with_tx(|conn| {
+                        #[cfg(test)]
+                        if FAIL_PRUNE
+                            .with(|fail| fail.borrow().as_deref() == Some(trigger.as_str()))
+                        {
+                            return Err("failed for the test".to_string());
+                        }
+                        prune_firings(conn, trigger, policy, aged, settled)
+                    })
                 };
-                removed += gone;
-                if gone < PRUNE_BATCH {
-                    break;
+                match batch {
+                    Ok(gone) => {
+                        removed += gone;
+                        if gone < PRUNE_BATCH {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        failures.push(format!("firings of {trigger}: {err}"));
+                        break;
+                    }
                 }
             }
         }
         loop {
             if stop() {
-                return Ok(removed);
+                return answer(removed, failures);
             }
             pause(&mut first);
-            let gone = {
+            let batch = {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.conn.execute(
                     "DELETE FROM trigger_commands WHERE request_id IN \
                      (SELECT request_id FROM trigger_commands WHERE created < ?1 \
                       ORDER BY created LIMIT ?2)",
                     &[int(aged), int(PRUNE_BATCH)],
-                )? as u64
+                )
             };
-            removed += gone;
-            if gone < PRUNE_BATCH {
-                return Ok(removed);
+            match batch {
+                Ok(gone) => {
+                    removed += gone as u64;
+                    if (gone as u64) < PRUNE_BATCH {
+                        return answer(removed, failures);
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("commands: {err}"));
+                    return answer(removed, failures);
+                }
             }
         }
     }
@@ -693,6 +729,12 @@ impl TriggerRetention {
 
 /// How many rows one retention transaction removes from the trigger tables.
 pub const PRUNE_BATCH: u64 = 200;
+
+#[cfg(test)]
+thread_local! {
+    /// A trigger whose retention batch fails, for tests.
+    static FAIL_PRUNE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
 /// One retention batch for one trigger's firings: finished ones only, of an event the
 /// evaluator has passed, past the age or the count; or by hand, past the age.
@@ -1572,6 +1614,61 @@ mod tests {
             6
         );
         assert!(store.firings(&row.id, 10).unwrap().is_empty());
+    }
+
+    // A failure in one trigger's batch is reported, and the other triggers' firings
+    // and the stored commands are pruned all the same.
+    #[test]
+    fn a_failed_batch_of_one_trigger_does_not_stop_the_others() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let first = create(&store, "r1", "a-first");
+        let second = create(&store, "r2", "b-second");
+        for row in [&first, &second] {
+            store
+                .record_firings(HOST, None, None, &[firing(row, "manual/x", None)], now(2))
+                .unwrap();
+        }
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE trigger_firings SET state = 'done'", &[])
+            .unwrap();
+        let policy = TriggerRetention {
+            max_age_ms: 100,
+            ..TriggerRetention::DEFAULT
+        };
+        let failing = if first.id < second.id {
+            &first
+        } else {
+            &second
+        };
+        let other = if failing.id == first.id {
+            &second
+        } else {
+            &first
+        };
+        FAIL_PRUNE.with(|fail| *fail.borrow_mut() = Some(failing.id.clone()));
+        let err = store
+            .prune_triggers_until(policy, 1_000, &|| false)
+            .unwrap_err();
+        FAIL_PRUNE.with(|fail| *fail.borrow_mut() = None);
+        assert!(
+            err.contains("failed for the test") && err.contains(&failing.id),
+            "{err}"
+        );
+        assert_eq!(store.firings(&failing.id, 10).unwrap().len(), 1);
+        assert!(store.firings(&other.id, 10).unwrap().is_empty());
+        let commands = store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query("SELECT count(*) FROM trigger_commands", &[])
+            .unwrap()[0]
+            .get_u64(0);
+        assert_eq!(commands, 0, "the commands were pruned too");
     }
 
     #[test]
