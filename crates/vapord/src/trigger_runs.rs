@@ -2,15 +2,17 @@
 //! standard input, off the evaluator's pass and off the async runtime's threads.
 //!
 //! The pass records a firing of a trigger that runs a command as `starting` and
-//! moves on. [`DaemonState::spawn_runs`] then starts the firings whose turn has
+//! moves on. [`DaemonState::start_runs`] then starts the firings whose turn has
 //! come, in the order they were recorded: at most [`MAX_RUNS`] commands at once
 //! across every trigger, and for each trigger as many as its overlap policy allows.
 //! Each firing's actions run in order on a task of their own; a command waits on its
 //! pipes and its process, never on a lock.
 //!
-//! Lock order: `RunNotes::live`, then the store's lock, one short transaction at a
-//! time. A running command holds neither, nor the pass lock, the report lock, or the
-//! publish order lock. Nothing takes `live` while holding the store's lock.
+//! Lock order: an admission holds `RunNotes::admitting` (on the blocking pool only),
+//! and under it takes either `RunNotes::live` or the store's lock, never both at
+//! once. Elsewhere `live` is held only to read or change the map. A running command
+//! holds no lock: not these, the pass lock, the report lock, or the publish order
+//! lock.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -24,7 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use vapor_events::Append;
-use vapor_store::triggers::FiringRow;
+use vapor_store::triggers::{Claim, FiringRow, RunEnd};
 use vapor_store::{EventFilter, VaporStore};
 use vapor_triggers::{Action, Armed, Definition, may_start};
 
@@ -39,6 +41,14 @@ pub(crate) const MAX_RUNS: usize = 4;
 pub(crate) const KEEP_OUTPUT: u64 = 2048;
 /// How long shutdown waits for running commands to be stopped and recorded.
 pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(2);
+/// How many times a command marked safe to repeat is run again after it was
+/// interrupted (a crash or a shutdown while it ran). Past that its result is unknown,
+/// so a daemon that keeps crashing never runs it without end.
+pub(crate) const MAX_INTERRUPTIONS: u64 = 3;
+/// The first wait before a firing whose store work failed is tried again, doubled
+/// up to [`RETRY_MAX`], as the evaluator waits after a failed pass.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 /// The sandbox policy every trigger command runs under: its folder readable, the
 /// folder's `data` writable, nothing else written.
 const POLICY: &str = "private-data";
@@ -107,6 +117,8 @@ struct Live {
     firings: HashMap<String, Running>,
     /// Shutdown began: nothing more starts.
     stopping: bool,
+    /// Firings whose store work failed, waiting before they are tried again.
+    troubled: HashMap<String, Trouble>,
 }
 
 struct Running {
@@ -114,15 +126,31 @@ struct Running {
     stop: watch::Sender<bool>,
 }
 
+struct Trouble {
+    reason: String,
+    until: Instant,
+    wait: Duration,
+}
+
 /// What the daemon keeps about running commands.
+///
+/// Lock order: `admitting`, then `live` or the store's lock, never both of those
+/// at once. `admitting` is held for a whole admission and is taken only on the
+/// blocking pool. `live` is held only to read or change the map, never across
+/// store work or an await, so the async threads that take it never wait on the
+/// store.
 #[derive(Default)]
 pub(crate) struct RunNotes {
+    admitting: StdMutex<()>,
     live: StdMutex<Live>,
     /// Told each time a command's end is recorded.
     ended: Notify,
     /// Tests run commands through this instead of the sandbox.
     #[cfg(test)]
     pub(crate) runner: StdMutex<Option<Arc<dyn Runner>>>,
+    /// Tests set the wait before a troubled firing is tried again.
+    #[cfg(test)]
+    pub(crate) retry: StdMutex<Option<Duration>>,
 }
 
 impl std::fmt::Debug for RunNotes {
@@ -152,6 +180,14 @@ impl RunNotes {
             return runner.run(job);
         }
         Box::pin(run_in_sandbox(job))
+    }
+
+    fn first_retry(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = *self.retry.lock().unwrap_or_else(|e| e.into_inner()) {
+            return wait;
+        }
+        RETRY_FIRST
     }
 }
 
@@ -371,113 +407,198 @@ fn safe_to_repeat(trigger: Option<&Armed>, firing: &FiringRow, index: usize) -> 
         })
 }
 
-/// A command an earlier process started and never recorded the end of: the daemon
-/// crashed or was stopped while it ran. Its firing goes back to waiting when its
-/// trigger marks the command safe to repeat; otherwise it is finished as unknown,
-/// its chain stops, and a `trigger.action.failed` event with the outcome `unknown`
-/// reports it.
+/// Where a firing's actions resume: the index of the first action its stored
+/// result has not finished, and how many times the command there was interrupted.
+/// A command left running or interrupted is that action; otherwise the action after
+/// the last one the result holds.
+fn resume_point(results: &[Value]) -> (usize, u64) {
+    match results.last() {
+        Some(last) if matches!(last["run"].as_str(), Some("running" | "interrupted")) => {
+            (results.len() - 1, last["interrupted"].as_u64().unwrap_or(0))
+        }
+        _ => (results.len(), 0),
+    }
+}
+
+/// A result entry for a command put back to wait after its `n`th interruption.
+fn interrupted(n: u64) -> Value {
+    json!({ "run": "interrupted", "interrupted": n })
+}
+
+/// A firing this process does not run and the store holds as claimed: an earlier
+/// process, or a task of this one that failed (`trouble` says why), left it.
+///
+/// - No command was in flight: the firing goes back to waiting, to resume where it
+///   stopped.
+/// - A command marked safe to repeat was in flight and has been interrupted at most
+///   [`MAX_INTERRUPTIONS`] times: the firing goes back to waiting and resumes at
+///   that command, keeping what the actions before it did.
+/// - Otherwise the firing finishes as unknown, its chain stops, and a
+///   `trigger.action.failed` event with the outcome `unknown` reports it.
 // spec[impl trigger.fire.unknown-reported]
 // spec[impl trigger.fire.unknown-no-repeat]
 // spec[impl trigger.action.chain-stops]
-fn recover(state: &DaemonState, db: &VaporStore, triggers: &[Armed], firing: &FiringRow) {
+fn recover(
+    state: &DaemonState,
+    db: &VaporStore,
+    triggers: &[Armed],
+    firing: &FiringRow,
+    trouble: Option<&str>,
+) -> Result<(), String> {
     let mut results = match &firing.result {
         Some(Value::Array(list)) => list.clone(),
         _ => Vec::new(),
     };
-    let index = results.len().saturating_sub(1);
-    let trigger = triggers.iter().find(|t| t.id == firing.trigger);
-    // An empty result: the firing was claimed and none of its actions had started.
-    let outcome = if results.is_empty() || safe_to_repeat(trigger, firing, index) {
-        db.requeue_firing(&firing.id, &json!([]), now())
-            .map(|_| None)
-    } else {
-        if let Some(slot) = results.get_mut(index) {
-            *slot = json!({ "run": "unknown" });
-        }
-        let name = trigger.map_or("", |t| t.definition.name.as_str());
-        ended_event(
-            &state.host_id().0,
-            firing,
-            name,
-            index,
-            true,
-            json!({ "outcome": "unknown" }),
-        )
-        .and_then(|report| {
-            db.finish_unknown(
-                &firing.id,
-                &[report],
-                UNKNOWN_REASON,
-                &Value::Array(results),
-                now(),
-            )
-        })
-        .map(|done| done.and_then(|(_, last)| last))
-    };
-    match outcome {
-        Ok(Some(seq)) => state.event_log().note_head(seq),
-        Ok(None) => {}
-        // The next admission finds it again.
-        Err(err) => eprintln!("vapord: could not settle firing {}: {err}", firing.id),
+    let in_flight = results.last().is_some_and(|r| r["run"] == "running");
+    if !in_flight {
+        db.requeue_firing(&firing.id, None, now())?;
+        return Ok(());
     }
+    let index = results.len() - 1;
+    let times = results[index]["interrupted"].as_u64().unwrap_or(0) + 1;
+    let trigger = triggers.iter().find(|t| t.id == firing.trigger);
+    let safe = safe_to_repeat(trigger, firing, index);
+    if safe && times <= MAX_INTERRUPTIONS {
+        results[index] = interrupted(times);
+        db.requeue_firing(&firing.id, Some(&Value::Array(results)), now())?;
+        return Ok(());
+    }
+    let reason = match (safe, trouble) {
+        (true, _) => format!(
+            "the command was interrupted {times} times, so whether it finished is not known; it is not run again"
+        ),
+        (false, Some(trouble)) => {
+            format!("{trouble}, so whether the command finished is not known; it is not run again")
+        }
+        (false, None) => UNKNOWN_REASON.to_owned(),
+    };
+    results[index] = json!({ "run": "unknown" });
+    let name = trigger.map_or("", |t| t.definition.name.as_str());
+    let report = ended_event(
+        &state.host_id().0,
+        firing,
+        name,
+        index,
+        true,
+        json!({ "outcome": "unknown" }),
+    )?;
+    let done = db.finish_unknown(
+        &firing.id,
+        &[report],
+        &reason,
+        &Value::Array(results),
+        now(),
+    )?;
+    if let Some((_, Some(seq))) = done {
+        state.event_log().note_head(seq);
+    }
+    Ok(())
 }
 
-/// Settles what an earlier process left running and picks the firings to start
-/// now, marking them live. Runs on the blocking pool.
-fn admit(state: &DaemonState) -> Result<Vec<(String, watch::Receiver<bool>)>, String> {
+/// One admission: settles what this process does not run and the store holds as
+/// claimed, then claims and starts the waiting firings whose turn has come, each on
+/// a task of its own, and returns how many started. Runs on the blocking pool.
+///
+/// A firing is claimed in the store, marked live, and given its task with nothing
+/// between that can fail, so a live firing always has a task. A store error stops
+/// the scan; the firings started before it run.
+fn admit(state: &DaemonState) -> usize {
     let notes = &state.triggers().runs;
-    let db = state.vapor_store().map_err(|e| e.to_string())?;
-    let mut live = notes.live();
-    if live.stopping {
-        return Ok(Vec::new());
-    }
-    let (_, triggers) = armed(state, &db)?;
-    // A firing the store holds as running and this process does not run was
-    // started by an earlier process. Each firing is settled on its own: one that
-    // cannot be is retried at the next admission, and the others go on.
-    for firing in db.running_firings()? {
-        if !live.firings.contains_key(&firing.id) {
-            recover(state, &db, &triggers, &firing);
+    let _admitting = notes.admitting.lock().unwrap_or_else(|e| e.into_inner());
+    let at = Instant::now();
+    let (live_ids, mut running, troubled, mut free) = {
+        let live = notes.live();
+        if live.stopping {
+            return 0;
         }
-    }
-    let mut running: HashMap<String, usize> = HashMap::new();
-    for run in live.firings.values() {
-        *running.entry(run.trigger.clone()).or_default() += 1;
-    }
-    let mut started = Vec::new();
-    for firing in db.starting_firings()? {
-        if live.firings.len() >= MAX_RUNS {
-            break;
+        let mut running: HashMap<String, usize> = HashMap::new();
+        for run in live.firings.values() {
+            *running.entry(run.trigger.clone()).or_default() += 1;
         }
-        if firing.state != "starting" {
-            continue;
-        }
-        let Some(trigger) = triggers
+        let troubled: HashMap<String, (String, bool)> = live
+            .troubled
             .iter()
-            .find(|t| t.id == firing.trigger && t.definition.runs())
-        else {
-            continue;
-        };
-        let count = running.entry(trigger.id.clone()).or_default();
-        if !may_start(trigger.definition.overlap, *count) {
-            continue;
+            .map(|(id, t)| (id.clone(), (t.reason.clone(), t.until > at)))
+            .collect();
+        let ids: std::collections::HashSet<String> = live.firings.keys().cloned().collect();
+        (
+            ids,
+            running,
+            troubled,
+            MAX_RUNS.saturating_sub(live.firings.len()),
+        )
+    };
+    let waiting = |id: &str| troubled.get(id).is_some_and(|(_, wait)| *wait);
+    let mut started = 0;
+    let scanned = (|| -> Result<(), String> {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        let (_, triggers) = armed(state, &db)?;
+        // Each left firing is settled on its own: one that cannot be is tried
+        // again at the next admission, and the others go on.
+        for firing in db.running_firings()? {
+            if live_ids.contains(&firing.id) || waiting(&firing.id) {
+                continue;
+            }
+            let trouble = troubled.get(&firing.id).map(|(reason, _)| reason.as_str());
+            if let Err(err) = recover(state, &db, &triggers, &firing, trouble) {
+                eprintln!("vapord: could not settle firing {}: {err}", firing.id);
+            }
         }
-        // Claimed in the store as it is admitted, so no event folds into a firing
-        // whose command has read its count. One changed since it was recorded is
-        // started all the same: its task finishes it with the reason.
-        db.begin_run(&firing.id, &[], &json!([]), now())?;
-        *count += 1;
-        let (stop, stopped) = watch::channel(false);
-        live.firings.insert(
-            firing.id.clone(),
-            Running {
-                trigger: firing.trigger.clone(),
-                stop,
-            },
-        );
-        started.push((firing.id, stopped));
+        for firing in db.starting_firings()? {
+            if free == 0 {
+                break;
+            }
+            if firing.state != "starting" || waiting(&firing.id) {
+                continue;
+            }
+            let Some(trigger) = triggers
+                .iter()
+                .find(|t| t.id == firing.trigger && t.definition.runs())
+            else {
+                continue;
+            };
+            let count = running.entry(trigger.id.clone()).or_default();
+            if !may_start(trigger.definition.overlap, *count) {
+                continue;
+            }
+            // Claimed in the store as it is admitted, so no event folds into a
+            // firing whose command has read its count.
+            match db.claim_firing(&firing.id, now())? {
+                Claim::Claimed => {}
+                Claim::Changed => {
+                    if let Err(err) = finish(state, &db, &firing) {
+                        eprintln!("vapord: could not finish firing {}: {err}", firing.id);
+                    }
+                    continue;
+                }
+                Claim::Taken => continue,
+            }
+            *count += 1;
+            free -= 1;
+            let stopped = {
+                let mut live = notes.live();
+                live.troubled.remove(&firing.id);
+                // A shutdown that began during this admission stops it at once.
+                let (stop, stopped) = watch::channel(live.stopping);
+                live.firings.insert(
+                    firing.id.clone(),
+                    Running {
+                        trigger: firing.trigger.clone(),
+                        stop,
+                    },
+                );
+                stopped
+            };
+            let task = state.clone();
+            crate::spawn_background(async move { task.run_firing(firing.id, stopped).await });
+            started += 1;
+        }
+        Ok(())
+    })();
+    if let Err(err) = scanned {
+        eprintln!("vapord: could not start trigger commands: {err}");
     }
-    Ok(started)
+    started
 }
 
 /// Runs `work` on the blocking pool.
@@ -498,36 +619,68 @@ struct Loaded {
     event: String,
 }
 
-impl DaemonState {
-    /// Starts every firing whose turn has come, each on a task of its own, and
-    /// returns how many started. The evaluator calls it after each pass.
-    pub(crate) async fn start_runs(&self) -> usize {
-        let admitted = {
-            let state = self.clone();
-            blocking(move || admit(&state)).await
-        };
-        match admitted {
-            Ok(admitted) => {
-                let started = admitted.len();
-                for (firing, stop) in admitted {
-                    let state = self.clone();
-                    crate::spawn_background(async move { state.run_firing(firing, stop).await });
-                }
-                started
-            }
-            Err(err) => {
-                eprintln!("vapord: could not start trigger commands: {err}");
-                0
-            }
-        }
-    }
+/// Takes a firing's task out of the live map however the task ends: done, failed
+/// (`trouble`), or dropped without finishing (a panic, or the runtime closing),
+/// then lets the next firing start.
+struct Leaving {
+    state: DaemonState,
+    id: String,
+    trouble: Option<String>,
+    done: bool,
+}
 
-    /// [`Self::start_runs`] on a task of its own, for a command that ended.
-    fn spawn_runs(&self) {
-        let state = self.clone();
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let trouble = self.trouble.take().or_else(|| {
+            (!self.done).then(|| "the task running the firing's actions failed".to_owned())
+        });
+        let notes = &self.state.triggers().runs;
+        let (stopping, wait) = {
+            let mut live = notes.live();
+            live.firings.remove(&self.id);
+            let wait = trouble.map(|reason| {
+                let wait = live
+                    .troubled
+                    .get(&self.id)
+                    .map_or_else(|| notes.first_retry(), |t| (t.wait * 2).min(RETRY_MAX));
+                live.troubled.insert(
+                    self.id.clone(),
+                    Trouble {
+                        reason,
+                        until: Instant::now() + wait,
+                        wait,
+                    },
+                );
+                wait
+            });
+            (live.stopping, wait)
+        };
+        notes.ended.notify_waiters();
+        if stopping || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let state = self.state.clone();
         crate::spawn_background(async move {
+            if let Some(wait) = wait {
+                tokio::time::sleep(wait).await;
+            }
             state.start_runs().await;
         });
+    }
+}
+
+impl DaemonState {
+    /// Starts every firing whose turn has come, each on a task of its own, and
+    /// returns how many started. The evaluator calls it after each pass, and each
+    /// firing's task when it ends.
+    pub(crate) async fn start_runs(&self) -> usize {
+        let state = self.clone();
+        blocking(move || Ok(admit(&state)))
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!("vapord: could not start trigger commands: {err}");
+                0
+            })
     }
 
     /// The folder a trigger's commands run in: `triggers/<name>` beside `vapor.db`.
@@ -537,21 +690,19 @@ impl DaemonState {
     }
 
     async fn run_firing(&self, id: String, stop: watch::Receiver<bool>) {
-        if let Err(err) = self.run_chain(&id, stop).await {
-            // The firing stays as the store last recorded it: waiting, so the next
-            // admission starts it, or running, so the next admission settles it.
-            eprintln!("vapord: trigger firing {id} stopped: {err}");
-        }
-        let notes = &self.triggers().runs;
-        let stopping = {
-            let mut live = notes.live();
-            live.firings.remove(&id);
-            live.stopping
+        let mut leaving = Leaving {
+            state: self.clone(),
+            id: id.clone(),
+            trouble: None,
+            done: false,
         };
-        notes.ended.notify_waiters();
-        if !stopping {
-            self.spawn_runs();
+        if let Err(err) = self.run_chain(&id, stop).await {
+            // The firing stays as the store last recorded it, claimed: the next
+            // admission after the wait settles it with this reason.
+            eprintln!("vapord: trigger firing {id} stopped: {err}");
+            leaving.trouble = Some(format!("the daemon could not record the firing: {err}"));
         }
+        leaving.done = true;
     }
 
     fn load(&self, db: &VaporStore, id: &str) -> Result<Option<Loaded>, String> {
@@ -583,8 +734,25 @@ impl DaemonState {
         }))
     }
 
-    /// Runs one firing's actions in order, recording each command's start and end.
-    /// A failure, a timeout, or shutdown stops the chain.
+    /// Puts the firing back to wait with `result`, or with what the store holds:
+    /// shutdown came before a command started, or stopped one safe to repeat.
+    async fn requeue(
+        &self,
+        db: &VaporStore,
+        id: &str,
+        result: Option<Vec<Value>>,
+    ) -> Result<(), String> {
+        let (db, id) = (db.clone(), id.to_owned());
+        blocking(move || {
+            db.requeue_firing(&id, result.map(Value::Array).as_ref(), now())
+                .map(|_| ())
+        })
+        .await
+    }
+
+    /// Runs one firing's actions in order, from where an earlier attempt stopped,
+    /// recording each command's start and end. A failure, a timeout, a change to the
+    /// trigger, or shutdown stops the chain.
     // spec[impl trigger.action.chain-stops]
     async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), String> {
         let db = self.vapor_store().map_err(|e| e.to_string())?;
@@ -606,25 +774,15 @@ impl DaemonState {
                 return blocking(move || finish(&state, &db, &firing).map(|_| ())).await;
             }
         };
-        let mut results: Vec<Value> = Vec::new();
-        let mut effects: Vec<Append> = Vec::new();
-        let finish_with = |effects: Vec<Append>, failed: Option<String>, results: Vec<Value>| {
-            let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
-            blocking(move || {
-                let done = db.finish_firing(
-                    &id,
-                    &effects,
-                    failed.as_deref(),
-                    &Value::Array(results),
-                    now(),
-                )?;
-                if let Some((_, Some(seq))) = done {
-                    state.event_log().note_head(seq);
-                }
-                Ok(())
-            })
+        // What an earlier attempt finished stays, and its actions do not run again.
+        let stored = match &firing.result {
+            Some(Value::Array(list)) => list.clone(),
+            _ => Vec::new(),
         };
-        for (index, action) in definition.actions.iter().enumerate() {
+        let (resume, times) = resume_point(&stored);
+        let mut results: Vec<Value> = stored[..resume].to_vec();
+        let mut effects: Vec<Append> = Vec::new();
+        for (index, action) in definition.actions.iter().enumerate().skip(resume) {
             let (argv, timeout_secs, repeat) = match action {
                 Action::Emit { event_type, data } => {
                     effects.push(action_append(
@@ -647,7 +805,18 @@ impl DaemonState {
                     safe_to_repeat,
                 } => (argv, *timeout_secs, *safe_to_repeat),
             };
-            results.push(json!({ "run": "running", "started": now().millis() }));
+            let times = if index == resume { times } else { 0 };
+            // Shutdown before this command starts: the store holds what this
+            // attempt recorded, and the firing resumes after it. Actions since the
+            // last write run again then and are recorded once, by their ids.
+            if *stop.borrow() {
+                return self.requeue(&db, id, None).await;
+            }
+            let mut entry = json!({ "run": "running", "started": now().millis() });
+            if times > 0 {
+                entry["interrupted"] = json!(times);
+            }
+            results.push(entry);
             let begun = {
                 let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
                 let (effects, results) = (std::mem::take(&mut effects), results.clone());
@@ -661,7 +830,8 @@ impl DaemonState {
                 .await?
             };
             if begun.is_none() {
-                // Changed or finished since it was read: the pass's finish says why.
+                // Changed or settled since it was read: the pass's finish says why,
+                // keeping what the commands before did.
                 let (state, db, firing) = (self.clone(), db.clone(), firing.clone());
                 return blocking(move || finish(&state, &db, &firing).map(|_| ())).await;
             }
@@ -686,15 +856,32 @@ impl DaemonState {
                 stdin: loaded.event.clone(),
                 timeout: Duration::from_secs(u64::from(timeout_secs)),
             };
+            if *stop.borrow() {
+                // Recorded as started and never started: it resumes here, its count
+                // of interruptions unchanged.
+                let mut kept = results[..index].to_vec();
+                if times > 0 {
+                    kept.push(interrupted(times));
+                }
+                return self.requeue(&db, id, Some(kept)).await;
+            }
             let started = Instant::now();
+            // Stop first: a command is never started once shutdown began.
             let ran = tokio::select! {
-                ran = self.triggers().runs.run(job) => Some(ran),
+                biased;
                 _ = stop.wait_for(|stop| *stop) => None,
+                ran = self.triggers().runs.run(job) => Some(ran),
             };
             let Some(ran) = ran else {
                 // Shutdown: dropping the run stopped its process group, as the
-                // plugin helper stops a cancelled hook. A command safe to repeat
-                // waits for the next start; any other fails, never `done`.
+                // plugin helper stops a cancelled hook. A command safe to repeat,
+                // interrupted fewer than the limit, waits for the next start; any
+                // other fails, never `done`.
+                if repeat && times < MAX_INTERRUPTIONS {
+                    let mut kept = results[..index].to_vec();
+                    kept.push(interrupted(times + 1));
+                    return self.requeue(&db, id, Some(kept)).await;
+                }
                 let (state, db, firing, name) = (
                     self.clone(),
                     db.clone(),
@@ -703,10 +890,6 @@ impl DaemonState {
                 );
                 results[index] = json!({ "run": "stopped" });
                 return blocking(move || {
-                    if repeat {
-                        db.requeue_firing(&firing.id, &json!([]), now())?;
-                        return Ok(());
-                    }
                     let report = ended_event(
                         &state.host_id().0,
                         &firing,
@@ -732,33 +915,57 @@ impl DaemonState {
             let ms = started.elapsed().as_millis() as u64;
             let (summary, failed, outcome) = summarize(&ran, ms, timeout_secs);
             results[index] = summary;
-            effects.push(ended_event(
+            let report = ended_event(
                 &host,
                 &firing,
                 &loaded.name,
                 index,
                 failed.is_some(),
                 outcome,
-            )?);
-            if failed.is_some() {
-                return finish_with(effects, failed, results).await;
+            )?;
+            // The command's end and its event are recorded as soon as it ends, so a
+            // change to the trigger or a crash after it never loses them.
+            let next = {
+                let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
+                let results = Value::Array(results.clone());
+                blocking(move || {
+                    let ended = db.end_run(&id, &[report], failed.as_deref(), &results, now())?;
+                    if let Some((_, Some(seq))) = &ended {
+                        state.event_log().note_head(*seq);
+                    }
+                    Ok(matches!(ended, Some((RunEnd::Next, _))))
+                })
+                .await?
+            };
+            if !next {
+                return Ok(());
             }
         }
-        finish_with(effects, None, results).await
+        let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
+        blocking(move || {
+            let done = db.finish_firing(&id, &effects, None, &Value::Array(results), now())?;
+            if let Some((_, Some(seq))) = done {
+                state.event_log().note_head(seq);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Stops every running command and waits, up to [`STOP_BUDGET`], for each
     /// firing to record that it was stopped. Nothing starts after this.
     pub async fn stop_trigger_runs(&self) {
-        let notes = &self.triggers().runs;
-        {
-            let mut live = notes.live();
-            live.stopping = true;
-            for run in live.firings.values() {
-                let _ = run.stop.send(true);
-            }
-        }
+        self.begin_stop();
         let _ = tokio::time::timeout(STOP_BUDGET, self.runs_settled(0)).await;
+    }
+
+    /// Tells every running firing to stop, and nothing more to start.
+    fn begin_stop(&self) {
+        let mut live = self.triggers().runs.live();
+        live.stopping = true;
+        for run in live.firings.values() {
+            let _ = run.stop.send(true);
+        }
     }
 
     /// Waits until at most `n` commands run in this process.
@@ -921,8 +1128,8 @@ mod tests {
 
     // What each overlap policy does to events decided while a command runs, the
     // same whether one page decides them all or a page each: a page is decided
-    // against the store as the pages before it left it, and no command starts
-    // between pages of a pass.
+    // against the store as the pages before it left it, and a waiting firing counts
+    // as unfinished as a running one does.
     // spec[verify trigger.overlap.policy]
     #[tokio::test]
     async fn overlap_decides_what_events_do_while_a_command_runs() {
@@ -975,6 +1182,13 @@ mod tests {
         ended(&state);
         ended(&state);
         state.run_triggers().await.unwrap();
+        // The admission that followed the pass claimed nothing more: the waiting
+        // firing's command does not start while the first runs.
+        assert_eq!(state.triggers().runs.running(), 1, "one at a time");
+        assert_eq!(
+            states(&state, "r"),
+            vec![("running".into(), 1), ("starting".into(), 2)]
+        );
         assert!(started.try_recv().is_err(), "one at a time");
         first.send(exited(0, "")).unwrap();
         let (job, second) = started.recv().await.unwrap();
@@ -1147,6 +1361,253 @@ mod tests {
         assert!(
             crate::triggers_v2::tests::command_as(&state, &Writer::Person, &create("mine")).is_ok()
         );
+    }
+
+    fn chain(name: &str, actions: Value) -> Value {
+        json!({"name": name, "on": [{"event": "session.ended"}], "do": actions})
+    }
+
+    fn sql(state: &DaemonState, statement: &str) {
+        let path = state.database_path().unwrap();
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    }
+
+    // A command marked safe to repeat that a crash interrupted resumes on its own:
+    // the command before it, which finished, never runs again, and its end and
+    // result stay. After MAX_INTERRUPTIONS such restarts its result is unknown.
+    // spec[verify trigger.fire.unknown-no-repeat]
+    #[tokio::test]
+    async fn a_safe_command_resumes_without_running_the_finished_ones_again() {
+        let dir = temp_dir("resume");
+        let first = file_state(&dir);
+        let mut first_started = held(&first);
+        create_with(
+            &first,
+            chain(
+                "r",
+                json!([{"run": ["./a.sh"]}, {"run": ["./b.sh"], "safe_to_repeat": true},
+                       {"emit": "after"}]),
+            ),
+        );
+        first.run_triggers().await.unwrap();
+        ended(&first);
+        first.run_triggers().await.unwrap();
+        let (job, a) = first_started.recv().await.unwrap();
+        assert_eq!(job.argv, vec!["./a.sh"]);
+        a.send(exited(0, "a")).unwrap();
+        // Each daemon below starts where the one before it crashed, with b running.
+        let mut crashed = vec![first_started.recv().await.unwrap()];
+        let mut daemons = vec![first];
+        for restart in 1..=MAX_INTERRUPTIONS + 1 {
+            let next = file_state(&dir);
+            let mut started = held(&next);
+            next.run_triggers().await.unwrap();
+            let firing = &firings_of(&next, "r")[0];
+            let result = firing.result.clone().unwrap();
+            assert_eq!(result[0]["stdout"], "a", "a's result stays");
+            assert_eq!(count(&next, "trigger.action.finished"), 1, "a ran once");
+            if restart <= MAX_INTERRUPTIONS {
+                let (job, b) = started.recv().await.unwrap();
+                assert_eq!(job.argv, vec!["./b.sh"], "restart {restart}");
+                crashed.push((job, b));
+            } else {
+                assert_eq!(firing.state, "unknown");
+                let reason = firing.reason.clone().unwrap();
+                assert!(reason.contains("interrupted 4 times"), "{reason}");
+                assert_eq!(count(&next, "trigger.action.failed"), 1);
+                assert_eq!(count(&next, "user.after"), 0);
+                assert!(started.try_recv().is_err());
+            }
+            daemons.push(next);
+        }
+        drop((crashed, daemons));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A store error partway through an admission leaves no firing marked live
+    // without a task: the firings claimed before it run, and the one the error hit
+    // waits for the next admission.
+    #[tokio::test]
+    async fn a_store_error_while_admitting_leaves_no_firing_without_its_task() {
+        let dir = temp_dir("admit-error");
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        create_with(&state, runner_spec("r1", json!({})));
+        create_with(&state, runner_spec("r2", json!({})));
+        state.run_triggers().await.unwrap();
+        sql(
+            &state,
+            "CREATE TRIGGER second_claim BEFORE UPDATE OF phase ON trigger_firings \
+             WHEN NEW.phase = 'running' AND \
+               (SELECT count(*) FROM trigger_firings WHERE phase = 'running') >= 1 \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        // Bounded only so a firing claimed without its task fails here, not hangs.
+        let (_, first) = tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .expect("the firing claimed before the error got no task")
+            .unwrap();
+        assert_eq!(
+            state.triggers().runs.running(),
+            1,
+            "no live firing lacks a task"
+        );
+        let waiting: Vec<String> = ["r1", "r2"]
+            .iter()
+            .map(|name| firings_of(&state, name)[0].state.clone())
+            .collect();
+        assert!(waiting.contains(&"starting".to_owned()), "{waiting:?}");
+        sql(&state, "DROP TRIGGER second_claim");
+        first.send(exited(0, "")).unwrap();
+        let (_, second) = started.recv().await.unwrap();
+        second.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A runner whose command panics.
+    struct Panics;
+
+    impl Runner for Panics {
+        fn run(&self, _: Job) -> RunFuture {
+            Box::pin(async { panic!("a command's task failed, for the test") })
+        }
+    }
+
+    // A firing's task that panics leaves the live map, and its firing is settled
+    // with a reason that says what happened, never left claimed.
+    #[tokio::test]
+    async fn a_task_that_panics_leaves_no_live_firing_and_its_firing_is_settled() {
+        let (state, _started) = with_trigger(runner_spec("r", json!({}))).await;
+        *state.triggers().runs.runner.lock().unwrap() = Some(Arc::new(Panics));
+        *state.triggers().runs.retry.lock().unwrap() = Some(Duration::ZERO);
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        state.runs_settled(0).await;
+        state.start_runs().await;
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "unknown");
+        let reason = firing.reason.clone().unwrap();
+        assert!(
+            reason.contains("task running the firing's actions failed"),
+            "{reason}"
+        );
+        assert_eq!(state.triggers().runs.running(), 0);
+    }
+
+    // A trigger changed while its command runs keeps that command's end, its event,
+    // and its result, and the command after it never starts.
+    #[tokio::test]
+    async fn a_change_while_a_command_runs_keeps_its_end_and_runs_nothing_after() {
+        let spec = chain("r", json!([{"run": ["./a.sh"]}, {"run": ["./b.sh"]}]));
+        let (state, mut started) = with_trigger(spec).await;
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (_, a) = started.recv().await.unwrap();
+        let off =
+            Bytes::from_static(br#"{"request_id": "off", "command": "disable", "trigger": "r"}"#);
+        crate::triggers_v2::tests::command_as(&state, &Writer::Person, &off).unwrap();
+        a.send(exited(0, "a")).unwrap();
+        state.runs_settled(0).await;
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "failed");
+        assert_eq!(
+            firing.reason.as_deref(),
+            Some(vapor_store::triggers::CHANGED_WHILE_RAN)
+        );
+        assert_eq!(firing.result.as_ref().unwrap()[0]["stdout"], "a");
+        assert_eq!(count(&state, "trigger.action.finished"), 1);
+        assert!(started.try_recv().is_err(), "b never starts");
+    }
+
+    /// A runner whose command ends at once with status 0, and which begins the
+    /// daemon's shutdown as it ends; any other command it hands to the test, when
+    /// the command is first polled, as the sandbox starts a process.
+    struct StopsAsItEnds(DaemonState, mpsc::UnboundedSender<Job>);
+
+    impl Runner for StopsAsItEnds {
+        fn run(&self, job: Job) -> RunFuture {
+            let (state, tx) = (self.0.clone(), self.1.clone());
+            Box::pin(async move {
+                if job.argv[0] == "./a.sh" {
+                    state.begin_stop();
+                    return exited(0, "a");
+                }
+                let _ = tx.send(job);
+                std::future::pending().await
+            })
+        }
+    }
+
+    // Shutdown that begins as one command ends starts no command after it: the
+    // firing keeps the finished command's end and waits to resume at the next.
+    #[tokio::test]
+    async fn no_command_starts_once_shutdown_began() {
+        let spec = chain("r", json!([{"run": ["./a.sh"]}, {"run": ["./b.sh"]}]));
+        let (state, _started) = with_trigger(spec).await;
+        let (tx, mut polled) = mpsc::unbounded_channel();
+        *state.triggers().runs.runner.lock().unwrap() =
+            Some(Arc::new(StopsAsItEnds(state.clone(), tx)));
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        state.runs_settled(0).await;
+        assert!(polled.try_recv().is_err(), "b started after shutdown began");
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "starting");
+        assert_eq!(
+            firing.result.as_ref().unwrap(),
+            &json!([{"run": "exited", "exit_code": 0, "ms": firing.result.as_ref().unwrap()[0]["ms"], "stdout": "a", "stderr": ""}])
+        );
+        assert_eq!(count(&state, "trigger.action.finished"), 1);
+        *state.triggers().runs.runner.lock().unwrap() = None;
+    }
+
+    // A store error after a command ran is reported as that, not as a daemon stop,
+    // and the firing is tried again only after a wait, never in a tight loop.
+    #[tokio::test]
+    async fn a_store_error_is_reported_as_one_and_waited_on() {
+        let dir = temp_dir("store-error");
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (_, end) = started.recv().await.unwrap();
+        sql(
+            &state,
+            "CREATE TRIGGER no_end BEFORE UPDATE OF result ON trigger_firings \
+             WHEN NEW.result LIKE '%exit_code%' \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        end.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        sql(&state, "DROP TRIGGER no_end");
+        state.start_runs().await;
+        assert_eq!(
+            firings_of(&state, "r")[0].state,
+            "running",
+            "settled before its wait"
+        );
+        {
+            let mut live = state.triggers().runs.live();
+            let trouble = live.troubled.values_mut().next().unwrap();
+            assert_eq!(trouble.wait, RETRY_FIRST);
+            trouble.until = Instant::now();
+        }
+        state.start_runs().await;
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "unknown");
+        let reason = firing.reason.clone().unwrap();
+        assert!(reason.contains("could not record"), "{reason}");
+        assert!(!reason.contains("daemon stopped"), "{reason}");
+        assert!(started.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The cap applies where a command's output is read: 2048 bytes of each stream
