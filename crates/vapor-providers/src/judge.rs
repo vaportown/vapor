@@ -70,10 +70,7 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// The harness a judge may run on for `provider`: ready, and for Codex not a managed one,
 /// whose client runs through a wrapper of its own.
-fn harness_for<'a>(
-    provider: ProviderKind,
-    accounts: &'a [AccountRecord],
-) -> Option<&'a AccountRecord> {
+fn harness_for(provider: ProviderKind, accounts: &[AccountRecord]) -> Option<&AccountRecord> {
     accounts.iter().find(|account| {
         account.provider == provider
             && matches!(account.readiness, AccountReadiness::Ready)
