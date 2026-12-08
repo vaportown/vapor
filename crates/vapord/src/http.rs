@@ -146,6 +146,7 @@ fn scoped_router(
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
         .route("/v1/tasks/{id}/attach", post(attach_task))
+        .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/tasks/{id}/rename", post(rename_task))
@@ -635,6 +636,17 @@ async fn get_task(
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     match state.get_task(&id) {
         Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+    }
+}
+
+/// The approval requests of a session, by its record id or its wrapper's session id.
+async fn task_approvals(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match state.session_approvals(&id) {
+        Some(approvals) => Ok(Json(serde_json::json!({ "approvals": approvals }))),
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }

@@ -91,6 +91,7 @@ pub(crate) fn reported(event: &PoolEvent) -> bool {
             | PoolEvent::LimitHit { .. }
             | PoolEvent::SessionStatus { .. }
             | PoolEvent::SessionTitle { .. }
+            | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
     )
 }
