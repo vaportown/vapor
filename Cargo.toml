@@ -85,6 +85,12 @@ opt-level = 2
 [profile.dev.package.vapor-sim]
 opt-level = 2
 
+# Property tests spend most of their time in proptest's own random source and value
+# trees, which are not generic and so build at this crate's level. Every case count,
+# debug assertion and overflow check in the calling crates stays as it is.
+[profile.dev.package.proptest]
+opt-level = 2
+
 [profile.release]
 # Keep the TLS/HTTP I/O shells small; retain speed optimization for the
 # budgeted routing and terminal parsing hot paths below.
