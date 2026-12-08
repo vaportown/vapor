@@ -135,6 +135,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
+| `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events happen: record an event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
 | `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
 | `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |

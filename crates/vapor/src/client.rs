@@ -1639,28 +1639,35 @@ impl VaporClient {
         path: &str,
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.v2_send("GET", path, None, self.bearer_token.as_deref(), timeout)
+            .await
+    }
+
+    /// Sends a `/v2` request to a daemon on this host with `token` as its bearer
+    /// token, and returns the status and body.
+    pub(crate) async fn v2_send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or("Connect to vapord to read the event log.")?;
+            .ok_or("Connect to vapord to reach its /v2 routes.")?;
         if matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if !base_path.is_empty()) {
             return Err(
-                "The event log is readable only on its own host. Run this command there.".into(),
+                "The event log and triggers are reachable only on their own host. Run this command there.".into(),
             );
         }
-        let response = http_request_async_with_auth(
-            ep,
-            "GET",
-            path,
-            None,
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            timeout,
-        )
-        .await
-        .map_err(|err| {
-            format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
-        })?;
+        let response =
+            http_request_async_with_auth(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
+                .await
+                .map_err(|err| {
+                    format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
+                })?;
         Ok((response.status, response.body))
     }
 
