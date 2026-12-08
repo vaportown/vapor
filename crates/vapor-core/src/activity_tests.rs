@@ -267,6 +267,14 @@ fn each_clients_tools_show_their_phrase() {
         ),
         (
             ClaudeCode,
+            "StructuredOutput",
+            None,
+            Done,
+            ToolArgs::default(),
+            "Used StructuredOutput",
+        ),
+        (
+            ClaudeCode,
             "\u{202E}",
             None,
             Done,
@@ -1094,7 +1102,7 @@ fn a_newer_heading_shows_once_the_hold_has_passed_with_no_newer_reasoning() {
         })
     };
     let text = |l: &ActivityText| l.headline.as_ref().map(|h| h.text.clone());
-    let one = revise(None, at(&[alpha.clone()], 0), 0);
+    let one = revise(None, at(std::slice::from_ref(&alpha), 0), 0);
     let two = revise(Some(&one), at(&[alpha.clone(), beta.clone()], 1_000), 1_000);
     assert_eq!(text(&two).as_deref(), Some("Alpha"));
     assert_eq!(two.rev, 1);

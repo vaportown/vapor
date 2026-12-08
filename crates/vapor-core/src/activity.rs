@@ -802,15 +802,10 @@ fn headline(steps: &[Step], now_ms: i64) -> Option<Headline> {
                 None => {
                     // Thinking ends at the next step, if any: tools that follow sealed
                     // thinking are not more thinking.
-                    let end = steps[i + 1..]
-                        .iter()
-                        .find_map(|s| match s {
-                            Step::Tool(call) => Some(call.started_ms),
-                            Step::Reasoning { at_ms, .. } | Step::Message { at_ms, .. } => {
-                                Some(*at_ms)
-                            }
-                        })
-                        .unwrap_or(now_ms);
+                    let end = steps.get(i + 1).map_or(now_ms, |s| match s {
+                        Step::Tool(call) => call.started_ms,
+                        Step::Reasoning { at_ms, .. } | Step::Message { at_ms, .. } => *at_ms,
+                    });
                     let ms = end.saturating_sub(*at_ms);
                     let text = if ms >= 1_000 {
                         format!("Thinking ({})", elapsed(ms))
@@ -1490,12 +1485,13 @@ fn parse_command(line: &str, depth: u8) -> Option<(String, Option<String>, usize
         first.clone()
     };
     let program = program.as_str();
-    if matches!(program, "bash" | "sh" | "zsh" | "dash" | "fish") && depth < 3 {
-        if let Some(inner) = shell_script(&words[1..]) {
-            let inner_line = inner.lines().find(|l| !l.trim().is_empty())?;
-            let (p, s, e) = parse_command(inner_line, depth + 1)?;
-            return Some((p, s, e + extra));
-        }
+    if matches!(program, "bash" | "sh" | "zsh" | "dash" | "fish")
+        && depth < 3
+        && let Some(inner) = shell_script(&words[1..])
+    {
+        let inner_line = inner.lines().find(|l| !l.trim().is_empty())?;
+        let (p, s, e) = parse_command(inner_line, depth + 1)?;
+        return Some((p, s, e + extra));
     }
     let program_ok = !program.is_empty()
         && chars(program) <= COMMAND_LIMIT
