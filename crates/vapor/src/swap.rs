@@ -2788,6 +2788,8 @@ else:
         config.mission_run_id = Some(run.into());
         config.handoff_dir = home.join("handoffs");
         config.admission_timeout = Duration::from_secs(3);
+        // The fixture prints one complete frame, then waits for the handoff line.
+        config.pace.enter_delay = Duration::from_millis(10);
         let outcome = PtySessionRunner::new(config, store)
             .run_with_writer(BufWriter::default(), None)
             .unwrap();
@@ -2974,6 +2976,7 @@ else:
         config.session_id = SessionId("prompt-handoff-sess".to_string());
         config.handoff_dir = dir.join("handoffs");
         config.initial_prompt = Some("--flag-like prompt text".to_string());
+        config.pace.enter_delay = Duration::from_millis(10);
 
         type RecordedArgvs = Arc<Mutex<Vec<(String, Vec<String>)>>>;
         let observed_argvs: RecordedArgvs = Arc::new(Mutex::new(Vec::new()));
