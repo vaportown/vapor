@@ -57,6 +57,24 @@ pub(crate) struct EventLogNotes {
     /// session changes in the table's order, and no update follows a removal. Lock
     /// order: this lock, then the table's; never take it holding the table's lock.
     pub(crate) order: StdMutex<()>,
+    /// Tests run this between a session change and its publish, to act in that window.
+    #[cfg(test)]
+    pub(crate) before_publish: StdMutex<Option<PublishHook>>,
+}
+
+/// What a test runs between a session record change and its publish.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PublishHook(pub(crate) Arc<HookFn>);
+
+#[cfg(test)]
+type HookFn = dyn Fn(&DaemonState, &str) + Send + Sync;
+
+#[cfg(test)]
+impl std::fmt::Debug for PublishHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublishHook")
+    }
 }
 
 impl Default for EventLogNotes {
@@ -69,6 +87,8 @@ impl Default for EventLogNotes {
             closing: watch::Sender::new(false),
             sessions: StdMutex::new(HashMap::new()),
             order: StdMutex::new(()),
+            #[cfg(test)]
+            before_publish: StdMutex::new(None),
         }
     }
 }
@@ -314,10 +334,19 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
             let Ok(db) = state.vapor_store() else {
                 continue;
             };
-            // Records the table dropped without a removal leave the wrapper map here.
-            let records: std::collections::HashSet<String> =
-                state.list_tasks().into_iter().map(|task| task.id).collect();
-            state.event_log().keep_sessions(&records);
+            // Records the table dropped without a removal leave the wrapper map here,
+            // under the publish order lock, so an adoption cannot fall between the
+            // look at the table and the pruning of the map.
+            {
+                let _order = state
+                    .event_log()
+                    .order
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let records: std::collections::HashSet<String> =
+                    state.list_tasks().into_iter().map(|task| task.id).collect();
+                state.event_log().keep_sessions(&records);
+            }
             let closing = state.event_log().closing.subscribe();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.

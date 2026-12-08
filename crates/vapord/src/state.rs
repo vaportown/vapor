@@ -863,6 +863,7 @@ impl DaemonState {
             {
                 self.mission_wake().notify_one();
             }
+            self.before_session_publish(&task.id);
             if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
@@ -977,6 +978,22 @@ impl DaemonState {
             },
         };
         self.broadcast(event, origin, None)
+    }
+
+    /// Runs a test's hook between a session change and its publish; nothing otherwise.
+    fn before_session_publish(&self, _id: &str) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .event_log()
+                .before_publish
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                (hook.0)(self, _id);
+            }
+        }
     }
 
     /// [`Self::publish_session`] for the daemon's own work; whether an update went out.
@@ -1503,10 +1520,12 @@ impl DaemonState {
             store.upsert(current.clone());
             current
         };
-        if !self.publish_if_present(renamed.clone()) {
-            return Ok(None);
+        self.before_session_publish(&renamed.id);
+        // The rename was written. If the record was removed since, only the publish and
+        // the follow-up work are skipped; the caller still gets the record as written.
+        if self.publish_if_present(renamed.clone()) {
+            self.after_rename(renamed.clone(), generate_art, true).await;
         }
-        self.after_rename(renamed.clone(), generate_art, true).await;
         Ok(Some(renamed))
     }
 
@@ -4197,155 +4216,113 @@ mod tests {
         }
     }
 
-    // Wrapper reports, removals, and adoptions race: four threads send status and title
-    // reports while the records are dismissed and adopted again, and retention runs.
-    // After the last removals, which overlap the reports, the broadcasts replay to the
-    // table's own state, the log's newest state for every session agrees with the
-    // table, and the wrapper map holds one entry per live record. A stale update after
-    // a removal would leave a ghost row in all three.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn session_updates_never_follow_their_removal_while_reports_race() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use vapor_proto::{SessionActivity, SessionId};
+    /// A daemon with one harness and one session adopted from wrapper `wrapper`.
+    async fn adopted(wrapper: &str) -> (DaemonState, String) {
         let state = DaemonState::new(Default::default(), None, None);
-        let account = AccountRecord {
-            facets: Default::default(),
-            id: AccountId("claude:work".into()),
-            label: "work".into(),
-            provider: ProviderKind::Claude,
-            host_id: None,
-            pinned_host: None,
-            config_dir: None,
-            readiness: AccountReadiness::Ready,
-            usage: None,
-            active_sessions: 0,
-            active_frontier_sessions: 0,
-            supports_images: Default::default(),
-        };
-        state.upsert_account(account).await.unwrap();
-        let adopt = |wrapper: String| {
-            let state = state.clone();
-            async move {
-                state
-                    .adopt_session(AdoptSessionRequest {
-                        pid: std::process::id(),
-                        host_id: Some(state.host_id().clone()),
-                        session_id: SessionId(wrapper),
-                        account_id: AccountId("claude:work".into()),
-                        provider: ProviderKind::Claude,
-                        cwd: "/work/project".into(),
-                        rex_session: None,
-                        rex_block: None,
-                    })
-                    .await
-                    .unwrap()
-                    .id
-            }
-        };
-        let wrappers: Vec<String> = (0..6).map(|n| format!("race-{n}")).collect();
-        let kept = adopt("race-kept".into()).await;
-        let mut records = Vec::new();
-        for wrapper in &wrappers {
-            records.push(adopt(wrapper.clone()).await);
-        }
-        let mut rx = state.subscribe();
-
-        let done = Arc::new(AtomicBool::new(false));
-        let reporters: Vec<_> = (0..4)
-            .map(|r| {
-                let (state, done) = (state.clone(), done.clone());
-                let mut wrappers = wrappers.clone();
-                wrappers.push("race-kept".into());
-                std::thread::spawn(move || {
-                    let mut n = 0usize;
-                    while !done.load(Ordering::Relaxed) {
-                        let session_id = SessionId(wrappers[(n + r) % wrappers.len()].clone());
-                        state.emit_event(if n.is_multiple_of(2) {
-                            PoolEvent::SessionStatus {
-                                session_id,
-                                activity: if n.is_multiple_of(4) {
-                                    SessionActivity::Working
-                                } else {
-                                    SessionActivity::Idle
-                                },
-                                attention: None,
-                                detail: None,
-                            }
-                        } else {
-                            PoolEvent::SessionTitle {
-                                session_id,
-                                title: format!("title {n}"),
-                            }
-                        });
-                        n += 1;
-                    }
-                })
+        state
+            .upsert_account(AccountRecord {
+                facets: Default::default(),
+                id: AccountId("claude:work".into()),
+                label: "work".into(),
+                provider: ProviderKind::Claude,
+                host_id: None,
+                pinned_host: None,
+                config_dir: None,
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: Default::default(),
             })
-            .collect();
-        let rounds = 6;
-        for round in 0..rounds {
-            for (wrapper, record) in wrappers.iter().zip(&records) {
-                state.dismiss_task(record).await.unwrap();
-                if round + 1 < rounds {
-                    assert_eq!(&adopt(wrapper.clone()).await, record);
-                }
-            }
-            let db = state.vapor_store().unwrap();
-            db.prune_events(
-                vapor_events::Retention {
-                    max_age_ms: u64::MAX,
-                    max_rows: 64,
-                },
-                0,
-            )
+            .await
             .unwrap();
-        }
-        // The last removals overlap reports still being sent.
-        for wrapper in &wrappers {
-            state.emit_event(PoolEvent::SessionStatus {
-                session_id: SessionId(wrapper.clone()),
-                activity: SessionActivity::Working,
-                attention: None,
-                detail: None,
-            });
-        }
-        done.store(true, Ordering::Relaxed);
-        for reporter in reporters {
-            reporter.join().unwrap();
-        }
+        let record = state
+            .adopt_session(AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: vapor_proto::SessionId(wrapper.into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        (state, record)
+    }
 
-        let mut heard = std::collections::BTreeSet::new();
+    /// Removes the record, as a dismissal does, the first time a session change reaches
+    /// the window between the table and its publish.
+    fn remove_in_the_window(state: &DaemonState) {
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *state.event_log().before_publish.lock().unwrap() = Some(crate::events_v2::PublishHook(
+            Arc::new(move |state: &DaemonState, id: &str| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    state.inner.tasks.write().unwrap().remove(id);
+                    state.publish_removal(id, vapor_events::Origin::INTERNAL);
+                }
+            }),
+        ));
+    }
+
+    // A wrapper report changes its record under the table's lock and publishes after
+    // releasing it; the record is removed in between. No update follows the removal,
+    // in the broadcasts or the log, and the wrapper map forgets the record.
+    #[tokio::test]
+    async fn a_report_whose_record_is_removed_before_its_publish_sends_no_update() {
+        let (state, record) = adopted("window-1").await;
+        let mut rx = state.subscribe();
+        remove_in_the_window(&state);
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: vapor_proto::SessionId("window-1".into()),
+            activity: vapor_proto::SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        });
+        let mut heard = Vec::new();
         while let Ok(event) = rx.try_recv() {
             match event {
-                PoolEvent::TaskUpdated(task) => {
-                    heard.insert(task.id);
-                }
-                PoolEvent::TaskRemoved { task_id } => {
-                    heard.remove(&task_id);
-                }
+                PoolEvent::TaskUpdated(task) => heard.push(format!("updated {}", task.id)),
+                PoolEvent::TaskRemoved { task_id } => heard.push(format!("removed {task_id}")),
                 _ => {}
             }
         }
-        let live: std::collections::BTreeSet<String> =
-            state.list_tasks().into_iter().map(|task| task.id).collect();
-        assert_eq!(live, std::collections::BTreeSet::from([kept.clone()]));
-        assert!(heard.is_subset(&live), "heard {heard:?}, table {live:?}");
+        assert_eq!(heard, vec![format!("removed {record}")]);
         let logged = state
             .vapor_store()
             .unwrap()
             .latest_events_by_subject(&["session.updated", "session.removed"])
             .unwrap();
-        // Retention may have taken a removal itself; never may an update follow it.
-        for record in &records {
-            if let Some(latest) = logged.get(&format!("session/{record}")) {
-                assert_eq!(latest.event_type, "session.removed", "{record}");
+        assert_eq!(
+            logged[&format!("session/{record}")].event_type,
+            "session.removed"
+        );
+        assert_eq!(state.event_log().session_record("window-1"), None);
+        assert_eq!(state.event_log().session_count(), 0);
+    }
+
+    // A rename is written, then the record is removed before the publish. The caller
+    // still gets the record as written; only the publish is skipped.
+    #[tokio::test]
+    async fn a_rename_whose_record_is_removed_before_its_publish_still_answers() {
+        let (state, record) = adopted("window-2").await;
+        let mut rx = state.subscribe();
+        remove_in_the_window(&state);
+        let renamed = state
+            .rename_task(&record, Some("a new name"))
+            .await
+            .unwrap()
+            .expect("the rename was written");
+        assert_eq!(renamed.title, "a new name");
+        let mut heard = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let PoolEvent::TaskUpdated(task) = event {
+                heard.push(task.id);
             }
         }
-        assert_eq!(
-            logged[&format!("session/{kept}")].event_type,
-            "session.updated"
-        );
-        assert_eq!(state.event_log().session_count(), 1);
+        assert!(heard.is_empty(), "{heard:?}");
     }
 
     #[tokio::test]
