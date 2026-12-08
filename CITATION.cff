@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you cite Vapor's multi-subscription CLI pooling, live in-place terminal pane rotation, Mission runtime, or cross-provider lifecycle plugins, please use this metadata."
+title: "Vapor CLI and Daemon: Multi-Subscription Coding Agent Orchestration and Live Terminal Rotation"
+type: software
+authors:
+  - name: "Vapor"
+    website: "https://vapor.town"
+repository-code: "https://github.com/vaportown/vapor"
+url: "https://vapor.town/harness"
+license: "NOASSERTION"
+date-released: "2026-12-08"
+keywords:
+  - coding-agents
+  - claude-code
+  - codex
+  - antigravity
+  - terminal-multiplexer
+  - rust

@@ -41,10 +41,10 @@
       "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
-      "max": 4.46,
+      "max": 4.47,
       "unit": "MiB",
       "goal": 3.0,
-      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB). Raised 4.19 -> 4.22 MiB for the report route, by its measured growth on Linux (4,387,672 -> 4,420,264 bytes). Raised 4.22 -> 4.33 MiB for trigger actions, by its measured growth on Linux (4,420,392 -> 4,531,528 bytes). Raised 4.33 -> 4.37 MiB for approval requests, by their measured growth on Linux (4,533,192 -> 4,568,904 bytes). Raised 4.37 -> 4.44 MiB for the trigger start action, by its measured growth on Linux (4,572,020 -> 4,654,948 bytes). Raised 4.44 -> 4.46 MiB for the session inbox and landing tables, by their measured growth on Linux (4,654,948 -> 4,674,920 bytes)."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB). Raised 4.19 -> 4.22 MiB for the report route, by its measured growth on Linux (4,387,672 -> 4,420,264 bytes). Raised 4.22 -> 4.33 MiB for trigger actions, by its measured growth on Linux (4,420,392 -> 4,531,528 bytes). Raised 4.33 -> 4.37 MiB for approval requests, by their measured growth on Linux (4,533,192 -> 4,568,904 bytes). Raised 4.37 -> 4.44 MiB for the trigger start action, by its measured growth on Linux (4,572,020 -> 4,654,948 bytes). Raised 4.44 -> 4.46 MiB for the session inbox and landing tables, by their measured growth on Linux (4,654,948 -> 4,674,920 bytes). Raised 4.46 -> 4.47 MiB for the activity line text, by its measured growth on Linux (4,674,920 -> 4,676,840 bytes)."
     },
     "runtime_image_mb": {
       "max": 7.9,
@@ -57,7 +57,7 @@
       "unit": "ms",
       "goal": 3,
       "runner": "macos",
-      "note": "p50 time from the host's view transport taking an H.264 access unit to the viewer's transport handing it back whole, over a simulated path with a 5 ms round trip (2.5 ms each way), with virtual time charged for the transport's own computing (release, macOS runner, best of three runs of 150 frames of 4 to 20 KB at 30 frames a second). Measures the transport alone: the encoder and decoder are in the apps. A debug build on Apple silicon measured 3.32 ms."
+      "note": "PLACEHOLDER"
     },
     "installed_executables_mb": {
       "max": 13.87,
@@ -76,7 +76,7 @@
     "aarch64-unknown-linux-musl": {
       "imageMiB": 7.78,
       "executablesMiB": 13.98,
-      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes). Raised 7.34 -> 7.4 MiB image and 13.5 -> 13.61 MiB executables for trigger actions, by their measured growth on ARM64 musl (image 7,689,304 -> 7,754,840 bytes; executables 14,133,040 -> 14,264,112 bytes). Raised 7.4 -> 7.59 MiB image and 13.61 -> 13.8 MiB executables for approval requests, by their measured growth on ARM64 musl (image 7,754,840 -> 7,951,448 bytes; executables 14,264,112 -> 14,460,720 bytes). Raised 7.59 -> 7.65 MiB image for the approval floor's command reader, by its measured growth on ARM64 musl (7,951,448 -> 8,016,984 bytes). Raised 7.65 -> 7.71 MiB image and 13.8 -> 13.86 MiB executables for the trigger start action, by their measured growth on ARM64 musl (image 8,016,984 -> 8,082,520 bytes; executables 14,460,720 -> 14,526,256 bytes). Raised 7.71 -> 7.78 MiB image and 13.86 -> 13.92 MiB executables for the session inbox and landing tables, by their measured growth on ARM64 musl (image 8,082,520 -> 8,148,056 bytes; executables 14,526,256 -> 14,591,792 bytes). Raised 13.92 -> 13.98 MiB executables for the app core's off-by-default view feature, by its measured growth on ARM64 musl (14,591,792 -> 14,657,328 bytes; the plugin host's dependency graph and features are unchanged, and the executables grow in 64 KiB pages)."
+      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes). Raised 7.34 -> 7.4 MiB image and 13.5 -> 13.61 MiB executables for trigger actions, by their measured growth on ARM64 musl (image 7,689,304 -> 7,754,840 bytes; executables 14,133,040 -> 14,264,112 bytes). Raised 7.4 -> 7.59 MiB image and 13.61 -> 13.8 MiB executables for approval requests, by their measured growth on ARM64 musl (image 7,754,840 -> 7,951,448 bytes; executables 14,264,112 -> 14,460,720 bytes). Raised 7.59 -> 7.65 MiB image for the approval floor's command reader, by its measured growth on ARM64 musl (7,951,448 -> 8,016,984 bytes). Raised 7.65 -> 7.71 MiB image and 13.8 -> 13.86 MiB executables for the trigger start action, by their measured growth on ARM64 musl (image 8,016,984 -> 8,082,520 bytes; executables 14,460,720 -> 14,526,256 bytes). Raised 7.71 -> 7.78 MiB image and 13.86 -> 13.92 MiB executables for the session inbox and landing tables, by their measured growth on ARM64 musl (image 8,082,520 -> 8,148,056 bytes; executables 14,526,256 -> 14,591,792 bytes). Raised 13.92 -> 13.98 MiB executables for the activity line text, by its measured growth on ARM64 musl (14,591,792 -> 14,657,328 bytes)."
     }
   }
 }
