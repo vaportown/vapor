@@ -41,10 +41,10 @@
       "note": "p95 time of one two-word SearchQuery with the lexical and fact lists over 20,000 documents in search.db, in memory (release), 200 queries, best of three runs. Query words are drawn from below the 50 most common words, so a very common term, FTS5's worst case, is not measured. Linux CI measured 3.5 to 4.8 ms, Apple silicon 1.6 to 3.7 ms."
     },
     "search_log_write_added_us_p50": {
-      "max": 40,
+      "max": 50,
       "unit": "us",
       "goal": 15,
-      "note": "What the search log's triggers add to one search document write (release): 5 batches of 400 new documents, each written to an in-memory vapor.db with the log and to one without, in alternating order; each batch's figure is the median of its pairs' differences, and the reading is the lowest batch. In memory, so disk noise does not swamp the effect. Each write logs two entries. The limit is about twice the slowest runner class's reading: PENDING."
+      "note": "What the search log's triggers add to one search document write (release): 5 batches of 400 new documents, each written to an in-memory vapor.db with the log and to one without, in alternating order; each batch's figure is the median of its pairs' differences, and the reading is the lowest batch. In memory, so disk noise does not swamp the effect. Each write logs two entries. Linux CI measured 22.2 us on AMD EPYC 9V74 and 20.0 us on Intel Xeon Platinum 8370C. AMD EPYC 7763, the slowest class, has no reading by this method yet; by the earlier file-backed method it read 1.3 times 9V74, about 29 us here, and the limit is about twice that."
     },
     "vt_parse_mb_per_sec": {
       "min": 130,
@@ -59,10 +59,10 @@
       "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
-      "max": 4.54,
+      "max": 4.47,
       "unit": "MiB",
       "goal": 3.0,
-      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB). Raised 4.19 -> 4.22 MiB for the report route, by its measured growth on Linux (4,387,672 -> 4,420,264 bytes). Raised 4.22 -> 4.33 MiB for trigger actions, by its measured growth on Linux (4,420,392 -> 4,531,528 bytes). Raised 4.33 -> 4.37 MiB for approval requests, by their measured growth on Linux (4,533,192 -> 4,568,904 bytes). Raised 4.37 -> 4.44 MiB for the trigger start action, by its measured growth on Linux (4,572,020 -> 4,654,948 bytes). Raised 4.44 -> 4.46 MiB for the session inbox and landing tables, by their measured growth on Linux (4,654,948 -> 4,674,920 bytes). Raised 4.46 -> 4.54 MiB for search.db, by its measured growth on Linux (4,674,920 -> 4,756,796 bytes)."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB). Raised 4.19 -> 4.22 MiB for the report route, by its measured growth on Linux (4,387,672 -> 4,420,264 bytes). Raised 4.22 -> 4.33 MiB for trigger actions, by its measured growth on Linux (4,420,392 -> 4,531,528 bytes). Raised 4.33 -> 4.37 MiB for approval requests, by their measured growth on Linux (4,533,192 -> 4,568,904 bytes). Raised 4.37 -> 4.44 MiB for the trigger start action, by its measured growth on Linux (4,572,020 -> 4,654,948 bytes). Raised 4.44 -> 4.46 MiB for the session inbox and landing tables, by their measured growth on Linux (4,654,948 -> 4,674,920 bytes). Raised 4.46 -> 4.47 MiB for the activity line text, by its measured growth on Linux (4,674,920 -> 4,676,840 bytes)."
     },
     "runtime_image_mb": {
       "max": 7.98,
@@ -85,9 +85,9 @@
       "note": "Raised 6 -> 6.03 MiB image for the Claude, agy and Codex approval readers, by their measured growth on Apple silicon (the #113 release build measured 6,299,216 bytes, over the 6 MiB limit; with the Codex layouts, 6,315,760 bytes). Raised 6.03 -> 6.04 MiB image for the session inbox and landing tables, by their measured growth on Apple silicon (6,315,760 -> 6,332,336 bytes). Raised 6.04 -> 6.09 MiB image for search.db, by its measured growth on Apple silicon (6,332,336 -> 6,382,416 bytes)."
     },
     "aarch64-unknown-linux-musl": {
-      "imageMiB": 7.84,
-      "executablesMiB": 14.05,
-      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes). Raised 7.34 -> 7.4 MiB image and 13.5 -> 13.61 MiB executables for trigger actions, by their measured growth on ARM64 musl (image 7,689,304 -> 7,754,840 bytes; executables 14,133,040 -> 14,264,112 bytes). Raised 7.4 -> 7.59 MiB image and 13.61 -> 13.8 MiB executables for approval requests, by their measured growth on ARM64 musl (image 7,754,840 -> 7,951,448 bytes; executables 14,264,112 -> 14,460,720 bytes). Raised 7.59 -> 7.65 MiB image for the approval floor's command reader, by its measured growth on ARM64 musl (7,951,448 -> 8,016,984 bytes). Raised 7.65 -> 7.71 MiB image and 13.8 -> 13.86 MiB executables for the trigger start action, by their measured growth on ARM64 musl (image 8,016,984 -> 8,082,520 bytes; executables 14,460,720 -> 14,526,256 bytes). Raised 7.71 -> 7.78 MiB image and 13.86 -> 13.92 MiB executables for the session inbox and landing tables, by their measured growth on ARM64 musl (image 8,082,520 -> 8,148,056 bytes; executables 14,526,256 -> 14,591,792 bytes). Raised 7.78 -> 7.84 MiB image and 13.92 -> 14.05 MiB executables for search.db, by their measured growth on ARM64 musl (image 8,148,056 -> 8,213,592 bytes; executables 14,591,792 -> 14,722,864 bytes)."
+      "imageMiB": 7.78,
+      "executablesMiB": 13.98,
+      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes). Raised 7.34 -> 7.4 MiB image and 13.5 -> 13.61 MiB executables for trigger actions, by their measured growth on ARM64 musl (image 7,689,304 -> 7,754,840 bytes; executables 14,133,040 -> 14,264,112 bytes). Raised 7.4 -> 7.59 MiB image and 13.61 -> 13.8 MiB executables for approval requests, by their measured growth on ARM64 musl (image 7,754,840 -> 7,951,448 bytes; executables 14,264,112 -> 14,460,720 bytes). Raised 7.59 -> 7.65 MiB image for the approval floor's command reader, by its measured growth on ARM64 musl (7,951,448 -> 8,016,984 bytes). Raised 7.65 -> 7.71 MiB image and 13.8 -> 13.86 MiB executables for the trigger start action, by their measured growth on ARM64 musl (image 8,016,984 -> 8,082,520 bytes; executables 14,460,720 -> 14,526,256 bytes). Raised 7.71 -> 7.78 MiB image and 13.86 -> 13.92 MiB executables for the session inbox and landing tables, by their measured growth on ARM64 musl (image 8,082,520 -> 8,148,056 bytes; executables 14,526,256 -> 14,591,792 bytes). Raised 13.92 -> 13.98 MiB executables for the activity line text, by its measured growth on ARM64 musl (14,591,792 -> 14,657,328 bytes)."
     }
   }
 }
