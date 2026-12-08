@@ -24,7 +24,9 @@ use vapor_proto::{
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir, parse_name_answer, task_env, wire_word};
-use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_target};
+use crate::rex_client::{
+    BlockProcess, CliRexClient, RexClient, block_missing_error, locate_focus_target,
+};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 
@@ -49,6 +51,21 @@ fn process_is_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn process_is_alive(_pid: u32) -> bool {
     true
+}
+
+/// The line a session shows once its pane was closed in Rex.
+pub const CLOSED_IN_REX: &str = "Closed in Rex";
+/// The line a session shows once it was closed from Vapor.
+pub const CLOSED_FROM_VAPOR: &str = "Closed from Vapor";
+
+/// Why a session could not be closed or stopped.
+#[derive(Debug)]
+pub enum TaskControlError {
+    /// The session is in a state that does not allow it (closing while it works).
+    Conflict(String),
+    /// Rex refused or could not be reached.
+    Rex(String),
+    Store(io::Error),
 }
 
 /// A process may have started this long after the task was last heard from and still be
@@ -2004,6 +2021,99 @@ impl DaemonState {
         Ok(Some(resp))
     }
 
+    /// Closes a session's pane in Rex and lists the session as closed. A working session is
+    /// stopped first, never closed out from under itself. A session that already ended
+    /// only has its leftover pane closed. `Ok(None)` when there is no such task.
+    pub async fn close_task(&self, id: &str) -> Result<Option<TaskRecord>, TaskControlError> {
+        let Some(task) = self.get_task(id) else {
+            return Ok(None);
+        };
+        if task.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
+            return Err(TaskControlError::Conflict(
+                "close this session on its owning host".into(),
+            ));
+        }
+        if matches!(task.state, TaskState::Launching | TaskState::Working) {
+            return Err(TaskControlError::Conflict(
+                "this session is working: stop it before closing it".into(),
+            ));
+        }
+        let settled = matches!(task.state, TaskState::Exited | TaskState::Failed);
+        let block = task.rex_block.clone().filter(|b| !b.trim().is_empty());
+        match block {
+            Some(block) => {
+                let rex = Arc::clone(&self.inner.rex_client);
+                // Block ids are unique across Rex, so no session scope: a stale session
+                // would make Rex answer "not found" for a pane that is still open.
+                crate::blocking::run(move || match rex.close_block("", &block) {
+                    Err(err) if block_missing_error(&err) => Ok(()),
+                    other => other,
+                })
+                .await
+                .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))?
+                .map_err(TaskControlError::Rex)?;
+            }
+            None if !settled => {
+                return Err(TaskControlError::Conflict(
+                    "this session runs in a terminal outside Rex: close it there".into(),
+                ));
+            }
+            None => {}
+        }
+        if settled {
+            return Ok(Some(task));
+        }
+        let closed = self
+            .inner
+            .tasks
+            .write()
+            .map_err(|_| TaskControlError::Store(io::Error::other("task store lock poisoned")))?
+            .close(id, CLOSED_FROM_VAPOR, Self::now_secs());
+        let Some(closed) = closed else {
+            return Ok(self.get_task(id));
+        };
+        self.publish(PoolEvent::TaskUpdated(closed.clone()));
+        self.persist_tasks()
+            .await
+            .map_err(TaskControlError::Store)?;
+        Ok(Some(closed))
+    }
+
+    /// Interrupts a working session the way a person would, with Escape in its pane. The
+    /// session stays open and reports itself ready once the agent stops.
+    pub async fn stop_task(&self, id: &str) -> Result<Option<TaskRecord>, TaskControlError> {
+        let Some(task) = self.get_task(id) else {
+            return Ok(None);
+        };
+        if task.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
+            return Err(TaskControlError::Conflict(
+                "stop this session on its owning host".into(),
+            ));
+        }
+        if !matches!(task.state, TaskState::Launching | TaskState::Working) {
+            return Err(TaskControlError::Conflict(
+                "this session is not working".into(),
+            ));
+        }
+        let Some(block) = task.rex_block.clone().filter(|b| !b.trim().is_empty()) else {
+            return Err(TaskControlError::Conflict(
+                "this session runs in a terminal outside Rex: stop it there".into(),
+            ));
+        };
+        let rex = Arc::clone(&self.inner.rex_client);
+        crate::blocking::run(move || rex.send_key("", &block, "escape"))
+            .await
+            .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))?
+            .map_err(|err| {
+                TaskControlError::Rex(if block_missing_error(&err) {
+                    "that session's pane is no longer open in Rex".into()
+                } else {
+                    err
+                })
+            })?;
+        Ok(Some(task))
+    }
+
     /// Dismisses (removes) a tracked task from `TaskStore`, persists `vapor.db`,
     /// and broadcasts `PoolEvent::TaskRemoved`.
     pub async fn dismiss_task(&self, id: &str) -> io::Result<bool> {
@@ -3329,7 +3439,7 @@ impl DaemonState {
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
-        self.settle_tasks_where(|_, pid| !process_is_alive(pid))
+        self.settle_tasks_where(true, |_, pid| !process_is_alive(pid))
             .await
     }
 
@@ -3339,7 +3449,8 @@ impl DaemonState {
     /// sessions still running. Run once when the daemon starts, before it serves.
     pub async fn reap_reused_pids(&self) -> io::Result<usize> {
         let now = Self::now_secs();
-        self.settle_tasks_where(|task, pid| {
+        // After a restart Rex may not have the panes back yet: never call them closed.
+        self.settle_tasks_where(false, |task, pid| {
             process_age_secs(pid)
                 .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
         })
@@ -3369,40 +3480,85 @@ impl DaemonState {
         }
     }
 
-    /// Settles every unfinished task with a watched process for which `gone` holds.
+    /// Settles every unfinished task with a watched process for which `gone` holds. With
+    /// `check_panes`, a task whose Rex pane is gone was closed there: it is kept as closed
+    /// rather than failed or forgotten.
     async fn settle_tasks_where(
         &self,
+        check_panes: bool,
         gone: impl Fn(&TaskRecord, u32) -> bool,
     ) -> io::Result<usize> {
         let now = Self::now_secs();
-        let lost: Vec<TaskRecord> = {
+        let dead: Vec<TaskRecord> = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| io::Error::other("task store lock poisoned"))?
+            .list()
+            .into_iter()
+            .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
+            .filter(|t| t.host_id.as_ref().is_none_or(|id| id == self.host_id()))
+            .filter(|t| t.pid.is_some_and(|pid| gone(t, pid)))
+            .collect();
+        if dead.is_empty() {
+            return Ok(0);
+        }
+        let blocks: Vec<String> = if check_panes {
+            dead.iter()
+                .filter_map(|t| t.rex_block.clone())
+                .filter(|b| !b.trim().is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let closed_panes: std::collections::HashSet<String> = if blocks.is_empty() {
+            Default::default()
+        } else {
+            let rex = Arc::clone(&self.inner.rex_client);
+            crate::blocking::run(move || {
+                blocks
+                    .into_iter()
+                    .filter(|b| matches!(rex.block_exists(b), Ok(Some(false))))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            let dead: Vec<vapor_proto::SessionId> = store
-                .list()
-                .into_iter()
-                .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
-                .filter(|t| t.host_id.as_ref().is_none_or(|id| id == self.host_id()))
-                .filter(|t| t.pid.is_some_and(|pid| gone(t, pid)))
-                .filter_map(|t| t.session_id)
-                .collect();
             dead.iter()
-                .filter_map(|session_id| store.session_lost(session_id, now))
+                .filter_map(|t| {
+                    let pane_closed = t
+                        .rex_block
+                        .as_ref()
+                        .is_some_and(|b| closed_panes.contains(b));
+                    let task = if pane_closed {
+                        // Re-read: the session may have reported its own end meanwhile.
+                        let current = store.get(&t.id)?;
+                        if matches!(current.state, TaskState::Exited | TaskState::Failed) {
+                            return None;
+                        }
+                        store.close(&t.id, CLOSED_IN_REX, now)?
+                    } else {
+                        store.session_lost(t.session_id.as_ref()?, now)?
+                    };
+                    Some(if store.get(&task.id).is_none() {
+                        PoolEvent::TaskRemoved { task_id: task.id }
+                    } else {
+                        PoolEvent::TaskUpdated(task)
+                    })
+                })
                 .collect()
         };
-        if lost.is_empty() {
+        if settled.is_empty() {
             return Ok(0);
         }
-        let count = lost.len();
-        for task in lost {
-            let event = if task.origin == TaskOrigin::Terminal {
-                PoolEvent::TaskRemoved { task_id: task.id }
-            } else {
-                PoolEvent::TaskUpdated(task)
-            };
+        let count = settled.len();
+        for event in settled {
             self.publish(event);
         }
         self.persist_tasks().await?;

@@ -1189,6 +1189,10 @@ struct MockRexState {
     closed: Vec<String>,
     /// Blocks whose program has ended.
     exited: Vec<String>,
+    /// Blocks Rex has, when a test asks for pane presence; `None` answers "cannot say".
+    live_blocks: Option<Vec<String>>,
+    /// Each key press as (block, key).
+    keys: Vec<(String, String)>,
 }
 
 fn full_window_slot(block_id: &str) -> RexBlockSlot {
@@ -1424,9 +1428,33 @@ impl RexClient for MockRexClient {
         Ok(())
     }
 
+    fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
+        let st = self.inner.lock().unwrap();
+        Ok(st
+            .live_blocks
+            .as_ref()
+            .map(|live| live.iter().any(|b| b == block_id)))
+    }
+
+    fn send_key(&self, _session_id: &str, block_id: &str, key: &str) -> Result<(), String> {
+        let mut st = self.inner.lock().unwrap();
+        if st
+            .live_blocks
+            .as_ref()
+            .is_some_and(|live| !live.iter().any(|b| b == block_id))
+        {
+            return Err(format!("Error: block target \"{block_id}\" not found"));
+        }
+        st.keys.push((block_id.to_string(), key.to_string()));
+        Ok(())
+    }
+
     fn close_block(&self, _session_id: &str, block_id: &str) -> Result<(), String> {
         let mut st = self.inner.lock().unwrap();
         st.closed.push(block_id.to_string());
+        if let Some(live) = st.live_blocks.as_mut() {
+            live.retain(|b| b != block_id);
+        }
         for session in &mut st.sessions {
             for window in &mut session.windows {
                 window.slots.retain(|slot| slot.block_id != block_id);
@@ -1712,7 +1740,9 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
 #[tokio::test]
 async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    // A Rex that cannot say whether panes are open: never the real one on this machine.
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_rex_client(Arc::new(MockRexClient::new()));
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
@@ -1848,6 +1878,121 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     }
     assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
     assert_eq!(state.list_tasks().len(), 2);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_working_ones_stop() {
+    let mock_rex = Arc::new(MockRexClient::new());
+    mock_rex.inner.lock().unwrap().live_blocks = Some(vec![
+        "blk-closed-in-rex".into(),
+        "blk-crashed".into(),
+        "blk-idle".into(),
+        "blk-working".into(),
+    ]);
+    let state =
+        DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+    let here = state.host_id().clone();
+    let adopt = |session: &str, pid: u32, block: &str| AdoptSessionRequest {
+        pid,
+        host_id: Some(here.clone()),
+        session_id: SessionId(session.into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/acme-api".into(),
+        rex_session: Some("rex-sess-1".into()),
+        rex_block: Some(block.into()),
+    };
+    let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+    let dead_pid = gone.id();
+    gone.wait().expect("wait");
+    let alive = std::process::id();
+    for (session, pid, block) in [
+        ("sess-closed", dead_pid, "blk-closed-in-rex"),
+        ("sess-crashed", dead_pid, "blk-crashed"),
+        ("sess-idle", alive, "blk-idle"),
+        ("sess-working", alive, "blk-working"),
+    ] {
+        state
+            .adopt_session(adopt(session, pid, block))
+            .await
+            .unwrap();
+    }
+
+    // The person closes one pane in Rex; the other wrapper died with its pane still open.
+    mock_rex
+        .inner
+        .lock()
+        .unwrap()
+        .live_blocks
+        .as_mut()
+        .unwrap()
+        .retain(|b| b != "blk-closed-in-rex");
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 2);
+    let closed = state
+        .get_task("session-sess-closed")
+        .expect("kept as closed");
+    assert_eq!(closed.state, TaskState::Exited);
+    assert_eq!(closed.headline, "Closed in Rex");
+    assert!(
+        state.get_task("session-sess-crashed").is_none(),
+        "a terminal session that died with its pane open is still forgotten"
+    );
+
+    // An idle session closes from Vapor: its pane closes in Rex and it lists as closed.
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("sess-idle".into()),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let (status, body) =
+        http_request(addr, "POST", "/v1/tasks/session-sess-idle/close", None).await;
+    assert_eq!(status, 200, "{body}");
+    let task: TaskRecord = serde_json::from_str(&body).expect("parse closed");
+    assert_eq!(task.state, TaskState::Exited);
+    assert_eq!(task.headline, "Closed from Vapor");
+    assert!(
+        mock_rex
+            .inner
+            .lock()
+            .unwrap()
+            .closed
+            .contains(&"blk-idle".to_string())
+    );
+
+    // A working session cannot be closed; it can be stopped, which presses Escape in its
+    // pane and leaves it open.
+    let (status, _) =
+        http_request(addr, "POST", "/v1/tasks/session-sess-working/close", None).await;
+    assert_eq!(status, 409);
+    let (status, body) =
+        http_request(addr, "POST", "/v1/tasks/session-sess-working/stop", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        mock_rex.inner.lock().unwrap().keys,
+        vec![("blk-working".to_string(), "escape".to_string())]
+    );
+    assert_eq!(
+        state.get_task("session-sess-working").unwrap().state,
+        TaskState::Working
+    );
+    assert!(
+        !mock_rex
+            .inner
+            .lock()
+            .unwrap()
+            .closed
+            .contains(&"blk-working".to_string())
+    );
+
+    // Stopping something that is not working, or a session that does not exist, says so.
+    let (status, _) = http_request(addr, "POST", "/v1/tasks/session-sess-idle/stop", None).await;
+    assert_eq!(status, 409);
+    let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/close", None).await;
+    assert_eq!(status, 404);
 
     handle.abort();
 }
