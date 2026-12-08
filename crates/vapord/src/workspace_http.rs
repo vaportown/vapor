@@ -1067,4 +1067,32 @@ mod tests {
             br#"{"error":"missing"}"#
         );
     }
+
+    use crate::forum_search_fixture;
+
+    #[test]
+    fn record_forum_search_fixture_from_main() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let db = state.vapor_store().unwrap();
+        let ids = forum_search_fixture::scenario(&db, &mut || {});
+        let rendered = forum_search_fixture::render(&ids, |project, q, model, limit| {
+            let project = (!project.is_empty()).then_some(project);
+            let (v, b) = forum_search_fixture::model_vector();
+            let (hits, model_id) = if model {
+                (
+                    db.hybrid_search_with_embedding(project, q, &v, &b, limit)
+                        .unwrap(),
+                    "embeddinggemma-2",
+                )
+            } else {
+                (
+                    db.hybrid_search(project, q, limit).unwrap(),
+                    "vapor-hash-256d-v1",
+                )
+            };
+            serde_json::to_vec(&serde_json::json!({"model_id":model_id,"hits":hits})).unwrap()
+        });
+        std::fs::create_dir_all(forum_search_fixture::fixture_path().parent().unwrap()).unwrap();
+        std::fs::write(forum_search_fixture::fixture_path(), rendered).unwrap();
+    }
 }

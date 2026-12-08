@@ -12,6 +12,8 @@ pub mod http;
 mod missions;
 mod routing_preview;
 
+#[cfg(test)]
+mod forum_search_fixture;
 mod local_auth;
 pub mod plugin_host;
 pub mod plugins;
