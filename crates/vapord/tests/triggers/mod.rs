@@ -695,6 +695,15 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() {
+    /// Arguments that would open the sandbox were they read as its options.
+    const WIDEN: [&str; 6] = [
+        "./run.sh",
+        "arg one",
+        "-p",
+        "(version 1)(allow default)",
+        "-D",
+        "PACKAGE=/",
+    ];
     // The daemon finds the sandbox helper beside its own executable, as installed.
     #[cfg(target_os = "macos")]
     let _slot = crate::NATIVE_FIXTURES.acquire().await.unwrap();
@@ -712,11 +721,38 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
         addr,
         "create-run",
         json!({"name": "runs", "on": [{"event": "session.ended"}],
-               "do": [{"run": ["./run.sh", "arg one"], "timeout_secs": 30}, {"emit": "after"}]}),
+               "do": [{"run": WIDEN, "timeout_secs": 30}, {"emit": "after"}]}),
     )
     .await;
+    // A command cannot widen its sandbox through its arguments: a first argument
+    // that would be read as an option of what starts the sandbox is refused when the
+    // trigger is written, and the arguments after the program reach the program.
+    for (n, argv) in [
+        json!(["-p", "(version 1)(allow default)", "./run.sh"]),
+        json!(["-D", "PACKAGE=/", "./run.sh"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = post(
+            addr,
+            "/v2/triggers/commands",
+            json!({"request_id": format!("widen-{n}"), "command": "create",
+                   "definition": {"name": "widen", "on": [{"event": "session.ended"}],
+                                  "do": [{"run": argv}]}}),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not begin with '-'"),
+            "{body}"
+        );
+    }
     let shown = get(addr, "/v2/triggers/runs").await;
-    assert_eq!(shown["runs"], json!([["./run.sh", "arg one"]]));
+    assert_eq!(shown["runs"], json!([WIDEN]));
     let folder = PathBuf::from(shown["folder"].as_str().unwrap());
     assert_eq!(folder, dir.join("triggers/runs"));
     std::fs::create_dir_all(&folder).unwrap();
