@@ -901,6 +901,44 @@ struct InboxLink {
     idle: Arc<AtomicBool>,
 }
 
+/// The session's inbox for as long as its loop runs. When the loop is left, by the
+/// client exiting or by an error such as the person's terminal closing, the daemon
+/// hears what became of every message still in hand, so none it counts as handed
+/// over is left without an outcome.
+struct InboxAtExit<'a> {
+    inbox: Inbox,
+    link: Option<&'a InboxLink>,
+}
+
+impl std::ops::Deref for InboxAtExit<'_> {
+    type Target = Inbox;
+
+    fn deref(&self) -> &Inbox {
+        &self.inbox
+    }
+}
+
+impl std::ops::DerefMut for InboxAtExit<'_> {
+    fn deref_mut(&mut self) -> &mut Inbox {
+        &mut self.inbox
+    }
+}
+
+impl Drop for InboxAtExit<'_> {
+    fn drop(&mut self) {
+        let Some(link) = self.link else {
+            return;
+        };
+        link.idle.store(false, Ordering::Relaxed);
+        while let Ok(message) = link.messages.try_recv() {
+            self.inbox.offer(message);
+        }
+        for (id, outcome) in self.inbox.session_ended() {
+            (link.settle)(id, outcome);
+        }
+    }
+}
+
 /// Runs a provider CLI inside a `portable-pty` pair and performs seamless in-place
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
@@ -1196,11 +1234,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
                 .with_timing(self.config.continue_policy, self.config.pace);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
-        let mut inbox = Inbox::new(self.config.pace);
         let inbox_link = self
             .inbox
             .as_ref()
             .filter(|_| self.config.mission_run_id.is_none());
+        // Dropped when the session is over, however this function is left.
+        let mut inbox = InboxAtExit {
+            inbox: Inbox::new(self.config.pace),
+            link: inbox_link,
+        };
         let mut view = ScreenView::default();
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
@@ -1671,17 +1713,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
-        // The daemon hears what became of every message still in hand, so none it
-        // counts as handed over is left without an outcome.
-        if let Some(link) = inbox_link {
-            link.idle.store(false, Ordering::Relaxed);
-            while let Ok(message) = link.messages.try_recv() {
-                inbox.offer(message);
-            }
-            for (id, outcome) in inbox.session_ended() {
-                (link.settle)(id, outcome);
-            }
-        }
+        drop(inbox);
         drop(heartbeat);
 
         if let Some(mut rep) = pending_pty.take() {

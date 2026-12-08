@@ -728,9 +728,13 @@ impl Continuation {
 
 /// A message is typed only once the person's last keystroke is older than this.
 const INBOX_PERSON_QUIET_MS: u64 = 3_000;
-/// The longest message typed, in characters, before [`INBOX_PREFIX`]. The daemon cuts
-/// at the same length.
-const INBOX_MAX_TEXT: usize = 1_000;
+/// The longest line typed, in characters, [`INBOX_PREFIX`] included. A client shows a
+/// longer paste as a placeholder, not as text: the composer would never be seen to
+/// hold the message, and the placeholder would sit in it.
+const INBOX_MAX_TYPED: usize = 500;
+/// The longest message typed, in characters, before [`INBOX_PREFIX`]. The daemon
+/// allows twice as much; the rest is cut.
+const INBOX_MAX_TEXT: usize = INBOX_MAX_TYPED - INBOX_PREFIX.len();
 /// Every message is typed behind this, so its first character is never one a client
 /// reads as a command: `/` for a slash command, `!` for a shell line, `#` for a note.
 pub const INBOX_PREFIX: &str = "Vapor: ";
@@ -2084,10 +2088,19 @@ mod tests {
         assert_eq!(inbox_line("\u{202E}\u{200B} \u{2069}"), "");
         assert_eq!(inbox_line("naïve café 日本語 🙂"), "naïve café 日本語 🙂");
 
-        assert_eq!(inbox_line(&"x".repeat(2_000)).chars().count(), 1_000);
+        // The typed line, prefix included, stays short enough that a client shows it
+        // as text and not as a placeholder for a paste.
+        assert_eq!(inbox_line(&"x".repeat(2_000)).chars().count(), 493);
         let cut = inbox_line("é ".repeat(700).as_str());
-        assert_eq!(cut.chars().count(), 999);
+        assert_eq!(cut.chars().count(), 493);
         assert!(cut.ends_with('é'));
+        for sent in ["x".repeat(2_000), "é ".repeat(700), "ab ".repeat(700)] {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message("long", &sent));
+            let typed = &inbox.waiting[0].text;
+            assert!(typed.starts_with(INBOX_PREFIX) && !typed.ends_with(' '));
+            assert!((498..=500).contains(&typed.chars().count()), "{typed}");
+        }
 
         // Nothing to type: reported, and never typed.
         let mut inbox = Inbox::new(Pace::default());

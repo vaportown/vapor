@@ -1789,8 +1789,10 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A dialog the screen reader does not know covers the composer after the message
-    /// is typed and before its Enter. Enter would answer the dialog, so no key goes in.
+    /// The client draws the typed message and, in the same write, a dialog over it that
+    /// the screen reader does not know. Enter would answer the dialog. The composer is
+    /// never seen to hold the message, so no key goes in, and the message is reported
+    /// as left in the editor.
     fn real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message() {
         let dir = unique_temp_dir("inbox-dialog");
         let frames = inbox_frames(&dir);
@@ -1834,6 +1836,95 @@ mod unix_e2e {
                 (id, InboxSettle::LEFT_IN_EDITOR)
             ],
             "the message was typed and never submitted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A writer for the host terminal that fails once the client prints `GONE`, as a
+    /// terminal the person closed does.
+    #[derive(Clone, Default)]
+    struct ClosingBuf(SharedBuf);
+
+    impl Write for ClosingBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.windows(4).any(|part| part == b"GONE") {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal closed"));
+            }
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The person's terminal closes while a message is in hand: the session ends with
+    /// an error, and the daemon still hears that the message was not delivered.
+    fn real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes() {
+        let dir = unique_temp_dir("inbox-closed");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        // A turn that never ends, so the message is never typed, then the word that
+        // closes the terminal.
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 cat '{working}'\n\
+                 sleep 0.2\n\
+                 printf GONE\n\
+                 sleep 5\n",
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-inbox-closed".to_string());
+        config.pace = fast_pace();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(InboxMessage {
+            id: INBOX_E2E_ID.to_string(),
+            text: "Check lint failed.".to_string(),
+        })
+        .unwrap();
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&settled);
+        let idle = Arc::new(AtomicBool::new(false));
+        let script_str = script.to_string_lossy().into_owned();
+        let result = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_inbox(
+                rx,
+                move |id: String, outcome: &'static str| sink.lock().unwrap().push((id, outcome)),
+                Arc::clone(&idle),
+            )
+            .run_with_writer(ClosingBuf::default(), None);
+
+        let Err(error) = result else {
+            panic!("a closed terminal ends the session with an error");
+        };
+        assert!(error.contains("terminal closed"), "{error}");
+        assert_eq!(
+            *settled.lock().unwrap(),
+            [(INBOX_E2E_ID.to_string(), "session_ended")]
+        );
+        assert!(!idle.load(Ordering::Relaxed));
+        assert!(
+            tx.send(InboxMessage {
+                id: "late".into(),
+                text: "x".into()
+            })
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2095,6 +2186,7 @@ mod unix_e2e {
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
     ];
 }
