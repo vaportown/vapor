@@ -9,6 +9,7 @@ mod auto_claim;
 mod blocking;
 pub mod events_v2;
 pub mod http;
+pub mod inbox;
 mod missions;
 mod routing_preview;
 
