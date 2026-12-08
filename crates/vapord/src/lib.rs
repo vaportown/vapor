@@ -23,6 +23,7 @@ pub mod state;
 pub mod sync;
 pub mod tasks;
 mod trail;
+mod triggers_v2;
 mod workspace_http;
 #[cfg(target_os = "macos")]
 pub use workspace_http::index_local_embeddings;

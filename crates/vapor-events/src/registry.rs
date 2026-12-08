@@ -213,11 +213,11 @@ pub const FAMILIES: &[Family] = &[
         guarantee: Guarantee::Atomic,
         producer: "The trigger evaluator",
         types: &[
-            fact("trigger.created"),
-            fact("trigger.updated"),
-            fact("trigger.removed"),
-            fact("trigger.fired"),
-            fact("trigger.suppressed"),
+            live(fact("trigger.created")),
+            live(fact("trigger.updated")),
+            live(fact("trigger.removed")),
+            live(fact("trigger.fired")),
+            live(fact("trigger.suppressed")),
             fact("trigger.held"),
             fact("trigger.action.finished"),
             fact("trigger.action.failed"),
@@ -306,6 +306,43 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
     ("lease_released", &["harness.lease.released"]),
 ];
 
+/// A family whose type names are open: any well-formed type under its prefix
+/// belongs to it, and no name in it is registered one by one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OpenFamily {
+    /// The prefix every type in the family starts with, such as `user.`.
+    pub prefix: &'static str,
+    pub class: Class,
+    pub guarantee: Guarantee,
+    pub producer: &'static str,
+}
+
+/// The open families. `user.<name>` holds the events a person or a script names,
+/// and a trigger's `emit` action records, in the firing's transaction.
+pub const OPEN_FAMILIES: &[OpenFamily] = &[OpenFamily {
+    prefix: "user.",
+    class: Class::Fact,
+    guarantee: Guarantee::Atomic,
+    producer: "Trigger emit actions",
+}];
+
+/// The open family `name` belongs to: a well-formed type with at least one segment
+/// after the family's prefix.
+pub fn open_family(name: &str) -> Option<&'static OpenFamily> {
+    OPEN_FAMILIES.iter().find(|family| {
+        name.len() > family.prefix.len()
+            && name.starts_with(family.prefix)
+            && crate::envelope::EventType::parse(name).is_ok()
+    })
+}
+
+/// The class of a registered type or of a type in an open family.
+pub fn class_of(name: &str) -> Option<Class> {
+    lookup(name)
+        .map(|(_, spec)| spec.class)
+        .or_else(|| open_family(name).map(|family| family.class))
+}
+
 /// Finds a built-in type and its family.
 pub fn lookup(name: &str) -> Option<(&'static Family, &'static TypeSpec)> {
     FAMILIES.iter().find_map(|family| {
@@ -365,5 +402,30 @@ mod tests {
         }
         assert!(!is_reserved("ext.forum-lens.saved"));
         assert!(is_reserved("session.anything"));
+        for family in OPEN_FAMILIES {
+            assert!(!is_reserved(family.prefix), "{} is reserved", family.prefix);
+            assert!(
+                FAMILIES
+                    .iter()
+                    .all(|f| f.types.iter().all(|t| !t.name.starts_with(family.prefix)))
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_family_takes_any_well_formed_name_under_its_prefix() {
+        assert_eq!(class_of("user.deploy-done"), Some(Class::Fact));
+        assert_eq!(class_of("user.build.finished"), Some(Class::Fact));
+        assert_eq!(class_of("session.ended"), Some(Class::Fact));
+        for refused in [
+            "user.",
+            "user",
+            "user.Deploy",
+            "user..x",
+            "user.a b",
+            "sesion.ended",
+        ] {
+            assert_eq!(class_of(refused), None, "{refused}");
+        }
     }
 }

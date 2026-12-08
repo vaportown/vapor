@@ -107,6 +107,12 @@ impl EventLogNotes {
         self.closing.send_replace(true);
     }
 
+    /// Whether shutdown has begun, for work on the blocking pool that stops between
+    /// batches.
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
     /// How many broadcasts the log failed to record, and when the latest was lost.
     pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
         let lost = self.lost.load(Ordering::Relaxed);
@@ -147,6 +153,22 @@ impl EventLogNotes {
         if let Some(wrapper) = wrapper {
             sessions.insert(wrapper.to_owned(), record.to_owned());
         }
+    }
+
+    /// Wakes readers after a write outside [`append_drafts`] recorded `seq`.
+    pub(crate) fn note_head(&self, seq: u64) {
+        self.head.send_if_modified(|head| {
+            let newer = seq > *head;
+            if newer {
+                *head = seq;
+            }
+            newer
+        });
+    }
+
+    /// A receiver that changes each time the log grows.
+    pub(crate) fn follow(&self) -> watch::Receiver<u64> {
+        self.head.subscribe()
     }
 
     fn note_lost(&self, count: u64, at: Timestamp) {
@@ -497,7 +519,16 @@ async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -
         Some((status, message)) => {
             (status, Json(serde_json::json!({ "error": message }))).into_response()
         }
-        None => next.run(req).await,
+        None => {
+            let mut req = req;
+            // A write passed the token check; every token this daemon issues today
+            // is the person's. Routes take the writer from here, never from the body.
+            if !matches!(*req.method(), Method::GET | Method::HEAD) {
+                req.extensions_mut()
+                    .insert(crate::triggers_v2::Writer::PERSON);
+            }
+            next.run(req).await
+        }
     }
 }
 
@@ -519,6 +550,9 @@ pub(crate) fn routes(
         .route("/meta", get(meta))
         .route("/events", get(events_page))
         .route("/events/stream", get(events_stream))
+        // The trigger routes sit behind the same guard as the log.
+        // spec[impl trigger.write.page-guard]
+        .merge(crate::triggers_v2::routes())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(guard, page_guard))
 }
@@ -563,7 +597,7 @@ async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
 async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
     let (id, head) = log_position(&state).await.unwrap_or_default();
-    Json(Meta::for_host(
+    let mut meta = Meta::for_host(
         &state.host_id().0,
         LogStatus {
             id,
@@ -571,7 +605,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             lost,
             last_lost,
         },
-    ))
+    );
+    meta.features.push(vapor_events::Feature {
+        name: vapor_triggers::TRIGGERS_FEATURE.to_owned(),
+        levels: Vec::new(),
+    });
+    Json(meta)
 }
 
 fn filter(query: &PageQuery) -> EventFilter {

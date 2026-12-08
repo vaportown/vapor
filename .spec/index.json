@@ -4862,7 +4862,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ad6bcf756e7bb6966d9ae2d6e757c341f5b0aeb14e143e56762415a4fe57b587",
-      "line": 391,
+      "line": 672,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4882,7 +4882,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:cd06e9b67415e945d487223757925bc9b56b5ada70d5d1360dab5ea464431324",
-      "line": 414,
+      "line": 695,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
@@ -4904,7 +4904,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ed57e012fd1acd2cd62b682d335719b8ca77e06fc6fca3c81c452901d5c6eaa5",
-      "line": 407,
+      "line": 688,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4930,7 +4930,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:8e2bff45da84f807ad86742f1563066602290b27d768fd0aa4e8a8c5607d74f7",
-      "line": 384,
+      "line": 665,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4953,7 +4953,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:12759d8525f2b192a5f9fd655f908c336004598d61da32b52a7593d63305de33",
-      "line": 399,
+      "line": 680,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -4974,7 +4974,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:a4a47d38d66b2c914f3a537b0af1afba7c07b96986e7196f1ac353afece580ca",
-      "line": 374,
+      "line": 655,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5000,7 +5000,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:1852cf7e8194279ba4e7fef78c0c6acb97d53dd3209a8a56235d0a41f35ecae2",
-      "line": 305,
+      "line": 586,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5026,7 +5026,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:da11937809c2a755155675c16b6079f5fa78f799f448520d47da6618e0fe9c15",
-      "line": 358,
+      "line": 639,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5048,7 +5048,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:dd44a9c932311435f049a4594869784120cbeb7ba85a2fb176b82c8e4c1fd078",
-      "line": 351,
+      "line": 632,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5068,7 +5068,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:844e484d40401b794beba1d48abbeb662a8ee65b466eb205e4a3564e82aa0ea2",
-      "line": 366,
+      "line": 647,
       "note": [
         "A mission converted from the earlier version meets this only after a person gives it a manager."
       ],
@@ -5093,7 +5093,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:5cc7c11dda59b0b02dbfa0016134480db4a29ac91b6c96ecff144fcd14ff6b55",
-      "line": 329,
+      "line": 610,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -5114,7 +5114,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:bb3abe13eefec577bbc0a9827cbf30a68ed2999528723a75b41dbc1149f6167a",
-      "line": 322,
+      "line": 603,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -5134,7 +5134,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:8eca05fb5a8e058bef4815652448ee550987c6ea7ef073eb83cf1afb41054fde",
-      "line": 336,
+      "line": 617,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5154,7 +5154,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:923382fec78d7483f9bb738c2640824b9d26ae4f92ca5a5de7f1d5810744942f",
-      "line": 343,
+      "line": 624,
       "note": [
         "Owner: \"triggers should also be how we model 'needs you'\". Decision 0206 makes the notification the record and models every interruption as a built-in trigger: `notification.interrupt.built-in-trigger`. Whether that meets the owner's intent waits on the owner."
       ],
@@ -5178,7 +5178,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:e4913acfa0d969490c63697aa85bc1ffc05fe9d59eacab54b1c22c0759a1971a",
-      "line": 312,
+      "line": 593,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5204,7 +5204,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ba98fedc1c06194bfa0da3a8f88519b74e9e6d43801810a223210f6d49b1be34",
-      "line": 291,
+      "line": 572,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -5224,7 +5224,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:0a204d691480fd8528179ee11f58b22f89d0a97b72d3b793cfa226901978e0a0",
-      "line": 298,
+      "line": 579,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0206-notification-is-the-record.md",
@@ -5248,7 +5248,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:f503c2d9dcddbeb11a218529cb25adfd45ed05ec4df76854c20f9ee007aaafd0",
-      "line": 284,
+      "line": 565,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8645,12 +8645,53 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:45fbe2aa4840230a6b08d077836c5fc7d984355ce6d66c755df3f18ccbb923fc",
-      "line": 202,
+      "line": 374,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "A trigger MAY name a chain of actions, and Vapor MUST run them in order.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.action.chain-stops": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:b580429a77231fbffb3d588d89f6a1b7e9852d77e710896ffb951c7e13cb7ba2",
+      "line": 381,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When an action in a trigger's chain fails, Vapor MUST NOT run the actions after it.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.action.kinds": {
+      "applies": [
+        "core",
+        "plugins"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:36b85faec90f2be06db342a64726859e985242d17a2bcb63cee6685fa1660b14",
+      "line": 425,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A trigger's action MUST be able to wake a mission's manager, start a session, open a notification, run a command, or call a plugin's capability.",
       "version": 1,
       "was": []
     },
@@ -8668,7 +8709,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ff60da9033c665e599577f4172fd85883c7c3e6ed2a899fb4a72d4c25825b58b",
-      "line": 145,
+      "line": 189,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0203-loose-schedules-in-the-daemon.md",
@@ -8691,7 +8732,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:804c6b8fab9897f06f86435c2b9d59066f5da1db54fa43b5cfba426cb0a88a91",
-      "line": 152,
+      "line": 253,
       "note": [
         "The manager still makes the decision that `manager.wake.decides-run` gives it, later. The owner states that a paused session continues when fuel replenishes, which is `mission.session.continues`. Holding the wake is a design choice."
       ],
@@ -8699,6 +8740,86 @@
       "source": "decisions/0203-loose-schedules-in-the-daemon.md",
       "status": "proposed",
       "text": "While a mission's fuel budget is spent, a wake from that mission's trigger MUST be recorded and held, and the manager MUST be woken with it when the fuel replenishes.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.condition.harness": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:e41ae2f0a76e80874e9565dae463d96b01251c29decd6fb8bcaa190f6909a6f9",
+      "line": 246,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "When a trigger requires a harness with usage left and none has any, Vapor MUST defer the firing until a usage limit resets.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.condition.hold": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:3afed09a57363ea3e79b26c937c706dc252f909e747fdaac96f8b4933accb6fd",
+      "line": 261,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When a trigger holds a firing for its conditions, Vapor MUST keep the firing pending until the conditions pass or the hold ends, and MUST record which happened.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.condition.outcomes": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:44fe507265720a043f0ba5aaf3ecb2cb16c4677d849f066b0eea1f6a52d154b9",
+      "line": 239,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "Each condition of a trigger MUST answer allow, defer, or deny, and a deferred firing MUST be evaluated again when the condition can change.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.definition": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:39cf54000498cf8d8266313befd7efe36482e10a856799e8633a096f4d8ae325",
+      "line": 115,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A trigger MUST bind one or more event sources to one or more actions, with optional conditions and one overlap policy.",
       "version": 1,
       "was": []
     },
@@ -8716,7 +8837,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:277b58e8cfaab097867ccee5a1425f5e10693aa8c62c728527af03275cd7320d",
-      "line": 250,
+      "line": 465,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8738,7 +8859,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:338ae44238e0e2c6c0fc905eaac994656ef8aafcfffe67de0264feee57de2211",
-      "line": 258,
+      "line": 473,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
@@ -8759,7 +8880,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:9ce39797741d67672eb62de5784c339e28f1e7732b4e54641bae6f0f5979a998",
-      "line": 217,
+      "line": 396,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8780,12 +8901,112 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:335acab312089c2378ad0d123a90ace72767e7b0c94569ad11b7fe8a0efb509b",
-      "line": 209,
+      "line": 388,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
       "status": "proposed",
       "text": "Each matching event and each schedule period MUST produce at most one firing of a trigger, including when Vapor stops and restarts in between.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.fire.unknown-no-repeat": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:58348acad66171b3bd2dae28bf54882f82f0758842cc604610f5ea8d012a2555",
+      "line": 411,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
+      "status": "proposed",
+      "text": "If Vapor cannot tell whether an action ran, it MUST NOT run the action again unless the trigger marks it safe to repeat.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.fire.unknown-reported": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:e69d51141b3f6b067933f904fc5c1dc160a8dd5d207a46f0ddc113a01822b8f6",
+      "line": 404,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
+      "status": "proposed",
+      "text": "If Vapor cannot tell whether an action ran, it MUST tell the person.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.flow.debounce": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:957c0fa32e387a2e6e0b8d9ac58ca958191d33347968e181c503da98a278db52",
+      "line": 268,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When a trigger sets a quiet interval, Vapor MUST merge the events that arrive inside it into one firing that reports how many it merged.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.flow.rate": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:49a5b2033b3c2a502aa37ce0b77a5f3dfde97dc9de07a07efb11628859dc1210",
+      "line": 275,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When a trigger exceeds its rate limit, Vapor MUST merge the excess into the next allowed firing and MUST record that it did.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.flow.stale": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:c4f31aedc8410b71b9b3b1fd8c97150e178e5bb296689d0327bc5ce6b47e1769",
+      "line": 282,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When an event is older than a trigger's age limit at the time Vapor evaluates it, the trigger MUST NOT fire and Vapor MUST record why.",
       "version": 1,
       "was": []
     },
@@ -8803,7 +9024,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:17c5e036b3c80d75f2edc671da66d0e91bb16b9c7ade95670f59a01cd846120d",
-      "line": 225,
+      "line": 418,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8826,7 +9047,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:4adbc94632abee580f701529bff0af91eeaaa001417ceba644d97df92a104cf4",
-      "line": 115,
+      "line": 122,
       "note": [
         "Owner: \"built-in triggers for vapor/trail lifecycle events.\""
       ],
@@ -8834,6 +9055,171 @@
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "Vapor MUST provide its own lifecycle events, such as those of sessions, missions, harnesses, and notifications, and the lifecycle events of trails as built-in trigger sources.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.loop.depth": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:f24f79d1a24d71eee342bcb4fb960a29d698e76c3c1a294d6751afd8a063029f",
+      "line": 296,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "Vapor MUST stop a chain of triggers that grows past a fixed length, and MUST report where it stopped.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.loop.self": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:6021bdcd1ebf350603cee10b6d6c7ec28027e5d48f5f6140b5c059e73e213ef3",
+      "line": 289,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A trigger MUST NOT fire on an event that its own action caused, unless the person allowed it.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.manual.fire": {
+      "applies": [
+        "core",
+        "tui",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:263be285a654f390615c02f1f29862d01cd4339fcf94d367dea7f9a582383d27",
+      "line": 196,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A person MUST be able to fire a trigger by hand.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.manual.test": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:887642010b01456f44d66d36bd0d62594bfdfec336e3f9e82a0460993cac6c67",
+      "line": 203,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A person MUST be able to evaluate a trigger against a recorded event without running its actions.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.match.check": {
+      "applies": [
+        "core",
+        "plugins"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:401751cddbb6921efdb0ae53bbaa0a1bbc5a00086cec6dccd29494d60bd3c0a0",
+      "line": 217,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0211-patterns-not-an-expression-language.md",
+      "status": "proposed",
+      "text": "A trigger MAY name a program that decides whether it fires, and Vapor MUST run that program isolated and under a deadline.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.match.no-legacy": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:ac9a3b62e91de299092e2b8d6312b2d71b30c5dd944600b40d5ffd12b5e0e8ff",
+      "line": 231,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
+      "status": "proposed",
+      "text": "A trigger MUST NOT match an event marked legacy unless the trigger names that mark.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.match.patterns": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:7fd789fd97cd75b00c642f45a52a5efcd3b566a224ef7ae16c40772de8080924",
+      "line": 210,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0211-patterns-not-an-expression-language.md",
+      "status": "proposed",
+      "text": "A trigger MUST be able to select events by type, by the session, mission, or harness they concern, and by patterns over the event's data, without running code.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.match.unknown-type": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:4190fcbb9526a60f7f5eb7d083cdc5ef0600aca118a269504661b0fee749dc1b",
+      "line": 224,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "When a trigger names an event type that is neither registered nor a former name, Vapor MUST refuse the trigger and say why.",
       "version": 1,
       "was": []
     },
@@ -8848,7 +9234,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:ffec5d17a4adf9465f97a93bff1dde0c1d761e9aa18c3a9e1e022438126a5dcc",
-      "line": 162,
+      "line": 305,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8869,7 +9255,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:15c23526be36a89dae73637184c31f7dcbba049e2e526b59434814f78b99f390",
-      "line": 184,
+      "line": 334,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0202-firing-recorded-once-effect-keyed.md",
@@ -8890,7 +9276,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:5cc47deea7919fdeed5530032261840c127bd3bcc3cd81e3cd7f2b561ec08127",
-      "line": 192,
+      "line": 342,
       "note": [
         "A mission converted from the earlier version meets this only after a person gives it a manager."
       ],
@@ -8913,7 +9299,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:52a0482a836b52ef58ab4c232e8250cec235dd3ece25c24d855da99c22cc1a8f",
-      "line": 169,
+      "line": 312,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
@@ -8934,12 +9320,52 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:05d1cc0050eebe6c4cc42ba618de60c81e9431357d95f4a7f178cd7dac94bb95",
-      "line": 177,
+      "line": 320,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "When a session of a mission ends, Vapor MUST wake the manager and tell it how many firings arrived while the run was open, and when.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.overlap.policy": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:61cc2bc85aca5972145af11ce247a2841b064ae9f580745ceccd91730ae8fbd7",
+      "line": 327,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0212-overlap-defaults-to-coalesce.md",
+      "status": "proposed",
+      "text": "Each trigger MUST have one overlap policy that says what a firing does while the trigger's target is busy, and the policy MUST be to merge into one pending firing unless the person chose another.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.owner.agent-limits": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:36631e24307e780349e7b982eaf948c1c9379f72ff20261aa544bd8f4dc2f5a8",
+      "line": 442,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A trigger written with the token of a session in a mission MUST carry an expiry and a limit on how often it fires.",
       "version": 1,
       "was": []
     },
@@ -8954,12 +9380,95 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:3492490c46b7858139183a585c7971eab29ccdb05c60f5de7c7ac1f277001cb5",
-      "line": 234,
+      "line": 434,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
       "status": "proposed",
       "text": "A trigger written with the token of a session in a mission MUST be able to wake only that mission.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.owner.from-token": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:ee046148a802620b94d43507e4ee00dec607b742169ed9235b4484470149a432",
+      "line": 364,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
+      "status": "proposed",
+      "text": "Vapor MUST take a trigger's owner from the token that wrote it, and never from a value the caller supplies.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.owner.person-controls": {
+      "applies": [
+        "core",
+        "tui",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:90fbccc37cbeeea6ac41dd349695e15374bdc7e0f7573149a1ec3f83e66fb361",
+      "line": 357,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "A person MUST be able to list, disable, and remove any trigger that is not built in.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.owner.required": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:80178ff72a53c298cc785e25a28fb3a4a5cba9dda8b436543aea23366fc38b7a",
+      "line": 350,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0210-triggers-are-stored-records.md",
+      "status": "proposed",
+      "text": "Every enabled trigger MUST belong to a person, a mission, a plugin, or Vapor itself.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.schedule.exact": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "budget"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:5b6e578f4657af6a2d010ff29d3acd4da376dadaa126608e465ea15958f6ccb6",
+      "line": 160,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "When a schedule names an exact time and the machine is awake at that time, the trigger MUST fire at that time.",
       "version": 1,
       "was": []
     },
@@ -8975,12 +9484,76 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:d5986850463c4d8c3221ea07a507d514a313ac3c5510ed33b762cb0060f6ed77",
-      "line": 138,
+      "line": 145,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "When a recurring schedule names no exact time, Vapor MUST choose the moment inside each period at which the trigger fires.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.schedule.no-machine-wake": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:5ee44edf6ef2674f14e6ff50e2aba909a56c0ca956e8cc7a31e05608afebebb1",
+      "line": 174,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "Vapor MUST NOT wake a sleeping machine to fire a trigger.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.schedule.once-per-period": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:625c8038f523ebbddb2ef053b70a4a5f36e20b47512db40cb29d50032283d6bb",
+      "line": 152,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "A recurring schedule MUST fire at most once in each of its periods.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.schedule.reason": {
+      "applies": [
+        "core",
+        "tui",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:6052ea16fcdf0d15c960142bda28a5a5651ccb1ce94dbb29e99d35b921bf61a5",
+      "line": 167,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "When Vapor defers or misses a scheduled firing, it MUST record the reason and show it to the person on request.",
       "version": 1,
       "was": []
     },
@@ -8995,12 +9568,54 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:c5f82ff557661fc5237414923f137b74c329f8479f43ecf60f703b30d373942b",
-      "line": 131,
+      "line": 138,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "A trigger MUST be able to fire on a recurring schedule.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.schedule.survives-sleep": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:a867f340d135c70bce877f318ca9e13b1800f13349565dce5d70fd92ff392a2a",
+      "line": 181,
+      "note": [
+        "This statement covers the schedules of every trigger, including triggers with no mission."
+      ],
+      "replaced-by": null,
+      "source": "decisions/0203-loose-schedules-in-the-daemon.md",
+      "status": "proposed",
+      "text": "When the machine wakes or Vapor restarts, Vapor MUST evaluate every trigger schedule whose time passed in the meantime.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.duplicate": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:953d477b68c879c843c386eb39ba684dc948905f8d9d6b06ed4bee8991178400",
+      "line": 511,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "A webhook listener MUST treat a request with a delivery id it has already received as received, and MUST NOT record a second event for it.",
       "version": 1,
       "was": []
     },
@@ -9018,7 +9633,7 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:1a4d711904c2e3a597fa9637302ecd9ede7de2ddc19ed92159ea0befe7531ac8",
-      "line": 123,
+      "line": 130,
       "note": [
         "Owner: \"ideally we can enable local webhook listeners\". The owner hedged, so the MUST waits on the owner."
       ],
@@ -9026,6 +9641,47 @@
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
       "status": "proposed",
       "text": "A person MUST be able to create a webhook listener on the host whose accepted requests become events that triggers can match.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.overload": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:9fc9a1e47f96f78348372c765d4e427df64ac5834b605b1451283b787b39856d",
+      "line": 526,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "If a webhook listener cannot store a request, it MUST refuse the request with an error, and it MUST NOT discard a request it has accepted.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.page-guard": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:38f5c57a9eb6c434f0702a0458516c6db78427c14368b10609b6d58addd7bf9c",
+      "line": 496,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "A webhook listener on the machine MUST refuse a request sent by a web page.",
       "version": 1,
       "was": []
     },
@@ -9040,12 +9696,32 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:00fc6019aba7a2fe9f94de19f6aa20f5127e4c3678ab062d9b979082a09290b6",
-      "line": 266,
+      "line": 481,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
       "status": "proposed",
       "text": "A webhook listener MUST refuse a request that carries neither the listener's token nor a valid signature for it.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.proof-limit": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:33ee490162a3121bfb62e3d7b1b0537ea83ad0862010afb67ea99e5047d595c3",
+      "line": 489,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "When requests to a webhook listener fail their proof more often than its limit allows, Vapor MUST refuse further requests to that listener until the limit's interval ends, and MUST tell the person.",
       "version": 1,
       "was": []
     },
@@ -9060,12 +9736,115 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:18ab23ef99a13ba018a813042158ae6edbb4013d611fbc1985ce41df5caa4e17",
-      "line": 274,
+      "line": 555,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0204-webhooks-loopback-then-relay.md",
       "status": "proposed",
       "text": "The relay MUST NOT hold a webhook listener's signing secret or be able to read a stored request body.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.relay-holds": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:d027c89487b1df832fd1c11e2b37c383ba802f4a6042e3936876b140a04b521a",
+      "line": 540,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "When a person enables an internet address for a webhook listener, the relay MUST hold each accepted request while the machine is unreachable and deliver it when the machine reconnects.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.relay-verify": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:d666f96a34e13e9f7f60fa12c22f18567b2ea6f45c91a109fcd87c90ded05ca9",
+      "line": 547,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "The machine MUST verify the signature of each request that the relay delivers.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.replay": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:14447be514cd9295a8ffae1a5bde7149c5605448f9a34e5b067c18ad3eba260e",
+      "line": 504,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "A webhook listener MUST refuse a signed request whose signed time is outside the allowed interval.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.secret": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:112d06b860668b6e0fc55fc034a6dac4b986c72b8d4a7a0ec49b6050b7016aa9",
+      "line": 533,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "Vapor MUST keep a webhook listener's secret in the operating system's secret store and MUST NOT write it to an event, a trigger, or a diagnostic file.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.webhook.store-before-ack": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:f9b535d3ab6da7fc2f143d31d6dacede5bc24eb4f26372678e2674ece5164120",
+      "line": 518,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0204-webhooks-loopback-then-relay.md",
+      "status": "proposed",
+      "text": "A webhook listener MUST answer success only after the request's event is durably recorded.",
       "version": 1,
       "was": []
     },
@@ -9080,12 +9859,32 @@
       ],
       "file": "behaviour/events-triggers-notifications.md",
       "hash": "sha256:d972a9dd832737f9bb46387ae8f6161315d7f00e7f0663426d4a0f27922e2617",
-      "line": 242,
+      "line": 457,
       "note": [],
       "replaced-by": null,
       "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
       "status": "proposed",
       "text": "A web page MUST NOT be able to create, change, or fire a trigger.",
+      "version": 1,
+      "was": []
+    },
+    "trigger.write.token": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/events-triggers-notifications.md",
+      "hash": "sha256:fc1e5942c657acb5651e0264ebb844c022a2c43af4b01e53acb6458ecb481610",
+      "line": 449,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/0205-local-requests-need-a-token-and-no-page.md",
+      "status": "proposed",
+      "text": "Vapor MUST refuse a request that creates, changes, or fires a trigger unless it carries a token that Vapor issued.",
       "version": 1,
       "was": []
     },

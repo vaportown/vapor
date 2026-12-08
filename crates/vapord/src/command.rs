@@ -374,6 +374,8 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
     let retention = crate::events_v2::spawn_retention(state.clone());
+    // Follows the log from its cursor; its first pass finishes firings a crash left.
+    let trigger_evaluator = state.spawn_trigger_evaluator();
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -463,6 +465,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     embedding_index.abort();
     mission_supervisor.abort();
     retention.abort();
+    trigger_evaluator.abort();
     reaper.abort();
     if let Some(prober) = prober {
         prober.abort();

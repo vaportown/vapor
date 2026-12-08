@@ -378,6 +378,7 @@ struct RuntimeNotes {
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     event_log: crate::events_v2::EventLogNotes,
+    triggers: crate::triggers_v2::TriggerNotes,
 }
 
 impl Default for RuntimeNotes {
@@ -402,6 +403,7 @@ impl Default for RuntimeNotes {
             .into(),
             auto_claims: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
+            triggers: crate::triggers_v2::TriggerNotes::default(),
         }
     }
 }
@@ -799,6 +801,11 @@ impl DaemonState {
     /// The event log's in-memory notes: the latest position and the local token.
     pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
         &self.inner.runtime.event_log
+    }
+
+    /// The trigger evaluator's in-memory notes.
+    pub(crate) fn triggers(&self) -> &crate::triggers_v2::TriggerNotes {
+        &self.inner.runtime.triggers
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,

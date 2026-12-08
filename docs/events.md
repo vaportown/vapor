@@ -39,7 +39,7 @@ Every event has the same envelope:
 - `cause` is the position of the event that led to this one, when there is one.
 - `data` holds ids, states, counts, and times. It never holds prompt text, session titles, attention messages, working folders, transcript paths, harness labels, or model output. Released clients and plugins receive those through the v1 socket and plugin payloads, in the same bytes as before.
 
-`GET /v2/meta` lists every registered type with its family, whether it is a `fact` or a `state` report, and when the daemon records it relative to the change. Types marked "not emitted yet" are reserved for later producers.
+`GET /v2/meta` lists every registered type with its family, whether it is a `fact` or a `state` report, and when the daemon records it relative to the change. Types marked "not emitted yet" are reserved for later producers. `open_families` lists the families whose names are open, today `user.`, with their class and guarantee.
 
 ## Today's events
 
@@ -52,6 +52,9 @@ Every event has the same envelope:
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, is removed, or reports usage |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
+| `trigger.created`, `trigger.updated`, `trigger.removed` | A trigger is written, changed, enabled, disabled, or removed |
+| `trigger.fired`, `trigger.suppressed` | A trigger fires or is held back. See [triggers](triggers.md) |
+| `user.<name>` | A trigger's `emit` action records it. The `user.` family is open: any well-formed name under it is a type |
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 
@@ -61,7 +64,7 @@ When `vapor.db` is busy, held by another program or by the daemon's own work wai
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v2/meta` | The features this daemon serves (`events`), the log's identity, latest position, and lost count, and the type registry |
+| `GET /v2/meta` | The features this daemon serves (`events`, and `triggers` from the build that added them), the log's identity, latest position, and lost count, and the type registry |
 | `GET /v2/events?after=SEQ` | One page of events after a position. Also takes `limit` (1 to 500), `type` (exact, or a prefix ending in `.`), `subject`, and `wait` (up to 25 seconds for a new event) |
 | `GET /v2/events/stream?after=SEQ` | A WebSocket that sends a `hello` frame, replays events after a position, and then sends each new one |
 
@@ -71,6 +74,6 @@ The log keeps events for 30 days and at most 250,000 of them, removing the oldes
 
 ## Requests from web pages
 
-Every `/v2` route refuses a request that carries an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` other than the loopback address and the daemon's port, so a web page cannot read the log even when its name resolves to `127.0.0.1`. Requests that change state must also send `Content-Type: application/json` and `Authorization: Bearer <token>`, where the token is in the `local-token` file beside `vapor.db`, readable only by your user and replaced each time `vapord` starts. No `/v2` route changes state yet. The v1 routes keep the rules released clients depend on.
+Every `/v2` route refuses a request that carries an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` other than the loopback address and the daemon's port, so a web page cannot read the log even when its name resolves to `127.0.0.1`. Requests that change state must also send `Content-Type: application/json` and `Authorization: Bearer <token>`, where the token is in the `local-token` file beside `vapor.db`, readable only by your user and replaced each time `vapord` starts. The [trigger](triggers.md) routes are the `/v2` routes that change state. The v1 routes keep the rules released clients depend on.
 
 The log is not readable through Cloud Relay. `/v2/meta` is.
