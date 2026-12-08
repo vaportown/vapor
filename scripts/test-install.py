@@ -69,44 +69,54 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         expected_names.add("vapor-plugin-host")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
-    executable(tools / "curl", r'''#!/usr/bin/env python3
-import hashlib, os, pathlib, shutil, sys, tarfile
-args = sys.argv[1:]
-url = next(value for value in args if value.startswith("https://"))
-out = pathlib.Path(args[args.index("-o") + 1])
-payload = pathlib.Path(os.environ["TEST_INSTALL_PAYLOAD"])
-name = url.rsplit("/", 1)[1]
-if name.endswith(".tar.gz"):
-    # Immutable downloads reuse exact bytes; do not repeatedly compress a
-    # large debug daemon for the identical-install and blocked-path cases.
-    # Content hashes invalidate the cache when the failed-staging fixture
-    # changes its CLI, retaining every installer and preservation assertion.
-    daemon_stat = (payload / "vapord").stat()
-    inputs = (
-        hashlib.sha256((payload / "vapor").read_bytes()).hexdigest()
-        + f":{daemon_stat.st_size}:{daemon_stat.st_mtime_ns}"
-    )
-    archive, identity = payload / name, payload / f"{name}.inputs"
-    if not archive.exists() or not identity.exists() or identity.read_text() != inputs:
-        directory = name.removesuffix(".tar.gz")
-        # Stored gzip still exercises real extraction and checksums; release
-        # compression ratio is not part of this inode/state regression.
-        with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-            for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.2.0"):
-                if not (payload / binary).exists():
-                    continue
-                package.add(payload / binary, arcname=f"{directory}/{binary}")
-        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
-        identity.write_text(inputs)
-    shutil.copyfile(archive, out)
-else:
-    assert name == "SHA256SUMS", name
-    shutil.copyfile(payload / name, out)
-''')
+    # The installer downloads twice per run. A Python curl costs an interpreter start
+    # per download, so curl is a shell copy from the payload, and only a missing
+    # archive starts Python to pack it. The test removes the packed archive whenever it
+    # changes the payload, so every install verifies and extracts the current bytes.
+    executable(tools / "package", r"""#!/usr/bin/env python3
+import hashlib, pathlib, sys, tarfile
+payload, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+directory = name.removesuffix(".tar.gz")
+archive = payload / name
+# Stored gzip still exercises real extraction and checksums; release
+# compression ratio is not part of this inode/state regression.
+with tarfile.open(archive, "w:gz", compresslevel=0) as package:
+    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.2.0"):
+        if (payload / binary).exists():
+            package.add(payload / binary, arcname=f"{directory}/{binary}")
+checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+(payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
+""")
+    executable(tools / "curl", r"""#!/bin/sh
+url=""
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        https://*) url="$1" ;;
+    esac
+    shift
+done
+[ -n "$url" ] && [ -n "$out" ] || exit 2
+name="${url##*/}"
+case "$name" in
+    *.tar.gz)
+        [ -f "$TEST_INSTALL_PAYLOAD/$name" ] || "$TEST_INSTALL_TOOLS/package" "$TEST_INSTALL_PAYLOAD" "$name" || exit 22 ;;
+    SHA256SUMS) ;;
+    *) exit 22 ;;
+esac
+exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
+""")
+
+    def repack():
+        """Drops packed archives so the next download packs the current payload."""
+        for packed in payload.glob("*.tar.gz"):
+            packed.unlink()
+        (payload / "SHA256SUMS").unlink(missing_ok=True)
+
     environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                        VAPOR_VERSION=f"v{version}" if cli_binary else "v0.6.6", VAPOR_INSTALL_DIR=str(installed),
-                       TEST_INSTALL_PAYLOAD=str(payload))
+                       TEST_INSTALL_PAYLOAD=str(payload), TEST_INSTALL_TOOLS=str(tools))
 
     def install(expect_success=True, destination=installed):
         env = dict(environment, VAPOR_INSTALL_DIR=str(destination))
@@ -178,6 +188,7 @@ else:
                 executable(tools / "ln", "#!/bin/sh\nexit 23\n")
             else:
                 executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
+                repack()
                 executable(tools / "cp", r'''#!/usr/bin/env python3
 import pathlib, shutil, sys
 source, destination = map(pathlib.Path, sys.argv[-2:])
@@ -196,6 +207,7 @@ shutil.copyfile(source, destination)
                 (tools / fail_stage).unlink()
                 (payload / "vapor").unlink()
                 executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
+                repack()
                 environment["VAPOR_VERSION"] = "v0.6.6"
                 install()
                 assert not (installed / "vapor").samefile(installed / "vapord")
