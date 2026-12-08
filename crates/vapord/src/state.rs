@@ -382,6 +382,8 @@ struct RuntimeNotes {
     tokens: crate::tokens::TokenNotes,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
+    /// The approval requests wrappers reported, for timelines.
+    approvals: crate::approvals::ApprovalHistory,
 }
 
 impl Default for RuntimeNotes {
@@ -409,6 +411,7 @@ impl Default for RuntimeNotes {
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             reports: StdMutex::default(),
+            approvals: crate::approvals::ApprovalHistory::default(),
         }
     }
 }
@@ -521,6 +524,22 @@ impl DaemonState {
                 probe_lock: Arc::new(Mutex::new(())),
             }),
         }
+    }
+
+    /// The approval requests reported for the session with record or wrapper id `id`,
+    /// oldest first. `None` when no such session is known.
+    pub fn session_approvals(&self, id: &str) -> Option<Vec<vapor_proto::ApprovalRecord>> {
+        let wrapper = match self.get_task(id) {
+            Some(task) => task.session_id.map(|s| s.0),
+            None => Some(id.to_owned()),
+        };
+        let list = wrapper
+            .map(|w| self.inner.runtime.approvals.for_session(&w))
+            .unwrap_or_default();
+        if list.is_empty() && self.get_task(id).is_none() {
+            return None;
+        }
+        Some(list)
     }
 
     pub(crate) fn rex_available(&self) -> bool {
@@ -904,6 +923,12 @@ impl DaemonState {
 
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
+        }
+        if let PoolEvent::ApprovalUpdated(approval) = &event {
+            self.inner.runtime.approvals.record(approval);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                spawn_background(crate::approvals::append_to_trail(approval.clone()));
+            }
         }
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.

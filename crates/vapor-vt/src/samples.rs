@@ -53,6 +53,13 @@ pub const ANTIGRAVITY_FOLDER_QUESTION: &str = "\x1b[2J\x1b[HAccessing workspace:
 /// Antigravity asking to run a command: `AntigravityState::CommandApprovalPrompt`.
 pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HRequesting permission for:\r\n   ls\r\n\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow in this conversation\r\n  3. Yes, and always allow for commands like 'ls'\r\n  4. No, cancel\r\n\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
+/// Claude Code asking to run [`APPROVAL_COMMAND`], pointer on "Yes": read by
+/// [`crate::read_approval_request`]. Allowing it once takes Enter.
+pub const CLAUDE_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Bash command\r\n Write a marker file\r\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n echo vapor-ok > /tmp/x\r\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and always allow access to /tmp\r\n   3. No\r\n Tab to amend · Esc to cancel";
+
+/// The command [`CLAUDE_COMMAND_APPROVAL`] asks to run.
+pub const APPROVAL_COMMAND: &str = "echo vapor-ok > /tmp/x";
+
 /// The folder the folder-question samples name.
 pub const FOLDER: &str = "/tmp/vapor-fixture/project";
 
@@ -148,6 +155,15 @@ mod tests {
                 Antigravity(AntigravityState::CommandApprovalPrompt),
             ),
         ]
+    }
+
+    #[test]
+    fn the_approval_sample_reads_as_its_command_with_enter_next() {
+        let request =
+            crate::read_approval_request(ProviderKind::ClaudeCode, &shown(CLAUDE_COMMAND_APPROVAL))
+                .expect("a request");
+        assert_eq!(request.summary, APPROVAL_COMMAND);
+        assert_eq!(request.next_step(), FolderStep::Confirm);
     }
 
     #[test]

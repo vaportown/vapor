@@ -398,10 +398,10 @@ pub async fn run_relay_session(
             }
             ev = event_rx.recv() => {
                 match ev {
-                    Ok(mut event) => {
-                        if event.is_host_local() {
+                    Ok(event) => {
+                        let Some(mut event) = relayed(event) else {
                             continue;
-                        }
+                        };
                         state.populate_event_facets(&mut event).await;
                         let msg = PoolEventMessage {
                             kind: "pool_event",
@@ -559,6 +559,18 @@ fn serialize_remote_message(value: &impl Serialize) -> Result<String, serde_json
     let mut value = serde_json::to_value(value)?;
     redact(&mut value);
     serde_json::to_string(&value)
+}
+
+/// `event` as the cloud relay may carry it: `None` for an event that stays on this host,
+/// and an approval without its text, which can hold commands, paths and secrets.
+fn relayed(event: PoolEvent) -> Option<PoolEvent> {
+    if event.is_host_local() {
+        return None;
+    }
+    Some(match event {
+        PoolEvent::ApprovalUpdated(record) => PoolEvent::ApprovalUpdated(record.without_text()),
+        other => other,
+    })
 }
 
 /// Executes a single RPC request directly against `vapord`'s Axum `Router` using `oneshot`.
@@ -828,13 +840,13 @@ mod tests {
         assert_eq!(encoded, fixture["host_hello"]);
         for (name, raw) in v1["pool_events"].as_object().unwrap() {
             let event: PoolEvent = serde_json::from_value(raw.clone()).unwrap();
-            if event.is_host_local() {
+            let Some(event) = relayed(event) else {
                 assert!(
                     fixture["pool_events"].get(name).is_none(),
                     "host-local event `{name}` must never be part of the relay contract"
                 );
                 continue;
-            }
+            };
             let envelope = PoolEventMessage {
                 kind: "pool_event",
                 host_id: "mac-studio",
@@ -947,6 +959,7 @@ mod tests {
             ("POST", "/v1/plugins/reload"),
             ("POST", "/v1/leases/acquire"),
             ("POST", "/v1/tasks/id/attach"),
+            ("GET", "/v1/tasks/id/approvals"),
             ("POST", "/v1/missions/checkpoint"),
             ("POST", "/v1/missions/runs/run/checkpoint"),
         ] {

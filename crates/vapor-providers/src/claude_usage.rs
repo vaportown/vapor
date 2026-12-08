@@ -352,7 +352,7 @@ pub fn probe_claude_usage_sync(
     Ok(report)
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     reader
         .by_ref()
@@ -365,12 +365,12 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String>
     Ok(buf)
 }
 
-struct PrivateTempDir {
+pub(crate) struct PrivateTempDir {
     path: PathBuf,
 }
 
 impl PrivateTempDir {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
 
@@ -398,7 +398,7 @@ impl PrivateTempDir {
         Err("failed to allocate unique private temp dir".to_string())
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

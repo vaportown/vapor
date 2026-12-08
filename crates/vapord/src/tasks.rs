@@ -502,6 +502,7 @@ mod tests {
                     to_account: AccountId("codex:b".into()),
                     to_provider: ProviderKind::Codex,
                     committed_at_secs: 115,
+                    reason: None,
                 }),
                 115,
             )
@@ -539,6 +540,7 @@ mod tests {
                     to_account: AccountId("claude:b".into()),
                     to_provider: ProviderKind::Claude,
                     committed_at_secs: 110,
+                    reason: None,
                 }),
                 110,
             )
@@ -630,6 +632,7 @@ mod tests {
                     to_account: AccountId("claude:b".into()),
                     to_provider: ProviderKind::Claude,
                     committed_at_secs: 108,
+                    reason: None,
                 }),
                 108,
             )

@@ -164,6 +164,28 @@
         "supports_images": true
       }
     },
+    "approval_updated": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "approval_updated",
+        "approval_id": "sess-01/1",
+        "session_id": "sess-01",
+        "provider": "claude",
+        "account_id": "claude:work",
+        "kind": "command",
+        "summary": "",
+        "cwd": "",
+        "state": "approved",
+        "judge": {
+          "provider": "claude",
+          "model": "opus",
+          "account_id": "claude:home"
+        },
+        "requested_at_secs": 1765000116,
+        "decided_at_secs": 1765000119
+      }
+    },
     "handoff_committed": {
       "type": "pool_event",
       "hostId": "mac-studio",

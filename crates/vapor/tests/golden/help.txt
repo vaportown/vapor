@@ -3,13 +3,20 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch the interactive TUI
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
-  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
-  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
+  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
+  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+        [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      When the client asks permission to run a command, edit a file or fetch a page,
+      --approvals auto has a judge on one of your other harnesses decide, and allows it
+      once when the judge does; review asks you, with what the judge would do; off
+      asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission

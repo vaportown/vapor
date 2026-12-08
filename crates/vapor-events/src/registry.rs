@@ -224,6 +224,15 @@ pub const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        name: "approval",
+        guarantee: Guarantee::After,
+        producer: "The wrapper's approval supervisor",
+        types: &[
+            live(fact("approval.requested")),
+            live(fact("approval.decided")),
+        ],
+    },
+    Family {
         name: "notification",
         guarantee: Guarantee::Atomic,
         producer: "The notification store",
@@ -280,6 +289,7 @@ pub const RESERVED_PREFIXES: &[&str] = &[
     "daemon.",
     "machine.",
     "browser.",
+    "approval.",
 ];
 
 /// Names that flat plugin manifests and v1 clients use, and the types they resolve to.
@@ -288,6 +298,10 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
     ("session_ended", &["session.ended"]),
     ("limit_hit", &["harness.limit.reached"]),
     ("handoff_committed", &["session.switch.committed"]),
+    (
+        "approval_updated",
+        &["approval.requested", "approval.decided"],
+    ),
     ("reset_eligible", &["harness.reset_eligible"]),
     ("task_updated", &["session.updated"]),
     ("task_removed", &["session.removed"]),

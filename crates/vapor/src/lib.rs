@@ -5,6 +5,7 @@ mod compat;
 mod mission_panel;
 pub use command::run_from_env;
 
+pub mod approvals;
 pub mod autopilot;
 pub mod client;
 pub mod cloud;

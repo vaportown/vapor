@@ -38,10 +38,12 @@ const MAX_REPORT_ID: usize = 64;
 const MAX_SESSION_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 6] = [
+pub(crate) const REPORTED: [&str; 8] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
+    "approval.requested",
+    "approval.decided",
     "harness.limit.reached",
     "session.switch.committed",
     "session.ended",
@@ -135,6 +137,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::LimitHit { .. }
             | PoolEvent::SessionStatus { .. }
             | PoolEvent::SessionTitle { .. }
+            | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
     );
     let mapped = vapor_events::map::from_pool_event(&event, None)
@@ -382,7 +385,7 @@ mod tests {
         }
     }
 
-    // Each of the six kinds: when the store does not take the log append, the report
+    // Each of the seven kinds: when the store does not take the log append, the report
     // is answered 503 and not marked applied; its repeat records the log event once,
     // under the session record it was applied to, and changes and broadcasts nothing
     // again. A third copy changes nothing at all.
@@ -429,6 +432,22 @@ mod tests {
                 to_account: AccountId("claude:b".into()),
                 to_provider: ProviderKind::Claude,
                 committed_at_secs: 2,
+                reason: None,
+            }),
+            PoolEvent::ApprovalUpdated(vapor_proto::ApprovalRecord {
+                approval_id: "s1/1".into(),
+                session_id: session.clone(),
+                provider: ProviderKind::Claude,
+                account_id: account.clone(),
+                kind: vapor_proto::ApprovalActionKind::Command,
+                summary: "cargo test".into(),
+                client_reason: None,
+                cwd: "/w".into(),
+                state: vapor_proto::ApprovalState::Approved,
+                judge: None,
+                rationale: Some("Runs the tests.".into()),
+                requested_at_secs: 1,
+                decided_at_secs: Some(2),
             }),
             PoolEvent::SessionEnded {
                 session_id: session,
@@ -495,6 +514,10 @@ mod tests {
         }
         // The session ended: its record went once, when the report was first applied.
         assert!(state.list_tasks().is_empty());
+        // The approval stays readable by the wrapper's session id.
+        let approvals = state.session_approvals("s1").unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].state, vapor_proto::ApprovalState::Approved);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

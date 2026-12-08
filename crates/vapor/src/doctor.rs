@@ -64,6 +64,39 @@ pub struct DoctorReport {
     pub rex: RexReport,
     pub vapor_browser: VaporBrowserReport,
     pub vapor_mac: VaporMacReport,
+    pub approvals: ApprovalsReport,
+}
+
+/// How this machine's sessions handle a client's requests for permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalsReport {
+    /// `auto`, `review` or `off`.
+    pub mode: String,
+    /// The judges tried in order, as `provider:model`.
+    pub judges: Vec<String>,
+    pub timeout_secs: u64,
+    /// Problems reading the settings file or `VAPOR_APPROVALS`.
+    pub problems: Vec<String>,
+}
+
+impl ApprovalsReport {
+    #[must_use]
+    pub fn from_settings(
+        settings: &crate::approvals::ApprovalSettings,
+        problems: Vec<String>,
+    ) -> Self {
+        Self {
+            mode: settings.mode.as_str().to_string(),
+            judges: settings
+                .judges
+                .judges
+                .iter()
+                .map(|j| format!("{}:{}", j.provider.as_str(), j.model))
+                .collect(),
+            timeout_secs: settings.judges.timeout.as_secs(),
+            problems,
+        }
+    }
 }
 
 /// Account readiness and usage-freshness counts from `GET /v1/snapshot`.
@@ -172,6 +205,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
     );
 
     let overall = compute_overall_status(&vapord, &rex, &vapor_browser, &vapor_mac);
+    let (settings, problems) = crate::approvals::ApprovalSettings::load();
     DoctorReport {
         checked_at_secs,
         overall,
@@ -179,6 +213,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
         rex,
         vapor_browser,
         vapor_mac,
+        approvals: ApprovalsReport::from_settings(&settings, problems),
     }
 }
 
@@ -1060,6 +1095,25 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         mac_parts.join(" · ")
     ));
 
+    let approvals = &report.approvals;
+    let mut approval_parts = vec![
+        format!("mode: {}", approvals.mode),
+        format!("judges: {}", approvals.judges.join(", ")),
+        format!("timeout: {}s", approvals.timeout_secs),
+    ];
+    approval_parts.extend(approvals.problems.iter().map(|p| format!("note: {p}")));
+    let approvals_marker = if approvals.problems.is_empty() {
+        CheckStatus::Ok
+    } else {
+        CheckStatus::Warn
+    };
+    out.push_str(&format!(
+        "  {} {:<14} {}\n",
+        approvals_marker.marker(),
+        "approvals",
+        approval_parts.join(" · ")
+    ));
+
     if !report.vapor_mac.recent_issues.is_empty() {
         out.push_str("\nRecent log warnings/errors:\n");
         for issue in &report.vapor_mac.recent_issues {
@@ -1351,6 +1405,10 @@ vapord shutting down...\n";
                     line: "WARN slow probe".to_string(),
                 }],
             },
+            approvals: ApprovalsReport::from_settings(
+                &crate::approvals::ApprovalSettings::default(),
+                Vec::new(),
+            ),
         };
 
         let rendered = format_doctor_report(&report);
@@ -1363,6 +1421,8 @@ vapord shutting down...\n";
         assert!(rendered.contains("3 live session(s)"));
         assert!(rendered.contains("⚠ vapor-browser"));
         assert!(rendered.contains("✓ vapor-mac"));
+        assert!(rendered.contains("✓ approvals"));
+        assert!(rendered.contains("judges: claude:opus"));
         assert!(rendered.contains("[vapord.log] warn: WARN slow probe"));
 
         let json = serde_json::to_string_pretty(&report).unwrap();

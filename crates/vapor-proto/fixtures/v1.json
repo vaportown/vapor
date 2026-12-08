@@ -250,6 +250,26 @@
       "active_frontier_sessions": 0,
       "supports_images": true
     },
+    "approval_updated": {
+      "type": "approval_updated",
+      "approval_id": "sess-01/1",
+      "session_id": "sess-01",
+      "provider": "claude",
+      "account_id": "claude:work",
+      "kind": "command",
+      "summary": "cargo test --workspace",
+      "client_reason": "Run the tests after the lint fix",
+      "cwd": "/Users/dev/src/vapor",
+      "state": "approved",
+      "judge": {
+        "provider": "claude",
+        "model": "opus",
+        "account_id": "claude:home"
+      },
+      "rationale": "Running the tests is part of the lint fix the person asked for.",
+      "requested_at_secs": 1765000116,
+      "decided_at_secs": 1765000119
+    },
     "handoff_committed": {
       "type": "handoff_committed",
       "session_id": "sess-01",

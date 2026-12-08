@@ -16,9 +16,9 @@ use vapor_core::contracts::{
 use vapor_core::rotation::InPlaceRotation;
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, AttentionKind, ClaimResetResponse,
-    ClaimResetStatus, HandoffReceipt, HostId, LeaseToken, ModelTier, PoolEvent, ProviderKind,
-    QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
+    AccountId, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
+    ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, LeaseToken, ModelTier, PoolEvent,
+    ProviderKind, QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
 };
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
@@ -28,16 +28,22 @@ use vapor_providers::interrupted::{
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
-    AntigravityState, CAPABILITY_REPLY, ClaudeCodeState, CodexState, FolderQuestion, ProgramStatus,
-    ScreenClassification, StatusFrame, VtScreen, classify, encode_osc_7501, offers_paid_usage,
-    read_folder_question, shows_draft,
+    AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState, CodexState,
+    FolderQuestion, ProgramStatus, ScreenClassification, StatusFrame, VtScreen, classify,
+    encode_osc_7501, offers_paid_usage, read_approval_request, read_folder_question, shows_draft,
 };
 
+use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
 use crate::autopilot::{
     Continuation, ContinueAction, FolderAnswerer, Observed, Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
+
+/// A judge's verdict and who gave it, or why nobody could.
+/// What a judge decided about an approval request, and who decided it.
+pub type JudgeResult = Result<(vapor_core::approval::Verdict, vapor_proto::ApprovalJudge), String>;
+type JudgeFn = Arc<dyn Fn(&str) -> JudgeResult + Send + Sync>;
 
 const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
@@ -321,6 +327,8 @@ pub struct RunnerConfig {
     pub auto_approve_folder: bool,
     /// Retype a turn that ended in a transient failure (an overloaded or unreachable API).
     pub auto_continue: bool,
+    /// How the client's requests for permission are handled, and who judges them.
+    pub approvals: ApprovalSettings,
     /// How long a failed turn waits before it is retried, and how often.
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
@@ -360,6 +368,7 @@ impl RunnerConfig {
             answer_status_query: false,
             auto_approve_folder: true,
             auto_continue: true,
+            approvals: ApprovalSettings::default(),
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
         }
@@ -870,10 +879,14 @@ impl LivePty {
 pub struct PtySessionRunner<T: PoolTransport> {
     config: RunnerConfig,
     mission_route: RefCell<Option<ModelRoute>>,
+    /// Why the switch under way began, for its receipt.
+    switch_reason: RefCell<Option<String>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
     on_event: Option<EventCallback>,
+    /// Decides approval requests in place of the configured judges. For tests.
+    judge: Option<JudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_spawn: Option<SpawnCallback>,
     size_source: Option<SizeSource>,
@@ -890,10 +903,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Self {
             config,
             mission_route: RefCell::new(None),
+            switch_reason: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
+            judge: None,
             on_claim_reset: None,
             on_spawn: None,
             size_source: None,
@@ -925,6 +940,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&HandoffReceipt) + Send + Sync + 'static,
     {
         self.on_handoff = Some(Arc::new(f));
+        self
+    }
+
+    /// Decides approval requests with `f`, given the judge's prompt, instead of running the
+    /// configured judges on pooled harnesses.
+    pub fn with_judge<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
+    {
+        self.judge = Some(Arc::new(f));
         self
     }
 
@@ -1122,6 +1147,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut view = ScreenView::default();
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
+        // Requests for permission: judged off this thread, answered here.
+        let judges = &self.config.approvals.judges;
+        // Each judge gets its own time; past all of them, and a margin, the person decides.
+        let judge_deadline = judges.timeout
+            * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
+            + Duration::from_secs(15);
+        let mut approver = Approver::new(
+            self.config.approvals.mode,
+            self.config.session_id.clone(),
+            self.config.pace,
+        )
+        .with_judge_deadline(judge_deadline);
+        let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
+        let mut facts = SessionFacts {
+            cwd: self.config.cwd.clone(),
+            home: std::env::var("HOME").ok(),
+            task: self
+                .config
+                .initial_prompt
+                .as_deref()
+                .map(|p| p.chars().take(2_000).collect()),
+        };
 
         emit_osc(
             &mut host_out,
@@ -1181,6 +1228,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && last_osc_status != Some(status)
                         && !(reset_redeemed_active && status == ProgramStatus::Blocked)
                         && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
+                        && !(view.approval.is_some()
+                            && status == ProgramStatus::Blocked
+                            && approver.handles_requests())
                     {
                         let msg = if status == ProgramStatus::Blocked {
                             limit_reason.unwrap_or("Blocked")
@@ -1255,6 +1305,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reason: reason.to_string(),
                         });
 
+                        self.switch_reason.replace(Some(reason.to_string()));
                         let swapped = self.drive_rotation_effects(
                             effects,
                             &mut rotation,
@@ -1341,7 +1392,60 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ) {
                 let _ = active.send_keys(key);
             }
-            let answering = answerer.answering(now);
+            // Verdicts that came back, then the request on screen. A frame part-way drawn
+            // is not read: a request does not leave the screen while it is redrawn.
+            while let Ok((approval_id, result)) = judged_rx.try_recv() {
+                if let Some(record) = approver.judged(&approval_id, result, now_secs()) {
+                    self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
+                }
+            }
+            if active.blocked_handoff.is_none()
+                && view.folder_question.is_none()
+                && active.screen.frame_complete()
+                && active.screen.drawn_since_resize()
+            {
+                let tail = active.screen.tail_text(40);
+                let step = approver.observe(
+                    now,
+                    now_secs(),
+                    view.approval.as_ref(),
+                    now.duration_since(active.last_output),
+                    typed_ago,
+                    active.provider,
+                    &active.account.id,
+                    &facts,
+                    &tail,
+                    &active.modes,
+                );
+                if let Some(key) = step.keys {
+                    let _ = active.send_keys(key);
+                }
+                if let Some((approval_id, prompt)) = step.judge {
+                    let transport = Arc::clone(&self.transport);
+                    let judges = self.config.approvals.judges.clone();
+                    let judge = self.judge.clone();
+                    let session_account = active.account.id.clone();
+                    let done = judged_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = match judge {
+                            Some(judge) => judge(&prompt),
+                            None => transport.list_accounts().and_then(|accounts| {
+                                vapor_providers::judge::run_judge(
+                                    &judges,
+                                    &accounts,
+                                    Some(&session_account),
+                                    &prompt,
+                                )
+                            }),
+                        };
+                        let _ = done.send((approval_id, result));
+                    });
+                }
+                for record in step.records {
+                    self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
+                }
+            }
+            let answering = answerer.answering(now) || approver.engaged();
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if let Some(status) = active.supervision_status(&view) {
@@ -1373,6 +1477,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // else the client reports.
             let folder_waits =
                 active.blocked_handoff.is_none() && view.folder_question.is_some() && !answering;
+            let approval_waits = approver.waiting_on_person();
             if folder_waits
                 && !active.native_status
                 && last_osc_status != Some(ProgramStatus::Blocked)
@@ -1389,10 +1494,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     AttentionKind::Permission,
                     "Asking whether to work in this folder",
                 ))),
+                None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
+                    AttentionKind::Permission,
+                    approval_waits.clone().unwrap_or_default(),
+                ))),
                 // Not while the screen is waiting to be redrawn at a new width: the
                 // question is unreadable then, not gone.
                 Some(AttentionKind::Permission)
-                    if !folder_waits && active.screen.drawn_since_resize() =>
+                    if !folder_waits
+                        && approval_waits.is_none()
+                        && active.screen.drawn_since_resize() =>
                 {
                     tracker.set_hold(None);
                 }
@@ -1459,6 +1570,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.emit_event(event);
             }
             if let Some(title) = titles.take_due(now) {
+                facts.task = Some(title.clone());
                 self.emit_event(PoolEvent::SessionTitle {
                     session_id: self.config.session_id.clone(),
                     title,
@@ -1791,6 +1903,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         to_account: new_lease.account_id.clone(),
                         to_provider: new_lease.provider,
                         committed_at_secs: now_secs(),
+                        reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
                     // After the handoff, never before: the daemon forgets a task's process
@@ -1989,6 +2102,37 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )
     }
 
+    /// Reports a change to an approval request: the event for the daemon, and for a client
+    /// that does not report its own status, the status line the terminal shows.
+    fn report_approval<W: Write>(
+        &self,
+        record: vapor_proto::ApprovalRecord,
+        active: &LivePty,
+        host_out: &mut W,
+        last_osc_status: &mut Option<ProgramStatus>,
+    ) -> Result<(), String> {
+        if !active.native_status {
+            let summary: String = record.summary.chars().take(120).collect();
+            match record.state {
+                ApprovalState::Approved => emit_osc_force(
+                    host_out,
+                    ProgramStatus::Working,
+                    &format!("Vapor approved: {summary}"),
+                    last_osc_status,
+                )?,
+                ApprovalState::Escalated => emit_osc_force(
+                    host_out,
+                    ProgramStatus::Blocked,
+                    &format!("Needs you: approve {summary}"),
+                    last_osc_status,
+                )?,
+                _ => {}
+            }
+        }
+        self.emit_event(PoolEvent::ApprovalUpdated(record));
+        Ok(())
+    }
+
     fn find_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
         let accounts = self.transport.list_accounts()?;
         accounts
@@ -2104,6 +2248,8 @@ struct ScreenView {
     classification: ScreenClassification,
     /// The folder question the client is waiting on, read structurally.
     folder_question: Option<FolderQuestion>,
+    /// The request for permission the client is waiting on, read structurally.
+    approval: Option<ApprovalRequest>,
     at_empty_prompt: bool,
 }
 
@@ -2112,6 +2258,7 @@ impl Default for ScreenView {
         Self {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
+            approval: None,
             at_empty_prompt: false,
         }
     }
@@ -2124,6 +2271,7 @@ impl ScreenView {
         Self {
             classification,
             folder_question: read_folder_question(provider, &pty.screen),
+            approval: read_approval_request(provider, &pty.screen),
             at_empty_prompt: is_admitted_state(classification),
         }
     }
