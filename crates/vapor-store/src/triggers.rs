@@ -77,6 +77,10 @@ pub enum TriggerChange {
         spec: Value,
         enabled: bool,
     },
+    Update {
+        name: String,
+        spec: Value,
+    },
     Enable,
     Disable,
     Remove,
@@ -633,6 +637,14 @@ fn apply(
             row.name, row.revision
         ))));
     }
+    let name_taken = |name: &str, except: &str| -> Result<bool, String> {
+        Ok(!conn
+            .query(
+                "SELECT 1 FROM trigger_records WHERE name = ?1 AND id <> ?2",
+                &[name.into(), except.into()],
+            )?
+            .is_empty())
+    };
     let ms = int(now.millis());
     let (event_type, id) = match (&cmd.change, &current) {
         (
@@ -643,13 +655,7 @@ fn apply(
             },
             None,
         ) => {
-            if !conn
-                .query(
-                    "SELECT 1 FROM trigger_records WHERE name = ?1",
-                    &[name.as_str().into()],
-                )?
-                .is_empty()
-            {
+            if name_taken(name, "")? {
                 return Ok(Err(TriggerError::Conflict(format!(
                     "a trigger named {name} exists"
                 ))));
@@ -672,6 +678,18 @@ fn apply(
                 ],
             )?;
             ("trigger.created", id)
+        }
+        (TriggerChange::Update { name, spec }, Some(row)) => {
+            if name_taken(name, &row.id)? {
+                return Ok(Err(TriggerError::Conflict(format!(
+                    "a trigger named {name} exists"
+                ))));
+            }
+            conn.execute(
+                "UPDATE trigger_records SET name = ?1, spec = ?2, revision = revision + 1, updated = ?3 WHERE id = ?4",
+                &[name.as_str().into(), spec.to_string().into(), ms.clone(), row.id.as_str().into()],
+            )?;
+            ("trigger.updated", row.id.clone())
         }
         (TriggerChange::Enable | TriggerChange::Disable, Some(row)) => {
             let enable = cmd.change == TriggerChange::Enable;

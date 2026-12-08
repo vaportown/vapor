@@ -4,13 +4,13 @@ A trigger runs actions when an event it listens for is recorded in [the event lo
 
 ```console
 $ vapor trigger add on-end --on session.ended --match '{"exit_code": [0]}' --emit session-finished
-{"id":"t-5f1c0a2b9e3d4471","name":"on-end","owner":"user","enabled":true,"revision":1,...}
+Added trigger on-end (t-5f1c0a2b9e3d4471).
 $ vapor event ls --type trigger.
      418  2026-12-08T10:12:03.551Z  trigger.created             trigger/t-5f1c0a2b9e3d4471   internal
      422  2026-12-08T10:14:40.207Z  trigger.fired               trigger/t-5f1c0a2b9e3d4471   internal
      423  2026-12-08T10:14:40.209Z  trigger.emitted             trigger/t-5f1c0a2b9e3d4471   internal
 $ vapor trigger firings on-end
-{"firings":[{"id":"t-5f1c0a2b9e3d4471:event/421","key":"event/421","state":"done","count":1,...}]}
+2026-12-08T10:14:40.207Z  done        x1    event/421               1 action
 ```
 
 ## What a trigger holds
@@ -57,21 +57,21 @@ The daemon evaluates triggers after it records an event and never while a sessio
 
 | Command | Does |
 | --- | --- |
-| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger with one source. Also takes `--match <json>` and `--disabled`. `--file <definition.json>` writes any definition, with trust marks, emit data, the overlap policy, and `reentrant` |
+| `vapor trigger add <name> --on <type> (--emit <name> \| --notify <title>)...` | Writes a trigger. Also takes `--match <json>`, `--trust <mark>`, `--data <json>` after an `--emit`, `--overlap coalesce\|skip\|parallel:<n>`, `--reentrant`, and `--disabled`, or `--file <definition.json>` |
 | `vapor trigger ls`, `show <trigger>` | Lists triggers, or prints one with its definition and revision |
 | `vapor trigger enable <trigger>`, `disable <trigger>`, `rm <trigger>` | Changes or removes a trigger. Removing it removes its firings |
 | `vapor trigger fire <trigger> [--id <id>]` | Fires by hand. The same `--id` fires once however often it is sent |
 | `vapor trigger test <trigger> --event <seq>` | Shows what a recorded event would do to the trigger, and records and runs nothing |
 | `vapor trigger firings <trigger> [--limit <n>]` | Lists recent firings, newest first |
 
-Each command prints the daemon's answer as JSON. The CLI sends writes with the daemon's local token, read from `~/.local/share/vapor/local-token`, or with `VAPOR_AUTH_TOKEN` when it is set.
+The CLI sends writes with the daemon's local token, read from `~/.local/share/vapor/local-token`, or with `VAPOR_AUTH_TOKEN` when it is set.
 
 ## Routes
 
 | Route | Purpose |
 | --- | --- |
 | `GET /v2/triggers` | Every trigger |
-| `POST /v2/triggers/commands` | `{"request_id", "command", "trigger", "expected_revision", "definition", "enabled"}`, where `command` is `create`, `enable`, `disable`, or `remove`. A repeated `request_id` returns the first answer. A stale `expected_revision` is refused with 409 |
+| `POST /v2/triggers/commands` | `{"request_id", "command", "trigger", "expected_revision", "definition", "enabled"}`, where `command` is `create`, `update`, `enable`, `disable`, or `remove`. A repeated `request_id` returns the first answer. A stale `expected_revision` is refused with 409 |
 | `GET /v2/triggers/{trigger}` | One trigger |
 | `POST /v2/triggers/{trigger}/fire` | `{"request_id"}`: fires by hand and returns the firing |
 | `POST /v2/triggers/{trigger}/test` | `{"event": seq}`: the outcome, with nothing recorded |

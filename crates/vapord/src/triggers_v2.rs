@@ -564,14 +564,17 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
                 .ok_or_else(|| bad("expected_revision is a whole number".into()))?,
         ),
     };
+    // The definition is stored as sent, once it parses; the evaluator parses it
+    // again when it loads, so a former type name resolves the same way each time.
+    let definition = || -> Result<(String, Value), Refusal> {
+        let value =
+            field(&map, "definition").ok_or_else(|| bad("send the trigger's definition".into()))?;
+        let name = Definition::parse(value).map_err(bad)?.name;
+        Ok((name, value.clone()))
+    };
     let change = match field(&map, "command").and_then(Value::as_str) {
         Some("create") => {
-            // The definition is stored as sent, once it parses; the evaluator parses
-            // it again when it loads, so a former type name resolves the same way.
-            let spec = field(&map, "definition")
-                .ok_or_else(|| bad("send the trigger's definition".into()))?;
-            let name = Definition::parse(spec).map_err(bad)?.name;
-            let spec = spec.clone();
+            let (name, spec) = definition()?;
             let enabled = match field(&map, "enabled") {
                 None => true,
                 Some(Value::Bool(b)) => *b,
@@ -583,11 +586,17 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
                 enabled,
             }
         }
+        Some("update") => {
+            let (name, spec) = definition()?;
+            TriggerChange::Update { name, spec }
+        }
         Some("enable") => TriggerChange::Enable,
         Some("disable") => TriggerChange::Disable,
         Some("remove") => TriggerChange::Remove,
         _ => {
-            return Err(bad("command is create, enable, disable, or remove".into()));
+            return Err(bad(
+                "command is create, update, enable, disable, or remove".into()
+            ));
         }
     };
     let is_create = matches!(change, TriggerChange::Create { .. });
