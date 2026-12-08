@@ -107,7 +107,7 @@ The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable
 | Linux x86-64 (GNU) | 13,935,184 bytes | 13,327,920 bytes |
 | Linux ARM64 (musl) | 14,465,416 bytes | 13,608,752 bytes |
 
-Each total counts the separate plugin host and the bytes occupied by both command names. The versioned Trail zipapp, source receipt, license, and README are separate files. [Checksummed release archives](https://github.com/vaportown/vapor/releases/tag/v0.7.0)
+Each total counts the separate plugin host and the bytes occupied by both command names. The versioned Trail companion (a Python zipapp in these releases, a native binary from Trail 0.2.0), source receipt, license, and README are separate files. [Checksummed release archives](https://github.com/vaportown/vapor/releases/tag/v0.7.0)
 
 ## Earlier milestones
 

@@ -1,4 +1,4 @@
-//! Shared contract with the versioned Vapor Trail companion in the release archive.
+//! Shared contract with the versioned Vapor Trail binary in the release archive.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,14 +7,17 @@ use std::{
 };
 use vapor_proto::ProviderKind;
 
-pub const ARCHIVE: &str = "vapor-trail-0.1.3.pyz";
+/// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
+pub const EXECUTABLE: &str = "vapor-trail-0.2.0";
 
-pub fn archive_path() -> io::Result<PathBuf> {
-    let path = std::env::current_exe()?.with_file_name(ARCHIVE);
+pub fn executable_path() -> io::Result<PathBuf> {
+    let path = std::env::current_exe()?.with_file_name(EXECUTABLE);
     if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("missing {ARCHIVE} beside the executable; install the complete Vapor release"),
+            format!(
+                "missing {EXECUTABLE} beside the executable; install the complete Vapor release"
+            ),
         ));
     }
     Ok(path)
@@ -28,7 +31,7 @@ pub fn provider(kind: ProviderKind) -> &'static str {
     }
 }
 
-/// Compatible with Trail's Python account_key(provider, native_account_id).
+/// Compatible with Trail's account_key(provider, native_account_id).
 pub fn account_key(kind: ProviderKind, subject: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(provider(kind));

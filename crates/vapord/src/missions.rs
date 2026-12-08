@@ -671,14 +671,12 @@ async fn measured(home: &FsPath, run: &MissionRun) -> Option<i64> {
         let _ = vapor_providers::mission_routing::observe_route(home, &run.id, lease, &source);
         sources.push(source);
     }
-    let archive = crate::trail::archive()?;
+    let executable = crate::trail::executable()?;
     let bytes =
         serde_json::to_vec(&json!({"started_at_secs":run.started_at_secs,"sources":sources}))
             .ok()?;
     let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut child = tokio::process::Command::new("python3")
-            .arg("-I")
-            .arg(archive)
+        let mut child = tokio::process::Command::new(executable)
             .arg("mission-receipt")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

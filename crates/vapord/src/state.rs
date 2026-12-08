@@ -2754,7 +2754,7 @@ impl DaemonState {
             .into_iter()
             .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
             .collect();
-        let archive = crate::trail::archive();
+        let trail = crate::trail::executable();
         let (updated, (), ()) = tokio::join!(
             crate::probe::probe_observations(
                 &accounts,
@@ -2763,7 +2763,7 @@ impl DaemonState {
                 agy_bin,
                 claude_bin,
                 codex_bin,
-                archive.is_some(),
+                trail.is_some(),
             ),
             self.refresh_native_login(&accounts, agy_bin, home_dir),
             async {
@@ -2854,7 +2854,7 @@ impl DaemonState {
 
             self.persist().await?;
             for (stored, identity, fresh, revision) in stored_accounts {
-                if let (Some(path), Some(identity)) = (&archive, identity)
+                if let (Some(path), Some(identity)) = (&trail, identity)
                     && crate::trail::record(path, &stored, &identity).await
                     && let Some(binding) =
                         crate::trail::Binding::from_meter(&stored, identity.key, revision)
@@ -2894,7 +2894,7 @@ impl DaemonState {
             .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
             .collect();
         *self.inner.runtime.trail_bindings.write().await = bindings;
-        if let Some(path) = archive
+        if let Some(path) = trail
             && !pending.is_empty()
         {
             use futures_util::{StreamExt, stream};

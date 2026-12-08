@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 use vapor_proto::{AccountRecord, ProviderKind, QuotaWindow};
-use vapor_providers::trail::{account_key, archive_path, provider};
+use vapor_providers::trail::{account_key, executable_path, provider};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
@@ -150,9 +150,7 @@ pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Iden
     }
     let write = async {
         use tokio::io::AsyncWriteExt;
-        let mut child = Command::new("python3")
-            .arg("-I")
-            .arg(path)
+        let mut child = Command::new(path)
             .arg("meter-batch")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -177,8 +175,8 @@ pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Iden
     }
 }
 
-pub(crate) fn archive() -> Option<std::path::PathBuf> {
-    archive_path().ok()
+pub(crate) fn executable() -> Option<std::path::PathBuf> {
+    executable_path().ok()
 }
 
 #[derive(Clone)]
@@ -259,7 +257,7 @@ pub(crate) async fn advise(
     fuel: f64,
     model: Option<&str>,
 ) -> Value {
-    let archive = archive();
+    let executable = executable();
     let mut seen = std::collections::BTreeSet::new();
     let mut keys = Vec::new();
     for account in vapor_core::rank_accounts(accounts, now) {
@@ -283,7 +281,7 @@ pub(crate) async fn advise(
         }
     }
     use futures_util::{StreamExt, stream};
-    let path = archive.as_deref();
+    let path = executable.as_deref();
     let candidates: Vec<_> = stream::iter(keys)
         .map(|key| async move {
             let forecast = match (key.as_deref(), path) {
@@ -314,11 +312,8 @@ pub(crate) async fn forecast(
     fuel: Option<f64>,
     model: Option<&str>,
 ) -> Option<Value> {
-    let mut command = Command::new("python3");
-    command
-        .arg("-I")
-        .arg(path)
-        .args(["forecast", "--account", key]);
+    let mut command = Command::new(path);
+    command.args(["forecast", "--account", key]);
     if let Some(fuel) = fuel {
         command.args(["--fuel", &fuel.to_string()]);
     }
