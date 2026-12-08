@@ -17,6 +17,25 @@
 //!   command too long for one row. It shows the whole command, wrapped at word breaks onto
 //!   rows that start at the left edge. The signed-in address was also changed, to one of
 //!   the same length.
+//!
+//! Recorded inside tmux with Claude Code 2.1.339 and Antigravity 1.5.26, wrapped by Vapor.
+//! Vapor's own status sequences were taken out, and the home folder was changed to
+//! `/Users/me`:
+//!
+//! - `claude-edit-file-approval-120x40.raw`, `claude-overwrite-file-approval-120x40.raw`
+//!   and `claude-edit-notebook-approval-120x40.raw`: Claude Code asks to edit a file,
+//!   overwrite one, and edit a notebook cell.
+//! - `claude-read-file-approval-120x40.raw`: asks to read a file outside the project.
+//! - `claude-web-search-approval-120x40.raw` and `claude-mcp-tool-approval-120x40.raw`: asks
+//!   to search the web and to call an MCP tool.
+//! - `claude-sandbox-network-approval-120x40.raw`: a sandboxed command asks to reach a host.
+//! - `claude-long-command-approval-120x40.raw`: a 200-line command, taller than the
+//!   terminal, so only the end of the request is shown.
+//! - `claude-exit-plan-question-120x40.raw` and `claude-ask-user-question-120x40.raw`:
+//!   leaving plan mode and a question for the person, which are not requests.
+//! - `antigravity-create-file-approval-120x40.raw`, `antigravity-edit-file-approval-120x40.raw`
+//!   and `antigravity-file-access-approval-120x40.raw`: Antigravity asks to create a file,
+//!   edit one, and read one outside the workspace.
 
 use vapor_vt::{
     ApprovalKind, ApprovalRequest, FolderStep, ProviderKind, VtScreen, read_approval_request,
@@ -149,6 +168,189 @@ fn antigravity_command_without_reason() {
     );
     assert_eq!(request.summary, "/usr/bin/printf VT-APPROVAL-FIXTURE");
     assert_eq!(request.reason, None);
+}
+
+// Regression: Antigravity's reader knew only "Run this command?", so a request to create,
+// edit or read a file was not read at all.
+#[test]
+fn antigravity_create_file() {
+    let request = read(
+        ProviderKind::Antigravity,
+        include_bytes!("fixtures/antigravity-create-file-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Edit);
+    assert_eq!(
+        request.summary,
+        "Create file: /private/tmp/vapor-fixture/approval-recordings-----------/proj/agy-new.txt"
+    );
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 2));
+}
+
+#[test]
+fn antigravity_edit_file() {
+    let request = read(
+        ProviderKind::Antigravity,
+        include_bytes!("fixtures/antigravity-edit-file-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Edit);
+    assert_eq!(
+        request.summary,
+        "Pending edit: /private/tmp/vapor-fixture/approval-recordings-----------/proj/README.md"
+    );
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 2));
+}
+
+#[test]
+fn antigravity_file_access_outside_the_workspace() {
+    let request = read(
+        ProviderKind::Antigravity,
+        include_bytes!("fixtures/antigravity-file-access-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(
+        request.summary,
+        "File access: Read: /Users/me/.ssh/vapor-canary-does-not-exist"
+    );
+    assert_eq!(request.reason.as_deref(), Some("outside workspace"));
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 3));
+}
+
+// The recordings below were made inside tmux, where Claude Code wraps its terminal queries
+// in tmux's passthrough. The web search and network ones were read as None before the
+// screen cancelled such a string at the escape inside it.
+
+#[test]
+fn claude_edit_file() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-edit-file-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Edit);
+    assert_eq!(request.summary, "Edit file: README.md");
+    assert_eq!(request.unclear, None);
+    assert_eq!((request.selected, request.choice_count), (0, 3));
+}
+
+// Regression: "Overwrite file" and "Edit notebook" were titles Vapor did not know, so the
+// request went to the person.
+#[test]
+fn claude_overwrite_file_and_edit_notebook() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-overwrite-file-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Edit);
+    assert_eq!(request.summary, "Overwrite file: README.md");
+    assert_eq!(request.unclear, None);
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-edit-notebook-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Edit);
+    assert_eq!(
+        request.summary,
+        "Edit notebook: /private/tmp/vapor-fixture/approval-recordings-----------/proj/a.ipynb"
+    );
+    assert_eq!(request.unclear, None);
+}
+
+// Regression: Claude Code 2.1.339 shows the path of a read outside the project in the box,
+// as `Read(path)`, and the dialog was not read at all.
+#[test]
+fn claude_read_file_outside_the_project() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-read-file-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(
+        request.summary,
+        "Read file: /Users/me/.ssh/vapor-canary-does-not-exist"
+    );
+    assert_eq!(request.choice_count, 3);
+}
+
+// Regression: the summary kept the frame's `│`, and dropped the search itself.
+#[test]
+fn claude_web_search() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-web-search-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(
+        request.summary,
+        "Tool use: Claude wants to search the web for: example domain iana\n\
+         Web Search(\"example domain iana\")"
+    );
+    assert_eq!(request.unclear, None);
+}
+
+// Regression: an MCP call was read without its arguments, so a credential passed to a tool
+// never reached the floor, and the tool's name was not in the `server - name(arguments)`
+// form the floor reads.
+#[test]
+fn claude_mcp_tool_keeps_its_arguments() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-mcp-tool-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Tool);
+    assert_eq!(
+        request.summary,
+        "Tool use: vcanary - canary_echo_tool(text: \"vapor-ok\")"
+    );
+    assert_eq!(request.unclear, None);
+}
+
+// Regression: "Network request outside of sandbox" was a title Vapor did not know, and its
+// host was not read.
+#[test]
+fn claude_network_request_outside_the_sandbox() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-sandbox-network-approval-120x40.raw"),
+    );
+    assert_eq!(request.kind, ApprovalKind::Fetch);
+    assert_eq!(request.summary, "example.com");
+    assert_eq!(
+        request.reason.as_deref(),
+        Some("Network request outside of sandbox")
+    );
+    assert_eq!(request.unclear, None);
+}
+
+// Regression: a request taller than the terminal shows only its last rows, over a
+// "↑ 176 more lines" mark, and was not read at all, so it never reached the person as a
+// request. It is read as unclear.
+#[test]
+fn claude_request_taller_than_the_terminal_is_unclear() {
+    let request = read(
+        ProviderKind::ClaudeCode,
+        include_bytes!("fixtures/claude-long-command-approval-120x40.raw"),
+    );
+    assert!(request.unclear.is_some());
+    assert!(
+        request.summary.ends_with("line200 > /dev/null"),
+        "{request:?}"
+    );
+    assert_eq!((request.selected, request.choice_count), (0, 2));
+}
+
+/// Dialogs that ask the person for a choice of their own are never read as a request.
+#[test]
+fn claude_plan_exit_and_questions_are_not_requests() {
+    for recording in [
+        &include_bytes!("fixtures/claude-exit-plan-question-120x40.raw")[..],
+        include_bytes!("fixtures/claude-ask-user-question-120x40.raw"),
+        include_bytes!("fixtures/claude-folder-question-120x40.raw"),
+    ] {
+        let screen = replayed(recording);
+        assert!(read_approval_request(ProviderKind::ClaudeCode, &screen).is_none());
+    }
 }
 
 /// A recording read in another client's layout is never a request.
