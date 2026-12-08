@@ -291,7 +291,8 @@ fn claude_web_search() {
 
 // Regression: an MCP call was read without its arguments, so a credential passed to a tool
 // never reached the floor, and the tool's name was not in the `server - name(arguments)`
-// form the floor reads.
+// form the floor reads. This dialog shows the tool's id in its rule row, so the id is the
+// name, and the display title is another reading.
 #[test]
 fn claude_mcp_tool_keeps_its_arguments() {
     let request = read(
@@ -301,7 +302,12 @@ fn claude_mcp_tool_keeps_its_arguments() {
     assert_eq!(request.kind, ApprovalKind::Tool);
     assert_eq!(
         request.summary,
-        "Tool use: vcanary - canary_echo_tool(text: \"vapor-ok\")"
+        "Tool use: vcanary - canary_echo(text: \"vapor-ok\")"
+    );
+    assert!(
+        request
+            .readings
+            .contains(&"Tool use: vcanary - canary_echo_tool(text: \"vapor-ok\")".to_string())
     );
     assert_eq!(request.unclear, None);
 }
