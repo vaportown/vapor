@@ -404,6 +404,12 @@ struct LivePty {
     started: Instant,
     started_at: SystemTime,
     last_output: Instant,
+    /// When the visible text last changed. A client may write frames that change nothing
+    /// many times a second, as Codex does under an MCP tool approval: its output never
+    /// goes quiet, but its screen does.
+    last_change: Instant,
+    /// A digest of the visible text, to tell when it changed.
+    screen_digest: u64,
     /// The client reports its own status (`OSC 7501`), and this is its latest report.
     native_status: bool,
     reported: Option<Status>,
@@ -533,6 +539,8 @@ impl LivePty {
             started: Instant::now(),
             started_at: SystemTime::now(),
             last_output: Instant::now(),
+            last_change: Instant::now(),
+            screen_digest: 0,
             native_status: false,
             reported: None,
             blocked_handoff: None,
@@ -546,6 +554,16 @@ impl LivePty {
         self.last_output = Instant::now();
         self.modes.feed(chunk);
         self.screen.feed(chunk);
+        let digest = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.screen.grid().hash(&mut hasher);
+            hasher.finish()
+        };
+        if digest != self.screen_digest {
+            self.screen_digest = digest;
+            self.last_change = self.last_output;
+        }
         let mut reported = false;
         for frame in self.screen.take_status_frames() {
             match frame {
@@ -1409,7 +1427,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     now,
                     now_secs(),
                     view.approval.as_ref(),
-                    now.duration_since(active.last_output),
+                    now.duration_since(active.last_change),
                     typed_ago,
                     active.provider,
                     &active.account.id,
