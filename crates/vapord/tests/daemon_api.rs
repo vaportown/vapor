@@ -2801,6 +2801,39 @@ fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (DaemonState, P
     (state, dir)
 }
 
+#[tokio::test]
+async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
+    let (state, dir) = state_with_project("launch-failure", &Arc::new(MockRexClient::new()));
+    let task = state
+        .dispatch_task(dispatch_req("first"))
+        .await
+        .unwrap()
+        .task;
+    let live = state
+        .dispatch_task(dispatch_req("second"))
+        .await
+        .unwrap()
+        .task;
+    attach(&state, &live, "running").await;
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    for id in [&task.id, &task.id, &live.id] {
+        let path = format!("/v1/tasks/{id}/launch-failed");
+        let (status, _) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 204);
+    }
+    let failed = state.get_task(&task.id).unwrap();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert!(failed.headline.contains("Open its terminal"));
+    assert_eq!(
+        state.vapor_store().unwrap().get_task(&task.id).unwrap(),
+        Some(failed.clone())
+    );
+    assert_eq!(failed.prompt, task.prompt);
+    assert_eq!(state.get_task(&live.id).unwrap().state, TaskState::Working);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Attaches a wrapper to `task`, so events for `session` reach it.
 async fn attach(state: &DaemonState, task: &TaskRecord, session: &str) {
     state

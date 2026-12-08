@@ -15,6 +15,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
@@ -1647,143 +1651,169 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             mut extra_args,
         } => {
             let client = VaporClient::from_env()?;
-            let handle = tokio::runtime::Handle::current();
             let task_id = extract_task_flag(&mut extra_args)?;
-            let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok());
-
-            let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
-            let rex_env = RexEnv::detect();
-            let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-            let mission_run = task_id.as_ref().filter(|id| crate::mission::is_run_id(id));
-            if let Some(run) = mission_run {
-                let (prompt, class, path, spare) =
-                    crate::mission_checkpoint::launch_context(&client, run).await?;
-                if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
-                    crate::mission_checkpoint::wrapper_finished(run, false)?;
-                    return Err("The launch directory or provider arguments differ from the admitted Mission pass.".into());
-                }
-                config.mission_class = Some(class);
-                config.spare_capacity = spare;
-                config.session_id = vapor_proto::SessionId(run.clone());
-                config.mission_run_id = Some(run.clone());
-                config.initial_prompt = Some(prompt);
-            } else if let Some(tid) = &task_id {
-                let task = client.get_task(tid).await?;
-                if let Some(class) = task
-                    .facets
-                    .get("vapor.routing")
-                    .and_then(|v| v.get("work_class"))
-                {
-                    config.mission_class = Some(
-                        serde_json::from_value(class.clone())
-                            .map_err(|_| "Unknown work class in dispatched task")?,
-                    );
-                }
-                config.initial_prompt = Some(task.prompt);
+            let spawned = Arc::new(AtomicBool::new(false));
+            let result = run_provider(
+                client.clone(),
+                provider,
+                task_id.as_deref(),
+                extra_args,
+                Arc::clone(&spawned),
+            )
+            .await;
+            if result.is_err()
+                && !spawned.load(Ordering::Relaxed)
+                && let Some(id) = task_id
+                    .as_deref()
+                    .filter(|id| !crate::mission::is_run_id(id))
+                && let Err(error) = client.task_launch_failed(id).await
+            {
+                eprintln!("vapor: could not report the launch failure: {error}");
             }
-            let mission_run = mission_run.cloned();
-            let cwd = cwd.to_string_lossy().into_owned();
-            config.extra_args = extra_args;
-            // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
-            // so the provider still reports working / blocked / idle.
-            config.answer_status_query = !rex_env.is_inside_rex();
-            config.auto_approve_folder = autopilot.approve_folder;
-            config.auto_continue = autopilot.continue_turns;
-
-            // Everything the daemon is told goes out from one task, in the order it
-            // happened, so a slow or absent daemon never holds up terminal output and a
-            // registration sent after an account switch arrives after the switch.
-            let event_client = client.clone();
-            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
-            let event_sender = tokio::spawn(async move {
-                while let Some(message) = event_rx.recv().await {
-                    match message {
-                        ToDaemon::Event(event) => {
-                            let _ = event_client.emit_event(&event).await;
-                        }
-                        ToDaemon::Attach(task_id, request) => {
-                            if let Err(err) = event_client.attach_task(&task_id, &request).await {
-                                // The terminal is in raw mode: a bare newline would stair-step.
-                                eprint!(
-                                    "vapor: warning: failed to attach task `{task_id}`: {err}\r\n"
-                                );
-                            }
-                        }
-                        // Best effort; the session runs either way.
-                        ToDaemon::Adopt(request) => {
-                            let _ = event_client.adopt_session(&request).await;
-                        }
-                    }
-                }
-            });
-            let register_tx = event_tx.clone();
-            // Says which installation this process runs on, so only a daemon on the same
-            // machine watches its pid.
-            let host_id = env::var_os("HOME")
-                .map(PathBuf::from)
-                .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
-            let reset_client = client.clone();
-            let reset_handle = handle.clone();
-            let attach_task_id = task_id.clone();
-
-            let outcome = tokio::task::spawn_blocking(move || {
-                let mut runner = PtySessionRunner::new(config, client)
-                    .with_event_callback(move |event| {
-                        let _ = event_tx.send(ToDaemon::Event(Box::new(event)));
-                    })
-                    .with_claim_reset_callback(move |account| {
-                        reset_handle
-                            .block_on(reset_client.claim_reset(&account.id))
-                            .ok()
-                    });
-                if let Some(tid) = attach_task_id {
-                    runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
-                        let req = AttachTaskRequest {
-                            pid,
-                            host_id: host_id.clone(),
-                            session_id: session_id.clone(),
-                            account_id: account_id.clone(),
-                            rex_block: env::var("REX_BLOCK").ok(),
-                        };
-                        let _ = register_tx.send(ToDaemon::Attach(tid.clone(), req));
-                    });
-                } else {
-                    // Started by hand: register the session so the menu bar can show when
-                    // it needs the person.
-                    runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
-                        let req = AdoptSessionRequest {
-                            pid,
-                            host_id: host_id.clone(),
-                            session_id: session_id.clone(),
-                            account_id: account_id.clone(),
-                            provider,
-                            cwd: cwd.clone(),
-                            rex_session: rex_env.session.clone(),
-                            rex_block: rex_env.block.clone(),
-                        };
-                        let _ = register_tx.send(ToDaemon::Adopt(req));
-                    });
-                }
-                runner.run_interactive()
-            })
-            .await
-            .map_err(|e| format!("session runner task panicked: {e}"))
-            .and_then(|result| result);
-            if let Some(run) = mission_run {
-                crate::mission_checkpoint::wrapper_finished(
-                    &run,
-                    outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
-                )?;
-            }
-            let outcome = outcome?;
-
-            // The runner is gone, so the channel is closed: let the last events (the
-            // session's end among them) reach the daemon before exiting.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
-
-            Ok(outcome.exit_code)
+            result
         }
     }
+}
+
+async fn run_provider(
+    client: VaporClient,
+    provider: ProviderKind,
+    task_id: Option<&str>,
+    mut extra_args: Vec<String>,
+    spawned: Arc<AtomicBool>,
+) -> Result<i32, String> {
+    let handle = tokio::runtime::Handle::current();
+    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok());
+
+    let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
+    let rex_env = RexEnv::detect();
+    let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
+    let mission_run = task_id.filter(|id| crate::mission::is_run_id(id));
+    if let Some(run) = mission_run {
+        let (prompt, class, path, spare) =
+            crate::mission_checkpoint::launch_context(&client, run).await?;
+        if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
+            crate::mission_checkpoint::wrapper_finished(run, false)?;
+            return Err(
+                "The launch directory or provider arguments differ from the admitted Mission pass."
+                    .into(),
+            );
+        }
+        config.mission_class = Some(class);
+        config.spare_capacity = spare;
+        config.session_id = vapor_proto::SessionId(run.to_owned());
+        config.mission_run_id = Some(run.to_owned());
+        config.initial_prompt = Some(prompt);
+    } else if let Some(tid) = task_id {
+        let task = client.get_task(tid).await?;
+        if let Some(class) = task
+            .facets
+            .get("vapor.routing")
+            .and_then(|v| v.get("work_class"))
+        {
+            config.mission_class = Some(
+                serde_json::from_value(class.clone())
+                    .map_err(|_| "Unknown work class in dispatched task")?,
+            );
+        }
+        config.initial_prompt = Some(task.prompt);
+    }
+    let cwd = cwd.to_string_lossy().into_owned();
+    config.extra_args = extra_args;
+    // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
+    // so the provider still reports working / blocked / idle.
+    config.answer_status_query = !rex_env.is_inside_rex();
+    config.auto_approve_folder = autopilot.approve_folder;
+    config.auto_continue = autopilot.continue_turns;
+
+    // Everything the daemon is told goes out from one task, in the order it
+    // happened, so a slow or absent daemon never holds up terminal output and a
+    // registration sent after an account switch arrives after the switch.
+    let event_client = client.clone();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
+    let event_sender = tokio::spawn(async move {
+        while let Some(message) = event_rx.recv().await {
+            match message {
+                ToDaemon::Event(event) => {
+                    let _ = event_client.emit_event(&event).await;
+                }
+                ToDaemon::Attach(task_id, request) => {
+                    if let Err(err) = event_client.attach_task(&task_id, &request).await {
+                        // The terminal is in raw mode: a bare newline would stair-step.
+                        eprint!("vapor: warning: failed to attach task `{task_id}`: {err}\r\n");
+                    }
+                }
+                // Best effort; the session runs either way.
+                ToDaemon::Adopt(request) => {
+                    let _ = event_client.adopt_session(&request).await;
+                }
+            }
+        }
+    });
+    let register_tx = event_tx.clone();
+    // Says which installation this process runs on, so only a daemon on the same
+    // machine watches its pid.
+    let host_id = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
+    let reset_client = client.clone();
+    let reset_handle = handle.clone();
+    let attach_task_id = task_id.map(str::to_owned);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut runner = PtySessionRunner::new(config, client)
+            .with_event_callback(move |event| {
+                let _ = event_tx.send(ToDaemon::Event(Box::new(event)));
+            })
+            .with_claim_reset_callback(move |account| {
+                reset_handle
+                    .block_on(reset_client.claim_reset(&account.id))
+                    .ok()
+            });
+        if let Some(tid) = attach_task_id {
+            runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+                spawned.store(true, Ordering::Relaxed);
+                let req = AttachTaskRequest {
+                    pid,
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    account_id: account_id.clone(),
+                    rex_block: env::var("REX_BLOCK").ok(),
+                };
+                let _ = register_tx.send(ToDaemon::Attach(tid.clone(), req));
+            });
+        } else {
+            // Started by hand: register the session so the menu bar can show when
+            // it needs the person.
+            runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+                let req = AdoptSessionRequest {
+                    pid,
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    account_id: account_id.clone(),
+                    provider,
+                    cwd: cwd.clone(),
+                    rex_session: rex_env.session.clone(),
+                    rex_block: rex_env.block.clone(),
+                };
+                let _ = register_tx.send(ToDaemon::Adopt(req));
+            });
+        }
+        runner.run_interactive()
+    })
+    .await
+    .map_err(|e| format!("session runner task panicked: {e}"))
+    .and_then(|result| result);
+    if let Some(run) = mission_run {
+        crate::mission_checkpoint::wrapper_finished(
+            run,
+            outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
+        )?;
+    }
+
+    // Let pending lifecycle events reach the daemon even when the runner exits with an error.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
+    Ok(outcome?.exit_code)
 }
 
 /// One thing a running session tells the daemon.

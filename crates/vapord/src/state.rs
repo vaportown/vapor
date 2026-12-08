@@ -1924,6 +1924,40 @@ impl DaemonState {
         self.inner.tasks.read().ok().and_then(|store| store.get(id))
     }
 
+    /// Records an ordinary local dispatch whose wrapper exited before attaching.
+    pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
+        let state = self.clone();
+        crate::blocking::run(move || {
+            let db = state.vapor_store()?;
+            let mut tasks = state
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            let Some(mut task) = tasks.get(&id) else {
+                return Ok(());
+            };
+            if task.host_id.as_ref() != Some(state.host_id())
+                || task.origin != TaskOrigin::Dispatch
+                || task.state != TaskState::Launching
+                || task.session_id.is_some()
+                || task.id.starts_with("mission-")
+                || task.facets.contains_key("vapor.mission")
+            {
+                return Ok(());
+            }
+            task.state = TaskState::Failed;
+            task.headline = "Could not start the session. Open its terminal for details.".into();
+            task.updated_at_secs = Self::now_secs();
+            db.upsert_task(&task).map_err(io::Error::other)?;
+            tasks.refresh_synced(&id, Some(task.clone()));
+            state.publish(PoolEvent::TaskUpdated(task));
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
     pub async fn attach_task(
         &self,

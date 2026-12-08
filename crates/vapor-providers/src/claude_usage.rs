@@ -9,6 +9,7 @@
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+use vapor_proto::{
+    AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
+};
 
 /// Isolation and safety flags for the zero-turn Claude `/usage` probe.
 pub const CLAUDE_USAGE_FLAGS: [&str; 15] = [
@@ -77,6 +80,49 @@ pub struct ClaudeUsageReport {
     pub five_hour_limit_reset_offered: bool,
 }
 
+fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {
+    const FRESH_SECS: u64 = 15 * 60;
+    window.used == BasisPoints::FULL
+        && now.checked_sub(observed).is_some_and(|age| {
+            window
+                .resets_at_secs
+                .map_or(age <= FRESH_SECS, |reset| reset > now)
+        })
+}
+
+/// Whether a session or all-model weekly limit covers every Claude model.
+pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
+    account.provider == ProviderKind::Claude
+        && account.usage.as_ref().is_some_and(|usage| {
+            usage
+                .five_hour
+                .iter()
+                .chain(&usage.weekly)
+                .any(|window| window_limited(window, usage.observed_at_secs, now_secs))
+        })
+}
+
+/// Whether a Claude model's weekly allowance is exhausted. An unnamed model
+/// checks for any exhausted model meter, for choosing between profiles when
+/// Claude will select its own default. Older probes used "fable" for several
+/// models and left the model list empty, so they cannot exclude a named model.
+pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64) -> bool {
+    if account.provider != ProviderKind::Claude {
+        return false;
+    }
+    let Some(usage) = account.usage.as_ref() else {
+        return false;
+    };
+    usage.groups.iter().any(|group| {
+        matches!(group.name.as_str(), "fable" | "opus" | "sonnet")
+            && family.is_none_or(|model| group.models.iter().any(|m| m == model))
+            && group
+                .weekly
+                .as_ref()
+                .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
+    })
+}
+
 /// Parses Claude CLI's `--output-format json` payload from a zero-turn `/usage`
 /// invocation into a [`ClaudeUsageReport`].
 ///
@@ -127,7 +173,7 @@ pub fn parse_claude_usage_json(
     for candidate in &candidates {
         let cleaned = clean_usage_text(candidate);
         let parsed = parse_usage_text(&cleaned, observed_at_secs);
-        if parsed.five_hour.is_some() || parsed.weekly.is_some() || parsed.fable_weekly.is_some() {
+        if parsed.five_hour.is_some() || parsed.weekly.is_some() || !parsed.groups.is_empty() {
             parsed_windows = Some(parsed);
             break;
         }
@@ -142,14 +188,18 @@ pub fn parse_claude_usage_json(
     // `vapord` verifies reset eligibility via `vapor-browser` only when
     // `is_weekly_reset_candidate` is true.
     Ok(ClaudeUsageReport {
+        fable_weekly: windows
+            .groups
+            .iter()
+            .find(|group| group.name == "fable")
+            .and_then(|group| group.weekly.clone()),
         snapshot: UsageSnapshot {
             observed_at_secs,
             five_hour: windows.five_hour,
             weekly: windows.weekly,
-            groups: Vec::new(),
+            groups: windows.groups,
             earned_reset_available: false,
         },
-        fable_weekly: windows.fable_weekly,
         five_hour_limit_reset_offered: false,
     })
 }
@@ -642,15 +692,14 @@ fn strip_ansi(input: &str) -> String {
 struct ParsedUsageWindows {
     five_hour: Option<QuotaWindow>,
     weekly: Option<QuotaWindow>,
-    fable_weekly: Option<QuotaWindow>,
+    groups: Vec<QuotaGroup>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsageSection {
     FiveHour,
     WeeklyAll,
-    WeeklyFable,
-    WeeklyModelFallback,
+    WeeklyModel(&'static str),
     Other,
 }
 
@@ -664,8 +713,7 @@ fn parse_usage_text(text: &str, observed_at_secs: u64) -> ParsedUsageWindows {
     let mut current_section: Option<UsageSection> = None;
     let mut five_hour = SectionAccumulator::default();
     let mut weekly_all = SectionAccumulator::default();
-    let mut weekly_fable = SectionAccumulator::default();
-    let mut weekly_model_fallback = SectionAccumulator::default();
+    let mut models = BTreeMap::new();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -691,8 +739,9 @@ fn parse_usage_text(text: &str, observed_at_secs: u64) -> ParsedUsageWindows {
         let (acc, span) = match sec {
             UsageSection::FiveHour => (&mut five_hour, FIVE_HOUR_WINDOW_SECS),
             UsageSection::WeeklyAll => (&mut weekly_all, WEEKLY_WINDOW_SECS),
-            UsageSection::WeeklyFable => (&mut weekly_fable, WEEKLY_WINDOW_SECS),
-            UsageSection::WeeklyModelFallback => (&mut weekly_model_fallback, WEEKLY_WINDOW_SECS),
+            UsageSection::WeeklyModel(name) => {
+                (models.entry(name).or_default(), WEEKLY_WINDOW_SECS)
+            }
             UsageSection::Other => continue,
         };
 
@@ -716,13 +765,20 @@ fn parse_usage_text(text: &str, observed_at_secs: u64) -> ParsedUsageWindows {
         })
     };
 
-    let fable_weekly = to_window(weekly_fable, WEEKLY_WINDOW_SECS)
-        .or_else(|| to_window(weekly_model_fallback, WEEKLY_WINDOW_SECS));
-
     ParsedUsageWindows {
         five_hour: to_window(five_hour, FIVE_HOUR_WINDOW_SECS),
         weekly: to_window(weekly_all, WEEKLY_WINDOW_SECS),
-        fable_weekly,
+        groups: models
+            .into_iter()
+            .filter_map(|(name, reading)| {
+                Some(QuotaGroup {
+                    name: name.into(),
+                    models: vec![name.into()],
+                    five_hour: None,
+                    weekly: Some(to_window(reading, WEEKLY_WINDOW_SECS)?),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -732,9 +788,9 @@ fn classify_section_header(line: &str) -> (Option<UsageSection>, &str) {
     let prefixes: [(&str, UsageSection); 5] = [
         ("current session", UsageSection::FiveHour),
         ("current week (all models)", UsageSection::WeeklyAll),
-        ("current week (fable)", UsageSection::WeeklyFable),
-        ("current week (sonnet)", UsageSection::WeeklyModelFallback),
-        ("current week (opus)", UsageSection::WeeklyModelFallback),
+        ("current week (fable)", UsageSection::WeeklyModel("fable")),
+        ("current week (sonnet)", UsageSection::WeeklyModel("sonnet")),
+        ("current week (opus)", UsageSection::WeeklyModel("opus")),
     ];
 
     for (prefix, section) in prefixes {
@@ -1280,6 +1336,51 @@ mod tests {
     }
 
     #[test]
+    fn a_full_window_expires_at_reset_or_when_an_undated_reading_goes_stale() {
+        let observed = 1000;
+        let mut window = QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(3000),
+            window_secs: WEEKLY_WINDOW_SECS,
+        };
+        assert!(!window_limited(&window, observed, observed - 1));
+        assert!(window_limited(&window, observed, 2999));
+        assert!(!window_limited(&window, observed, 3000));
+        window.resets_at_secs = None;
+        assert!(window_limited(&window, observed, observed + 900));
+        assert!(!window_limited(&window, observed, observed + 901));
+        window.used = BasisPoints(9999);
+        assert!(!window_limited(&window, observed, observed));
+    }
+
+    #[test]
+    fn model_limit_windows_are_attributed_to_the_named_family() {
+        let report = parse_claude_usage_json(
+            &json!({ "type":"result", "num_turns":0, "total_cost_usd":0, "result":
+                "Current week (sonnet): 100% used\nCurrent week (opus): 10% used"
+            })
+            .to_string(),
+            utc_ts(2026, 11, 24, 12, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(report.fable_weekly, None);
+        let mut groups: Vec<_> = report
+            .snapshot
+            .groups
+            .iter()
+            .map(|g| {
+                assert_eq!(g.models.as_slice(), std::slice::from_ref(&g.name));
+                (g.name.as_str(), g.weekly.as_ref().unwrap().used)
+            })
+            .collect();
+        groups.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            groups,
+            [("opus", BasisPoints(1000)), ("sonnet", BasisPoints::FULL)]
+        );
+    }
+
+    #[test]
     fn parses_object_and_array_payloads_with_fable_and_earned_reset_thresholds() {
         let obs = utc_ts(2026, 11, 24, 12, 0, 0);
 
@@ -1462,9 +1563,11 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
             report.snapshot.weekly.as_ref().map(|w| w.used),
             Some(BasisPoints(9_900))
         );
+        assert_eq!(report.fable_weekly, None);
+        assert_eq!(report.snapshot.groups[0].name, "sonnet");
         assert_eq!(
-            report.fable_weekly.as_ref().map(|w| w.used),
-            Some(BasisPoints(3_000))
+            report.snapshot.groups[0].weekly.as_ref().unwrap().used,
+            BasisPoints(3_000)
         );
     }
 
@@ -1480,6 +1583,10 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
                 }
                 if let Some(w) = report.snapshot.weekly {
                     prop_assert!(w.used.0 <= 10_000);
+                }
+                for group in report.snapshot.groups {
+                    prop_assert_eq!(group.models.as_slice(), std::slice::from_ref(&group.name));
+                    prop_assert!(group.weekly.is_some_and(|w| w.used <= BasisPoints::FULL));
                 }
                 if let Some(w) = report.fable_weekly {
                     prop_assert!(w.used.0 <= 10_000);

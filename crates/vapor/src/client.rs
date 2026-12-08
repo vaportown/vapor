@@ -159,6 +159,22 @@ impl DaemonEndpoint {
         })
     }
 
+    fn is_local(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { .. } => true,
+            Self::Tcp {
+                host, base_path, ..
+            } => {
+                base_path.is_empty()
+                    && (host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback()))
+            }
+        }
+    }
+
     /// Returns the WebSocket URL for `/v1/events` (`ws://` for HTTP, `wss://` for HTTPS).
     /// Returns `None` for Unix domain sockets.
     pub fn events_ws_url(&self) -> Option<String> {
@@ -673,21 +689,7 @@ impl VaporClient {
     }
 
     pub fn allows_standalone_view(&self) -> bool {
-        match self.endpoint.as_ref() {
-            #[cfg(unix)]
-            Some(DaemonEndpoint::Unix { .. }) | None => true,
-            #[cfg(not(unix))]
-            None => true,
-            Some(DaemonEndpoint::Tcp {
-                host, base_path, ..
-            }) => {
-                base_path.is_empty()
-                    && (host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))
-            }
-        }
+        self.endpoint.as_ref().is_none_or(DaemonEndpoint::is_local)
     }
 
     pub fn standalone_snapshot(&self) -> Option<PoolSnapshot> {
@@ -1835,6 +1837,18 @@ impl VaporClient {
             ));
         }
         parse_plugin_list(&resp.body)
+    }
+
+    pub async fn task_launch_failed(&self, id: &str) -> Result<(), String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(());
+        };
+        let path = format!("/v1/tasks/{}/launch-failed", encode_path_segment(id));
+        let resp = self.req_async(ep, "POST", &path, None).await?;
+        if resp.status != 204 {
+            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+        }
+        Ok(())
     }
 
     /// Attaches a live PTY process/session/account to a tracked task (`POST /v1/tasks/{id}/attach`).

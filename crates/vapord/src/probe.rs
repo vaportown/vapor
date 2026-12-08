@@ -416,18 +416,7 @@ async fn probe_claude_usage_native(
     .await
     .ok()?
     .ok()
-    .map(|report| {
-        let mut usage = report.snapshot;
-        if let Some(weekly) = report.fable_weekly {
-            usage.groups.push(vapor_proto::QuotaGroup {
-                name: "fable".into(),
-                models: Vec::new(),
-                five_hour: None,
-                weekly: Some(weekly),
-            });
-        }
-        usage
-    })
+    .map(|report| report.snapshot)
 }
 
 /// Each request owns one slot. Invalidation or replacement prevents a late result
@@ -1762,7 +1751,7 @@ fi
         fs::write(
             &fake_claude,
             r#"#!/bin/sh
-printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)"}'
+printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
 "#,
         )
         .unwrap();
@@ -1829,6 +1818,16 @@ done
             claude.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
             BasisPoints(7_100)
         );
+        assert_eq!(claude.usage.as_ref().unwrap().groups.len(), 1);
+        assert!(vapor_providers::claude_usage::model_limit(
+            claude,
+            Some("fable"),
+            1_700_000_000
+        ));
+        assert!(!vapor_providers::claude_usage::account_limit(
+            claude,
+            1_700_000_000
+        ));
 
         let codex = updated
             .iter()

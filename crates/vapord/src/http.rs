@@ -140,6 +140,7 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
 
     if local {
         protected = protected
+            .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route(
                 "/v1/accounts/{id}/qualify",
                 post(crate::qualification::qualify),
@@ -601,6 +602,14 @@ async fn attach_task(
         Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
     }
+}
+
+async fn task_launch_failed(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state.task_launch_failed(id).await.map_err(internal_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn adopt_session(

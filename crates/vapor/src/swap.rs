@@ -18,7 +18,7 @@ use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AttentionKind, ClaimResetResponse,
     ClaimResetStatus, HandoffReceipt, HostId, LeaseToken, ModelTier, PoolEvent, ProviderKind,
-    QueuedPrompt, SessionId, SwapEpoch,
+    QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
 };
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
@@ -56,18 +56,99 @@ const PROMPT_ENTER_ATTEMPTS: u32 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptDelivery {
     /// The editor emptied after this many presses of Enter.
-    Sent { enters: u32 },
+    Sent {
+        enters: u32,
+    },
     /// The text is still in the editor after every press of Enter.
     LeftInEditor,
+    /// No reliable redraw or recognized draft confirmed what Enter did.
+    Unconfirmed,
     /// The person typed into the client while the prompt was going in; Enter was left to
     /// them.
-    PersonTook,
-    /// The client showed a choice that would move the account onto paid usage (or was
-    /// part-way through drawing) before anything was typed, so no key was sent.
-    PaidUsageOnScreen,
-    /// The text went in, then the client showed such a choice, so Enter was held back.
-    EnterWithheld,
+    PersonTook {
+        typed: bool,
+    },
+    Limited(&'static str),
+    EditorChanged {
+        typed: bool,
+    },
+    /// A menu or unfinished frame prevented typing the prompt or sending its Enter.
+    Withheld {
+        typed: bool,
+    },
+    /// The client answered Enter with a paid-usage choice.
+    PaidAfterEnter,
 }
+
+struct BlockedHandoff {
+    since: Instant,
+    kind: AttentionKind,
+    message: String,
+}
+
+impl PromptDelivery {
+    fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
+        let (kind, message) = match self {
+            Self::Sent { .. } => return None,
+            Self::PersonTook { typed: false } => (
+                AttentionKind::Question,
+                "you took over before the handoff was typed. Resume from its file in the terminal scrollback",
+            ),
+            Self::PersonTook { typed: true } => (
+                AttentionKind::Question,
+                "you took over the editor. Review the handoff in the terminal",
+            ),
+            Self::Limited(reason) => {
+                return Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Limit,
+                    message: format!(
+                        "{reason} on {label}. Resume from the handoff file in the terminal scrollback when capacity is available"
+                    ),
+                });
+            }
+            Self::EditorChanged { typed: false } => (
+                AttentionKind::Question,
+                "the terminal is no longer at an empty prompt. Resume from the handoff file in its scrollback",
+            ),
+            Self::EditorChanged { typed: true } => (
+                AttentionKind::Question,
+                "the editor changed after the handoff was typed. Review the terminal before submitting",
+            ),
+            Self::Unconfirmed => (
+                AttentionKind::Error,
+                "open the terminal to check whether the handoff was submitted",
+            ),
+            Self::LeftInEditor => (AttentionKind::Error, "press Enter to send the handoff"),
+            Self::Withheld { typed: false } if paid_menu => (
+                AttentionKind::Permission,
+                "review the paid usage choices in the terminal. The handoff has not been typed",
+            ),
+            Self::Withheld { typed: true } if paid_menu => (
+                AttentionKind::Permission,
+                "review the paid usage choices in the terminal. The handoff is typed and Enter was held back",
+            ),
+            Self::PaidAfterEnter => (
+                AttentionKind::Permission,
+                "the provider returned a paid usage choice. Review it in the terminal",
+            ),
+            Self::Withheld { typed: false } => (
+                AttentionKind::Error,
+                "the screen is still redrawing. Open the terminal to continue the handoff",
+            ),
+            Self::Withheld { typed: true } => (
+                AttentionKind::Error,
+                "the screen is still redrawing. Check the handoff in the terminal before submitting",
+            ),
+        };
+        Some(BlockedHandoff {
+            since: Instant::now(),
+            kind,
+            message: format!("Continued on {label}: {message}"),
+        })
+    }
+}
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -317,6 +398,8 @@ struct LivePty {
     /// The client reports its own status (`OSC 7501`), and this is its latest report.
     native_status: bool,
     reported: Option<Status>,
+    /// A failed handoff remains actionable across idle reports and partial redraws.
+    blocked_handoff: Option<BlockedHandoff>,
 }
 
 impl LivePty {
@@ -442,16 +525,18 @@ impl LivePty {
             last_output: Instant::now(),
             native_status: false,
             reported: None,
+            blocked_handoff: None,
         })
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
     /// status reports. With `answer_query` the status-protocol capability query is answered
-    /// on the terminal's behalf.
-    fn absorb(&mut self, chunk: &[u8], answer_query: bool) {
+    /// on the terminal's behalf. Returns whether the chunk reported or cleared a status.
+    fn absorb(&mut self, chunk: &[u8], answer_query: bool) -> bool {
         self.last_output = Instant::now();
         self.modes.feed(chunk);
         self.screen.feed(chunk);
+        let mut reported = false;
         for frame in self.screen.take_status_frames() {
             match frame {
                 StatusFrame::Query => {
@@ -460,15 +545,48 @@ impl LivePty {
                     }
                 }
                 StatusFrame::Report(report) => {
+                    reported = true;
                     self.native_status = true;
                     self.reported = Some(Status::from_report(&report));
                 }
                 StatusFrame::Clear { .. } => {
+                    reported = true;
                     self.native_status = true;
                     self.reported = Some(Status::idle());
                 }
             }
         }
+        reported
+    }
+
+    fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
+        if let Some(blocked) = &self.blocked_handoff {
+            let screen_status = screen_status(view.classification);
+            let working = self
+                .reported
+                .as_ref()
+                .or(screen_status.as_ref())
+                .is_some_and(|s| s.activity == SessionActivity::Working);
+            if self.last_output > blocked.since
+                && self.screen.frame_complete()
+                && self.screen.drawn_since_resize()
+                && working
+                && is_limit_state(view.classification).is_none()
+                && !offers_paid_usage(&self.screen)
+                && !shows_draft(to_vt_provider(self.provider), &self.screen)
+            {
+                self.blocked_handoff = None;
+                return self.reported.clone().or(screen_status);
+            }
+            return Some(Status::needs_you(blocked.kind, blocked.message.clone()));
+        }
+        self.reported.clone().or_else(|| {
+            if self.native_status {
+                None
+            } else {
+                screen_status(view.classification)
+            }
+        })
     }
 
     /// Sends keys on the person's behalf, unless the client's screen offers a choice that
@@ -477,7 +595,10 @@ impl LivePty {
     ///
     /// A frame part-way drawn is not read, so nothing is sent then either.
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
-        if !self.screen.frame_complete() || offers_paid_usage(&self.screen) {
+        if !self.screen.frame_complete()
+            || !self.screen.drawn_since_resize()
+            || offers_paid_usage(&self.screen)
+        {
             return Ok(false);
         }
         self.write_bytes(bytes).map(|()| true)
@@ -490,6 +611,56 @@ impl LivePty {
             .map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
         writer.write_all(bytes)?;
         writer.flush()
+    }
+
+    /// A retry belongs only to the draft we just typed. Clients wrap or clip long
+    /// pastes, so compare the visible text of the recognized composer.
+    fn shows_prompt(&self, prompt: &str) -> bool {
+        if !shows_draft(to_vt_provider(self.provider), &self.screen) {
+            return false;
+        }
+        let marks: &[char] = match self.provider {
+            ProviderKind::Claude => &['❯', '>'],
+            ProviderKind::Codex => &['›', '»'],
+            ProviderKind::Antigravity => &['>'],
+        };
+        let lines = self.screen.visible_lines();
+        let Some(row) = lines
+            .iter()
+            .rposition(|line| line.trim_start().starts_with(marks))
+        else {
+            return false;
+        };
+        let first = lines[row].trim_start().trim_start_matches(marks);
+        let rest = lines[row + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .take_while(|line| !line.is_empty() && !line.starts_with("────"));
+        // Wrapping can split a word or add indentation. Every visible draft character
+        // must agree, including the later rows of two drafts with the same opening.
+        let shown: String = std::iter::once(first)
+            .chain(rest)
+            .flat_map(str::chars)
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let expected: String = prompt.chars().filter(|ch| !ch.is_whitespace()).collect();
+        !shown.is_empty()
+            && (shown == expected || (shown.chars().count() >= 24 && expected.starts_with(&shown)))
+    }
+
+    fn delivery_refusal(&self, typed: bool, entered: bool) -> Option<PromptDelivery> {
+        if !self.screen.drawn_since_resize() || !self.screen.frame_complete() {
+            return None;
+        }
+        if offers_paid_usage(&self.screen) {
+            return Some(if entered {
+                PromptDelivery::PaidAfterEnter
+            } else {
+                PromptDelivery::Withheld { typed }
+            });
+        }
+        is_limit_state(classify(to_vt_provider(self.provider), &self.screen))
+            .map(PromptDelivery::Limited)
     }
 
     /// Types `line` into the client and sends it.
@@ -507,7 +678,7 @@ impl LivePty {
         host_out: &mut W,
         pace: &Pace,
         answer_query: bool,
-        person_typed: impl Fn() -> Option<Duration>,
+        person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
         let collapsed = collapse_prompt_line(line);
         let step = pace.enter_delay.max(Duration::from_millis(1));
@@ -523,14 +694,22 @@ impl LivePty {
         let typed = self.modes.typed_text(&collapsed);
         let typed_at = Instant::now();
         let output_before = self.last_output;
-        // Whether the person has typed since this prompt went in: from then on the editor,
-        // and anything Enter would send, is theirs.
-        let typed_by_person = || person_typed().is_some_and(|ago| ago < typed_at.elapsed());
+        if person_typed() {
+            return Ok(PromptDelivery::PersonTook { typed: false });
+        }
+        if let Some(refusal) = self.delivery_refusal(false, false) {
+            return Ok(refusal);
+        }
+        let provider = to_vt_provider(self.provider);
+        if !is_admitted_state(classify(provider, &self.screen)) {
+            return Ok(PromptDelivery::EditorChanged { typed: false });
+        }
+        let empty_epoch = self.screen.screen_epoch();
         if !self
             .send_keys(&typed)
             .map_err(|e| format!("failed to write prompt to PTY: {e}"))?
         {
-            return Ok(PromptDelivery::PaidUsageOnScreen);
+            return Ok(PromptDelivery::Withheld { typed: false });
         }
 
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
@@ -539,37 +718,67 @@ impl LivePty {
             let quiet = now.duration_since(pty.last_output) >= step;
             let echoed = pty.last_output > output_before;
             quiet
+                && pty.screen.frame_complete()
+                && pty.screen.drawn_since_resize()
                 && now.duration_since(typed_at) >= step
                 && (echoed || now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS)
         })?;
 
-        let provider = to_vt_provider(self.provider);
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
-            if typed_by_person() {
-                return Ok(PromptDelivery::PersonTook);
+            if person_typed() {
+                return Ok(PromptDelivery::PersonTook { typed: true });
+            }
+            if let Some(refusal) = self.delivery_refusal(true, false) {
+                return Ok(refusal);
+            }
+            if !self.screen.frame_complete() || !self.screen.drawn_since_resize() {
+                return Ok(PromptDelivery::Withheld { typed: true });
+            }
+            // A client can defer echoing until its first read. Only its original,
+            // unchanged empty editor can take that first Enter without showing the draft.
+            let unchanged_editor = attempt == 1
+                && self.screen.screen_epoch() == empty_epoch
+                && is_admitted_state(classify(provider, &self.screen));
+            if !unchanged_editor && !self.shows_prompt(&collapsed) {
+                return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self
                 .send_keys(b"\r")
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
-                return Ok(PromptDelivery::EnterWithheld);
+                return Ok(PromptDelivery::Withheld { typed: true });
             }
-            // Only a finished frame without a draft, drawn after the Enter, counts: a frame
-            // part-way drawn, not yet redrawn at a new width, or left from before the
-            // client took the text in shows no draft either.
-            let entered_at = Instant::now();
-            let sent = self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
-                pty.last_output > entered_at
-                    && pty.screen.frame_complete()
-                    && pty.screen.drawn_since_resize()
-                    && !shows_draft(provider, &pty.screen)
+            let before_enter = self.screen.screen_epoch();
+            let mut saw_our_draft = self.shows_prompt(&collapsed);
+            let mut accepted = false;
+            self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
+                if pty.screen.screen_epoch() == before_enter
+                    || !pty.screen.frame_complete()
+                    || !pty.screen.drawn_since_resize()
+                {
+                    return false;
+                }
+                if pty.delivery_refusal(true, true).is_some() {
+                    return true;
+                }
+                let state = classify(provider, &pty.screen);
+                accepted = osc_status_for_screen(state) == Some(ProgramStatus::Working)
+                    || (saw_our_draft && is_admitted_state(state));
+                saw_our_draft |= pty.shows_prompt(&collapsed);
+                accepted
             })?;
-            if sent {
+            if let Some(refusal) = self.delivery_refusal(true, true) {
+                return Ok(refusal);
+            }
+            if accepted {
                 return Ok(PromptDelivery::Sent { enters: attempt });
             }
+            if !self.shows_prompt(&collapsed) {
+                return Ok(PromptDelivery::Unconfirmed);
+            }
         }
-        if typed_by_person() {
-            return Ok(PromptDelivery::PersonTook);
+        if person_typed() {
+            return Ok(PromptDelivery::PersonTook { typed: true });
         }
         Ok(PromptDelivery::LeftInEditor)
     }
@@ -923,6 +1132,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checkpoint_check = Instant::now();
         let mut exit_requested = false;
         let exit_code = loop {
+            let mut client_reported = false;
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
                 if let Some(size) = self.size_source.as_ref().and_then(|source| source())
@@ -946,7 +1156,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .write_all(&chunk)
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
-                    active.absorb(&chunk, self.config.answer_status_query);
+                    client_reported = active.absorb(&chunk, self.config.answer_status_query);
                     titles.feed(&chunk);
 
                     view = ScreenView::read(&active);
@@ -965,6 +1175,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // answer it, and a host told "blocked" would announce a session that
                     // needs nobody. Supervision reports it once it is left to the person.
                     if !active.native_status
+                        && active.blocked_handoff.is_none()
                         && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
                         && !(reset_redeemed_active && status == ProgramStatus::Blocked)
@@ -979,6 +1190,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
 
                     if rotation.phase() == RotationPhase::Running
+                        && active.blocked_handoff.is_none()
                         && !reset_redeemed_active
                         && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
@@ -1065,7 +1277,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
                             failures = FailureReader::new(&active, &self.config.cwd);
-                            tracker.set_hold(None);
+                            tracker = StatusTracker::new(
+                                self.config.session_id.clone(),
+                                Instant::now(),
+                                self.config.pace,
+                            );
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
@@ -1126,16 +1342,36 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let answering = answerer.answering(now);
 
-            if let Some(status) = active.reported.clone() {
-                tracker.set_base(status);
-            } else if !active.native_status
-                && let Some(status) = screen_status(view.classification)
-            {
+            let had_blocked_handoff = active.blocked_handoff.is_some();
+            if let Some(status) = active.supervision_status(&view) {
+                if had_blocked_handoff {
+                    if let Some(blocked) = &active.blocked_handoff {
+                        // The forwarded bytes can contain a native Idle status even while the
+                        // paid choice or unsent draft is still on screen.
+                        if client_reported {
+                            emit_osc_force(
+                                &mut host_out,
+                                ProgramStatus::Blocked,
+                                &blocked.message,
+                                &mut last_osc_status,
+                            )?;
+                        }
+                    } else if !client_reported {
+                        let state = match status.activity {
+                            SessionActivity::Working => ProgramStatus::Working,
+                            SessionActivity::Idle => ProgramStatus::Idle,
+                            SessionActivity::NeedsYou => ProgramStatus::Blocked,
+                        };
+                        let message = status.attention.as_ref().map_or("", |(_, detail)| detail);
+                        emit_osc_force(&mut host_out, state, message, &mut last_osc_status)?;
+                    }
+                }
                 tracker.set_base(status);
             }
             // A folder question nobody is going to answer waits on the person, whatever
             // else the client reports.
-            let folder_waits = view.folder_question.is_some() && !answering;
+            let folder_waits =
+                active.blocked_handoff.is_none() && view.folder_question.is_some() && !answering;
             if folder_waits
                 && !active.native_status
                 && last_osc_status != Some(ProgramStatus::Blocked)
@@ -1489,6 +1725,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
+                    let attached_at = Instant::now();
                     router.retarget(Arc::clone(&active.writer));
 
                     // The banner goes under the old client's rows; the repaint scrolls both
@@ -1516,48 +1753,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             host_out,
                             &self.config.pace,
                             self.config.answer_status_query,
-                            || router.since_last_typed(),
+                            || {
+                                router.since_last_typed().is_some_and(|ago| {
+                                    ago <= attached_at.elapsed() + Duration::from_millis(1)
+                                })
+                            },
                         )?;
-                        if delivery == PromptDelivery::PersonTook {
-                            break;
-                        }
-                        if delivery == PromptDelivery::PaidUsageOnScreen {
-                            emit_osc_force(
-                                host_out,
-                                ProgramStatus::Blocked,
-                                &format!(
-                                    "Continued on {}: it offers paid usage; Vapor sent nothing",
-                                    active.account.label
-                                ),
-                                last_osc_status,
-                            )?;
-                            break;
-                        }
-                        if delivery == PromptDelivery::EnterWithheld {
-                            emit_osc_force(
-                                host_out,
-                                ProgramStatus::Blocked,
-                                &format!(
-                                    "Continued on {}: it offers paid usage; handoff typed, Enter held back",
-                                    active.account.label
-                                ),
-                                last_osc_status,
-                            )?;
-                            break;
-                        }
-                        if delivery == PromptDelivery::LeftInEditor {
-                            // Say so where it shows instead of leaving a session that looks
-                            // busy and waits on nobody.
-                            emit_osc_force(
-                                host_out,
-                                ProgramStatus::Blocked,
-                                &format!(
-                                    "Continued on {}: press Enter to send the handoff",
-                                    active.account.label
-                                ),
-                                last_osc_status,
-                            )?;
-                            // A further prompt would be pasted onto the unsent one.
+                        if let Some(blocked) = delivery.blocked(
+                            &active.account.label,
+                            active.screen.frame_complete() && offers_paid_usage(&active.screen),
+                        ) {
+                            // A native status from admission predates the failed delivery.
+                            active.reported = None;
+                            active.blocked_handoff = Some(blocked);
+                            if let Some(id) = deliver_prompts
+                                .first()
+                                .and_then(|p| p.id.strip_prefix("continuation:"))
+                            {
+                                let path = stage::handoff_json_path(&self.config.handoff_dir, id);
+                                writeln!(
+                                    host_out,
+                                    "\r\n[vapor] Resume from the handoff file at {}\r",
+                                    path.to_string_lossy().escape_debug()
+                                )
+                                .and_then(|()| active.paint_screen(host_out))
+                                .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
+                            }
                             break;
                         }
                     }
@@ -1589,12 +1810,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         }
 
+        if swapped && let Some(blocked) = &active.blocked_handoff {
+            emit_osc_force(
+                host_out,
+                ProgramStatus::Blocked,
+                &blocked.message,
+                last_osc_status,
+            )?;
+        }
         Ok(swapped)
     }
 
     fn acquire(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
         let Some(class) = self.config.mission_class else {
-            return self.transport.acquire_lease(req);
+            return self.acquire_provider_default(req);
         };
         if !self.config.extra_args.is_empty() {
             return Err(
@@ -1689,6 +1918,46 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         }
         Ok(None)
+    }
+
+    fn acquire_provider_default(
+        &self,
+        mut req: AcquireLeaseRequest,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        use vapor_providers::claude_usage::{account_limit, model_limit};
+
+        // The menu pins a provider, but leaves the choice of model to the client.
+        if req.provider == ProviderKind::Claude
+            && self.config.model.is_none()
+            && self.config.extra_args.is_empty()
+        {
+            let now = now_secs();
+            let mut capped_family = Vec::new();
+            for account in self.transport.list_accounts()? {
+                if account.provider != ProviderKind::Claude
+                    || req.exclude_accounts.contains(&account.id)
+                {
+                    continue;
+                }
+                if account_limit(&account, now) {
+                    req.exclude_accounts.push(account.id);
+                } else if model_limit(&account, None, now) {
+                    capped_family.push(account.id);
+                }
+            }
+            if !capped_family.is_empty() {
+                // A full family meter cannot tell us whether this profile's default
+                // model is exhausted. Try the other Claude profiles first, then let
+                // the usual routing policy choose among the remaining accounts.
+                let mut preferred = req.clone();
+                preferred.allow_cross_provider = false;
+                preferred.exclude_accounts.extend(capped_family);
+                if let Some(lease) = self.transport.acquire_lease(preferred)? {
+                    return Ok(Some(lease));
+                }
+            }
+        }
+        self.transport.acquire_lease(req)
     }
 
     fn spawn_for_lease(
@@ -2372,6 +2641,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pinned_claude_dispatch_prefers_capacity_without_guessing_the_default_model() {
+        use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow};
+
+        let store = LocalPoolStore::in_memory();
+        let now = now_secs();
+        let full = QuotaWindow {
+            used: BasisPoints::from_percent(100),
+            resets_at_secs: Some(now + 3600),
+            window_secs: 604800,
+        };
+        let mut limited = codex_account("claude:a", "A", Path::new("/fixture/a"), false);
+        limited.provider = ProviderKind::Claude;
+        limited.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec![], // A daemon predating per-family attribution.
+                weekly: Some(full.clone()),
+                five_hour: None,
+            }],
+            ..UsageSnapshot::default()
+        });
+        store.upsert_account(limited.clone()).unwrap();
+        let mut available = limited.clone();
+        available.id = AccountId("claude:b".into());
+        available.usage = None;
+        store.upsert_account(available.clone()).unwrap();
+        let other = codex_account("codex:c", "C", Path::new("/fixture/c"), false);
+        store.upsert_account(other.clone()).unwrap();
+
+        let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        let request = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            has_queued_images: false,
+            allow_model_fallback: false,
+            allow_cross_provider: true,
+            ttl_secs: 300,
+        };
+        let runner = PtySessionRunner::new(config, store);
+        let acquire = |request| {
+            runner.acquire(request).unwrap().map(|lease| {
+                runner.transport.release_lease(lease.token).unwrap();
+                lease.account_id
+            })
+        };
+        assert_eq!(acquire(request.clone()), Some(available.id.clone()));
+        let mut retry = request.clone();
+        retry.exclude_accounts.push(available.id);
+        // A capped family on the only remaining Claude account does not prove its
+        // default model is capped, or authorize switching the requested provider.
+        assert_eq!(acquire(retry.clone()), Some(limited.id.clone()));
+
+        limited.usage.as_mut().unwrap().weekly = Some(full);
+        runner.transport.upsert_account(limited).unwrap();
+        assert_eq!(acquire(retry.clone()), Some(other.id));
+        retry.allow_cross_provider = false;
+        assert_eq!(acquire(retry), None);
+    }
+
     /// Isolate process-wide provider search paths while exercising the production lease,
     /// discovery, PTY, and cross-provider handoff without contacting a subscription.
     #[test]
@@ -2423,11 +2756,14 @@ fi
         write_script(
             &home.join("agy"),
             r#"#!/usr/bin/env python3
-import os, signal, sys
+import os, signal, sys, termios
 if sys.argv[1] == "models":
     print("gemini-22-neon-xhigh\tNeon\ngemini-22-carbon-high\tCarbon")
 else:
     signal.alarm(4)
+    attrs = termios.tcgetattr(0)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
     with open(os.path.join(os.environ["HOME"],"actual-agy"),"w") as f:
         f.write("\n".join(sys.argv[1:]))
     sys.stdout.buffer.write(open(os.path.join(os.environ["HOME"],"ready.frame"),"rb").read())
@@ -2617,6 +2953,7 @@ else:
             &script_b,
             &format!(
                 "#!/bin/sh\n\
+                 stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
