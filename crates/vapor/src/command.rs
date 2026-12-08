@@ -877,7 +877,7 @@ fn print_help() {
 fn help_text() -> String {
     format!(
         "\
-vapor {VERSION}: subscription router and in-place PTY swap wrapper
+vapor {VERSION} · subscription router and in-place PTY swap wrapper
 
 USAGE:
   vapor                                   Launch the interactive TUI
