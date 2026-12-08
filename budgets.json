@@ -62,8 +62,9 @@
   "releaseTargets": {
     "x86_64-unknown-linux-gnu": {},
     "aarch64-apple-darwin": {
-      "imageMiB": 6,
-      "executablesMiB": 10.5
+      "imageMiB": 6.03,
+      "executablesMiB": 10.5,
+      "note": "Raised 6 -> 6.03 MiB image for the Claude, agy and Codex approval readers, by their measured growth on Apple silicon (the #113 release build measured 6,299,216 bytes, over the 6 MiB limit; with the Codex layouts, 6,315,760 bytes)."
     },
     "aarch64-unknown-linux-musl": {
       "imageMiB": 7.71,
