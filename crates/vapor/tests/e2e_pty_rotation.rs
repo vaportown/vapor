@@ -723,7 +723,7 @@ mod unix_e2e {
         );
 
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -815,20 +815,26 @@ mod unix_e2e {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let (events, sink) = event_log();
-        run_blocked_handoff(&dir, ProviderKind::Claude, Some(rx), move |event| {
-            if let PoolEvent::SessionStatus { activity, .. } = &event {
-                match activity {
-                    SessionActivity::NeedsYou => {
-                        let _ = tx.send(vec![b'r', b'\r']);
+        run_blocked_handoff(
+            &dir,
+            ProviderKind::Claude,
+            QUICK_STEP,
+            Some(rx),
+            move |event| {
+                if let PoolEvent::SessionStatus { activity, .. } = &event {
+                    match activity {
+                        SessionActivity::NeedsYou => {
+                            let _ = tx.send(vec![b'r', b'\r']);
+                        }
+                        SessionActivity::Working => {
+                            let _ = tx.send(vec![b'x']);
+                        }
+                        SessionActivity::Idle => {}
                     }
-                    SessionActivity::Working => {
-                        let _ = tx.send(vec![b'x']);
-                    }
-                    SessionActivity::Idle => {}
                 }
-            }
-            sink(event);
-        });
+                sink(event);
+            },
+        );
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -858,7 +864,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -925,6 +931,12 @@ mod unix_e2e {
         } else {
             READ_ENTER
         };
+        // Vapor reports a reply it cannot read as unconfirmed, as it would a late reply.
+        let step = if reason == "submitted" {
+            QUICK_STEP
+        } else {
+            ANSWER_STEP
+        };
         let response = frame_file(&dir, "response", response);
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
@@ -947,7 +959,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, provider, None, sink);
+        let captured = run_blocked_handoff(&dir, provider, step, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert_eq!(
@@ -997,7 +1009,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         assert!(captured.contains("BEFORE_TYPING=[]"), "{captured}");
         assert!(
             captured.contains(&format!(
@@ -1031,9 +1043,20 @@ mod unix_e2e {
             .collect()
     }
 
+    /// Pace step for a replacement whose outcome does not depend on how soon it answers.
+    const QUICK_STEP: Duration = Duration::from_millis(12);
+
+    /// Pace step for a replacement that has to answer inside one of Vapor's windows. Vapor
+    /// presses Enter once seven steps pass with nothing drawn after the typed handoff, as it
+    /// must for a client that echoes late, and after Enter it waits fourteen steps for the
+    /// screen to change before calling the handoff unconfirmed. At 12 ms steps those windows
+    /// were 84 ms and 168 ms, which a loaded runner missed.
+    const ANSWER_STEP: Duration = Duration::from_millis(40);
+
     fn run_blocked_handoff(
         dir: &Path,
         provider: ProviderKind,
+        step: Duration,
         input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
         sink: impl Fn(PoolEvent) + Send + Sync + 'static,
     ) -> String {
@@ -1064,7 +1087,7 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-credits".to_string());
         config.pace = fast_pace();
-        config.pace.enter_delay = Duration::from_millis(12);
+        config.pace.enter_delay = step;
         config.pace.needs_you_hold = Duration::from_millis(20);
         config.answer_status_query = true;
         config.handoff_dir = dir.join("handoffs");
@@ -1369,25 +1392,44 @@ mod unix_e2e {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
 
-        // The question names a folder the session was not started in. The mock waits half a second
-        // for a key (a timed read) and reports any it gets.
+        // The question names a folder the session was not started in. The mock keeps it on
+        // screen until Vapor reports that it needs the person, then reports every key
+        // queued by then or sent in the next 0.1 s. A fixed wait here was shorter than a
+        // loaded runner takes to report, so the session ended before the report.
         let script = dir.join("mock_claude.sh");
         let question = frame_file(
             &dir,
             "question",
             &claude_folder_question("/srv/somewhere-else", false),
         );
+        let fifo = dir.join("needs-you.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
-                 stty -icanon -echo min 0 time 2\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo\n\
                  cat '{question}'\n\
-                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 IFS= read -r ack < '{fifo}' || exit 2\n\
+                 stty min 0 time 1\n\
+                 keys=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
-                 exit 0\n"
+                 exit 0\n",
+                fifo = fifo.display(),
             ),
         );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
 
         let store = LocalPoolStore::in_memory();
         store
@@ -1407,7 +1449,18 @@ mod unix_e2e {
                 spec.program = script_str.clone();
                 spec
             })
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    }
+                ) {
+                    (&ack).write_all(b"needs you\n").unwrap();
+                }
+                sink(event);
+            })
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
