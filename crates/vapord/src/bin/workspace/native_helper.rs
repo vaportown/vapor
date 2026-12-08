@@ -92,8 +92,10 @@ fn platform(
             data.to_str().ok_or("invalid data path")?
         ));
     }
+    // `--` ends sandbox-exec's options, so a program name that begins with a dash cannot
+    // set a sandbox parameter.
     Err(cmd
-        .args(["-p", &profile, program])
+        .args(["-p", &profile, "--", program])
         .args(args)
         .exec()
         .to_string())

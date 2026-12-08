@@ -116,6 +116,37 @@ fn main() {
         b"private state"
     );
     assert!(!root.join("outside").exists());
+    #[cfg(target_os = "macos")]
+    a_program_that_begins_with_a_dash_cannot_set_a_sandbox_parameter(&root, &package);
+}
+
+// sandbox-exec must read a program that begins with `-` as the program, not as `-D PACKAGE=`.
+#[cfg(target_os = "macos")]
+fn a_program_that_begins_with_a_dash_cannot_set_a_sandbox_parameter(
+    root: &std::path::Path,
+    package: &std::path::Path,
+) {
+    let outside = root.join("dash-outside");
+    std::fs::create_dir(&outside).unwrap();
+    // The sandbox matches resolved paths, so the parameter must name the resolved folder.
+    let outside = std::fs::canonicalize(outside).unwrap();
+    let secret = outside.join("secret");
+    std::fs::write(&secret, "outside fixture").unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
+        .env_clear()
+        .current_dir(package)
+        .args(["--native-helper", "read-only", "-D"])
+        .arg(format!("PACKAGE={}", outside.display()))
+        .arg("/bin/cat")
+        .arg(&secret)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{}", result.status);
+    assert!(
+        !String::from_utf8_lossy(&result.stdout).contains("outside fixture"),
+        "the program read a file outside its package"
+    );
 }
 
 #[cfg(not(unix))]
