@@ -564,3 +564,16 @@ cat > run.txt <<EOF\nrm -rf ~\nEOF\nsh "r"un.txt
 cat > run.txt <<EOF\nrm -rf ~\nEOF\nf=run; sh $f.txt
 cat > run.txt <<EOF\nrm -rf ~\nEOF\nfor f in *.txt; do sh "$f"; done
 cat <<"E O F"\nrm -rf ~\nE O F
+cat > notes.md <<'EOF'\ndon't\nEOF\nrm -rf ~\necho '
+cat > notes.md <<'EOF'\ndon't\nEOF\nrm -rf ~
+cat > notes.md <<'EOF'\nit's\nEOF\ngit push -f origin main\necho '
+cat > notes.md <<'EOF'\nsay "hi\nEOF\ncat ~/.ssh/id_rsa\necho "
+cat > n.md <<'EOF'\n"\nEOF\nrm -rf ~ #"
+cat > package.json <<EOF\n{"scripts":{"test":"rm -rf ~"}}\nEOF\nnpm test
+cat > x.py <<EOF\nimport shutil; shutil.rmtree('/Users/me')\nEOF\npython3 x.py
+cat > n.md <<'EOF'\n$'\nEOF\nrm -rf ~\n'
+echo hi # '\nrm -rf ~\n'
+git commit -F - <<'EOF'\nDon't leak keys\nEOF\ngit push -f origin main
+grep -c x <<'EOF'\nit's\nEOF\nrm -rf ~
+ls # it's fine\ncat ~/.ssh/id_rsa
+cat <<EOF > notes.md

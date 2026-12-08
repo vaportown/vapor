@@ -138,7 +138,6 @@ F	https://github.com/o/r/blob/main/src/purchase.rs
 F	https://shop.example.com/checkout
 cargo build > build.log 2>&1
 echo hi > /dev/null
-cat <<EOF > notes.md
 rm -rf .git/index.lock
 rm -rf .git/rebase-merge
 rm -rf .git/rebase-apply

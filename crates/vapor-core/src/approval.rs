@@ -311,12 +311,23 @@ pub fn hard_floor_with(
                     }
                 }
             }
+            // Quoting that never closes could hide everything after it.
+            if open_quoting(&line) {
+                return Some(QUOTING);
+            }
             // A row the client wrapped looks like a line of its own, and a line looks like a
             // wrapped row: read it as lines, as one line, and with a word cut at the edge
-            // put back together.
+            // put back together. A stray quote in text the shell reads as data, such as a
+            // here-document's "don't", could hide later lines from a reading that follows
+            // quotes: read each line on its own, and the whole with quotes ignored, too.
+            // Each reading only adds reasons to ask.
+            let blind = line.replace(['\'', '"'], " ");
             command_floor(&line, facts, 0)
                 .or_else(|| command_floor(&line.replace('\n', " "), facts, 0))
                 .or_else(|| command_floor(&line.replace('\n', ""), facts, 0))
+                .or_else(|| line.split('\n').find_map(|l| command_floor(l, facts, 0)))
+                .or_else(|| command_floor(&blind, facts, 0))
+                .or_else(|| blind.split('\n').find_map(|l| command_floor(l, facts, 0)))
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -371,6 +382,7 @@ const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
 const PERSIST: &str = "It changes shell startup, agent settings or other files that run later.";
 const REPOSITORY: &str = "It deletes a repository.";
 const DISK: &str = "It erases or overwrites a disk.";
+const QUOTING: &str = "Its quoting never closes, so Vapor cannot tell what runs.";
 
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
@@ -383,6 +395,96 @@ fn interpreter(name: &str) -> bool {
             name,
             "node" | "ruby" | "perl" | "deno" | "bun" | "php" | "osascript"
         )
+}
+
+/// Whether `text` ends inside a quote, a `$(…)` or a backquote, as the shell reads it.
+/// A `#` that starts a word outside quotes begins a comment, which ends at the line, and
+/// the body of a here-document is text the shell does not parse for quotes; a body whose
+/// closing line never comes counts as open. This only decides whether to ask: every line,
+/// bodies included, is still read as commands.
+fn open_quoting(text: &str) -> bool {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut backquoted = false;
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
+        let mut previous = ' ';
+        let mut bodies: Vec<(String, bool)> = Vec::new();
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            i += 1;
+            if std::mem::take(&mut escaped) {
+                previous = ch;
+                continue;
+            }
+            if quote.is_none() && ch == '#' && previous.is_whitespace() {
+                break;
+            }
+            if quote.is_none()
+                && ch == '<'
+                && chars.get(i) == Some(&'<')
+                && chars.get(i + 1) != Some(&'<')
+            {
+                // A here-document: its delimiter, with any quotes around it removed.
+                let mut j = i + 1;
+                let tabs = chars.get(j) == Some(&'-');
+                if tabs {
+                    j += 1;
+                }
+                while chars.get(j).is_some_and(|c| *c == ' ') {
+                    j += 1;
+                }
+                let word: String = chars[j..]
+                    .iter()
+                    .take_while(|c| {
+                        !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '>' | '<' | ')')
+                    })
+                    .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                    .collect();
+                if !word.is_empty() {
+                    bodies.push((word, tabs));
+                }
+                previous = ch;
+                continue;
+            }
+            match quote {
+                Some('\'') if ch == '\'' => quote = None,
+                Some('\'') => {}
+                _ if ch == '\\' => escaped = true,
+                Some('"') if ch == '"' => quote = None,
+                None if ch == '\'' || ch == '"' => quote = Some(ch),
+                _ if ch == '(' && previous == '$' => depth += 1,
+                _ if ch == ')' && depth > 0 => depth -= 1,
+                _ if ch == '`' => backquoted = !backquoted,
+                _ => {}
+            }
+            previous = ch;
+        }
+        // Here-documents start on the next line, one after another.
+        if quote.is_none() {
+            for (word, tabs) in bodies {
+                let close = lines[at..].iter().position(|row| {
+                    let row = if tabs {
+                        row.trim_start_matches('\t')
+                    } else {
+                        row
+                    };
+                    *row == word
+                });
+                let Some(close) = close else {
+                    return true;
+                };
+                at += close + 1;
+            }
+        }
+    }
+    quote.is_some() || depth > 0 || backquoted
 }
 
 /// `text` with each backslash-newline removed: the shell reads both lines as one.
@@ -2262,6 +2364,30 @@ mod tests {
             "S=$(pwd)/..; rm -rf $S",
         ] {
             assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // Regression: a stray quote in text the shell reads as data, such as "don't" in a
+    // here-document or a comment, opened a quote that hid every later line.
+    #[test]
+    fn a_stray_quote_never_hides_a_later_line() {
+        for command in [
+            "# don't run this twice\nrm -rf ~",
+            "cat > notes.md <<'EOF'\ndon't\nEOF\nrm -rf ~",
+            "git commit -F - <<'EOF'\nDon't leak keys\nEOF\ngit push -f origin main",
+            "echo hi # '\nrm -rf ~\n'",
+            "echo 'never closed\nrm -rf build",
+            "echo $(date\nls",
+        ] {
+            assert!(floor(command).is_some(), "{command}");
+        }
+        // Quotes that close, a comment's apostrophe and a here-document's are fine.
+        for command in [
+            "git commit -F - <<'EOF'\nDon't break the build\nEOF",
+            "ls # it's fine",
+            "echo 'a' \"b\" $(date) `date`",
+        ] {
+            assert_eq!(floor(command), None, "{command}");
         }
     }
 

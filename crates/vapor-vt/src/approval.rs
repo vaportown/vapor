@@ -247,9 +247,9 @@ const WRAP_SLACK: usize = 8;
 /// Other ways `rows` may join into a command, each break judged on its own: a row that
 /// fills the line was likely cut inside a word, and a row the next word would not have
 /// fit after was likely word-wrapped. Each such break may be a space or nothing: the
-/// readings cover every mix of the two for up to [`MAX_MIXES`] breaks, and the likely
-/// mix, all spaces and all nothing beyond that. Every other break stays a new line.
-fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
+/// readings cover every mix of the two. `None` past [`MAX_MIXES`] such breaks: too many
+/// to read every way. Every other break stays a new line.
+fn row_readings(rows: &[&str], cols: usize) -> Option<Vec<String>> {
     let rows: Vec<&str> = rows
         .iter()
         .map(|r| r.trim())
@@ -266,10 +266,10 @@ fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
         })
         .collect();
     if breaks.iter().all(|(filled, wrapped)| !filled && !wrapped) {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    // Each doubtful break is a space or nothing. Try every mix while there are few, and
-    // the likely mix, all spaces and all nothing beyond that.
+    // Each doubtful break is a space or nothing. Try every mix; with more breaks than
+    // that allows, the request is unclear.
     let doubtful: Vec<usize> = breaks
         .iter()
         .enumerate()
@@ -288,23 +288,23 @@ fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
         }
         out.chars().take(MAX_TEXT).collect::<String>()
     };
-    let mut readings = vec![join(&|_, filled| if filled { "" } else { " " })];
-    if doubtful.len() <= MAX_MIXES {
-        for mix in 0..1usize << doubtful.len() {
-            readings.push(join(&|i, _| {
+    if doubtful.len() > MAX_MIXES {
+        return None;
+    }
+    let mut readings: Vec<String> = (0..1usize << doubtful.len())
+        .map(|mix| {
+            join(&|i, _| {
                 let bit = doubtful.iter().position(|d| *d == i).unwrap_or(0);
                 if mix >> bit & 1 == 1 { "" } else { " " }
-            }));
-        }
-    } else {
-        readings.push(join(&|_, _| " "));
-        readings.push(join(&|_, _| ""));
-    }
+            })
+        })
+        .collect();
     readings.sort();
     readings.dedup();
-    readings
+    Some(readings)
 }
 
+const TOO_MANY_BREAKS: &str = "The command wraps in too many places to read every way.";
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 
@@ -403,7 +403,10 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
-        readings = row_readings(&command, cols);
+        readings = row_readings(&command, cols).unwrap_or_else(|| {
+            unclear = unclear.or(Some(TOO_MANY_BREAKS));
+            Vec::new()
+        });
         let summary = command_lines(&command, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command, cols)
@@ -517,7 +520,10 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let mut readings = Vec::new();
     let (kind, summary, reason) = if question == "Would you like to run the following command?" {
         let command = fields.iter().find(|(label, _)| label == "$")?;
-        readings = row_readings(&command.1, cols);
+        readings = row_readings(&command.1, cols).unwrap_or_else(|| {
+            unclear = unclear.or(Some(TOO_MANY_BREAKS));
+            Vec::new()
+        });
         let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
             unclear = Some(CUT_SHORT);
             joined(&command.1, cols)
@@ -742,6 +748,35 @@ mod tests {
         assert!(claude.summary.ends_with("\n~"));
         let codex = codex_command(&[&format!("$ {long}"), "~"]).unwrap();
         assert_eq!(codex.unclear, None);
+    }
+
+    // Regression: past six doubtful breaks only three readings were tried, which missed a
+    // force push cut across rows after seven rows of padding.
+    #[test]
+    fn a_command_wrapped_in_too_many_places_is_unclear() {
+        let pad = "z".repeat(118);
+        let mut rows: Vec<String> = vec![format!("true {}", "z".repeat(113))];
+        rows.extend(std::iter::repeat_n(pad, 6));
+        rows.push(format!("z; git push origin feature/a {}", "b".repeat(79)));
+        rows.push(format!(
+            "+refs/remotes/origin/feature/{}:refs/heads/ma",
+            "x".repeat(75)
+        ));
+        rows.push("in".into());
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let claude = claude_bash("Bash command", &rows).unwrap();
+        assert_eq!(claude.unclear, Some(TOO_MANY_BREAKS));
+        let mut codex: Vec<String> = vec![format!("$ {}", rows[0])];
+        codex.extend(rows[1..].iter().map(|r| (*r).to_string()));
+        let codex: Vec<&str> = codex.iter().map(String::as_str).collect();
+        assert_eq!(
+            codex_command(&codex).unwrap().unclear,
+            Some(TOO_MANY_BREAKS)
+        );
+        // A few doubtful breaks are read every way instead.
+        let few = claude_bash("Bash command", &rows[7..]).unwrap();
+        assert_eq!(few.unclear, None);
+        assert!(few.readings.iter().any(|r| r.contains("refs/heads/main")));
     }
 
     #[test]
