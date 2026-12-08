@@ -20,7 +20,7 @@
       "max": 156,
       "unit": "us",
       "goal": 150,
-      "note": "p95 time a publish caller waits to record one broadcast: mapping a TaskUpdated to session.updated, the envelope check, and the append under the store lock with the daemon's 50 ms busy limit, on a file-backed log (release). Measured 72 us on Linux CI and 120-125 us on Apple silicon; the limit is 1.25 times the higher. p99 is printed as event_append_us_p99 (1.7 ms on Apple silicon, 5.4 ms on Linux CI) and tracks WAL checkpoint syncs, not the code."
+      "note": "p95 time a publish caller waits to record one broadcast: mapping a session record update to session.updated, the envelope check, and the append under the store lock with the daemon's 50 ms busy limit, on a file-backed log (release). Measured 72 us on Linux CI and 120-125 us on Apple silicon; the limit is 1.25 times the higher. p99 is printed as event_append_us_p99 (1.7 ms on Apple silicon, 5.4 ms on Linux CI) and tracks WAL checkpoint syncs, not the code."
     },
     "vt_parse_mb_per_sec": {
       "min": 130,
