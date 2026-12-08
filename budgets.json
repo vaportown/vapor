@@ -22,6 +22,12 @@
       "goal": 150,
       "note": "p95 time a publish caller waits to record one broadcast: mapping a session record update to session.updated, the envelope check, and the append under the store lock with the daemon's 50 ms busy limit, on a file-backed log (release), best of three runs of 2,000 appends. Single runs on Linux CI measured 72, 136, 139, and 144 us by runner class, and 120-125 us on idle Apple silicon; the limit is 1.25 times the highest CI reading. p99 is printed as event_append_us_p99 (1.7 ms on Apple silicon, 3 to 5.4 ms on Linux CI) and tracks WAL checkpoint syncs, not the code."
     },
+    "trigger_eval_us_p95": {
+      "max": 60,
+      "unit": "us",
+      "goal": 40,
+      "note": "p95 time to decide one recorded session.ended event against 1,000 triggers, the evaluator's pure work per event with no store reads (release), best of three runs of 400 events. A tenth of the triggers listen for the event's type, half of those with a data pattern. Measured 20.6 us on idle Apple silicon; the limit allows for the slowest hosted runner class."
+    },
     "vt_parse_mb_per_sec": {
       "min": 130,
       "unit": "MB/s",
