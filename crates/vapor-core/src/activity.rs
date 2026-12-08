@@ -7,7 +7,8 @@
 //!
 //! The line is shown in the menu bar, on a phone, and in synced frames, so everything in
 //! it is reduced before it is cut to length: commands show their program, with a
-//! subcommand only for programs known to take one, URLs their host only, paths their file name only, and any span shaped
+//! subcommand only for programs known to take one, email addresses as `•••`, URLs their
+//! host only, paths their file name only, and any span shaped
 //! like a secret shows as `•••`. Tool input bodies and outputs are never read; the only
 //! result fields used are line counts, exit codes, and plan step counts.
 
@@ -1895,7 +1896,8 @@ fn clean(text: &str) -> String {
                 }
                 reduced
             } else {
-                w.to_string()
+                // A whole address goes before a `user:pass@host` reading can keep its host.
+                redact_emails(w)
             }
         })
         .collect();
@@ -2024,12 +2026,16 @@ fn is_home_word(word: &str) -> bool {
 /// address.
 fn is_prompt(word: &str) -> bool {
     !word.contains('/')
-        && word.split_once('@').is_some_and(|(user, rest)| {
-            let host: String = rest
+        && word.match_indices('@').any(|(at, _)| {
+            let user_ends_here = word[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            let host: String = word[at + 1..]
                 .chars()
                 .take_while(|&c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
                 .collect();
-            !user.is_empty() && !host.trim_matches('.').contains('.')
+            user_ends_here && !host.trim_matches('.').contains('.')
         })
 }
 
@@ -2100,6 +2106,10 @@ fn host_of(url: &str) -> Option<String> {
         return None;
     }
     let authority = &rest[..end];
+    if !url.contains("://") && authority.contains('@') {
+        // `user@host` with no scheme reads as an email address, which never shows.
+        return None;
+    }
     let host_port = authority.rsplit('@').next().unwrap_or("");
     let host = if host_port.starts_with('[') {
         &host_port[..=host_port.find(']')?]
@@ -2177,11 +2187,41 @@ fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=' | '.')
 }
 
-/// Spans shaped like secrets replaced by [`REDACTED`]: values after credential names,
+/// Each email address, its local part, `@`, and domain, replaced by [`REDACTED`].
+fn redact_emails(text: &str) -> String {
+    let is_local = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+    let is_domain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices('@') {
+        if at < done {
+            continue;
+        }
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !is_local(c))
+            .map_or(0, |(i, c)| i + c.len_utf8())
+            .max(done);
+        let end = text[at + 1..]
+            .find(|c: char| !is_domain(c))
+            .map_or(text.len(), |i| at + 1 + i);
+        let domain = text[at + 1..end].trim_end_matches(['.', '-']);
+        if start < at && is_hostlike(domain) {
+            out.push_str(&text[done..start]);
+            out.push_str(REDACTED);
+            done = at + 1 + domain.len();
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// Spans shaped like secrets replaced by [`REDACTED`]: email addresses, values after credential names,
 /// well-known key prefixes, the word after `Bearer`, random-looking runs, and long blobs,
 /// then the approval module's own redaction.
 fn redact(text: &str) -> String {
-    let named = redact_named(text);
+    let named = redact_named(&redact_emails(text));
     let runs = redact_runs(&named);
     sanitize(&redact_secrets(&runs).replace("[redacted]", REDACTED))
 }

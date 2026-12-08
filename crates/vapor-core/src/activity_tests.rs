@@ -1005,8 +1005,9 @@ fn a_user_part_holding_a_slash_question_mark_or_hash_never_shows_as_the_host() {
         "See now"
     );
     assert_eq!(
+        // The part after the space reads as an email address.
         shorten_message("See https://alice:se cret@example.com/ now"),
-        "See example.com now"
+        "See •••/ now"
     );
 }
 
@@ -1220,10 +1221,7 @@ fn user_names_prompts_and_payloads_in_free_text_go() {
     for (text, want) in [
         ("Looking in ~alice for config", "Looking in for config"),
         ("alice@macbook:~$ ls", "ls"),
-        (
-            "Mail alice@example.com later",
-            "Mail alice@example.com later",
-        ),
+        ("Mail alice@example.com later", "Mail ••• later"),
         ("See example.com?q=alice-private", "See example.com"),
         ("See example.com#alice", "See example.com"),
         (
@@ -1238,6 +1236,32 @@ fn user_names_prompts_and_payloads_in_free_text_go() {
     ] {
         assert_eq!(shorten_message(text), want, "{text:?}");
     }
+}
+
+// spec[verify session.activity.redacted]
+#[test]
+fn email_addresses_never_show() {
+    for (text, want) in [
+        (
+            "Wrote to alice.smith+cc@mail.example.co.uk today",
+            "Wrote to ••• today",
+        ),
+        ("(alice@example.com)", "(•••)"),
+        ("mailto:alice@example.com", "mailto:•••"),
+        ("Ask @alice about it", "Ask @alice about it"),
+    ] {
+        assert_eq!(shorten_message(text), want, "{text:?}");
+    }
+    let args = ToolArgs {
+        agent: Some("Reply to bob@example.org".into()),
+        ..ToolArgs::default()
+    };
+    let line = line_of(Client::ClaudeCode, &[running("Agent", args)]);
+    assert_eq!(texts(&line), ["Starting an agent: Reply to •••"]);
+    assert_eq!(
+        command_display(Some("deploy"), Some("Notify carol@example.net")).as_deref(),
+        Some("Notify •••")
+    );
 }
 
 #[test]
@@ -1458,6 +1482,12 @@ fn url() -> impl Strategy<Value = Piece> {
         "zqd[a-z]{6}".prop_map(|v| piece(format!("data:text/plain;base64,{v}"), vec![v])),
         "zqu[a-z]{5}".prop_map(|u| piece(format!("~{u}"), vec![u])),
         "zqu[a-z]{5}".prop_map(|u| piece(format!("{u}@macbook:~$"), vec![u])),
+        (
+            "zqm[a-z]{4}",
+            "zqn[a-z]{4}",
+            proptest::sample::select(vec!["", ".", "+tag", "_x"])
+        )
+            .prop_map(|(l, d, extra)| piece(format!("{l}{extra}@{d}.example.com"), vec![l, d])),
     ];
     prop_oneof![3 => full, 1 => bare, 1 => token_user, 1 => others]
 }
