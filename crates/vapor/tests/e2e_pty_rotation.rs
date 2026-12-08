@@ -1778,11 +1778,10 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_approves_a_harmless_command_with_one_enter,
-        real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
@@ -1798,5 +1797,6 @@ mod unix_e2e {
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        real_pty_approves_a_harmless_command_with_one_enter,
     ];
 }
