@@ -293,6 +293,9 @@ pub enum PoolEvent {
         session_id: SessionId,
         title: String,
     },
+    /// A client's request to run a command, edit a file, or use a tool, and what Vapor or
+    /// a person did about it. Sent each time the record changes; the newest copy wins.
+    ApprovalUpdated(ApprovalRecord),
 }
 
 impl PoolEvent {
@@ -321,8 +324,84 @@ impl PoolEvent {
             Self::TaskRemoved { .. } => "task_removed",
             Self::SessionStatus { .. } => "session_status",
             Self::SessionTitle { .. } => "session_title",
+            Self::ApprovalUpdated(_) => "approval_updated",
         }
     }
+}
+
+/// What a client asked permission to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalActionKind {
+    /// Run a shell command.
+    Command,
+    /// Create, change, or delete a file.
+    Edit,
+    /// Fetch a URL or call a network service.
+    Fetch,
+    /// Use any other tool, including an MCP tool.
+    Tool,
+}
+
+/// Where an approval request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    /// Vapor's judge is deciding. The session does not need a person yet.
+    Reviewing,
+    /// Vapor approved the request in the client and the client moved on.
+    Approved,
+    /// Vapor left the request to a person: the session needs you.
+    Escalated,
+    /// A person answered the request in the client.
+    Answered,
+    /// The request left the screen before anyone answered it.
+    Withdrawn,
+}
+
+impl ApprovalState {
+    /// `true` once nothing more will happen to the request.
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Approved | Self::Answered | Self::Withdrawn)
+    }
+}
+
+/// The model that judged an approval request, and the harness it ran on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalJudge {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub account_id: AccountId,
+}
+
+/// One approval request from a wrapped client, from the moment Vapor read it off the
+/// screen to the moment it was answered or went away.
+///
+/// `approval_id` is `<wrapper session id>/<sequence>` and never repeats within a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub session_id: SessionId,
+    pub provider: ProviderKind,
+    pub account_id: AccountId,
+    pub kind: ApprovalActionKind,
+    /// The command line, file path, URL, or tool call as the client showed it.
+    pub summary: String,
+    /// The reason the client gave for asking, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_reason: Option<String>,
+    pub cwd: String,
+    pub state: ApprovalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<ApprovalJudge>,
+    /// One sentence from the judge, or from Vapor's fixed rules, on why it approved or
+    /// escalated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    pub requested_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_secs: Option<u64>,
 }
 
 /// Lifecycle state of a dispatched Rex task.
@@ -1383,6 +1462,56 @@ pub struct HybridSearchHit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approval_updated_has_a_stable_wire_shape() {
+        use super::*;
+        let record = ApprovalRecord {
+            approval_id: "wrap-1/3".into(),
+            session_id: SessionId("wrap-1".into()),
+            provider: ProviderKind::Antigravity,
+            account_id: AccountId("agy-work".into()),
+            kind: ApprovalActionKind::Command,
+            summary: "npm run seo:indexnow".into(),
+            client_reason: Some("Notifies search engines".into()),
+            cwd: "/work/site".into(),
+            state: ApprovalState::Approved,
+            judge: Some(ApprovalJudge {
+                provider: ProviderKind::Codex,
+                model: "sol".into(),
+                account_id: AccountId("codex-1".into()),
+            }),
+            rationale: Some("Part of the SEO task the person asked for.".into()),
+            requested_at_secs: 100,
+            decided_at_secs: Some(104),
+        };
+        let event = PoolEvent::ApprovalUpdated(record);
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "approval_updated",
+                "approval_id": "wrap-1/3",
+                "session_id": "wrap-1",
+                "provider": "antigravity",
+                "account_id": "agy-work",
+                "kind": "command",
+                "summary": "npm run seo:indexnow",
+                "client_reason": "Notifies search engines",
+                "cwd": "/work/site",
+                "state": "approved",
+                "judge": {"provider": "codex", "model": "sol", "account_id": "codex-1"},
+                "rationale": "Part of the SEO task the person asked for.",
+                "requested_at_secs": 100,
+                "decided_at_secs": 104
+            })
+        );
+        assert_eq!(serde_json::from_value::<PoolEvent>(value).unwrap(), event);
+        assert_eq!(event.event_name(), "approval_updated");
+        assert!(!event.is_host_local());
+        assert!(ApprovalState::Approved.is_final());
+        assert!(!ApprovalState::Escalated.is_final());
+    }
+
     use super::*;
     use std::path::Path;
 
