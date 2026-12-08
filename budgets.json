@@ -53,10 +53,10 @@
       "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB. Raised 7.0 -> 7.26 MiB for the event log, by its measured growth on x86_64 glibc (7,197,984 -> 7,466,448 bytes). Raised 7.26 -> 7.31 MiB for the trigger core, by its measured growth on x86_64 glibc (7,479,512 -> 7,656,592 bytes)."
     },
     "installed_executables_mb": {
-      "max": 13.26,
+      "max": 13.27,
       "unit": "MiB",
       "goal": 12.0,
-      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes. Raised 13.0 -> 13.26 MiB for the event log, by its measured growth on x86_64 glibc (13,437,496 -> 13,708,680 bytes)."
+      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes. Raised 13.0 -> 13.26 MiB for the event log, by its measured growth on x86_64 glibc (13,437,496 -> 13,708,680 bytes). Raised 13.26 -> 13.27 MiB for the trigger core, by its measured growth on x86_64 glibc (13,732,128 -> 13,913,592 bytes)."
     }
   },
   "releaseTargets": {
