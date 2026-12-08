@@ -808,7 +808,8 @@ impl DaemonState {
     }
 
     /// [`Self::emit_event`] for an event that arrived by `origin`. The log records it
-    /// with that origin's trust mark, and the changes it causes keep the mark.
+    /// with that origin's trust mark, and the session record change it causes directly
+    /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
     pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
         let updated_task = if matches!(
             event,
@@ -831,10 +832,19 @@ impl DaemonState {
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
         }
+        // The log names a session by its record; a wrapper report names the wrapper's
+        // session, so resolve it while the record is still in the table.
+        let record = updated_task
+            .as_ref()
+            .map(|task| task.id.clone())
+            .or_else(|| {
+                let wrapper = vapor_events::map::wrapper_session(&event)?;
+                self.inner.tasks.read().ok()?.id_for_session(wrapper)
+            });
         let seq = if event.is_host_local() {
-            crate::events_v2::record(self, &event, origin)
+            crate::events_v2::record(self, &event, origin, record.as_deref())
         } else {
-            self.publish_as(event, origin)
+            self.publish_as(event, origin, record.as_deref())
         };
         let origin = seq.map_or(origin, |seq| origin.caused_by(seq));
 
@@ -859,7 +869,7 @@ impl DaemonState {
             } else {
                 PoolEvent::TaskUpdated(task)
             };
-            self.publish_as(task_event, origin);
+            self.publish_as(task_event, origin, None);
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
                 spawn_background(async move {
@@ -874,16 +884,21 @@ impl DaemonState {
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
     /// what changed about a task.
     fn publish(&self, event: PoolEvent) {
-        self.publish_as(event, vapor_events::Origin::INTERNAL);
+        self.publish_as(event, vapor_events::Origin::INTERNAL, None);
     }
 
     /// [`Self::publish`], recording the event in the log first, so the log holds it
     /// before any reader is told. Returns its position in the log, if it has one.
     /// The broadcast itself is unchanged: v1 subscribers and plugins receive the same
-    /// `PoolEvent` they always have.
+    /// `PoolEvent` they always have. Never call it holding the session table's lock.
     // spec[impl event.compat.released-readers]
-    fn publish_as(&self, event: PoolEvent, origin: vapor_events::Origin) -> Option<u64> {
-        let seq = crate::events_v2::record(self, &event, origin);
+    fn publish_as(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+    ) -> Option<u64> {
+        let seq = crate::events_v2::record(self, &event, origin, session);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -1159,7 +1174,7 @@ impl DaemonState {
             (note.rename_epoch, note.auto_generation)
         };
         let answer = self.propose_task_name(&task, reason).await;
-        let (renamed, generate_art, title_changed) = {
+        let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;
             };
@@ -1200,16 +1215,21 @@ impl DaemonState {
             current.updated_at_secs = Self::now_secs();
             note.last_auto_rename = Some(Instant::now());
             drop(notes);
-            if changed_title || changed_facets {
+            let changed = changed_title || changed_facets;
+            if changed {
                 store.upsert(current.clone());
-                self.publish(PoolEvent::TaskUpdated(current.clone()));
             }
             (
                 current,
                 generate_art.then_some(answer.use_local_icon),
                 changed_title,
+                changed,
             )
         };
+        let (renamed, generate_art, title_changed, changed) = renamed;
+        if changed {
+            self.publish(PoolEvent::TaskUpdated(renamed.clone()));
+        }
         self.after_rename(renamed, generate_art, title_changed)
             .await;
     }
@@ -1412,9 +1432,9 @@ impl DaemonState {
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
             store.upsert(current.clone());
-            self.publish(PoolEvent::TaskUpdated(current.clone()));
             current
         };
+        self.publish(PoolEvent::TaskUpdated(renamed.clone()));
         self.after_rename(renamed.clone(), generate_art, true).await;
         Ok(Some(renamed))
     }
@@ -1992,6 +2012,7 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
+            drop(tasks);
             state.publish(PoolEvent::TaskUpdated(task));
             Ok(())
         })

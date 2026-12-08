@@ -17,17 +17,26 @@ pub fn generate() -> io::Result<String> {
 
 /// Writes a new token to `dir/local-token` with mode 0600, replacing the file in one
 /// rename so a reader never sees half a token, and returns the token.
+///
+/// The staged file is made new and never opened through a link, so a file or link
+/// another program left at its name cannot receive the token.
 pub fn issue(dir: &Path) -> io::Result<String> {
     let token = generate()?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(TOKEN_FILE);
     let staged: PathBuf = dir.join(format!(".{TOKEN_FILE}.{}", std::process::id()));
+    // A staged file from an earlier daemon with this process id: remove the entry
+    // itself (a link is removed, not followed).
+    match std::fs::remove_file(&staged) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
     }
     let mut file = options.open(&staged)?;
     #[cfg(unix)]
@@ -62,6 +71,31 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_staged_name_does_not_receive_the_token() {
+        let dir = std::env::temp_dir().join(format!("vapord-token-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "untouched").unwrap();
+        let staged = dir.join(format!(".{TOKEN_FILE}.{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &staged).unwrap();
+        let token = issue(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap(),
+            token
+        );
+        assert!(
+            !dir.join(TOKEN_FILE)
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

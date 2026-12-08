@@ -92,7 +92,7 @@ pub const FAMILIES: &[Family] = &[
         producer: "The switch flow",
         types: &[
             fact("session.switch.requested"),
-            live(fact("session.switch_committed")),
+            live(fact("session.switch.committed")),
             fact("session.switch.failed"),
             fact("session.switch.cancelled"),
         ],
@@ -282,19 +282,12 @@ pub const RESERVED_PREFIXES: &[&str] = &[
     "browser.",
 ];
 
-/// Open name spaces: events a person or a script emits, and types a plugin declares.
-/// No route in this version records them; they are listed so the names are settled.
-pub const OPEN_PREFIXES: &[(&str, &str)] = &[
-    ("user.<name>", "Events a person or a script emits"),
-    ("ext.<plugin-id>.<name>", "Types a plugin declares"),
-];
-
 /// Names that flat plugin manifests and v1 clients use, and the types they resolve to.
 pub const V1_ALIASES: &[(&str, &[&str])] = &[
     ("session_started", &["session.started"]),
     ("session_ended", &["session.ended"]),
     ("limit_hit", &["harness.limit.reached"]),
-    ("handoff_committed", &["session.switch_committed"]),
+    ("handoff_committed", &["session.switch.committed"]),
     ("reset_eligible", &["harness.reset_eligible"]),
     ("task_updated", &["session.updated"]),
     ("task_removed", &["session.removed"]),
@@ -370,7 +363,6 @@ mod tests {
                 );
             }
         }
-        assert!(!is_reserved("user.deploy"));
         assert!(!is_reserved("ext.forum-lens.saved"));
         assert!(is_reserved("session.anything"));
     }

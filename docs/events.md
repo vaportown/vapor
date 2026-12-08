@@ -4,8 +4,8 @@
 
 ```console
 $ vapor event ls --type session.
-     412  2026-12-07T21:04:11.120Z  session.started             session/sess-01               legacy
-     413  2026-12-07T21:04:11.131Z  session.updated             session/task-01               legacy
+     412  2026-12-07T21:04:11.120Z  session.started             session/7f2c9a               legacy
+     413  2026-12-07T21:04:11.131Z  session.updated             session/7f2c9a               legacy
 $ vapor event show 412
 $ vapor event tail --type harness.
 $ vapor event types
@@ -24,18 +24,18 @@ Every event has the same envelope:
   "time": "2026-12-07T21:04:11.120Z",
   "received": "2026-12-07T21:04:11.131Z",
   "host": "h_41aa",
-  "subject": "session/sess-01",
-  "refs": {"session": "sess-01", "harness": "claude:work"},
+  "subject": "session/7f2c9a",
+  "refs": {"session": "7f2c9a", "harness": "claude:work"},
   "cause": null,
   "depth": 0,
   "trust": "legacy",
   "verified": null,
-  "data": {"provider": "claude", "harness": "claude:work"}
+  "data": {"provider": "claude", "harness": "claude:work", "wrapper_session": "sess-01"}
 }
 ```
 
-- `subject` names what the event is about as `<kind>/<id>`: `session/<id>`, `harness/<id>`, or `lease/<token>`.
-- `trust` says how the event reached the log, and the daemon sets it. `internal` means `vapord` observed the change itself. `legacy` means it arrived through `POST /v1/events/emit`, which any local program can call, and every change such a report causes keeps that mark.
+- `subject` names what the event is about as `<kind>/<id>`: `session/<id>`, `harness/<id>`, or `lease/<token>`. A session's id is the id of its session record, the id the session list shows. The wrapper that runs a session reports its own id for it; the daemon files the report under the session record and keeps the wrapper's id in `data.wrapper_session`. A report for a wrapper session that has no record yet has the subject `wrapper-session/<id>`.
+- `trust` says how the event reached the log, and the daemon sets it. `internal` means `vapord` observed the change itself. `legacy` means it arrived through `POST /v1/events/emit`, which any local program can call. The session record update such a report causes directly is `legacy` too and names the report in `cause`. Later work the daemon does on its own, such as naming the session or waking a Mission, is recorded as `internal`.
 - `cause` is the position of the event that led to this one, when there is one.
 - `data` holds ids, states, counts, and times. It never holds prompt text, session titles, attention messages, working folders, transcript paths, harness labels, or model output. Released clients and plugins receive those through the v1 socket and plugin payloads, in the same bytes as before.
 
@@ -48,24 +48,26 @@ Every event has the same envelope:
 | `session.started`, `session.ended` | A wrapper reports a session starting or ending |
 | `session.updated`, `session.removed` | A session record changes or is removed |
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a new window title (the title itself is not recorded) |
-| `session.switch_committed` | A session switched harness at a usage limit |
+| `session.switch.committed` | A session switched harness at a usage limit |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, is removed, or reports usage |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
 
-Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference.
+Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
+
+When another program holds `vapor.db` locked, `vapord` waits at most 50 ms to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost.
 
 ## Reading the log over HTTP
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v2/meta` | The features this daemon serves (`events`), and the type registry |
+| `GET /v2/meta` | The features this daemon serves (`events`), the log's identity, latest position, and lost count, and the type registry |
 | `GET /v2/events?after=SEQ` | One page of events after a position. Also takes `limit` (1 to 500), `type` (exact, or a prefix ending in `.`), `subject`, and `wait` (up to 25 seconds for a new event) |
-| `GET /v2/events/stream?after=SEQ` | A WebSocket that replays events after a position and then sends each new one |
+| `GET /v2/events/stream?after=SEQ` | A WebSocket that sends a `hello` frame, replays events after a position, and then sends each new one |
 
-A page carries `next`, the position to ask after next, and `head`, the latest position. A client learns that a daemon serves the log from the `events` feature in `/v2/meta`. A daemon older than the log answers 404 there.
+A page carries `next`, the position to ask after next, `head`, the latest position, and `log`, the identity of the log. The identity changes only when `vapor.db` is made again; a reader that sees it change holds a position from the old log and starts again from 0, as `vapor event tail` does. A client learns that a daemon serves the log from the `events` feature in `/v2/meta`. A daemon older than the log answers 404 there. When `vapord` shuts down, open page waits return and streams close.
 
-The log keeps events for 30 days and at most 250,000 of them, removing the oldest first. A reader whose position is older than what remains receives a `gap` with the first and last removed positions, then the events after it.
+The log keeps events for 30 days and at most 250,000 of them, removing the oldest first. A reader whose position is older than what remains receives a `gap` with the first and last removed positions, then the events after it. The newest state event of each harness and session stays in the database below that point, where no page reads it, so the comparison at start has something to compare with.
 
 ## Requests from web pages
 

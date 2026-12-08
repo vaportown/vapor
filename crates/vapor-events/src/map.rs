@@ -4,6 +4,12 @@
 //! text, titles, headlines, attention messages, working folders, transcript paths,
 //! harness labels, and limit reasons stay out: the v1 broadcast carries them
 //! to the readers that were built for it, and the log never holds a copy.
+//!
+//! A session's subject is always `session/<id>` with the id of its session record,
+//! the id `/v1/tasks` lists. The wrapper reports its own id for the same session;
+//! the daemon resolves it to the record and the event keeps it in
+//! `data.wrapper_session`. A report for a wrapper session with no record yet has
+//! the subject `wrapper-session/<id>`, never `session/`.
 
 use crate::Draft;
 use crate::envelope::{Refs, Subject, Timestamp};
@@ -59,14 +65,14 @@ fn readiness(readiness: &AccountReadiness) -> (&'static str, Option<u64>) {
 
 /// The `harness.updated` data for a harness record. Reconciliation compares this
 /// with the last recorded value, so it holds only what defines the harness's state.
+/// Session counts are left out: leases change them without an `AccountUpdated`
+/// broadcast, and `harness.lease.acquired` and `harness.lease.released` record those.
 pub fn harness_state(account: &AccountRecord) -> Value {
     let (state, resets_at) = readiness(&account.readiness);
     json!({
         "provider": account.provider.as_str(),
         "readiness": state,
         "resets_at": resets_at,
-        "active_sessions": account.active_sessions,
-        "active_frontier_sessions": account.active_frontier_sessions,
         "supports_images": account.supports_images,
     })
 }
@@ -118,15 +124,50 @@ fn usage(usage: &UsageSnapshot) -> Value {
     })
 }
 
+/// The wrapper session id a broadcast names, if it names one.
+pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
+    match event {
+        PoolEvent::LeaseAcquired(lease) => Some(&lease.session_id.0),
+        PoolEvent::LeaseReleased { session_id, .. }
+        | PoolEvent::SessionStarted { session_id, .. }
+        | PoolEvent::SessionEnded { session_id, .. }
+        | PoolEvent::LimitHit { session_id, .. }
+        | PoolEvent::SessionStatus { session_id, .. }
+        | PoolEvent::SessionTitle { session_id, .. } => Some(&session_id.0),
+        PoolEvent::HandoffCommitted(receipt) => Some(&receipt.session_id.0),
+        _ => None,
+    }
+}
+
+/// The subject a wrapper report is about: the session record when the daemon knows
+/// it, or the wrapper session itself.
+fn reported(wrapper: &str, record: Option<&str>) -> Option<Subject> {
+    match record {
+        Some(record) => subject("session", record),
+        None => subject("wrapper-session", wrapper),
+    }
+}
+
+/// Adds the wrapper's session id to an event's data.
+fn with_wrapper(mut data: Value, wrapper: &str) -> Value {
+    if let Some(map) = data.as_object_mut() {
+        map.insert("wrapper_session".into(), json!(wrapper));
+    }
+    data
+}
+
 /// Maps one broadcast to the log events it stands for.
+///
+/// `record` is the id of the session record for the wrapper session the broadcast
+/// names (see [`wrapper_session`]), when the daemon has one.
 ///
 /// `Snapshot` maps to nothing: it is a full copy that the v1 socket sends to catch a
 /// reader up, and the log's reader catches up by cursor instead. A record that names
 /// an id the envelope cannot carry (empty, or holding whitespace) is skipped.
 // spec[impl event.content.no-prompt-text]
-pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
-    let session_refs = |session: &str, harness: Option<&str>| Refs {
-        session: Some(session.to_owned()),
+pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
+    let session_refs = |harness: Option<&str>| Refs {
+        session: record.map(str::to_owned),
         harness: harness.map(str::to_owned),
         ..Refs::default()
     };
@@ -135,22 +176,25 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
         PoolEvent::LeaseAcquired(lease) => draft(
             "harness.lease.acquired",
             subject("lease", &lease.token.0.to_string()),
-            session_refs(&lease.session_id.0, Some(&lease.account_id.0)),
+            session_refs(Some(&lease.account_id.0)),
             Some(Timestamp::from_secs(lease.acquired_at_secs)),
-            json!({
-                "token": lease.token.0,
-                "provider": lease.provider.as_str(),
-                "tier": snake(&lease.tier),
-                "lease_host": lease.host_id.0,
-                "expires_at": lease.expires_at_secs,
-            }),
+            with_wrapper(
+                json!({
+                    "token": lease.token.0,
+                    "provider": lease.provider.as_str(),
+                    "tier": snake(&lease.tier),
+                    "lease_host": lease.host_id.0,
+                    "expires_at": lease.expires_at_secs,
+                }),
+                &lease.session_id.0,
+            ),
         ),
         PoolEvent::LeaseReleased { token, session_id } => draft(
             "harness.lease.released",
             subject("lease", &token.0.to_string()),
-            session_refs(&session_id.0, None),
+            session_refs(None),
             None,
-            json!({ "token": token.0 }),
+            with_wrapper(json!({ "token": token.0 }), &session_id.0),
         ),
         PoolEvent::AccountUpdated(account) => {
             harness_target(&account.id.0).and_then(|(subject, refs)| {
@@ -186,10 +230,13 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
             cwd: _,
         } => draft(
             "session.started",
-            subject("session", &session_id.0),
-            session_refs(&session_id.0, Some(&account_id.0)),
+            reported(&session_id.0, record),
+            session_refs(Some(&account_id.0)),
             Some(Timestamp::from_secs(*started_at_secs)),
-            json!({ "provider": provider.as_str(), "harness": account_id.0 }),
+            with_wrapper(
+                json!({ "provider": provider.as_str(), "harness": account_id.0 }),
+                &session_id.0,
+            ),
         ),
         PoolEvent::SessionEnded {
             session_id,
@@ -201,15 +248,18 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
             transcript_path: _,
         } => draft(
             "session.ended",
-            subject("session", &session_id.0),
-            session_refs(&session_id.0, Some(&account_id.0)),
+            reported(&session_id.0, record),
+            session_refs(Some(&account_id.0)),
             None,
-            json!({
-                "provider": provider.as_str(),
-                "harness": account_id.0,
-                "exit_code": exit_code,
-                "duration_secs": duration_secs,
-            }),
+            with_wrapper(
+                json!({
+                    "provider": provider.as_str(),
+                    "harness": account_id.0,
+                    "exit_code": exit_code,
+                    "duration_secs": duration_secs,
+                }),
+                &session_id.0,
+            ),
         ),
         PoolEvent::LimitHit {
             session_id,
@@ -217,26 +267,29 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
             provider,
             reason: _,
         } => harness_target(&account_id.0).and_then(|(subject, mut refs)| {
-            refs.session = Some(session_id.0.clone());
+            refs.session = record.map(str::to_owned);
             draft(
                 "harness.limit.reached",
                 Some(subject),
                 refs,
                 None,
-                json!({ "provider": provider.as_str(), "session": session_id.0 }),
+                with_wrapper(json!({ "provider": provider.as_str() }), &session_id.0),
             )
         }),
         PoolEvent::HandoffCommitted(receipt) => draft(
-            "session.switch_committed",
-            subject("session", &receipt.session_id.0),
-            session_refs(&receipt.session_id.0, Some(&receipt.to_account.0)),
+            "session.switch.committed",
+            reported(&receipt.session_id.0, record),
+            session_refs(Some(&receipt.to_account.0)),
             Some(Timestamp::from_secs(receipt.committed_at_secs)),
-            json!({
-                "swap_epoch": receipt.swap_epoch.0,
-                "from_harness": receipt.from_account.0,
-                "to_harness": receipt.to_account.0,
-                "to_provider": receipt.to_provider.as_str(),
-            }),
+            with_wrapper(
+                json!({
+                    "swap_epoch": receipt.swap_epoch.0,
+                    "from_harness": receipt.from_account.0,
+                    "to_harness": receipt.to_account.0,
+                    "to_provider": receipt.to_provider.as_str(),
+                }),
+                &receipt.session_id.0,
+            ),
         ),
         PoolEvent::ResetEligible {
             account_id,
@@ -277,13 +330,16 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
             detail: _,
         } => draft(
             "session.activity.changed",
-            subject("session", &session_id.0),
-            session_refs(&session_id.0, None),
+            reported(&session_id.0, record),
+            session_refs(None),
             None,
-            json!({
-                "activity": snake::<SessionActivity>(activity),
-                "needs_you": attention.as_ref().map(|a| snake(&a.kind)),
-            }),
+            with_wrapper(
+                json!({
+                    "activity": snake::<SessionActivity>(activity),
+                    "needs_you": attention.as_ref().map(|a| snake(&a.kind)),
+                }),
+                &session_id.0,
+            ),
         ),
         // The title itself is the client's summary of the conversation, which is model
         // output; the event says only that the session was named.
@@ -292,10 +348,10 @@ pub fn from_pool_event(event: &PoolEvent) -> Vec<Draft> {
             title: _,
         } => draft(
             "session.titled",
-            subject("session", &session_id.0),
-            session_refs(&session_id.0, None),
+            reported(&session_id.0, record),
+            session_refs(None),
             None,
-            json!({}),
+            with_wrapper(json!({}), &session_id.0),
         ),
     };
     out.into_iter().collect()
@@ -315,7 +371,8 @@ mod tests {
     }
 
     // Every v1 broadcast in the pinned fixture maps to registered types with
-    // well-formed subjects, and only `snapshot` maps to nothing.
+    // well-formed subjects, and only `snapshot` maps to nothing. A wrapper report is
+    // about the session record the daemon resolved it to.
     // spec[verify event.log.single]
     // spec[verify event.envelope.subject]
     #[test]
@@ -330,8 +387,8 @@ mod tests {
             ),
             (
                 "handoff_committed",
-                "session.switch_committed",
-                "session/sess-01",
+                "session.switch.committed",
+                "session/task-01",
             ),
             ("lease_acquired", "harness.lease.acquired", "lease/7"),
             ("lease_released", "harness.lease.released", "lease/7"),
@@ -341,14 +398,14 @@ mod tests {
                 "harness.reset_eligible",
                 "harness/claude:work",
             ),
-            ("session_ended", "session.ended", "session/sess-01"),
-            ("session_started", "session.started", "session/sess-01"),
+            ("session_ended", "session.ended", "session/task-01"),
+            ("session_started", "session.started", "session/task-01"),
             (
                 "session_status",
                 "session.activity.changed",
-                "session/sess-01",
+                "session/task-01",
             ),
-            ("session_title", "session.titled", "session/sess-01"),
+            ("session_title", "session.titled", "session/task-01"),
             ("task_removed", "session.removed", "session/task-01"),
             ("task_updated", "session.updated", "session/task-01"),
             (
@@ -358,7 +415,9 @@ mod tests {
             ),
         ];
         for (name, event_type, subject) in expected {
-            let drafts = from_pool_event(&events[name]);
+            let event = &events[name];
+            let record = wrapper_session(event).map(|_| "task-01");
+            let drafts = from_pool_event(event, record);
             assert_eq!(drafts.len(), 1, "{name}");
             let draft = &drafts[0];
             assert_eq!(draft.event_type, event_type, "{name}");
@@ -366,8 +425,27 @@ mod tests {
             let (_, spec) = lookup(draft.event_type).expect("registered");
             assert!(spec.emitted, "{event_type} is emitted and must say so");
             assert!(draft.data.is_object(), "{name}");
+            if let Some(wrapper) = wrapper_session(event) {
+                assert_eq!(draft.refs.session.as_deref(), Some("task-01"), "{name}");
+                assert_eq!(draft.data["wrapper_session"], wrapper, "{name}");
+            }
         }
-        assert!(from_pool_event(&events["snapshot"]).is_empty());
+        assert!(from_pool_event(&events["snapshot"], None).is_empty());
+    }
+
+    // One session has one subject: the record's id. A report the daemon cannot tie
+    // to a record keeps out of `session/` and names the wrapper session instead.
+    // spec[verify event.envelope.subject]
+    #[test]
+    fn a_wrapper_report_without_a_record_is_not_a_session_subject() {
+        let events = fixture_events();
+        let report = from_pool_event(&events["session_status"], None);
+        assert_eq!(report[0].subject.to_string(), "wrapper-session/sess-01");
+        assert_eq!(report[0].refs.session, None);
+        let record = from_pool_event(&events["task_updated"], None);
+        let resolved = from_pool_event(&events["session_status"], Some("task-01"));
+        assert_eq!(record[0].subject, resolved[0].subject);
+        assert_eq!(record[0].refs.session, resolved[0].refs.session);
     }
 
     // No built-in event holds the fixture's prompt, or any other free text the v1
@@ -449,7 +527,7 @@ mod tests {
         forbidden.retain(|text| !text.is_empty());
         assert!(forbidden.contains(&task.prompt));
         for event in &events {
-            for draft in from_pool_event(event) {
+            for draft in from_pool_event(event, Some("task-01")) {
                 let written = serde_json::to_string(&draft.data).unwrap()
                     + &serde_json::to_string(&draft.refs).unwrap()
                     + &draft.subject.to_string();

@@ -1,22 +1,24 @@
 //! The event log over the daemon's own routes: every broadcast is recorded while v1
-//! readers keep their bytes, the page guard holds on every `/v2` route, readers
-//! resume by cursor across a restart, and start-up reconciliation corrects a lost
-//! pool write.
+//! readers receive what they did before, the page guard holds on every `/v2` route,
+//! readers resume by cursor across a restart and learn of retention through a gap,
+//! start-up reconciliation corrects a lost pool write and nothing else, a locked
+//! database never holds up a broadcast, and shutdown never waits on a reader.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vapor_core::RoutingPolicy;
-use vapor_events::{Event, Meta, Page, StreamFrame, Trust};
+use vapor_events::{Event, Meta, Page, Retention, StreamFrame, Trust};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, EmitEventRequest, PoolEvent, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    EmitEventRequest, ModelTier, PoolEvent, ProviderKind, SessionActivity, SessionId,
 };
-use vapord::http::serve_tcp;
+use vapord::http::{serve_tcp, serve_tcp_with_shutdown};
 use vapord::state::DaemonState;
 
 const V1: &str = include_str!("../../vapor-proto/fixtures/v1.json");
@@ -36,6 +38,28 @@ fn temp_dir(label: &str) -> PathBuf {
 fn fixture_events() -> BTreeMap<String, PoolEvent> {
     let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
     serde_json::from_value(fixtures["pool_events"].clone()).unwrap()
+}
+
+fn find_db(dir: &std::path::Path) -> PathBuf {
+    for entry in walk(dir) {
+        if entry.file_name().is_some_and(|name| name == "vapor.db") {
+            return entry;
+        }
+    }
+    panic!("no vapor.db under {dir:?}");
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn account(id: &str, readiness: AccountReadiness) -> AccountRecord {
@@ -165,19 +189,23 @@ async fn ws_text(stream: &mut TcpStream) -> String {
         .expect("a frame within five seconds")
 }
 
-// Every v1 broadcast in the fixture reaches the v1 socket with the bytes it had
-// before the log existed, and each one is also in the log, marked legacy because it
-// came through the released emit route. Changes it causes carry its position.
+// Every v1 broadcast in the fixture reaches the v1 socket as the fixture writes it
+// (the fixture tests in vapor-proto pin the bytes), and each one is also in the log,
+// marked legacy because it came through the released emit route. Changes it causes
+// carry its position and keep the mark. The two host-local reports are recorded and
+// never broadcast.
 // spec[verify event.compat.released-readers]
 // spec[verify event.log.single]
+// spec[verify event.trust.legacy]
 #[tokio::test]
-async fn every_broadcast_is_recorded_and_v1_readers_keep_their_bytes() {
+async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     let (addr, server) = serve(state).await;
     let mut v1 = ws_connect(addr, "/v1/events").await;
     let first: PoolEvent = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
     assert!(matches!(first, PoolEvent::Snapshot(_)));
 
+    let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
     let events = fixture_events();
     let mut expected_types = Vec::new();
     for (name, event) in &events {
@@ -185,16 +213,20 @@ async fn every_broadcast_is_recorded_and_v1_readers_keep_their_bytes() {
             continue;
         }
         emit_v1(addr, event).await;
-        expected_types.push(vapor_events::map::from_pool_event(event)[0].event_type);
+        expected_types.push(vapor_events::map::from_pool_event(event, None)[0].event_type);
         if event.is_host_local() {
             continue;
         }
-        let bytes = serde_json::to_string(event).unwrap();
         loop {
-            let frame = ws_text(&mut v1).await;
-            let kind: serde_json::Value = serde_json::from_str(&frame).unwrap();
-            if kind["type"] == name.as_str() {
-                assert_eq!(frame, bytes, "v1 bytes of {name}");
+            let frame: serde_json::Value = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|(local, e)| e.is_host_local() && frame["type"] == local.as_str()),
+                "a host-local report reached the v1 socket: {frame}"
+            );
+            if frame["type"] == name.as_str() {
+                assert_eq!(frame, fixtures["pool_events"][name], "v1 event {name}");
                 break;
             }
         }
@@ -224,18 +256,45 @@ async fn every_broadcast_is_recorded_and_v1_readers_keep_their_bytes() {
     server.abort();
 }
 
+// The feature list is the one capability probe: `events` is on it, with the log's
+// identity and its latest position, and no open name space is offered yet.
 // spec[verify naming.compat.features]
+#[tokio::test]
+async fn the_meta_route_lists_the_events_feature_and_the_log() {
+    let dir = temp_dir("meta");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+            .unwrap();
+    state
+        .upsert_account(account("claude:a", AccountReadiness::Ready))
+        .await
+        .unwrap();
+    let (addr, server) = serve(state).await;
+    let (status, body) = get(addr, "/v2/meta").await;
+    assert_eq!(status, 200, "{body}");
+    let meta: Meta = serde_json::from_str(&body).unwrap();
+    assert_eq!(meta.features.len(), 1);
+    assert!(meta.has_feature("events"));
+    assert_eq!(meta.log.id.len(), 32);
+    assert_eq!(meta.log.head, 1);
+    assert_eq!((meta.log.lost, meta.log.last_lost), (0, None));
+    assert!(
+        meta.event_types
+            .iter()
+            .any(|t| t.name == "session.switch.committed")
+    );
+    let raw: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(raw.get("open_prefixes").is_none());
+    assert_eq!(page(addr, "after=0").await.log, meta.log.id);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn the_page_guard_holds_on_every_v2_route() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     state.set_local_token("local-secret".into());
     let (addr, server) = serve(state).await;
-
-    let (status, body) = get(addr, "/v2/meta").await;
-    assert_eq!(status, 200, "{body}");
-    let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert!(meta.has_feature("events"));
-    assert!(meta.event_types.iter().any(|t| t.name == "session.ended"));
 
     for path in [
         "/v2/meta",
@@ -319,6 +378,8 @@ async fn the_page_guard_holds_on_every_v2_route() {
 // starts again on the same files, and the reader resumes: it receives every later
 // event once, in order.
 // spec[verify event.log.single]
+// spec[verify event.log.order]
+// spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
     let dir = temp_dir("restart");
@@ -364,7 +425,7 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
 // The daemon recorded a harness change, then stopped before the pool file was
 // written. At the next start the pool file disagrees with the log, and the daemon
 // records exactly one correcting event.
-// spec[verify event.log.keyed]
+// spec[verify event.log.reconcile]
 #[tokio::test]
 async fn start_up_records_one_correction_for_a_lost_pool_write() {
     let dir = temp_dir("reconcile");
@@ -417,6 +478,11 @@ async fn the_stream_replays_then_follows_and_page_reads_can_wait() {
     let (addr, server) = serve(state.clone()).await;
     let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
     let frame: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
+    let StreamFrame::Hello { head, .. } = frame else {
+        panic!("expected the hello frame first");
+    };
+    assert_eq!(head, 1);
+    let frame: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     let StreamFrame::Event { event } = frame else {
         panic!("expected an event frame");
     };
@@ -437,5 +503,257 @@ async fn the_stream_replays_then_follows_and_page_reads_can_wait() {
     assert_eq!(event.subject.to_string(), "harness/claude:a");
     let woke = waiting.await.unwrap();
     assert_eq!(woke.events.first().map(|e| e.seq), Some(event.seq));
+    server.abort();
+}
+
+fn lease_request(state: &DaemonState, session: &str) -> AcquireLeaseRequest {
+    AcquireLeaseRequest {
+        session_id: SessionId(session.into()),
+        host_id: state.host_id().clone(),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Frontier,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 3600,
+    }
+}
+
+// Two states the log once mistook for lost writes: session counts that a lease
+// changes with no `AccountUpdated`, and an unchanged harness whose last row retention
+// removed. Clean restarts record no correction for either.
+// spec[verify event.log.reconcile]
+#[tokio::test]
+async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
+    let dir = temp_dir("clean");
+    let pool = dir.join("pool.json");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    for n in 0..3 {
+        state
+            .upsert_account(account(&format!("claude:h{n}"), AccountReadiness::Ready))
+            .await
+            .unwrap();
+    }
+    let lease = state
+        .acquire_lease(lease_request(&state, "s1"))
+        .await
+        .unwrap();
+    assert!(lease.is_some());
+    state.persist().await.unwrap();
+    state.persist_tasks().await.unwrap();
+    drop(state);
+    for _ in 0..2 {
+        let restarted =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+        assert_eq!(restarted.reconcile_event_log().await.unwrap(), 0);
+    }
+    let restarted =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let everything = Retention {
+        max_age_ms: 0,
+        max_rows: 0,
+    };
+    let removed = restarted
+        .vapor_store()
+        .unwrap()
+        .prune_events(everything, u64::MAX / 2)
+        .unwrap();
+    assert!(removed > 0);
+    drop(restarted);
+    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    assert_eq!(restarted.reconcile_event_log().await.unwrap(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// Another process holds `vapor.db`'s write lock. The broadcast still goes out within
+// a bound far under the store's five-second wait, and `/v2/meta` counts the event the
+// log could not record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
+    let dir = temp_dir("locked");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+            .unwrap();
+    let head = state.vapor_store().unwrap().event_head().unwrap();
+    let mut rx = state.subscribe();
+    let other = rusqlite::Connection::open(find_db(&dir)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let started = Instant::now();
+    state.emit_event(PoolEvent::TaskRemoved {
+        task_id: "t-locked".into(),
+    });
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(500), "emit waited {took:?}");
+    assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
+    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
+
+    assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
+    let (addr, server) = serve(state).await;
+    let (_, body) = get(addr, "/v2/meta").await;
+    let meta: Meta = serde_json::from_str(&body).unwrap();
+    assert_eq!(meta.log.lost, 1);
+    assert!(meta.log.last_lost.is_some());
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// A page wait and a stream are open when the daemon shuts down; both end, and the
+// server finishes well before a service manager would kill it.
+#[tokio::test]
+async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_tcp_with_shutdown(listener, state, async move {
+        let _ = stopped.await;
+    }));
+    let mut waiter = TcpStream::connect(addr).await.unwrap();
+    waiter
+        .write_all(
+            format!("GET /v2/events?after=0&wait=25 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let hello: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
+    assert!(matches!(hello, StreamFrame::Hello { .. }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the server finishes")
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut reply = Vec::new();
+    waiter.read_to_end(&mut reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+}
+
+// A reader behind retention meets one gap, on a page and on the stream, then reads on.
+// spec[verify event.cursor.resume]
+#[tokio::test]
+async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    for n in 0..4 {
+        state.emit_event(PoolEvent::TaskRemoved {
+            task_id: format!("t{n}"),
+        });
+    }
+    let keep_two = Retention {
+        max_age_ms: u64::MAX,
+        max_rows: 2,
+    };
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .prune_events(keep_two, 0)
+            .unwrap(),
+        2
+    );
+    let (addr, server) = serve(state).await;
+    let behind = page(addr, "after=1").await;
+    assert_eq!(behind.gap, Some(vapor_events::Gap { from: 2, to: 2 }));
+    assert_eq!(
+        behind.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    behind.check(1, 100).unwrap();
+
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.push(serde_json::from_str::<StreamFrame>(&ws_text(&mut ws).await).unwrap());
+    }
+    assert!(matches!(got[0], StreamFrame::Hello { head: 4, .. }));
+    assert_eq!(got[1], StreamFrame::Gap { from: 1, to: 2 });
+    let seqs: Vec<u64> = got[2..]
+        .iter()
+        .map(|frame| match frame {
+            StreamFrame::Event { event } => event.seq,
+            other => panic!("expected an event, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(seqs, vec![3, 4]);
+    server.abort();
+}
+
+// One session has one subject. The wrapper's reports name its own session id; the
+// log files them under the session record, as the record's own updates are, and
+// keeps the wrapper's id in `data.wrapper_session`.
+// spec[verify event.envelope.subject]
+#[tokio::test]
+async fn wrapper_reports_and_record_updates_share_the_session_subject() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    state
+        .upsert_account(account("claude:work", AccountReadiness::Ready))
+        .await
+        .unwrap();
+    let record = state
+        .adopt_session(AdoptSessionRequest {
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/project".into(),
+            rex_session: None,
+            rex_block: None,
+        })
+        .await
+        .unwrap();
+    assert_ne!(record.id, "wrap-1");
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("wrap-1".into()),
+        activity: SessionActivity::Working,
+        attention: None,
+        detail: None,
+    });
+    state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("wrap-1".into()),
+        title: "a title".into(),
+    });
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("nobody".into()),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let (addr, server) = serve(state).await;
+    let events = all_events(addr, 0).await;
+    let subject = format!("session/{}", record.id);
+    for event_type in [
+        "session.updated",
+        "session.activity.changed",
+        "session.titled",
+    ] {
+        let event = events
+            .iter()
+            .find(|e| e.event_type.as_str() == event_type)
+            .unwrap_or_else(|| panic!("{event_type} is in the log"));
+        assert_eq!(event.subject.to_string(), subject, "{event_type}");
+        assert_eq!(event.refs.session.as_deref(), Some(record.id.as_str()));
+    }
+    let titled = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.titled")
+        .unwrap();
+    assert_eq!(titled.data["wrapper_session"], "wrap-1");
+    let unknown = events.last().unwrap();
+    assert_eq!(unknown.subject.to_string(), "wrapper-session/nobody");
+    assert_eq!(unknown.refs.session, None);
     server.abort();
 }

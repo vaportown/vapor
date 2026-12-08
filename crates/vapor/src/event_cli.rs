@@ -167,6 +167,16 @@ fn line(event: &Event) -> String {
     )
 }
 
+/// `true` when a page comes from another log than the one the reader started on:
+/// the daemon's database was made again, and the reader's position means nothing.
+fn log_changed(known: &str, page: &Page) -> bool {
+    !page.log.is_empty() && page.log != known
+}
+
+fn restart_line() -> &'static str {
+    "The daemon's event log was made again; reading it from the beginning."
+}
+
 fn gap_line(from: u64, to: u64) -> String {
     format!("Events {from} to {to} were removed by retention.")
 }
@@ -289,8 +299,15 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 query.after = head;
             }
             query.wait_secs = TAIL_WAIT_SECS;
+            let mut log = meta.log.id.clone();
             loop {
                 let page = read_page(&client, &query).await?;
+                if log_changed(&log, &page) {
+                    eprintln!("{}", restart_line());
+                    log = page.log;
+                    query.after = 0;
+                    continue;
+                }
                 if let Some(gap) = page.gap {
                     if json {
                         print_json(
@@ -393,7 +410,7 @@ mod tests {
         let older = meta_refusal(404, None).unwrap();
         assert!(older.contains("predates the event log"), "{older}");
         assert!(older.contains("vapor daemon restart"), "{older}");
-        let mut meta = Meta::for_host("h");
+        let mut meta = Meta::for_host("h", vapor_events::LogStatus::default());
         assert_eq!(meta_refusal(200, Some(&meta)), None);
         meta.features.clear();
         assert!(
@@ -402,6 +419,27 @@ mod tests {
                 .contains("events feature")
         );
         assert!(meta_refusal(403, None).unwrap().contains("Cloud Relay"));
+    }
+
+    // A reader whose daemon made its database again starts over: its position in
+    // the old log would otherwise wait forever past the new log's head.
+    #[test]
+    fn tail_starts_over_when_the_log_is_made_again() {
+        let page = |log: &str| Page {
+            host: "h".into(),
+            log: log.into(),
+            events: Vec::new(),
+            next: 900,
+            head: 3,
+            gap: None,
+        };
+        assert!(!log_changed("aaa", &page("aaa")));
+        assert!(log_changed("aaa", &page("bbb")));
+        assert!(
+            !log_changed("aaa", &page("")),
+            "an older daemon names no log"
+        );
+        assert!(restart_line().contains("from the beginning"));
     }
 
     #[test]

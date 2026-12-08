@@ -247,13 +247,19 @@ use std::convert::identity as tcp_listener;
 
 // One HTTP/1 and WebSocket server serves both transports. The signal is boxed only
 // at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
+// When the signal fires, open `/v2` page waits and streams end too, so graceful
+// shutdown never waits on a reader.
 async fn serve_listener(
     listener: ApiListener,
     router: Router,
+    state: DaemonState,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> io::Result<()> {
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            state.event_log().close();
+        })
         .await
 }
 
@@ -294,7 +300,8 @@ where
     let local = addr.ip().is_loopback();
     serve_listener(
         tcp_listener(listener),
-        scoped_router(state, auth_token, local, tcp_rule(addr)),
+        scoped_router(state.clone(), auth_token, local, tcp_rule(addr)),
+        state,
         Box::pin(shutdown),
     )
     .await
@@ -332,7 +339,8 @@ where
 {
     serve_listener(
         ApiListener::Unix(listener),
-        router_with_auth(state, auth_token),
+        router_with_auth(state.clone(), auth_token),
+        state,
         Box::pin(shutdown),
     )
     .await
@@ -590,7 +598,8 @@ async fn emit_event(
     Json(req): Json<EmitEventRequest>,
 ) -> StatusCode {
     // Any local program can call this released route, so the log marks what arrives
-    // here as legacy, and every change it causes keeps that mark.
+    // here as legacy, and the session record change it causes directly keeps that mark.
+    // spec[impl event.trust.legacy]
     state.emit_event_as(
         req.event,
         vapor_events::Origin {

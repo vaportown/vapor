@@ -1,6 +1,7 @@
 //! The event log on the daemon: recording each broadcast, reconciliation at start,
 //! retention, and the `/v2` routes that serve the log, behind the page guard.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +16,8 @@ use axum::{Json, Router};
 use tokio::sync::watch;
 use vapor_events::map::{harness_state, harness_target, session_state, session_target};
 use vapor_events::{
-    Append, Draft, Loaded, Meta, Origin, Page, PageQuery, Reconciled, Retention, StreamFrame,
-    Timestamp, reconcile,
+    Append, Draft, Loaded, LogStatus, Meta, Origin, Page, PageQuery, Reconciled, Retention,
+    StreamFrame, Timestamp, reconcile,
 };
 use vapor_proto::{AccountId, PoolEvent};
 use vapor_store::EventFilter;
@@ -29,12 +30,21 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How many events the stream sends per read of the log.
 const STREAM_BATCH: usize = 256;
 
+/// How long recording a broadcast waits when another process holds `vapor.db`'s
+/// write lock. The broadcast goes out either way; past this the event is counted
+/// as lost instead of holding up the caller.
+pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
+
 /// What the daemon keeps in memory for the log: the latest position, which wakes
-/// waiting readers, and the person's local token.
+/// waiting readers, the person's local token, the count of broadcasts the log
+/// failed to record, and whether the daemon is shutting down.
 #[derive(Debug)]
 pub(crate) struct EventLogNotes {
     head: watch::Sender<u64>,
     local_token: StdMutex<Option<String>>,
+    lost: AtomicU64,
+    last_lost_ms: AtomicU64,
+    closing: watch::Sender<bool>,
 }
 
 impl Default for EventLogNotes {
@@ -42,6 +52,9 @@ impl Default for EventLogNotes {
         Self {
             head: watch::Sender::new(0),
             local_token: StdMutex::new(None),
+            lost: AtomicU64::new(0),
+            last_lost_ms: AtomicU64::new(0),
+            closing: watch::Sender::new(false),
         }
     }
 }
@@ -53,6 +66,29 @@ impl EventLogNotes {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Ends every page wait and stream, so the server's graceful shutdown never
+    /// waits on a reader.
+    pub(crate) fn close(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// How many broadcasts the log failed to record, and when the latest was lost.
+    pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
+        let lost = self.lost.load(Ordering::Relaxed);
+        let at = self.last_lost_ms.load(Ordering::Relaxed);
+        (lost, (lost > 0).then(|| Timestamp::from_millis(at)))
+    }
+
+    fn note_lost(&self, count: u64, at: Timestamp) {
+        self.lost.fetch_add(count, Ordering::Relaxed);
+        self.last_lost_ms.store(at.millis(), Ordering::Relaxed);
+    }
+}
+
+/// Resolves when the daemon starts shutting down.
+async fn closing(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|closing| *closing).await;
 }
 
 fn now() -> Timestamp {
@@ -64,45 +100,67 @@ fn now() -> Timestamp {
     )
 }
 
-/// Appends built-in drafts and returns the position of the last one recorded.
-/// A failure to record is reported and never holds up the broadcast.
+/// Appends built-in drafts in one transaction and returns the position of the last
+/// one recorded. `busy` bounds the wait for another process's write lock.
+///
+/// A failure to record never holds up the broadcast: it is logged and counted, and
+/// `GET /v2/meta` reports the count.
 pub(crate) fn append_drafts(
     state: &DaemonState,
     drafts: Vec<Draft>,
     origin: Origin,
+    busy: Option<Duration>,
 ) -> Option<u64> {
     if drafts.is_empty() {
         return None;
     }
-    let db = match state.vapor_store() {
-        Ok(db) => db,
-        Err(err) => {
-            eprintln!("vapord: event log unavailable: {err}");
-            return None;
-        }
-    };
     let received = now();
-    let mut last = None;
-    for draft in drafts {
-        let event_type = draft.event_type;
-        let appended = Append::built_in(draft, &state.host_id().0, origin, received)
-            .and_then(|append| db.append_event(&append));
-        match appended {
-            Ok(Some(event)) => last = Some(event.seq),
-            Ok(None) => {}
-            Err(err) => eprintln!("vapord: failed to record {event_type}: {err}"),
+    let count = drafts.len() as u64;
+    let types: Vec<&str> = drafts.iter().map(|draft| draft.event_type).collect();
+    let appended = state
+        .vapor_store()
+        .map_err(|e| e.to_string())
+        .and_then(|db| {
+            let appends = drafts
+                .into_iter()
+                .map(|draft| Append::built_in(draft, &state.host_id().0, origin, received))
+                .collect::<Result<Vec<_>, _>>()?;
+            db.append_events(&appends, busy)
+        });
+    match appended {
+        Ok(events) => {
+            let last = events.into_iter().flatten().map(|event| event.seq).max();
+            if let Some(seq) = last {
+                state.event_log().head.send_replace(seq);
+            }
+            last
+        }
+        Err(err) => {
+            state.event_log().note_lost(count, received);
+            eprintln!(
+                "vapord: the event log did not record {}: {err}",
+                types.join(", ")
+            );
+            None
         }
     }
-    if let Some(seq) = last {
-        state.event_log().head.send_replace(seq);
-    }
-    last
 }
 
 /// Records the log events a broadcast stands for, before any reader hears of it.
-/// Session records that a paired host synced here belong to that host's log.
+/// `session` is the session record a wrapper report belongs to, when the daemon
+/// knows it. Session records that a paired host synced here belong to that host's
+/// log.
+///
+/// Callers must not hold the session table's lock: the append can wait up to
+/// [`APPEND_BUSY`] on another process.
 // spec[impl event.log.single]
-pub(crate) fn record(state: &DaemonState, event: &PoolEvent, origin: Origin) -> Option<u64> {
+// spec[impl event.log.order]
+pub(crate) fn record(
+    state: &DaemonState,
+    event: &PoolEvent,
+    origin: Origin,
+    session: Option<&str>,
+) -> Option<u64> {
     if let PoolEvent::TaskUpdated(task) = event
         && task
             .host_id
@@ -111,7 +169,12 @@ pub(crate) fn record(state: &DaemonState, event: &PoolEvent, origin: Origin) -> 
     {
         return None;
     }
-    append_drafts(state, vapor_events::map::from_pool_event(event), origin)
+    append_drafts(
+        state,
+        vapor_events::map::from_pool_event(event, session),
+        origin,
+        Some(APPEND_BUSY),
+    )
 }
 
 /// Records that a harness was removed from the pool.
@@ -124,14 +187,17 @@ pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
             time: None,
             data: serde_json::json!({}),
         };
-        append_drafts(state, vec![draft], Origin::INTERNAL);
+        append_drafts(state, vec![draft], Origin::INTERNAL, Some(APPEND_BUSY));
     }
 }
 
 /// Compares the harnesses and sessions the daemon loaded with the last state the
-/// log recorded for each, and records a correcting event for every difference.
-/// Returns how many it recorded.
-// spec[impl event.log.keyed]
+/// log recorded for each, and records a correcting event for every difference, all
+/// in one transaction. Returns how many it recorded.
+///
+/// The session and harness families are appended after their in-memory change, so
+/// a crash between the two can leave them apart; this is what puts them back.
+// spec[impl event.log.reconcile]
 pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let accounts = state.snapshot().await.accounts;
@@ -172,20 +238,28 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
         drafts.extend(reconcile(family, loaded, &recorded));
     }
     let count = drafts.len();
-    append_drafts(state, drafts, Origin::INTERNAL);
+    if count > 0 && append_drafts(state, drafts, Origin::INTERNAL, None).is_none() {
+        return Err("the correcting events were not recorded".into());
+    }
     Ok(count)
 }
 
-/// Runs retention at start and then every hour.
+/// Runs retention at start and then every hour, on a blocking thread and in
+/// bounded batches, so no async worker and no publisher waits on a large delete.
 pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
         let mut tick = tokio::time::interval(RETENTION_INTERVAL);
         loop {
             tick.tick().await;
-            let pruned = state
-                .vapor_store()
-                .map_err(|e| e.to_string())
-                .and_then(|db| db.prune_events(Retention::DEFAULT, now().millis()));
+            let Ok(db) = state.vapor_store() else {
+                continue;
+            };
+            let pruned = tokio::task::spawn_blocking(move || {
+                db.prune_events(Retention::DEFAULT, now().millis())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|pruned| pruned);
             if let Err(err) = pruned {
                 eprintln!("vapord: event retention failed: {err}");
             }
@@ -302,6 +376,7 @@ pub(crate) fn refusal(
     let presented = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
     let matches = |expected: Option<&str>| {
         expected
+            .filter(|expected| !expected.trim().is_empty())
             .zip(presented)
             .is_some_and(|(e, p)| crate::http::constant_time_eq(e.as_bytes(), p.as_bytes()))
     };
@@ -341,7 +416,9 @@ pub(crate) fn routes(
     let guard = Arc::new(Guard {
         rule,
         state,
-        auth_token: auth_token.map(Arc::new),
+        auth_token: auth_token
+            .filter(|token| !token.trim().is_empty())
+            .map(Arc::new),
     });
     Router::new()
         .route("/meta", get(meta))
@@ -376,7 +453,21 @@ fn unavailable(message: String) -> Response {
 }
 
 async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
-    Json(Meta::for_host(&state.host_id().0))
+    let (lost, last_lost) = state.event_log().lost();
+    let (id, head) = state
+        .vapor_store()
+        .map_err(|e| e.to_string())
+        .and_then(|db| Ok((db.event_log_id()?, db.event_head()?)))
+        .unwrap_or_default();
+    Json(Meta::for_host(
+        &state.host_id().0,
+        LogStatus {
+            id,
+            head,
+            lost,
+            last_lost,
+        },
+    ))
 }
 
 fn filter(query: &PageQuery) -> EventFilter {
@@ -399,6 +490,7 @@ fn read_page(
 }
 
 // spec[impl event.log.single]
+// spec[impl event.cursor.resume]
 async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let query = match PageQuery::parse(raw.as_deref()) {
         Ok(query) => query,
@@ -407,6 +499,7 @@ async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) 
     let filter = filter(&query);
     // Watch before reading, so an append between the read and the wait wakes us.
     let mut head = state.event_log().head.subscribe();
+    let closed = state.event_log().closing.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(query.wait_secs);
     loop {
         head.mark_unchanged();
@@ -415,12 +508,15 @@ async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) 
             Err(err) => return unavailable(err),
         };
         let empty = page.events.is_empty() && page.gap.is_none();
-        if !empty || query.wait_secs == 0 {
+        if !empty || query.wait_secs == 0 || *closed.borrow() {
             return Json(page).into_response();
         }
-        match tokio::time::timeout_at(deadline, head.changed()).await {
-            Ok(Ok(())) => continue,
-            _ => return Json(page).into_response(),
+        tokio::select! {
+            changed = tokio::time::timeout_at(deadline, head.changed()) => match changed {
+                Ok(Ok(())) => continue,
+                _ => return Json(page).into_response(),
+            },
+            () = closing(closed.clone()) => return Json(page).into_response(),
         }
     }
 }
@@ -451,11 +547,32 @@ async fn send(socket: &mut WebSocket, frame: &StreamFrame) -> Result<(), ()> {
 /// Replays the log after the reader's position, then sends each new event as it is
 /// recorded. The stream reads the log itself, so a slow reader only waits; it never
 /// skips an event or receives a substitute.
+// spec[impl event.cursor.resume]
 async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
     let filter = filter(&query);
     let mut after = query.after;
     let mut head = state.event_log().head.subscribe();
+    let closed = state.event_log().closing.subscribe();
+    let hello = state
+        .vapor_store()
+        .map_err(|e| e.to_string())
+        .and_then(|db| Ok((db.event_log_id()?, db.event_head()?)));
+    let Ok((log, at)) = hello else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let hello = StreamFrame::Hello {
+        host: state.host_id().0.clone(),
+        log,
+        head: at,
+    };
+    if send(&mut socket, &hello).await.is_err() {
+        return;
+    }
     loop {
+        if *closed.borrow() {
+            break;
+        }
         head.mark_unchanged();
         let page = match read_page(&state, after, STREAM_BATCH, &filter) {
             Ok(page) => page,
@@ -499,6 +616,10 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
                         return;
                     }
                     break;
+                }
+                () = closing(closed.clone()) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
                 }
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
@@ -628,6 +749,18 @@ mod tests {
         );
         assert_eq!(
             ok(&Method::DELETE, &[host]).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // An empty token never matches, even against an empty `Bearer `.
+        assert_eq!(
+            refusal(
+                rule,
+                &post,
+                &headers(&[host, json, ("authorization", "Bearer ")]),
+                Some(""),
+                Some(" "),
+            )
+            .map(|r| r.0),
             Some(StatusCode::UNAUTHORIZED)
         );
         // With no local token issued, writes stay closed.

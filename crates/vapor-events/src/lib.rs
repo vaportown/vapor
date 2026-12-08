@@ -166,6 +166,10 @@ pub const fn gap_after(after: u64, pruned_through: u64) -> Option<Gap> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub host: String,
+    /// The identity of this log. It changes only when `vapor.db` is created again,
+    /// and then every position a reader holds belongs to the old log.
+    #[serde(default)]
+    pub log: String,
     /// Events in position order, each after the reader's position.
     pub events: Vec<Event>,
     /// The position to ask after next. Past every event this page considered, so a
@@ -202,12 +206,23 @@ impl Page {
     }
 }
 
-/// One frame of `GET /v2/events/stream`.
+/// One frame of `GET /v2/events/stream`. The first frame is always `hello`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum StreamFrame {
-    Event { event: Box<Event> },
-    Gap { from: u64, to: u64 },
+    /// The log the stream reads, and its latest position when the stream opened.
+    Hello {
+        host: String,
+        log: String,
+        head: u64,
+    },
+    Event {
+        event: Box<Event>,
+    },
+    Gap {
+        from: u64,
+        to: u64,
+    },
 }
 
 /// How long the log keeps events, and how many it keeps at most.
@@ -294,7 +309,9 @@ fn without_reconciled(data: &Value) -> Value {
 /// The correcting events for one family: an `updated` event with
 /// `data.reconciled: true` for each loaded record that differs from the last one
 /// recorded, and a `removed` event for each recorded one that did not load.
-// spec[impl event.log.keyed]
+///
+/// The session and harness families are appended after their in-memory change,
+/// which a crash can lose; the daemon runs this at start to record what differs.
 pub fn reconcile(
     family: Reconciled,
     loaded: &[Loaded],
@@ -364,24 +381,39 @@ pub struct MetaType {
     pub emitted: bool,
 }
 
+/// The state of this host's log as `GET /v2/meta` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogStatus {
+    /// The identity of the log; see [`Page::log`].
+    pub id: String,
+    /// The latest position recorded.
+    pub head: u64,
+    /// Broadcasts since the daemon started that the log failed to record. Live
+    /// readers received them; the log does not hold them.
+    pub lost: u64,
+    /// When the latest of those was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lost: Option<Timestamp>,
+}
+
 /// The body of `GET /v2/meta`: what this daemon serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     pub host: String,
     pub features: Vec<Feature>,
     #[serde(default)]
+    pub log: LogStatus,
+    #[serde(default)]
     pub event_types: Vec<MetaType>,
     #[serde(default)]
     pub reserved_prefixes: Vec<String>,
-    #[serde(default)]
-    pub open_prefixes: Vec<String>,
     #[serde(default)]
     pub v1_aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl Meta {
     /// The meta document for a daemon that serves the event log.
-    pub fn for_host(host: &str) -> Self {
+    pub fn for_host(host: &str, log: LogStatus) -> Self {
         let guarantee = |g: Guarantee| {
             serde_json::to_value(g)
                 .ok()
@@ -394,6 +426,7 @@ impl Meta {
                 name: EVENTS_FEATURE.to_owned(),
                 levels: Vec::new(),
             }],
+            log,
             event_types: FAMILIES
                 .iter()
                 .flat_map(|family| {
@@ -407,10 +440,6 @@ impl Meta {
                 })
                 .collect(),
             reserved_prefixes: RESERVED_PREFIXES.iter().map(|p| (*p).to_owned()).collect(),
-            open_prefixes: registry::OPEN_PREFIXES
-                .iter()
-                .map(|(p, _)| (*p).to_owned())
-                .collect(),
             v1_aliases: registry::V1_ALIASES
                 .iter()
                 .map(|(name, targets)| {
@@ -441,7 +470,6 @@ mod tests {
         }
     }
 
-    // spec[verify event.log.keyed]
     #[test]
     fn reconciliation_corrects_only_what_differs() {
         let recorded = BTreeMap::from([
@@ -574,7 +602,7 @@ mod tests {
 
     #[test]
     fn meta_lists_the_events_feature_and_every_type() {
-        let meta = Meta::for_host("h");
+        let meta = Meta::for_host("h", LogStatus::default());
         assert!(meta.has_feature(EVENTS_FEATURE));
         let count: usize = FAMILIES.iter().map(|f| f.types.len()).sum();
         assert_eq!(meta.event_types.len(), count);
