@@ -188,7 +188,7 @@ mod harness {
             );
             return 0;
         }
-        let mut selected: Vec<Trial> = trials
+        let selected: Vec<Trial> = trials
             .iter()
             .copied()
             .filter(|_| !args.ignored_only)
@@ -197,11 +197,12 @@ mod harness {
             })
             .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
             .collect();
-        selected.sort_unstable_by_key(|(name, _)| *name);
         let filtered_out = trials.len() - selected.len();
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         if args.list {
-            for (name, _) in &selected {
+            let mut names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+            names.sort_unstable();
+            for name in names {
                 println!("{name}: test");
             }
             if !args.terse {
@@ -1619,25 +1620,27 @@ mod unix_e2e {
     }
 
     /// Every test in this file. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list.
+    /// `real_pty_` function here is missing from this list. It starts the tests in this
+    /// order, so the list runs from slowest to fastest: a long test started last would
+    /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
-        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
-        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
-        real_pty_rotation_reports_a_codex_refusal_after_enter,
-        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
-        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
-        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
-        real_pty_answers_the_launch_folder_question_for_its_own_folder,
-        real_pty_reports_the_clients_window_title_without_its_animated_glyph,
-        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
+        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
+        real_pty_rotation_reports_a_codex_refusal_after_enter,
+        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_types_nothing_when_auto_continue_is_off,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_reports_the_clients_window_title_without_its_animated_glyph,
+        real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
     ];
 }
