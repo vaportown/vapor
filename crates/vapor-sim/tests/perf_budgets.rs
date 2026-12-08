@@ -1,9 +1,9 @@
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vapor_core::{DEFAULT_MAX_PANES_PER_WINDOW, RexSessionInfo, RexWindowInfo, route_dispatch};
-use vapor_events::{Draft, Origin, Refs, Subject, Timestamp};
-use vapor_proto::ProjectInfo;
+use vapor_events::{Origin, Timestamp};
+use vapor_proto::{PoolEvent, ProjectInfo, TaskRecord};
 use vapor_vt::VtScreen;
 
 #[test]
@@ -91,58 +91,59 @@ fn measure_hot_path_budgets() {
 
     println!("PERF_METRIC route_dispatch_us_p99={dispatch_p99_us:.2}");
     println!("PERF_METRIC vt_parse_mb_per_sec={mb_per_sec:.2}");
-    println!(
-        "PERF_METRIC event_append_us_p95={:.2}",
-        event_append_p95_us()
-    );
+    let (record_p95, record_p99) = event_record_us();
+    println!("PERF_METRIC event_append_us_p95={record_p95:.2}");
+    println!("PERF_METRIC event_append_us_p99={record_p99:.2}");
 }
 
-/// p95 cost of recording one broadcast in the event log: a `session.updated` with a
-/// full session state, appended to a file-backed store as the daemon does. About one
-/// append in a hundred also runs SQLite's WAL checkpoint, which syncs the file and
-/// takes about a millisecond; p95 measures the append itself, not the disk.
-fn event_append_p95_us() -> f64 {
+/// What a caller of `publish` waits for while the daemon records a broadcast: the
+/// mapping of a `TaskUpdated` to its `session.updated` event, the envelope check, and
+/// the append under the store's lock with the daemon's own busy limit, on a
+/// file-backed store. Returns the p95 and p99 in microseconds. About one append in a
+/// hundred also runs SQLite's WAL checkpoint, which syncs the file; the budget is on
+/// p95, and p99 is printed beside it.
+fn event_record_us() -> (f64, f64) {
+    const V1: &str = include_str!("../../vapor-proto/fixtures/v1.json");
+    let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
+    let task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
     let dir = std::env::temp_dir().join(format!("vapor-perf-events-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = vapor_store::VaporStore::open(&dir.join("vapor.db"), "perf").expect("open store");
-    let draft = |i: u64| Draft {
-        event_type: "session.updated",
-        subject: Subject::new("session", &format!("task-{}", i % 64)).unwrap(),
-        refs: Refs {
-            session: Some(format!("task-{}", i % 64)),
-            harness: Some("claude:work".into()),
-            project: Some("vapor".into()),
-            mission: None,
-        },
-        time: None,
-        data: serde_json::json!({
-            "state": "working", "origin": "dispatch", "provider": "claude",
-            "harness": "claude:work", "wrapper_session": "sess-01", "tier": "frontier",
-            "model": null, "needs_you": null, "title_pinned": false,
-            "created_at": 1_765_000_000u64, "updated_at": 1_765_000_000u64 + i,
-        }),
-    };
-    let append = |i: u64| {
-        let append = vapor_events::Append::built_in(
-            draft(i),
-            "perf",
-            Origin::INTERNAL,
-            Timestamp::from_millis(1_765_000_000_000 + i),
-        )
-        .unwrap();
-        black_box(store.append_event(&append).unwrap());
+    let record = |i: u64| {
+        let mut task = task.clone();
+        task.id = format!("task-{}", i % 64);
+        task.updated_at_secs += i;
+        let event = PoolEvent::TaskUpdated(task);
+        let appends = vapor_events::map::from_pool_event(&event, None)
+            .into_iter()
+            .map(|draft| {
+                vapor_events::Append::built_in(
+                    draft,
+                    "perf",
+                    Origin::INTERNAL,
+                    Timestamp::from_millis(1_765_000_000_000 + i),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        black_box(
+            store
+                .append_events(&appends, Some(Duration::from_millis(50)))
+                .unwrap(),
+        );
     };
     for i in 0..100 {
-        append(i);
+        record(i);
     }
-    let mut samples_us = Vec::with_capacity(1000);
-    for i in 100..1100 {
+    let mut samples_us = Vec::with_capacity(2000);
+    for i in 100..2100 {
         let t0 = Instant::now();
-        append(i);
+        record(i);
         samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
     samples_us.sort_by(|a, b| a.total_cmp(b));
-    samples_us[(samples_us.len() * 95) / 100]
+    let at = |q: usize| samples_us[(samples_us.len() * q) / 100];
+    (at(95), at(99))
 }

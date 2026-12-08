@@ -3116,6 +3116,7 @@ dependencies = [
  "landlock",
  "libc",
  "nix",
+ "rusqlite",
  "rustls",
  "seccompiler",
  "serde",
