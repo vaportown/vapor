@@ -3060,6 +3060,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-store",
+ "vapor-triggers",
  "vapor-tui",
  "vapor-vt",
 ]
@@ -3077,6 +3078,15 @@ dependencies = [
  "sha2",
  "vapor-events",
  "vapor-proto",
+]
+
+[[package]]
+name = "vapor-triggers"
+version = "0.7.7"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "vapor-events",
 ]
 
 [[package]]
@@ -3133,6 +3143,7 @@ dependencies = [
  "vapor-proto",
  "vapor-providers",
  "vapor-store",
+ "vapor-triggers",
  "webpki-roots 0.26.11",
 ]
 

@@ -1,0 +1,661 @@
+//! A trigger's definition as a person writes it, and the checks it passes before the
+//! daemon stores it.
+//!
+//! ```json
+//! {
+//!   "name": "build-finished",
+//!   "on": [{ "id": "ended", "event": "session.ended",
+//!            "match": { "data": { "exit_code": [0] } } }],
+//!   "overlap": "coalesce",
+//!   "do": [{ "emit": "build-finished" }, { "notify": "A build finished" }]
+//! }
+//! ```
+//!
+//! Parts of the design that are not built yet (schedules, checks, webhooks,
+//! conditions, flow control, mission triggers, and the `run`, `start`, `wake`,
+//! `call`, `deliver`, `send`, and `answer` actions) are refused by name, so a
+//! definition is never stored with a part the daemon would ignore.
+
+use serde_json::{Map, Value, json};
+use vapor_events::Trust;
+use vapor_events::registry::{FAMILIES, V1_ALIASES, lookup};
+
+use crate::pattern;
+
+/// The most sources and the most actions one trigger may name.
+pub const MAX_SOURCES: usize = 8;
+pub const MAX_ACTIONS: usize = 8;
+/// The largest `data` an `emit` action may carry, in bytes of compact JSON.
+pub const MAX_EMIT_DATA: usize = 4096;
+/// The longest `notify` title, in characters.
+pub const MAX_TITLE: usize = 200;
+/// The most firings `parallel` may let run together.
+pub const MAX_PARALLEL: u32 = 64;
+
+/// What a firing does while an earlier firing of the same trigger has not finished
+/// its actions.
+// spec[impl trigger.overlap.policy]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overlap {
+    /// Merge into the unfinished firing, which reports how many it merged.
+    #[default]
+    Coalesce,
+    /// Record a suppressed firing with the reason, and do nothing else.
+    Skip,
+    /// Fire while fewer than this many are unfinished; past it, merge into the
+    /// newest unfinished firing.
+    Parallel(u32),
+}
+
+impl Overlap {
+    fn parse(value: &Value, limit: Option<&Value>) -> Result<Self, String> {
+        let name = value
+            .as_str()
+            .ok_or("overlap is one of \"coalesce\", \"skip\", or \"parallel\"")?;
+        let overlap = match name {
+            "coalesce" => Self::Coalesce,
+            "skip" => Self::Skip,
+            "parallel" => {
+                let n = limit
+                    .and_then(Value::as_u64)
+                    .filter(|n| (1..=u64::from(MAX_PARALLEL)).contains(n))
+                    .ok_or(format!(
+                        "overlap \"parallel\" needs \"parallel\": a number from 1 to {MAX_PARALLEL}"
+                    ))?;
+                return Ok(Self::Parallel(n as u32));
+            }
+            "queue" | "replace" | "steer" => {
+                return Err(format!("overlap \"{name}\" is not built yet"));
+            }
+            other => return Err(format!("unknown overlap {other:?}")),
+        };
+        if limit.is_some() {
+            return Err("\"parallel\" goes only with overlap \"parallel\"".into());
+        }
+        Ok(overlap)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coalesce => "coalesce",
+            Self::Skip => "skip",
+            Self::Parallel(_) => "parallel",
+        }
+    }
+}
+
+/// The event types one source selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Types {
+    /// Exact registered names. A former name resolves to the names it stands for.
+    Exact(Vec<&'static str>),
+    /// Every type under a prefix, written `session.*` and kept as `session.`.
+    Prefix(String),
+}
+
+impl Types {
+    /// Resolves a source's `event` value, or says why it names no event type.
+    // spec[impl trigger.match.unknown-type]
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if let Some(stem) = value.strip_suffix(".*") {
+            let prefix = format!("{stem}.");
+            let known = !stem.is_empty()
+                && FAMILIES
+                    .iter()
+                    .flat_map(|f| f.types)
+                    .any(|t| t.name.starts_with(&prefix));
+            return if known {
+                Ok(Self::Prefix(prefix))
+            } else {
+                Err(format!(
+                    "no event type starts with {prefix}; run `vapor event types` to list them"
+                ))
+            };
+        }
+        if let Some((_, spec)) = lookup(value) {
+            return Ok(Self::Exact(vec![spec.name]));
+        }
+        if let Some((_, targets)) = V1_ALIASES.iter().find(|(alias, _)| *alias == value) {
+            return Ok(Self::Exact(targets.to_vec()));
+        }
+        Err(format!(
+            "{value:?} is not an event type or a former name of one; run `vapor event types` to list them"
+        ))
+    }
+
+    pub fn covers(&self, event_type: &str) -> bool {
+        match self {
+            Self::Exact(names) => names.contains(&event_type),
+            Self::Prefix(prefix) => event_type.starts_with(prefix.as_str()),
+        }
+    }
+}
+
+/// Equality on envelope fields and a pattern over `data`. Every part that is given
+/// must match; a list matches when any of its values does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Filter {
+    pub subject: Vec<String>,
+    pub source: Vec<String>,
+    pub session: Vec<String>,
+    pub mission: Vec<String>,
+    pub harness: Vec<String>,
+    pub project: Vec<String>,
+    /// Trust marks to accept. A `legacy` event matches only when this names `legacy`.
+    pub trust: Vec<Trust>,
+    pub data: Option<Value>,
+}
+
+const ENVELOPE_FIELDS: &[&str] = &[
+    "subject", "source", "session", "mission", "harness", "project",
+];
+
+impl Filter {
+    fn parse(value: &Value) -> Result<Self, String> {
+        let map = value
+            .as_object()
+            .ok_or("match is an object of envelope fields and a data pattern")?;
+        let mut filter = Self::default();
+        for (key, item) in map {
+            match key.as_str() {
+                "data" => {
+                    pattern::check(item)?;
+                    filter.data = Some(item.clone());
+                }
+                "trust" => {
+                    for mark in strings(item, "match.trust")? {
+                        filter.trust.push(Trust::parse(&mark).ok_or(format!(
+                            "unknown trust mark {mark:?}; use internal, declared, detected, external, or legacy"
+                        ))?);
+                    }
+                }
+                field if ENVELOPE_FIELDS.contains(&field) => {
+                    let values = strings(item, &format!("match.{field}"))?;
+                    *filter.field_mut(field) = values;
+                }
+                other => return Err(format!("unknown match field {other:?}")),
+            }
+        }
+        Ok(filter)
+    }
+
+    fn field_mut(&mut self, name: &str) -> &mut Vec<String> {
+        match name {
+            "subject" => &mut self.subject,
+            "source" => &mut self.source,
+            "session" => &mut self.session,
+            "mission" => &mut self.mission,
+            "harness" => &mut self.harness,
+            _ => &mut self.project,
+        }
+    }
+
+    fn field(&self, name: &str) -> &[String] {
+        match name {
+            "subject" => &self.subject,
+            "source" => &self.source,
+            "session" => &self.session,
+            "mission" => &self.mission,
+            "harness" => &self.harness,
+            _ => &self.project,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        for field in ENVELOPE_FIELDS {
+            let values = self.field(field);
+            if !values.is_empty() {
+                map.insert((*field).into(), json!(values));
+            }
+        }
+        if !self.trust.is_empty() {
+            let marks: Vec<&str> = self.trust.iter().map(|t| t.as_str()).collect();
+            map.insert("trust".into(), json!(marks));
+        }
+        if let Some(data) = &self.data {
+            map.insert("data".into(), data.clone());
+        }
+        Value::Object(map)
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn strings(value: &Value, at: &str) -> Result<Vec<String>, String> {
+    let list = value
+        .as_array()
+        .filter(|list| !list.is_empty() && list.len() <= 64)
+        .ok_or(format!("{at} is a list of 1 to 64 strings"))?;
+    list.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned)
+                .ok_or(format!("{at} holds strings of 1 to 256 bytes"))
+        })
+        .collect()
+}
+
+/// One event source: the types it selects and what else an event must match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    /// Names the source in each firing it causes.
+    pub id: String,
+    /// The `event` value as written.
+    pub event: String,
+    pub types: Types,
+    pub filter: Filter,
+}
+
+/// One step of a trigger's action list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Record a `trigger.emitted` event with this name and data, which other
+    /// triggers can match.
+    Emit { name: String, data: Option<Value> },
+    /// Record a notification with this title on the firing. Notification records
+    /// and their delivery come later; until then the firing holds it.
+    Notify { title: String },
+}
+
+const LATER_ACTIONS: &[&str] = &["run", "start", "wake", "call", "deliver", "send", "answer"];
+
+impl Action {
+    fn parse(value: &Value, at: &str) -> Result<Self, String> {
+        let map = value
+            .as_object()
+            .ok_or(format!("{at} is an object such as {{\"emit\": \"name\"}}"))?;
+        if let Some(kind) = LATER_ACTIONS.iter().find(|k| map.contains_key(**k)) {
+            return Err(format!(
+                "{at}: the {kind} action is not built yet; this daemon runs emit and notify"
+            ));
+        }
+        let allowed: &[&str] = if map.contains_key("emit") {
+            &["emit", "data"]
+        } else if map.contains_key("notify") {
+            &["notify"]
+        } else {
+            return Err(format!("{at} names no action; use emit or notify"));
+        };
+        if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(format!("{at}: unknown key {extra:?}"));
+        }
+        if let Some(name) = map.get("emit") {
+            let name = name.as_str().filter(|n| is_name(n)).ok_or(format!(
+                "{at}: emit names the event with 1 to 64 of a-z, 0-9, -, _, and ."
+            ))?;
+            let data = match map.get("data") {
+                None => None,
+                Some(Value::Object(data)) => {
+                    let size = serde_json::to_vec(data).map_or(usize::MAX, |b| b.len());
+                    if size > MAX_EMIT_DATA {
+                        return Err(format!("{at}: emit data is at most {MAX_EMIT_DATA} bytes"));
+                    }
+                    Some(Value::Object(data.clone()))
+                }
+                Some(_) => return Err(format!("{at}: emit data is an object")),
+            };
+            return Ok(Self::Emit {
+                name: name.to_owned(),
+                data,
+            });
+        }
+        let title = map["notify"]
+            .as_str()
+            .filter(|t| {
+                !t.trim().is_empty()
+                    && t.chars().count() <= MAX_TITLE
+                    && !t.chars().any(char::is_control)
+            })
+            .ok_or(format!(
+                "{at}: notify is a title of 1 to {MAX_TITLE} characters on one line"
+            ))?;
+        Ok(Self::Notify {
+            title: title.to_owned(),
+        })
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Emit { .. } => "emit",
+            Self::Notify { .. } => "notify",
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Emit {
+                name,
+                data: Some(data),
+            } => json!({ "emit": name, "data": data }),
+            Self::Emit { name, data: None } => json!({ "emit": name }),
+            Self::Notify { title } => json!({ "notify": title }),
+        }
+    }
+}
+
+/// Trigger and emit names: 1 to 64 of lowercase ASCII letters, digits, `-`, `_`,
+/// and `.`, starting with a letter or digit.
+pub fn is_name(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+/// A checked trigger definition.
+// spec[impl trigger.definition]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    pub name: String,
+    /// One or more sources. Any one of them fires the trigger.
+    pub on: Vec<Source>,
+    /// One policy for firings that overlap.
+    pub overlap: Overlap,
+    /// One or more actions, run in order.
+    pub actions: Vec<Action>,
+    /// Whether the trigger may fire on events its own actions caused.
+    pub reentrant: bool,
+}
+
+/// Top-level keys of parts that are not built yet, and what to say about each.
+const LATER_KEYS: &[(&str, &str)] = &[
+    ("mission", "mission triggers are not built yet"),
+    ("when", "conditions are not built yet"),
+    (
+        "flow",
+        "flow control (debounce, rate, max_age) is not built yet",
+    ),
+    (
+        "catch_up",
+        "catch-up belongs to schedules, which are not built yet",
+    ),
+    ("expires", "expiry is not built yet"),
+    ("fires_left", "fire limits are not built yet"),
+    (
+        "include_payload",
+        "payloads belong to webhooks, which are not built yet",
+    ),
+];
+
+impl Definition {
+    /// Checks a definition and returns it, or says what is wrong with it.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        let map = value
+            .as_object()
+            .ok_or("a trigger definition is a JSON object")?;
+        if map.contains_key("owner") {
+            // spec[impl trigger.owner.from-token]
+            return Err("owner is not part of a definition: it comes from the token that writes the trigger".into());
+        }
+        for (key, why) in LATER_KEYS {
+            if map.contains_key(*key) {
+                return Err(format!("{key}: {why}"));
+            }
+        }
+        const KNOWN: &[&str] = &["name", "on", "overlap", "parallel", "do", "reentrant"];
+        if let Some(extra) = map.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(format!("unknown key {extra:?}"));
+        }
+        let name = map
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| is_name(n))
+            .ok_or("name is 1 to 64 of a-z, 0-9, -, _, and ., starting with a letter or digit")?
+            .to_owned();
+        let sources = map
+            .get("on")
+            .and_then(Value::as_array)
+            .filter(|l| (1..=MAX_SOURCES).contains(&l.len()))
+            .ok_or(format!("on is a list of 1 to {MAX_SOURCES} sources"))?;
+        let mut on: Vec<Source> = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            let parsed = parse_source(source, &format!("on[{i}]"))?;
+            if on.iter().any(|s| s.id == parsed.id) {
+                return Err(format!("on[{i}]: two sources are named {:?}", parsed.id));
+            }
+            on.push(parsed);
+        }
+        let overlap = match map.get("overlap") {
+            Some(value) => Overlap::parse(value, map.get("parallel"))?,
+            None if map.contains_key("parallel") => {
+                return Err("\"parallel\" goes only with overlap \"parallel\"".into());
+            }
+            None => Overlap::default(),
+        };
+        let actions = map
+            .get("do")
+            .and_then(Value::as_array)
+            .filter(|l| (1..=MAX_ACTIONS).contains(&l.len()))
+            .ok_or(format!("do is a list of 1 to {MAX_ACTIONS} actions"))?
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Action::parse(a, &format!("do[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let reentrant = match map.get("reentrant") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("reentrant is true or false".into()),
+        };
+        Ok(Self {
+            name,
+            on,
+            overlap,
+            actions,
+            reentrant,
+        })
+    }
+
+    /// The definition as it is stored and shown: every part written out, defaults
+    /// included.
+    pub fn to_json(&self) -> Value {
+        let on: Vec<Value> = self
+            .on
+            .iter()
+            .map(|s| {
+                let mut source = json!({ "id": s.id, "event": s.event });
+                if !s.filter.is_empty() {
+                    source["match"] = s.filter.to_json();
+                }
+                source
+            })
+            .collect();
+        let mut out = json!({
+            "name": self.name,
+            "on": on,
+            "overlap": self.overlap.as_str(),
+            "do": self.actions.iter().map(Action::to_json).collect::<Vec<_>>(),
+        });
+        if let Overlap::Parallel(n) = self.overlap {
+            out["parallel"] = json!(n);
+        }
+        if self.reentrant {
+            out["reentrant"] = json!(true);
+        }
+        out
+    }
+}
+
+fn parse_source(value: &Value, at: &str) -> Result<Source, String> {
+    let map = value.as_object().ok_or(format!(
+        "{at} is an object such as {{\"event\": \"session.ended\"}}"
+    ))?;
+    for (key, what) in [
+        ("schedule", "schedule"),
+        ("check", "check"),
+        ("endpoint", "webhook"),
+    ] {
+        if map.contains_key(key) {
+            return Err(format!(
+                "{at}: {what} sources are not built yet; this daemon runs event sources"
+            ));
+        }
+    }
+    if let Some(extra) = map
+        .keys()
+        .find(|k| !matches!(k.as_str(), "id" | "event" | "match"))
+    {
+        return Err(format!("{at}: unknown key {extra:?}"));
+    }
+    let event = map
+        .get("event")
+        .and_then(Value::as_str)
+        .ok_or(format!(
+            "{at}: event names an event type, such as session.ended or session.*"
+        ))?
+        .to_owned();
+    let types = Types::parse(&event).map_err(|e| format!("{at}: {e}"))?;
+    let id = match map.get("id") {
+        None => event.trim_end_matches(".*").to_owned(),
+        Some(id) => id
+            .as_str()
+            .filter(|id| is_name(id))
+            .ok_or(format!("{at}: id is 1 to 64 of a-z, 0-9, -, _, and ."))?
+            .to_owned(),
+    };
+    let filter = match map.get("match") {
+        None => Filter::default(),
+        Some(m) => Filter::parse(m).map_err(|e| format!("{at}: {e}"))?,
+    };
+    Ok(Source {
+        id,
+        event,
+        types,
+        filter,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(value: Value) -> Result<Definition, String> {
+        Definition::parse(&value)
+    }
+
+    // spec[verify trigger.definition]
+    #[test]
+    fn a_definition_binds_sources_to_actions_with_one_overlap_policy() {
+        let parsed = def(json!({
+            "name": "build-finished",
+            "on": [
+                {"id": "ended", "event": "session.ended", "match": {"data": {"exit_code": [0]}}},
+                {"event": "harness.*"}
+            ],
+            "do": [{"emit": "build.finished", "data": {"n": 1}}, {"notify": "A build finished"}]
+        }))
+        .unwrap();
+        assert_eq!(parsed.on.len(), 2);
+        assert_eq!(parsed.on[1].id, "harness");
+        assert_eq!(parsed.on[1].types, Types::Prefix("harness.".into()));
+        assert_eq!(parsed.actions.len(), 2);
+        // spec[verify trigger.overlap.policy]
+        assert_eq!(
+            parsed.overlap,
+            Overlap::Coalesce,
+            "coalesce unless the person chose another"
+        );
+        // What is stored reads back as the same definition.
+        assert_eq!(def(parsed.to_json()).unwrap(), parsed);
+        let parallel = def(json!({
+            "name": "p", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}],
+            "overlap": "parallel", "parallel": 3
+        }))
+        .unwrap();
+        assert_eq!(parallel.overlap, Overlap::Parallel(3));
+        assert_eq!(def(parallel.to_json()).unwrap(), parallel);
+        for missing in [
+            json!({"name": "x", "on": [], "do": [{"notify": "x"}]}),
+            json!({"name": "x", "on": [{"event": "session.ended"}], "do": []}),
+            json!({"name": "x", "on": [{"event": "session.ended"}]}),
+            json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}], "overlap": "skip", "parallel": 2}),
+        ] {
+            assert!(def(missing.clone()).is_err(), "{missing} must be refused");
+        }
+    }
+
+    // spec[verify trigger.match.unknown-type]
+    #[test]
+    fn an_unknown_event_type_is_refused_and_a_former_name_resolves() {
+        let err = def(
+            json!({"name": "x", "on": [{"event": "session.exploded"}], "do": [{"notify": "x"}]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("not an event type"), "{err}");
+        let err = Types::parse("nothing.*").unwrap_err();
+        assert!(err.contains("no event type starts with nothing."), "{err}");
+        assert_eq!(
+            Types::parse("session_ended").unwrap(),
+            Types::Exact(vec!["session.ended"])
+        );
+        assert!(
+            Types::parse("task_lifecycle")
+                .unwrap()
+                .covers("session.titled")
+        );
+    }
+
+    #[test]
+    fn parts_not_built_yet_are_refused_by_name() {
+        let base = |extra: (&str, Value)| {
+            let mut v =
+                json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]});
+            v[extra.0] = extra.1;
+            def(v).unwrap_err()
+        };
+        assert!(base(("when", json!({"hours": "22:00-07:00"}))).contains("not built yet"));
+        assert!(base(("mission", json!("deps"))).contains("not built yet"));
+        assert!(base(("owner", json!("core"))).contains("comes from the token"));
+        assert!(base(("colour", json!(1))).contains("unknown key"));
+        for action in ["run", "start", "wake"] {
+            let err = def(
+                json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{ action: "./x" }]}),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(&format!("the {action} action is not built yet")),
+                "{err}"
+            );
+        }
+        let err = def(
+            json!({"name": "x", "on": [{"schedule": {"every": "1d"}}], "do": [{"notify": "x"}]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("schedule sources are not built yet"), "{err}");
+        let err = def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}], "overlap": "queue"}))
+            .unwrap_err();
+        assert!(err.contains("not built yet"), "{err}");
+    }
+
+    #[test]
+    fn names_titles_and_sources_are_checked() {
+        for bad in ["", "Upper", "-lead", "has space", &"x".repeat(65)] {
+            assert!(!is_name(bad), "{bad:?}");
+        }
+        assert!(is_name("deps-nightly.v2"));
+        let long = "t".repeat(MAX_TITLE + 1);
+        assert!(
+            def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": long}]}))
+                .is_err()
+        );
+        assert!(
+            def(
+                json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "a\nb"}]})
+            )
+            .is_err()
+        );
+        let dup = json!({"name": "x", "on": [{"event": "session.ended"}, {"event": "session.ended"}], "do": [{"notify": "x"}]});
+        assert!(def(dup).unwrap_err().contains("two sources"));
+        let trust = json!({"name": "x", "on": [{"event": "session.ended", "match": {"trust": ["sure"]}}], "do": [{"notify": "x"}]});
+        assert!(def(trust).unwrap_err().contains("trust mark"));
+        let big = json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"emit": "e", "data": {"x": "y".repeat(MAX_EMIT_DATA)}}]});
+        assert!(def(big).unwrap_err().contains("at most"));
+    }
+}

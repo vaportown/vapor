@@ -1,0 +1,15 @@
+[package]
+name = "vapor-triggers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Triggers without I/O: the definition and its checks, the pattern matcher, the
+# overlap policy, firing keys, and the decision for one event. The store keeps the
+# rows and the daemon runs the evaluator.
+[dependencies]
+vapor-events = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
