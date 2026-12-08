@@ -16,6 +16,12 @@
       "goal": 4,
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
+    "event_append_us_p95": {
+      "max": 500,
+      "unit": "us",
+      "goal": 150,
+      "note": "p95 latency of recording one session.updated event in a file-backed event log (release; measured 80 us on Apple silicon). WAL checkpoints put p99 near 1.5 ms, which tracks the disk rather than the code."
+    },
     "vt_parse_mb_per_sec": {
       "min": 130,
       "unit": "MB/s",

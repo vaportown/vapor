@@ -2951,6 +2951,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vapor-core",
+ "vapor-events",
  "vapor-proto",
  "vapor-providers",
  "vapor-tui",
@@ -3006,6 +3007,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-events"
+version = "0.7.7"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "vapor-proto",
+]
+
+[[package]]
 name = "vapor-proto"
 version = "0.7.7"
 dependencies = [
@@ -3046,7 +3057,9 @@ dependencies = [
  "serde",
  "serde_json",
  "vapor-core",
+ "vapor-events",
  "vapor-proto",
+ "vapor-store",
  "vapor-tui",
  "vapor-vt",
 ]
@@ -3062,6 +3075,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "vapor-events",
  "vapor-proto",
 ]
 
@@ -3114,6 +3128,7 @@ dependencies = [
  "tower",
  "vapor-app-core",
  "vapor-core",
+ "vapor-events",
  "vapor-proto",
  "vapor-providers",
  "vapor-store",
