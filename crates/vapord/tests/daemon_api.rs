@@ -1251,6 +1251,65 @@ fn full_window_slot(block_id: &str) -> RexBlockSlot {
     }
 }
 
+/// A Rex client that opens no pane and starts no program: every launch is
+/// refused. The trigger, event log, and report tests run their daemons with it,
+/// so nothing they do can reach a terminal or a client.
+struct RefusingRex;
+
+impl RexClient for RefusingRex {
+    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+        Ok(Vec::new())
+    }
+    fn create_session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn create_window(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn split_block(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: SplitDirection,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn focus_block(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<FocusTaskResponse, String> {
+        Err("this test opens no pane".into())
+    }
+}
+
+/// A daemon state for a test that never launches a session.
+fn refusing_state() -> DaemonState {
+    DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(Arc::new(RefusingRex))
+}
+
 struct MockRexClient {
     inner: Mutex<MockRexState>,
 }

@@ -202,7 +202,7 @@ async fn ws_text(stream: &mut TcpStream) -> String {
 // spec[verify event.trust.legacy]
 #[tokio::test]
 async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let (addr, server) = serve(state).await;
     let mut v1 = ws_connect(addr, "/v1/events").await;
     let first: PoolEvent = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
@@ -268,7 +268,8 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let dir = temp_dir("meta");
     let state =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-            .unwrap();
+            .unwrap()
+            .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     state
         .upsert_account(account("claude:a", AccountReadiness::Ready))
         .await
@@ -297,7 +298,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
 
 #[tokio::test]
 async fn the_page_guard_holds_on_every_v2_route() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     state.set_local_token("local-secret".into());
     let (addr, server) = serve(state).await;
 
@@ -389,8 +390,9 @@ async fn the_page_guard_holds_on_every_v2_route() {
 async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
     let dir = temp_dir("restart");
     let pool = dir.join("pool.json");
-    let first =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let first = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     for n in 0..5 {
         first
             .upsert_account(account(&format!("claude:h{n}"), AccountReadiness::Ready))
@@ -407,7 +409,9 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
     let _ = server.await;
     drop(first);
 
-    let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     second.reconcile_event_log().await.unwrap();
     second
         .upsert_account(account("claude:h9", AccountReadiness::Ready))
@@ -435,8 +439,9 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
 async fn start_up_records_one_correction_for_a_lost_pool_write() {
     let dir = temp_dir("reconcile");
     let pool = dir.join("pool.json");
-    let state =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let state = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let ready = state
         .upsert_account(account("claude:work", AccountReadiness::Ready))
         .await
@@ -454,7 +459,9 @@ async fn start_up_records_one_correction_for_a_lost_pool_write() {
     state.emit_event(PoolEvent::AccountUpdated(held));
     drop(state);
 
-    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     assert_eq!(restarted.reconcile_event_log().await.unwrap(), 1);
     assert_eq!(
         restarted.reconcile_event_log().await.unwrap(),
@@ -475,7 +482,7 @@ async fn start_up_records_one_correction_for_a_lost_pool_write() {
 // are recorded; removing a harness records `harness.removed`.
 #[tokio::test]
 async fn the_stream_replays_then_follows_and_page_reads_can_wait() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     state
         .upsert_account(account("claude:a", AccountReadiness::Ready))
         .await
@@ -533,8 +540,9 @@ fn lease_request(state: &DaemonState, session: &str) -> AcquireLeaseRequest {
 async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     let dir = temp_dir("clean");
     let pool = dir.join("pool.json");
-    let state =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let state = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     for n in 0..3 {
         state
             .upsert_account(account(&format!("claude:h{n}"), AccountReadiness::Ready))
@@ -551,11 +559,14 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     drop(state);
     for _ in 0..2 {
         let restarted =
-            DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+                .unwrap()
+                .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
         assert_eq!(restarted.reconcile_event_log().await.unwrap(), 0);
     }
-    let restarted =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let everything = Retention {
         max_age_ms: 0,
         max_rows: 0,
@@ -567,7 +578,9 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
         .unwrap();
     assert!(removed > 0);
     drop(restarted);
-    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    let restarted = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     assert_eq!(restarted.reconcile_event_log().await.unwrap(), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -581,7 +594,8 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
     let dir = temp_dir("locked");
     let state =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-            .unwrap();
+            .unwrap()
+            .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let head = state.vapor_store().unwrap().event_head().unwrap();
     let mut rx = state.subscribe();
     let other = rusqlite::Connection::open(find_db(&dir)).unwrap();
@@ -622,7 +636,7 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
 // manager would kill it.
 #[tokio::test]
 async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -682,7 +696,7 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
 // spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     for n in 0..4 {
         state.emit_event(PoolEvent::TaskRemoved {
             task_id: format!("t{n}"),
@@ -733,7 +747,7 @@ async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
 // spec[verify event.envelope.subject]
 #[tokio::test]
 async fn wrapper_reports_and_record_updates_share_the_session_subject() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     state
         .upsert_account(account("claude:work", AccountReadiness::Ready))
         .await

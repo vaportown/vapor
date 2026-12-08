@@ -107,42 +107,66 @@ $ vapor trigger firings fix-on-failure
 ```
 
 - `prompt` is the session's first prompt: 1 to 8,192 bytes, not blank, with no control characters but newlines and tabs. It is used as written. It has no placeholders, and `{{` is refused so a later version can add some without changing what a prompt says.
-- `project` is the absolute path of the folder the session starts in, written without `.`, `..`, empty parts, or a trailing `/`, at most 1,024 bytes. When the action runs, the folder must exist and no part of the path may be a link, so a link placed or changed later cannot move the session elsewhere. `pwd -P` prints a folder's path without links. A folder that is missing, is a file, or goes through a link fails the firing with a reason naming the path as the definition wrote it, and starts nothing.
+- `project` is the absolute path of the folder the session starts in, written without `.`, `..`, empty parts, or a trailing `/`, at most 1,024 bytes. The daemon checks it once, when the action runs: the folder must exist and no part of the path may be a link. `pwd -P` prints a folder's path without links. A folder that is missing, is a file, or goes through a link fails the firing with a reason naming the path as the definition wrote it, and starts nothing. The session's terminal opens in the folder after that check, so a link put in place of a folder between the check and the launch is not caught.
 - `provider` is `claude`, `codex`, or `agy`. Without it, routing picks the provider as it does for `vapor dispatch`. Your routing rules, and a routing plugin when one is active, apply as they do there, so a rule can send the session to another folder. `harness` and `model` are refused as not built yet; routing picks them.
-- `safe_to_repeat`, `timeout_secs`, and `include_payload` are refused on `start`: the daemon knows whether it started a session, and an event's content never reaches the prompt.
+- `safe_to_repeat`, `timeout_secs`, and `include_payload` are refused on `start`: the daemon never starts a firing's session twice, and an event's content never reaches the prompt.
+- A trigger holds at most one `start` action, and a trigger with one cannot be `reentrant`.
 - `show` and `ls` list each start's folder, provider (`routing` when the definition names none), and prompt length in `starts`. The prompt is in the definition printed beside it.
 
-The session needs Rex, as `vapor dispatch` does. When the daemon cannot reach Rex, the firing fails with the reason and no session record is written.
+The session needs Rex, as `vapor dispatch` does. When the daemon cannot reach Rex before it writes the session's record, the firing fails with the reason and starts nothing.
+
+### What a started session may do
+
+A started session runs with nobody at its terminal, as `vapor dispatch` runs one, and acts with your authority:
+
+- Its client runs with the approval settings you gave it for the harness routing picks. Vapor adds no permission flags, so a client you set to approve its own tool calls does so here too.
+- The wrapper answers the client's launch question about working in the session's folder, and types a turn again when it ended in a transient API failure. A client you type into turns both off, and nobody types into a started session. `VAPOR_AUTO_APPROVE=0` and `VAPOR_AUTO_CONTINUE=0` in the environment Rex gives its panes turn them off for every wrapped session.
+- A session that stops at a permission prompt waits there for you, and keeps its trigger busy until you answer it or end it.
+
+Read a definition's prompt and folder before you add it, and point it at a folder whose files you would let the client change.
 
 ### The prompt and the event
 
 An event can carry text an agent or another program influenced, such as a session's title, and a started session acts with your authority. So nothing from the event that fired the trigger is ever placed in the prompt: the session gets the definition's text, whatever the event says. The session's record names the trigger, the firing, and the action, and no part of the event.
 
-The prompt is kept where `vapor dispatch` keeps one: in the definition and in the session's record. No event, firing result, reason, or log line holds it: the `trigger.action.finished` or `trigger.action.failed` event of a start holds the session's id and the outcome (`started`, `failed`, or `interrupted`). Reading a definition, like every read of the daemon, needs no token, so any program you run, and on a TCP port bound to loopback any user of the machine, can read the prompt. Never put a secret in one.
+The prompt is kept where `vapor dispatch` keeps one: in the definition and in the session's record. No event, firing result, reason, or log line holds it: the `trigger.action.finished` or `trigger.action.failed` event of a start holds the session's id and the outcome (`started`, `failed`, or `unknown`). Reading a definition, like every read of the daemon, needs no token, so any program you run, and on a TCP port bound to loopback any user of the machine, can read the prompt. Never put a secret in one.
 
 ### Once per firing
 
-Each start writes its session's record before Rex opens the session's pane. The record's id derives from the firing's id and the action's position (`trigger-` and 20 hex digits), and the daemon writes it, the events of the actions before it, and the firing's note of the session in one transaction, which a record already holding that id refuses. So a firing's start starts at most one session, however often the daemon stops and starts, and a record you removed keeps its id taken.
+Each start writes its session's record before Rex opens the session's pane. The record's id (`trigger-` and 20 hex digits) derives from the host, the firing, and the log position of the firing's `trigger.fired` event, which the log never hands out twice. The daemon writes the record, the events of the actions before it, and the firing's note of the session in one transaction, which a record already holding that id refuses. So a firing's start starts at most one session, however often the daemon stops and starts, and no other firing names the same record: a firing by hand with an `--id` used before retention removed its first firing, or a trigger added again under an old name, starts its own session.
+
+A start fails only when the daemon knows it launched nothing: the folder check, routing, or Rex refused before the record was written. Once the record is written, a launch Rex does not acknowledge may have opened a pane, so the start is `unknown`, as a command whose end was lost is: the firing says so with the reason, its `trigger.action.failed` event has the outcome `unknown`, the actions after it do not run, and it is never started again. The daemon's log has Rex's words.
 
 When the daemon stops during a start, the next start settles the firing from what `vapor.db` holds, and never starts a second session:
 
 | What the store holds | What happens |
 | --- | --- |
 | No record for the firing's start | The daemon starts the session |
-| A record whose pane Rex reported open, or whose session reported itself | The start counts as `started`, and the actions after it run |
-| A record whose pane was never reported open | The record is marked failed, the firing fails with the reason, and the actions after it do not run. If the pane did open, its session reports itself and the record shows it running |
+| A record whose pane Rex reported open, or whose session reported itself, or no record because you removed it | The start counts as `started`, and the actions after it run |
+| A record whose pane was never reported open | The start is `unknown`, and the actions after it do not run |
 
-A start is never `unknown`. When Rex refuses to open the pane after the record is written, the record is marked failed and so is the firing, with a reason that names the kind of failure; the daemon's log has Rex's words.
+A firing that ends for another reason while its start's record is written, because its trigger changed or its store work kept failing, is settled the same way from the record.
+
+### The launch deadline
+
+A record whose session has not attached two minutes after it was written, the time a Mission's launch is given, is marked failed with that reason, and stops holding its trigger. Until then it counts as running, whether the start was `started` or `unknown`. If its session attaches later, the record shows it working again, and it holds its trigger and its place among the 4 again while it runs.
 
 ### Events from a started session
 
-A session a trigger started reports its start, activity, title, and end like any other. Each of those events names the firing's `trigger.fired` event as its `cause`, so the trigger that started the session does not fire on them unless it is `reentrant`, and they count toward the limit of 256 firings caused by the event that fired it. Other triggers fire on them as usual.
+A session a trigger started reports its start, activity, title, and end like any other. An event about it that nothing else caused, such as a wrapper's report, names the firing's `trigger.fired` event as its `cause` and is one level deeper; the change to the session's record that a report brings names the report and is one level deeper again. So every event of the session leads back to the firing: the trigger that started the session never fires on them, they count toward the 256 firings caused by the event that fired it, and the depth limit of 16 ends any chain of triggers on them. Other triggers fire on them as usual. Only the stored record says which firing started a session: an event's own content, or one sent through `POST /v1/events/emit`, never does.
+
+The log keeps the `trigger.fired` event for 30 days at most, and less once it holds 250,000 events. A session that runs past that has events whose cause leads nowhere, so its trigger can fire on them as on any session's, within its overlap policy: under `coalesce`, one firing waits and starts a session when this one ends.
 
 ### How many sessions
 
-A session a trigger started runs until its record ends: the session exits, its wrapper is lost, or you close it. Until then it keeps its trigger busy for [overlap](#overlap) as an unfinished firing would. A record removed from the session list, or one that ended, frees the trigger, and a daemon that starts again counts the sessions from the records it loads. To clear a session that will not end, close it, or remove it from the session list.
+- At most 4 sessions that triggers started run at once on a host, across every trigger. A firing that would start another waits `starting` until one ends, and firings start in the order they were recorded.
+- A trigger holds one `start` at most, so a firing starts one session at most.
+- A trigger that starts a session records at most 12 firings in any hour, not counting suppressed ones. The next is recorded `suppressed` with the reason, and it fires again once an hour has passed since the earliest of the 12.
+- A trigger that starts a session cannot be `reentrant`.
 
-At most 4 sessions that triggers started run at once on a host, across every trigger. A firing that would start another waits `starting` until one ends, and firings start in the order they were recorded.
+A session a trigger started keeps its trigger busy for [overlap](#overlap) as an unfinished firing would, from when its record is written until it ends: its client exits, its pane closes, the daemon finds its wrapper's process gone, or its launch deadline passes. A session you keep open, or one waiting for you at a prompt, holds its trigger that whole time. A record removed from the session list frees the trigger, and a daemon that starts again counts the sessions from the records it loads.
+
+To free a trigger from a session that will not end, end the session in its pane: answer its prompt and exit the client, or close the pane in Rex. A session whose pane never opened frees its trigger at the launch deadline. Stopping a session interrupts its work and leaves it running, and closing one is refused while it is launching or working.
 
 ## Overlap
 
@@ -220,6 +244,9 @@ The routes follow the rules for [requests from web pages](events.md#requests-fro
 | `start` prompt | 1 to 8,192 bytes with no control characters but newlines and tabs |
 | `start` project | An absolute path of at most 1,024 bytes |
 | Sessions started by triggers running at once | 4 on a host |
+| `start` actions in a trigger | 1 |
+| Firings of a trigger that starts a session | 12 in any hour, not counting suppressed ones |
+| A started session's launch | 2 minutes to attach |
 | Chain depth | 16 |
 | Firings caused by one event | 256 |
 

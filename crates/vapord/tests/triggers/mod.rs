@@ -118,7 +118,7 @@ fn on_end_emit() -> Value {
 // spec[verify trigger.action.chain]
 #[tokio::test]
 async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("triggers"));
@@ -167,7 +167,7 @@ async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
 // spec[verify trigger.match.no-legacy]
 #[tokio::test]
 async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     create(addr, "create-1", on_end_emit()).await;
     let mut legacy = on_end_emit();
@@ -215,7 +215,7 @@ async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
 // spec[verify trigger.write.token]
 #[tokio::test]
 async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let trigger = create(addr, "create-1", on_end_emit()).await;
     let id = trigger["id"].as_str().unwrap().to_owned();
@@ -288,7 +288,7 @@ async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
 // spec[verify trigger.owner.required]
 #[tokio::test]
 async fn the_owner_comes_from_the_token_and_never_from_the_request() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let (status, body) = post(
         addr,
@@ -316,7 +316,7 @@ async fn the_owner_comes_from_the_token_and_never_from_the_request() {
 // spec[verify trigger.manual.fire]
 #[tokio::test]
 async fn a_repeated_idempotency_id_fires_once() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let trigger = create(addr, "create-1", on_end_emit()).await;
     let path = format!("/v2/triggers/{}/fire", trigger["id"].as_str().unwrap());
@@ -340,7 +340,7 @@ async fn a_repeated_idempotency_id_fires_once() {
 // spec[verify trigger.manual.test]
 #[tokio::test]
 async fn a_test_evaluates_a_recorded_event_and_runs_nothing() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     state.emit_event(session_ended());
     let ended = events_of(addr, "session.ended").await[0].seq;
@@ -375,7 +375,7 @@ async fn a_test_evaluates_a_recorded_event_and_runs_nothing() {
 // spec[verify trigger.loop.self]
 #[tokio::test]
 async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let echo =
         json!({"name": "echo", "on": [{"event": "user.echoed"}], "do": [{"emit": "echoed"}]});
@@ -405,8 +405,9 @@ async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
 async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     let dir = temp_dir("restart");
     let pool = dir.join("pool.json");
-    let first =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None).unwrap();
+    let first = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let addr = serve(first.clone()).await;
     create(addr, "create-1", on_end_emit()).await;
     first.run_triggers().await.unwrap();
@@ -415,7 +416,9 @@ async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     // A second ending lands while the daemon is stopped, as far as the evaluator knows.
     first.emit_event(session_ended());
     drop(first);
-    let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None).unwrap();
+    let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None)
+        .unwrap()
+        .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let addr = serve(second.clone()).await;
     assert_eq!(
         second.run_triggers().await.unwrap(),
@@ -430,7 +433,7 @@ async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
 
 #[tokio::test]
 async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let first = create(addr, "create-1", on_end_emit()).await;
     assert_eq!(
@@ -490,7 +493,7 @@ async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
 // spec[verify trigger.loop.depth]
 #[tokio::test]
 async fn a_reentrant_loop_stops_at_the_depth_limit() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let echo = create(
         addr,
@@ -527,7 +530,7 @@ async fn a_reentrant_loop_stops_at_the_depth_limit() {
 // and the limits on a definition and a body are refused by name.
 #[tokio::test]
 async fn routes_name_triggers_exactly_and_commands_refuse_what_they_ignore() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     for (request, name) in [("c1", "foo"), ("c2", "triggersfoo"), ("c3", "triggers")] {
         let mut spec = on_end_emit();
@@ -603,7 +606,7 @@ async fn routes_name_triggers_exactly_and_commands_refuse_what_they_ignore() {
 // old definition runs nothing.
 #[tokio::test]
 async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let id = create(addr, "c", on_end_emit()).await["id"]
         .as_str()
@@ -655,6 +658,7 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
         refs: Default::default(),
         root: None,
         merge: false,
+        hourly: None,
     };
     db.record_firings(&state.host_id().0, None, None, &[starting], at)
         .ok()
@@ -715,7 +719,8 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
     let dir = temp_dir("run");
     let state =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-            .unwrap();
+            .unwrap()
+            .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let addr = serve(state.clone()).await;
     let trigger = create(
         addr,

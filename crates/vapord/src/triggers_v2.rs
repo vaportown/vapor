@@ -181,6 +181,10 @@ fn new_firing(trigger: &Armed, key: FiringKey, source: String, event: Option<&Ev
         refs: event.map_or_else(Refs::default, |e| e.refs.clone()),
         root: None,
         merge: false,
+        hourly: trigger
+            .definition
+            .starts()
+            .then_some(crate::trigger_runs::MAX_STARTS_PER_HOUR),
     }
 }
 
@@ -328,6 +332,16 @@ pub(crate) fn finish(
     let Some(trigger) = db.trigger(&firing.trigger)? else {
         return Ok(None);
     };
+    // A start whose session's record is written settles from that record, never
+    // as though nothing ran.
+    let why = if trigger.revision == firing.revision {
+        "the trigger's actions could not run"
+    } else {
+        "the trigger changed while its session started"
+    };
+    if crate::trigger_runs::settle_pending_start(state, db, firing, &trigger.name, why)? {
+        return db.firing(&firing.id);
+    }
     // A reason that will not change on a retry fails the firing, so one bad firing
     // never stops the evaluator: a definition this build cannot read (a later build
     // may have written it), or an action whose event the log would refuse.
@@ -539,12 +553,18 @@ impl DaemonState {
                             Some(retry.map_or(first, |wait: Duration| (wait * 2).min(RETRY_MAX)));
                     }
                 }
-                // A failed pass runs again after its wait, or sooner if the log grows.
+                // A failed pass runs again after its wait, or sooner if the log grows
+                // or a session a trigger started stops running.
+                let freed = &state.triggers().runs.freed;
+                let next = async {
+                    tokio::select! {
+                        changed = head.changed() => changed,
+                        () = freed.notified() => Ok(()),
+                    }
+                };
                 let changed = match retry {
-                    Some(wait) => tokio::time::timeout(wait, head.changed())
-                        .await
-                        .unwrap_or(Ok(())),
-                    None => head.changed().await,
+                    Some(wait) => tokio::time::timeout(wait, next).await.unwrap_or(Ok(())),
+                    None => next.await,
                 };
                 if changed.is_err() {
                     return;
@@ -1359,10 +1379,42 @@ pub(crate) mod tests {
         shown(state, &row).unwrap_or_else(|_| panic!("{trigger} cannot be shown"))
     }
 
+    // Only a trigger that starts a session carries the hourly bound to the store.
+    #[test]
+    fn a_start_triggers_firing_carries_the_hourly_bound() {
+        let armed = |action: Value| Armed {
+            id: "t".into(),
+            definition: Definition::parse(
+                &json!({"name": "t", "on": [{"event": "session.ended"}], "do": [action]}),
+            )
+            .unwrap(),
+            enabled: true,
+            since: 0,
+            revision: 1,
+        };
+        let start = armed(json!({"start": {"prompt": "x", "project": "/w"}}));
+        let emit = armed(json!({"emit": "x.y"}));
+        let key = || FiringKey::Manual("k".into());
+        assert_eq!(
+            new_firing(&start, key(), "manual".into(), None).hourly,
+            Some(crate::trigger_runs::MAX_STARTS_PER_HOUR)
+        );
+        assert_eq!(new_firing(&emit, key(), "manual".into(), None).hourly, None);
+    }
+
+    /// A trigger's firings, newest first. No test ever reaches a session start
+    /// without a fake Rex client: a firing that says it did fails the test.
     pub(crate) fn firings_of(state: &DaemonState, trigger: &str) -> Vec<FiringRow> {
         let db = state.vapor_store().unwrap();
         let row = db.trigger(trigger).unwrap().unwrap();
-        db.firings(&row.id, 500).unwrap()
+        let firings = db.firings(&row.id, 500).unwrap();
+        assert!(
+            firings
+                .iter()
+                .all(|f| f.reason.as_deref() != Some(crate::trigger_runs::NO_FAKE_LAUNCH)),
+            "a test reached a session start without a fake Rex client"
+        );
+        firings
     }
 
     // The same events give the same firings whether one pass decides them or one

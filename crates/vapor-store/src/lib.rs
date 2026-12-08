@@ -715,6 +715,16 @@ impl VaporStore {
         get_task_locked(&guard.conn, id)
     }
 
+    /// [`Self::get_task`], giving up at `deadline` when other work holds the store.
+    pub fn get_task_until(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Option<TaskRecord>, String> {
+        let guard = events::lock_until(&self.inner, deadline)?;
+        get_task_locked(&guard.conn, id)
+    }
+
     /// Lists all non-deleted [`TaskRecord`]s ordered by `updated_at_secs DESC` (no 100-task cap!).
     pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

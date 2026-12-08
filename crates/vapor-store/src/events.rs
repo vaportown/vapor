@@ -551,7 +551,7 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
 }
 
 /// Takes the store's lock, giving up at `deadline`.
-fn lock_until<T>(
+pub(crate) fn lock_until<T>(
     lock: &std::sync::Mutex<T>,
     deadline: Instant,
 ) -> Result<MutexGuard<'_, T>, String> {

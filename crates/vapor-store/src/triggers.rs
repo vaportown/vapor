@@ -225,7 +225,14 @@ pub struct NewFiring {
     /// cursor. When there is none, the firing is recorded as a new one, which waits
     /// for the running ones, so a matched event always leaves a record.
     pub merge: bool,
+    /// For a trigger that starts a session: a new firing past this many of the
+    /// trigger's firings recorded in the [`RATE_WINDOW_MS`] before it, suppressed
+    /// ones aside, is recorded suppressed with the reason.
+    pub hourly: Option<u64>,
 }
+
+/// The window [`NewFiring::hourly`] counts a trigger's firings over: an hour.
+pub const RATE_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 /// The most triggers one host holds.
 pub const MAX_TRIGGERS: u64 = 1000;
@@ -838,12 +845,39 @@ impl VaporStore {
         self.end_firing(id, effects, Some(reason), true, result, now)
     }
 
+    /// Fails a firing with `reason`, keeping `effects` and `result` even when its
+    /// trigger changed since it was recorded: what they report happened.
+    pub fn finish_kept(
+        &self,
+        id: &str,
+        effects: &[Append],
+        reason: &str,
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
+        self.end_firing_with(id, effects, Some(reason), false, true, result, now)
+    }
+
     fn end_firing(
         &self,
         id: &str,
         effects: &[Append],
         failed: Option<&str>,
         unknown: bool,
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
+        self.end_firing_with(id, effects, failed, unknown, unknown, result, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn end_firing_with(
+        &self,
+        id: &str,
+        effects: &[Append],
+        failed: Option<&str>,
+        unknown: bool,
+        keep: bool,
         result: &Value,
         now: Timestamp,
     ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
@@ -871,7 +905,7 @@ impl VaporStore {
                 &[id.into()],
             )?;
             let nothing = json!([]);
-            let (effects, failed, result) = if !current.is_empty() || unknown {
+            let (effects, failed, result) = if !current.is_empty() || keep {
                 (effects, failed, result)
             } else if let Some(stored) = &stored {
                 // What the commands did stays; the actions after them never run.
@@ -1157,6 +1191,22 @@ fn insert_firing(
     // policy, across pages and restarts: the next is recorded suppressed, once, with
     // the reason, and any after it are not recorded at all.
     let mut suppressed = firing.suppressed.clone();
+    if let (None, Some(limit)) = (&suppressed, firing.hourly) {
+        let since = now.millis().saturating_sub(RATE_WINDOW_MS);
+        let recent = conn
+            .query(
+                "SELECT count(*) FROM trigger_firings WHERE trigger_id = ?1 AND created > ?2 \
+                 AND state != 'suppressed'",
+                &[firing.trigger.as_str().into(), int(since)],
+            )?
+            .first()
+            .map_or(0, |row| row.get_u64(0));
+        if recent >= limit {
+            suppressed = Some(format!(
+                "the trigger fired {recent} times in the last hour, its most for a trigger that starts a session"
+            ));
+        }
+    }
     if let Some(root) = firing.root {
         let caused = conn
             .query(
@@ -1464,7 +1514,41 @@ mod tests {
             refs: Refs::default(),
             root: first_event,
             merge: false,
+            hourly: None,
         }
+    }
+
+    // A trigger that starts a session records at most its hourly number of
+    // firings in any hour: the next is recorded suppressed, once each, with the
+    // reason, and suppressed ones do not count. An hour later it fires again.
+    #[test]
+    fn a_trigger_with_an_hourly_bound_records_the_rest_suppressed() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let at = |key: u64| NewFiring {
+            hourly: Some(12),
+            ..firing(&row, &format!("event/{key}"), Some(key))
+        };
+        let first: Vec<NewFiring> = (1..=14).map(at).collect();
+        let (rows, _) = store
+            .record_firings(HOST, None, None, &first, now(RATE_WINDOW_MS))
+            .unwrap();
+        let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
+        assert_eq!(states[..12], ["starting"; 12]);
+        assert_eq!(states[12..], ["suppressed"; 2]);
+        assert!(
+            rows[12]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("fired 12 times in the last hour")),
+            "{:?}",
+            rows[12].reason
+        );
+        let later = store
+            .record_firings(HOST, None, None, &[at(15)], now(2 * RATE_WINDOW_MS + 1))
+            .unwrap()
+            .0;
+        assert_eq!(later[0].state, "starting");
     }
 
     #[test]

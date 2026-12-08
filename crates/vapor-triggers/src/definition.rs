@@ -716,6 +716,23 @@ impl Definition {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("reentrant is true or false".into()),
         };
+        // A firing starts at most one session, and a session's own events never
+        // fire the trigger that started it, so no trigger starts sessions in a loop.
+        let starts = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Start { .. }))
+            .count();
+        if starts > 1 {
+            return Err(format!(
+                "do holds {starts} start actions; a trigger starts at most one session"
+            ));
+        }
+        if reentrant && starts > 0 {
+            return Err(
+                "reentrant cannot be true on a trigger that starts a session, so it never fires on its own sessions"
+                    .into(),
+            );
+        }
         Ok(Self {
             name,
             on,
@@ -1157,6 +1174,28 @@ mod tests {
             let err = refused(action.clone());
             assert!(err.contains(says), "{action}: {err}");
         }
+    }
+
+    // One firing starts at most one session, and a trigger that starts one never
+    // fires on that session's own events.
+    #[test]
+    fn a_trigger_starts_at_most_one_session_and_is_never_reentrant() {
+        let start = json!({"start": {"prompt": "x", "project": "/w"}});
+        let twice = def(json!({"name": "x", "on": [{"event": "session.ended"}],
+            "do": [start.clone(), {"emit": "x.y"}, start.clone()]}))
+        .unwrap_err();
+        assert!(twice.contains("do holds 2 start actions"), "{twice}");
+        let reentrant = def(json!({"name": "x", "on": [{"event": "session.ended"}],
+            "do": [start.clone()], "reentrant": true}))
+        .unwrap_err();
+        assert!(
+            reentrant.contains("reentrant cannot be true"),
+            "{reentrant}"
+        );
+        def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [start, {"emit": "x.y"}]}))
+            .unwrap();
+        def(json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"emit": "x.y"}], "reentrant": true}))
+            .unwrap();
     }
 
     #[test]

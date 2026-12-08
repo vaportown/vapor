@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Notify;
 use vapor_store::VaporStore;
 
 use vapor_proto::{
@@ -19,6 +21,32 @@ pub const TRIGGER_FACET: &str = "vapor.trigger";
 pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: BTreeSet<String>,
+    /// The running sessions a trigger started, by record id.
+    started: BTreeSet<String>,
+    freed: Option<Arc<Notify>>,
+}
+
+/// Whether `task` is a session a trigger started that has not ended.
+fn started_running(task: &TaskRecord) -> bool {
+    task.facets.contains_key(TRIGGER_FACET)
+        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+}
+
+/// Records whether `id`, now `task`, is a running session a trigger started, and
+/// wakes `freed` when it was one and has stopped running.
+fn note(
+    started: &mut BTreeSet<String>,
+    freed: Option<&Notify>,
+    id: &str,
+    task: Option<&TaskRecord>,
+) {
+    if task.is_some_and(started_running) {
+        started.insert(id.to_owned());
+    } else if started.remove(id)
+        && let Some(freed) = freed
+    {
+        freed.notify_one();
+    }
 }
 
 impl TaskStore {
@@ -28,14 +56,22 @@ impl TaskStore {
     }
 
     pub fn from_database(db: &VaporStore) -> io::Result<Self> {
+        let tasks: BTreeMap<String, TaskRecord> = db
+            .list_tasks()
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        let started = tasks
+            .values()
+            .filter(|t| started_running(t))
+            .map(|t| t.id.clone())
+            .collect();
         Ok(Self {
-            tasks: db
-                .list_tasks()
-                .map_err(io::Error::other)?
-                .into_iter()
-                .map(|t| (t.id.clone(), t))
-                .collect(),
+            tasks,
             dirty: BTreeSet::new(),
+            started,
+            freed: None,
         })
     }
 
@@ -48,6 +84,25 @@ impl TaskStore {
                 self.tasks.remove(key);
             }
         }
+        self.track(key);
+    }
+
+    /// Wakes `freed` each time a session a trigger started leaves the running
+    /// states (it ends, fails, or leaves the table), so a firing waiting for it
+    /// is admitted without waiting for anything else to happen.
+    pub fn set_wake(&mut self, freed: Arc<Notify>) {
+        self.freed = Some(freed);
+    }
+
+    /// Notes whether record `id` is, as the table holds it now, a running session
+    /// a trigger started.
+    fn track(&mut self, id: &str) {
+        note(
+            &mut self.started,
+            self.freed.as_deref(),
+            id,
+            self.tasks.get(id),
+        );
     }
 
     /// Writes only pending mutations. Unrelated rows inserted by other clients are preserved.
@@ -111,6 +166,21 @@ impl TaskStore {
         out
     }
 
+    /// The sessions on `host` a trigger started whose records are launching,
+    /// with no session attached.
+    pub fn started_launching(&self, host: &HostId) -> Vec<TaskRecord> {
+        self.started
+            .iter()
+            .filter_map(|id| self.tasks.get(id))
+            .filter(|t| {
+                t.host_id.as_ref() == Some(host)
+                    && t.state == TaskState::Launching
+                    && t.session_id.is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         self.tasks.get(id).cloned()
@@ -119,7 +189,9 @@ impl TaskStore {
     /// Inserts or replaces a task, and marks it for persistence.
     pub fn upsert(&mut self, task: TaskRecord) {
         self.dirty.insert(task.id.clone());
-        self.tasks.insert(task.id.clone(), task);
+        let id = task.id.clone();
+        self.tasks.insert(id.clone(), task);
+        self.track(&id);
     }
 
     /// Attaches a live PTY process/session/account to an existing task. The wrapper's
@@ -157,6 +229,12 @@ impl TaskStore {
         }
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
+        note(
+            &mut self.started,
+            self.freed.as_deref(),
+            &task.id,
+            Some(&*task),
+        );
         Some(task.clone())
     }
 
@@ -192,6 +270,12 @@ impl TaskStore {
             }
             task.updated_at_secs = now_secs;
             self.dirty.insert(task.id.clone());
+            note(
+                &mut self.started,
+                self.freed.as_deref(),
+                &task.id,
+                Some(&*task),
+            );
             return task.clone();
         }
 
@@ -247,6 +331,12 @@ impl TaskStore {
         task.headline = "Session ended unexpectedly".to_string();
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
+        note(
+            &mut self.started,
+            self.freed.as_deref(),
+            &task.id,
+            Some(&*task),
+        );
         let task = task.clone();
         if task.origin == TaskOrigin::Terminal {
             self.tasks.remove(&id);
@@ -267,6 +357,12 @@ impl TaskStore {
         task.headline = headline.to_string();
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
+        note(
+            &mut self.started,
+            self.freed.as_deref(),
+            &task.id,
+            Some(&*task),
+        );
         Some(task.clone())
     }
 
@@ -275,6 +371,7 @@ impl TaskStore {
         let removed = self.tasks.remove(id).is_some();
         if removed {
             self.dirty.insert(id.to_owned());
+            self.track(id);
         }
         removed
     }
@@ -294,6 +391,12 @@ impl TaskStore {
                 task.tier = Some(lease.tier);
                 task.updated_at_secs = lease.acquired_at_secs.max(now_secs);
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             PoolEvent::SessionStarted {
@@ -314,6 +417,12 @@ impl TaskStore {
                 task.headline = format!("Running on {}", account_id.0);
                 task.updated_at_secs = (*started_at_secs).max(now_secs);
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             PoolEvent::LimitHit {
@@ -328,6 +437,12 @@ impl TaskStore {
                 task.headline = format!("Switching harness: {reason}");
                 task.updated_at_secs = now_secs;
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             PoolEvent::SessionStatus {
@@ -369,6 +484,12 @@ impl TaskStore {
                 task.headline = headline;
                 task.updated_at_secs = now_secs;
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             PoolEvent::HandoffCommitted(receipt) => {
@@ -389,6 +510,12 @@ impl TaskStore {
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             PoolEvent::SessionEnded {
@@ -415,6 +542,12 @@ impl TaskStore {
                 task.headline = format!("Exited with status {exit_code}");
                 task.updated_at_secs = now_secs;
                 self.dirty.insert(task.id.clone());
+                note(
+                    &mut self.started,
+                    self.freed.as_deref(),
+                    &task.id,
+                    Some(&*task),
+                );
                 Some(task.clone())
             }
             _ => None,
@@ -479,6 +612,55 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    // The table itself says when a session a trigger started stops running: once
+    // as it ends, fails, or leaves the table, and never for a change that keeps it
+    // running or for a session no trigger started.
+    #[test]
+    fn the_table_wakes_its_waiter_when_a_started_session_stops_running() {
+        use futures_util::FutureExt;
+        let freed = Arc::new(Notify::new());
+        let woke = || freed.notified().now_or_never().is_some();
+        let mut store = TaskStore::new();
+        store.set_wake(Arc::clone(&freed));
+        let started = |id: &str| {
+            let mut task = sample_task(id, 1, TaskState::Launching);
+            task.facets.insert(
+                TRIGGER_FACET.into(),
+                serde_json::json!({"trigger": "t", "firing": id}),
+            );
+            task
+        };
+        store.upsert(started("a"));
+        store.upsert(sample_task("plain", 1, TaskState::Working));
+        assert!(!woke());
+        let mut working = started("a");
+        working.state = TaskState::Working;
+        store.upsert(working);
+        assert!(!woke(), "it runs");
+        store.close("plain", "closed", 2);
+        assert!(!woke(), "no trigger started it");
+        store.close("a", "closed", 2);
+        assert!(woke(), "it ended");
+        assert!(!woke(), "once");
+        store.refresh_synced("b", Some(started("b")));
+        let mut failed = started("b");
+        failed.state = TaskState::Failed;
+        store.refresh_synced("b", Some(failed));
+        assert!(woke(), "it failed");
+        store.upsert(started("c"));
+        assert!(store.remove("c"));
+        assert!(woke(), "it left the table");
+        let loaded = {
+            let db = VaporStore::open_in_memory("wake").unwrap();
+            db.upsert_task(&started("d")).unwrap();
+            TaskStore::from_database(&db).unwrap()
+        };
+        let mut loaded = loaded;
+        loaded.set_wake(Arc::clone(&freed));
+        loaded.close("d", "closed", 2);
+        assert!(woke(), "one it loaded");
     }
 
     #[test]
