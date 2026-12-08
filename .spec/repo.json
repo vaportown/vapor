@@ -1,0 +1,24 @@
+{
+  "components": ["core", "tui", "plugins", "trail", "forum", "ui", "trail-ui"],
+  "scan": {
+    "exclude": ["STYLE.md", "WRITING.md"]
+  },
+  "exceptions": [
+    {"name": "account", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "task", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "scripts/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "task", "path": "scripts/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "proofs/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "specs/*.tla", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "specs/*.cfg", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "specs/*.py", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "task", "path": "examples/plugins/*/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
+    {"name": "account", "path": "crates/vapor-proto/fixtures/v1.json", "reason": "wire v1 fixture, byte-identical with the copy in vapor-mac; frozen for released hosts and apps"},
+    {"name": "task", "path": "crates/vapor-proto/fixtures/v1.json", "reason": "wire v1 fixture, byte-identical with the copy in vapor-mac; frozen for released hosts and apps"},
+    {"name": "account", "path": "crates/vapor-proto/fixtures/relay-v1.json", "reason": "relay v1 fixture, byte-identical with the copy in vaportown; frozen for released hosts and apps"},
+    {"name": "task", "path": "crates/vapor-proto/fixtures/relay-v1.json", "reason": "relay v1 fixture, byte-identical with the copy in vaportown; frozen for released hosts and apps"},
+    {"name": "task", "path": "crates/vapor-vt/tests/fixtures/**", "reason": "recorded terminal output of the Codex CLI, where task is the CLI's own word; the bytes are the test input"},
+    {"name": "task", "path": "registry/blobs/**", "reason": "signed, content-addressed plugin packages; changing a byte changes the address and breaks the signature"},
+    {"name": "task", "path": "Cargo.lock", "reason": "generated lockfile; futures-task is the name of a third-party crate"}
+  ]
+}
