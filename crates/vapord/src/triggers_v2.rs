@@ -6,7 +6,6 @@
 //! only thing it shares with a publisher is the store's lock, which it holds for
 //! one bounded transaction at a time.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +23,7 @@ use vapor_store::triggers::{
     TriggerRow,
 };
 use vapor_store::{EventFilter, VaporStore};
+use vapor_triggers::definition::field;
 use vapor_triggers::{Action, Armed, Definition, FiringKey, Link, Outcome, chain_triggers, decide};
 
 use crate::state::DaemonState;
@@ -155,23 +155,22 @@ fn evaluate(
 ) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut firings: Vec<NewFiring> = Vec::new();
-    let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
+    // For each trigger, by position, its unfinished firings in this chunk.
+    let mut open: Vec<Vec<usize>> = vec![Vec::new(); triggers.len()];
     for event in events {
         let chain = chain_triggers(event, |seq| link_of(db, seq));
-        for trigger in triggers {
-            let unfinished = open.get(trigger.id.as_str()).map_or(0, Vec::len);
+        for (index, trigger) in triggers.iter().enumerate() {
+            let unfinished = open[index].len();
             match decide(trigger, event, &chain, unfinished) {
                 Outcome::NoMatch(_) => {}
                 Outcome::Fire { source } => {
                     let firing =
                         new_firing(trigger, FiringKey::Event(event.seq), source, Some(event));
-                    open.entry(trigger.id.as_str())
-                        .or_default()
-                        .push(firings.len());
+                    open[index].push(firings.len());
                     firings.push(firing);
                 }
                 Outcome::Merge { .. } => {
-                    if let Some(&at) = open.get(trigger.id.as_str()).and_then(|list| list.last()) {
+                    if let Some(&at) = open[index].last() {
                         let firing = &mut firings[at];
                         firing.count += 1;
                         firing.last_event = Some(event.seq);
@@ -191,7 +190,7 @@ fn evaluate(
                 firings: std::mem::take(&mut firings),
                 through: event.seq,
             });
-            open.clear();
+            open.iter_mut().for_each(Vec::clear);
         }
     }
     chunks.push(Chunk {
@@ -406,10 +405,14 @@ impl IntoResponse for Refusal {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn error(status: StatusCode, message: impl Into<String>) -> Refusal {
     Refusal(status, message.into())
 }
 
+#[cold]
+#[inline(never)]
 fn store_error(err: String) -> Refusal {
     error(StatusCode::SERVICE_UNAVAILABLE, err)
 }
@@ -429,11 +432,13 @@ struct Request {
 }
 
 async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
     answer(
         state,
         Request {
-            path: uri.path().to_owned(),
-            query: uri.query().map(str::to_owned),
+            path,
+            query,
             body: None,
             writer: None,
         },
@@ -441,16 +446,18 @@ async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {
     .await
 }
 
+/// A write carries the writer the page guard found.
 async fn write(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
+    let path = uri.path().to_owned();
     answer(
         state,
         Request {
-            path: uri.path().to_owned(),
+            path,
             query: None,
             body: Some(body),
             writer: Some(writer),
@@ -513,7 +520,7 @@ fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, Refusal> 
 }
 
 fn request_id(map: &serde_json::Map<String, Value>) -> Result<String, Refusal> {
-    map.get("request_id")
+    field(map, "request_id")
         .and_then(Value::as_str)
         .filter(|id| FiringKey::manual(id).is_ok())
         .map(str::to_owned)
@@ -530,7 +537,7 @@ fn request_id(map: &serde_json::Map<String, Value>) -> Result<String, Refusal> {
 fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusal> {
     let map = body_object(body)?;
     let bad = |message: String| error(StatusCode::BAD_REQUEST, message);
-    if map.contains_key("owner") {
+    if field(&map, "owner").is_some() {
         return Err(bad(
             "owner comes from the token that sends the command; leave it out".into(),
         ));
@@ -547,11 +554,10 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
         return Err(bad(format!("unknown key {extra:?}")));
     }
     let request_id = request_id(&map)?;
-    let target = map
-        .get("trigger")
+    let target = field(&map, "trigger")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let expected_revision = match map.get("expected_revision") {
+    let expected_revision = match field(&map, "expected_revision") {
         None => None,
         Some(v) => Some(
             v.as_u64()
@@ -561,16 +567,15 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
     // The definition is stored as sent, once it parses; the evaluator parses it
     // again when it loads, so a former type name resolves the same way each time.
     let definition = || -> Result<(String, Value), Refusal> {
-        let value = map
-            .get("definition")
-            .ok_or_else(|| bad("send the trigger's definition".into()))?;
+        let value =
+            field(&map, "definition").ok_or_else(|| bad("send the trigger's definition".into()))?;
         let name = Definition::parse(value).map_err(bad)?.name;
         Ok((name, value.clone()))
     };
-    let change = match map.get("command").and_then(Value::as_str) {
+    let change = match field(&map, "command").and_then(Value::as_str) {
         Some("create") => {
             let (name, spec) = definition()?;
-            let enabled = match map.get("enabled") {
+            let enabled = match field(&map, "enabled") {
                 None => true,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(bad("enabled is true or false".into())),
@@ -583,10 +588,7 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
         }
         Some("update") => {
             let (name, spec) = definition()?;
-            TriggerChange::Update {
-                name,
-                spec,
-            }
+            TriggerChange::Update { name, spec }
         }
         Some("enable") => TriggerChange::Enable,
         Some("disable") => TriggerChange::Disable,

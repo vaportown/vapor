@@ -59,9 +59,7 @@ impl Overlap {
                 let n = limit
                     .and_then(Value::as_u64)
                     .filter(|n| (1..=u64::from(MAX_PARALLEL)).contains(n))
-                    .ok_or(format!(
-                        "overlap \"parallel\" needs \"parallel\": a number from 1 to {MAX_PARALLEL}"
-                    ))?;
+                    .ok_or("overlap \"parallel\" needs \"parallel\": a number from 1 to 64")?;
                 return Ok(Self::Parallel(n as u32));
             }
             "queue" | "replace" | "steer" => {
@@ -164,13 +162,13 @@ impl Filter {
                 }
                 "trust" => {
                     for mark in strings(item, "match.trust")? {
-                        filter.trust.push(Trust::parse(&mark).ok_or(format!(
-                            "unknown trust mark {mark:?}; use internal, declared, detected, external, or legacy"
-                        ))?);
+                        filter.trust.push(Trust::parse(&mark).ok_or(
+                            "match.trust takes internal, declared, detected, external, or legacy",
+                        )?);
                     }
                 }
                 field if ENVELOPE_FIELDS.contains(&field) => {
-                    let values = strings(item, &format!("match.{field}"))?;
+                    let values = strings(item, field)?;
                     *filter.field_mut(field) = values;
                 }
                 other => return Err(format!("unknown match field {other:?}")),
@@ -224,17 +222,31 @@ impl Filter {
     }
 }
 
+/// One key of a JSON object. Kept out of line: every lookup in a definition goes
+/// through it, and inlining the map search at each one costs binary size.
+#[inline(never)]
+pub fn field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    map.get(key)
+}
+
+/// An error about the part of a definition at `at`, such as `on[0]`.
+#[cold]
+#[inline(never)]
+fn fail(at: &str, message: &str) -> String {
+    format!("{at}: {message}")
+}
+
 fn strings(value: &Value, at: &str) -> Result<Vec<String>, String> {
     let list = value
         .as_array()
         .filter(|list| !list.is_empty() && list.len() <= 64)
-        .ok_or(format!("{at} is a list of 1 to 64 strings"))?;
+        .ok_or_else(|| fail(at, "is a list of 1 to 64 strings"))?;
     list.iter()
         .map(|v| {
             v.as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256)
                 .map(str::to_owned)
-                .ok_or(format!("{at} holds strings of 1 to 256 bytes"))
+                .ok_or_else(|| fail(at, "holds strings of 1 to 256 bytes"))
         })
         .collect()
 }
@@ -267,36 +279,39 @@ impl Action {
     fn parse(value: &Value, at: &str) -> Result<Self, String> {
         let map = value
             .as_object()
-            .ok_or(format!("{at} is an object such as {{\"emit\": \"name\"}}"))?;
-        if let Some(kind) = LATER_ACTIONS.iter().find(|k| map.contains_key(**k)) {
+            .ok_or_else(|| fail(at, "is an object such as {\"emit\": \"name\"}"))?;
+        if let Some(kind) = LATER_ACTIONS.iter().find(|k| field(map, k).is_some()) {
             return Err(format!(
                 "{at}: the {kind} action is not built yet; this daemon runs emit and notify"
             ));
         }
-        let allowed: &[&str] = if map.contains_key("emit") {
+        let allowed: &[&str] = if field(map, "emit").is_some() {
             &["emit", "data"]
-        } else if map.contains_key("notify") {
+        } else if field(map, "notify").is_some() {
             &["notify"]
         } else {
-            return Err(format!("{at} names no action; use emit or notify"));
+            return Err(fail(at, "names no action; use emit or notify"));
         };
         if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-            return Err(format!("{at}: unknown key {extra:?}"));
+            return Err(fail(at, &format!("unknown key {extra:?}")));
         }
-        if let Some(name) = map.get("emit") {
-            let name = name.as_str().filter(|n| is_name(n)).ok_or(format!(
-                "{at}: emit names the event with 1 to 64 of a-z, 0-9, -, _, and ."
-            ))?;
-            let data = match map.get("data") {
+        if let Some(name) = field(map, "emit") {
+            let name = name.as_str().filter(|n| is_name(n)).ok_or_else(|| {
+                fail(
+                    at,
+                    "emit names the event with 1 to 64 of a-z, 0-9, -, _, and .",
+                )
+            })?;
+            let data = match field(map, "data") {
                 None => None,
                 Some(Value::Object(data)) => {
                     let size = serde_json::to_vec(data).map_or(usize::MAX, |b| b.len());
                     if size > MAX_EMIT_DATA {
-                        return Err(format!("{at}: emit data is at most {MAX_EMIT_DATA} bytes"));
+                        return Err(fail(at, "emit data is at most 4096 bytes"));
                     }
                     Some(Value::Object(data.clone()))
                 }
-                Some(_) => return Err(format!("{at}: emit data is an object")),
+                Some(_) => return Err(fail(at, "emit data is an object")),
             };
             return Ok(Self::Emit {
                 name: name.to_owned(),
@@ -310,9 +325,7 @@ impl Action {
                     && t.chars().count() <= MAX_TITLE
                     && !t.chars().any(char::is_control)
             })
-            .ok_or(format!(
-                "{at}: notify is a title of 1 to {MAX_TITLE} characters on one line"
-            ))?;
+            .ok_or_else(|| fail(at, "notify is a title of 1 to 200 characters on one line"))?;
         Ok(Self::Notify {
             title: title.to_owned(),
         })
@@ -391,12 +404,12 @@ impl Definition {
         let map = value
             .as_object()
             .ok_or("a trigger definition is a JSON object")?;
-        if map.contains_key("owner") {
+        if field(map, "owner").is_some() {
             // spec[impl trigger.owner.from-token]
             return Err("owner is not part of a definition: it comes from the token that writes the trigger".into());
         }
         for (key, why) in LATER_KEYS {
-            if map.contains_key(*key) {
+            if field(map, key).is_some() {
                 return Err(format!("{key}: {why}"));
             }
         }
@@ -414,7 +427,7 @@ impl Definition {
             .get("on")
             .and_then(Value::as_array)
             .filter(|l| (1..=MAX_SOURCES).contains(&l.len()))
-            .ok_or(format!("on is a list of 1 to {MAX_SOURCES} sources"))?;
+            .ok_or("on is a list of 1 to 8 sources")?;
         let mut on: Vec<Source> = Vec::with_capacity(sources.len());
         for (i, source) in sources.iter().enumerate() {
             let parsed = parse_source(source, &format!("on[{i}]"))?;
@@ -423,9 +436,9 @@ impl Definition {
             }
             on.push(parsed);
         }
-        let overlap = match map.get("overlap") {
-            Some(value) => Overlap::parse(value, map.get("parallel"))?,
-            None if map.contains_key("parallel") => {
+        let overlap = match field(map, "overlap") {
+            Some(value) => Overlap::parse(value, field(map, "parallel"))?,
+            None if field(map, "parallel").is_some() => {
                 return Err("\"parallel\" goes only with overlap \"parallel\"".into());
             }
             None => Overlap::default(),
@@ -434,12 +447,12 @@ impl Definition {
             .get("do")
             .and_then(Value::as_array)
             .filter(|l| (1..=MAX_ACTIONS).contains(&l.len()))
-            .ok_or(format!("do is a list of 1 to {MAX_ACTIONS} actions"))?
+            .ok_or("do is a list of 1 to 8 actions")?
             .iter()
             .enumerate()
             .map(|(i, a)| Action::parse(a, &format!("do[{i}]")))
             .collect::<Result<Vec<_>, _>>()?;
-        let reentrant = match map.get("reentrant") {
+        let reentrant = match field(map, "reentrant") {
             None => false,
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("reentrant is true or false".into()),
@@ -484,17 +497,18 @@ impl Definition {
 }
 
 fn parse_source(value: &Value, at: &str) -> Result<Source, String> {
-    let map = value.as_object().ok_or(format!(
-        "{at} is an object such as {{\"event\": \"session.ended\"}}"
-    ))?;
+    let map = value
+        .as_object()
+        .ok_or_else(|| fail(at, "is an object such as {\"event\": \"session.ended\"}"))?;
     for (key, what) in [
         ("schedule", "schedule"),
         ("check", "check"),
         ("endpoint", "webhook"),
     ] {
-        if map.contains_key(key) {
-            return Err(format!(
-                "{at}: {what} sources are not built yet; this daemon runs event sources"
+        if field(map, key).is_some() {
+            return Err(fail(
+                at,
+                &format!("{what} sources are not built yet; this daemon runs event sources"),
             ));
         }
     }
@@ -502,27 +516,30 @@ fn parse_source(value: &Value, at: &str) -> Result<Source, String> {
         .keys()
         .find(|k| !matches!(k.as_str(), "id" | "event" | "match"))
     {
-        return Err(format!("{at}: unknown key {extra:?}"));
+        return Err(fail(at, &format!("unknown key {extra:?}")));
     }
     let event = map
         .get("event")
         .and_then(Value::as_str)
-        .ok_or(format!(
-            "{at}: event names an event type, such as session.ended or session.*"
-        ))?
+        .ok_or_else(|| {
+            fail(
+                at,
+                "event names an event type, such as session.ended or session.*",
+            )
+        })?
         .to_owned();
-    let types = Types::parse(&event).map_err(|e| format!("{at}: {e}"))?;
-    let id = match map.get("id") {
+    let types = Types::parse(&event).map_err(|e| fail(at, &e))?;
+    let id = match field(map, "id") {
         None => event.trim_end_matches(".*").to_owned(),
         Some(id) => id
             .as_str()
             .filter(|id| is_name(id))
-            .ok_or(format!("{at}: id is 1 to 64 of a-z, 0-9, -, _, and ."))?
+            .ok_or_else(|| fail(at, "id is 1 to 64 of a-z, 0-9, -, _, and ."))?
             .to_owned(),
     };
-    let filter = match map.get("match") {
+    let filter = match field(map, "match") {
         None => Filter::default(),
-        Some(m) => Filter::parse(m).map_err(|e| format!("{at}: {e}"))?,
+        Some(m) => Filter::parse(m).map_err(|e| fail(at, &e))?,
     };
     Ok(Source {
         id,
@@ -654,7 +671,7 @@ mod tests {
         let dup = json!({"name": "x", "on": [{"event": "session.ended"}, {"event": "session.ended"}], "do": [{"notify": "x"}]});
         assert!(def(dup).unwrap_err().contains("two sources"));
         let trust = json!({"name": "x", "on": [{"event": "session.ended", "match": {"trust": ["sure"]}}], "do": [{"notify": "x"}]});
-        assert!(def(trust).unwrap_err().contains("trust mark"));
+        assert!(def(trust).unwrap_err().contains("match.trust takes"));
         let big = json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"emit": "e", "data": {"x": "y".repeat(MAX_EMIT_DATA)}}]});
         assert!(def(big).unwrap_err().contains("at most"));
     }
