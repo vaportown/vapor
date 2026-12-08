@@ -36,7 +36,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
     if target == "x86_64-unknown-linux-gnu":
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py",
-                        str(extracted / "vapor"), str(extracted / "vapor-plugin-host")], check=True)
+                        str(extracted / "vapor"), str(extracted / "vapor-plugin-host"),
+                        str(extracted / "vapor-trail-0.2.0")], check=True)
     subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
     subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
     subprocess.run(["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], check=True, timeout=120)

@@ -166,6 +166,9 @@ else:
                 assert live["leases"] == snapshot["leases"] and live["accounts"] == snapshot["accounts"]
                 assert state.read_bytes() == state_bytes, "installer modified daemon state"
                 assert {item.name for item in installed.iterdir()} == expected_names
+                # The native Trail companion must stay executable for vapor and vapord to run it.
+                assert (installed / companion).stat().st_mode & 0o777 == 0o755
+                assert digest(installed / companion) == digest(payload / companion)
 
             # A failed second staging copy must publish neither binary and clean only owned stages.
             current = {name: ((installed / name).stat().st_ino, digest(installed / name))

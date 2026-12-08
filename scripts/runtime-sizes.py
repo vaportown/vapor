@@ -26,9 +26,16 @@ def archive(target, stage):
     }
     image = cli.stat().st_size
     total = image + helper.stat().st_size
-    print(f"{target}: runtime {image:,} bytes, all native executables {total:,} bytes")
+    print(f"{target}: runtime {image:,} bytes, Vapor native executables {total:,} bytes")
     if image > limits["imageMiB"] * 1024**2 or total > limits["executablesMiB"] * 1024**2:
         raise ValueError(f"release exceeds {limits['imageMiB']} MiB image or {limits['executablesMiB']} MiB native installation limit")
+    trails = sorted(stage.glob("vapor-trail-*"))
+    if len(trails) != 1 or not trails[0].is_file() or trails[0].is_symlink():
+        raise ValueError(f"expected one regular Vapor Trail executable in {stage}")
+    trail = trails[0].stat().st_size
+    print(f"{target}: {trails[0].name} {trail:,} bytes")
+    if trail > config["trailExecutableMiB"] * 1024**2:
+        raise ValueError(f"{trails[0].name} exceeds the {config['trailExecutableMiB']} MiB Trail executable limit")
 
 
 def measure(build, stage):
