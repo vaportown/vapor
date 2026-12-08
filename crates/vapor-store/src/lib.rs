@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod scrub;
 pub mod sqlite_ffi;
 pub mod sync_blobs;
+pub mod triggers;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -564,6 +565,7 @@ impl VaporStore {
         conn.exec_batch(include_str!("forum_clocks.sql"))?;
         conn.exec_batch(include_str!("missions.sql"))?;
         conn.exec_batch(include_str!("events.sql"))?;
+        conn.exec_batch(include_str!("triggers.sql"))?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {

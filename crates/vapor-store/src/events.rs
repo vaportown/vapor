@@ -44,7 +44,7 @@ fn text(value: Option<&str>) -> SqlVal {
     value.map_or(SqlVal::Null, SqlVal::from)
 }
 
-fn head(conn: &SqliteConn) -> Result<u64, String> {
+pub(crate) fn head(conn: &SqliteConn) -> Result<u64, String> {
     Ok(conn
         .query("SELECT seq FROM sqlite_sequence WHERE name='events'", &[])?
         .first()
@@ -105,7 +105,11 @@ fn decode(row: &SqlRow) -> Result<Event, String> {
     })
 }
 
-fn insert(conn: &SqliteConn, append: &Append, data: &str) -> Result<Option<Event>, String> {
+pub(crate) fn insert(
+    conn: &SqliteConn,
+    append: &Append,
+    data: &str,
+) -> Result<Option<Event>, String> {
     if let Some(id) = &append.id {
         let fresh = conn.execute(
             "INSERT OR IGNORE INTO event_ids(source, id, seen) VALUES (?1, ?2, ?3)",
@@ -273,6 +277,24 @@ impl VaporStore {
             head,
             gap,
         })
+    }
+
+    /// The type, subject, and cause of the event at `seq`, or `None` when retention
+    /// removed it. The trigger evaluator walks cause chains with it.
+    pub fn event_link(&self, seq: u64) -> Result<Option<(String, String, Option<u64>)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT type, subject, cause FROM events WHERE seq = ?1",
+            &[int(seq)],
+        )?;
+        Ok(rows.first().map(|row| {
+            let cause = row
+                .0
+                .get(2)
+                .and_then(SqlVal::as_i64)
+                .map(|c| c.max(0) as u64);
+            (row.get_string(0), row.get_string(1), cause)
+        }))
     }
 
     /// The latest position recorded.
