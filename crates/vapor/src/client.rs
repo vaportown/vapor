@@ -39,6 +39,10 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 /// Environment variable supplying a Vapor Cloud Bearer token.
 pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
+mod report;
+
+pub(crate) use report::{local_token_path, read_token, session_token_from_env};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
@@ -598,6 +602,8 @@ pub struct VaporClient {
     endpoint: Option<DaemonEndpoint>,
     fallback: Option<Arc<LocalPoolStore>>,
     bearer_token: Option<String>,
+    /// The wrapper's lifecycle reports, and the wrapper token they hold in memory.
+    reports: Arc<report::Reports>,
 }
 
 impl std::fmt::Debug for VaporClient {
@@ -642,6 +648,7 @@ impl VaporClient {
             endpoint: Some(endpoint),
             fallback: Some(Arc::new(fallback)),
             bearer_token,
+            reports: Arc::new(report::Reports::from_env()),
         })
     }
 
@@ -652,6 +659,7 @@ impl VaporClient {
             endpoint: Some(endpoint),
             fallback: fallback.map(Arc::new),
             bearer_token: None,
+            reports: Arc::new(report::Reports::from_env()),
         })
     }
 
@@ -661,6 +669,7 @@ impl VaporClient {
             endpoint: None,
             fallback: Some(Arc::new(local)),
             bearer_token: None,
+            reports: Arc::new(report::Reports::from_env()),
         }
     }
 
@@ -1929,13 +1938,18 @@ impl VaporClient {
             .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
     }
 
-    /// Publishes a lifecycle `PoolEvent` to `vapord` (`POST /v1/events/emit`).
+    /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
+    /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
+    /// everything on an older daemon, on `POST /v1/events/emit`.
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
         let Some(ep) = &self.endpoint else {
             return Ok(());
         };
+        if self.reports.send(ep, event).await == report::Sent::Done {
+            return Ok(());
+        }
         let payload = EmitEventRequest {
             event: event.clone(),
         };
@@ -2816,6 +2830,7 @@ exit 1
             endpoint: Some(DaemonEndpoint::parse(&format!("http://{addr}")).unwrap()),
             fallback: Some(local.clone()),
             bearer_token: None,
+            reports: Arc::new(report::Reports::from_env()),
         };
         assert!(client.import_accounts().await.is_err());
         server.await.unwrap();
@@ -3211,8 +3226,10 @@ exit 1
             Err(e) => panic!("probe connect failed: {e}"),
         }
 
+        // Sixteen v1 requests, and the GET /v2/meta a lifecycle report asks first: this
+        // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
-            for _ in 0..16 {
+            for _ in 0..17 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();

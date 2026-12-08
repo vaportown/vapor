@@ -217,6 +217,20 @@ impl VaporStore {
         result
     }
 
+    /// Whether an event with this source and id was recorded, including one that
+    /// retention has removed since.
+    // spec[impl event.envelope.identity]
+    pub fn event_id_known(&self, source: &str, id: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!guard
+            .conn
+            .query(
+                "SELECT 1 FROM event_ids WHERE source = ?1 AND id = ?2",
+                &[source.into(), id.into()],
+            )?
+            .is_empty())
+    }
+
     /// Returns retained events after `after`, in position order, at most `limit`.
     ///
     /// When retention removed positions after `after`, the page names that gap and

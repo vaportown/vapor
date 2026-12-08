@@ -4,6 +4,7 @@
 mod support;
 
 mod event_log;
+mod reports;
 mod triggers;
 
 use std::net::SocketAddr;

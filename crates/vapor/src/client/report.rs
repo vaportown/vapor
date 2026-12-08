@@ -1,0 +1,657 @@
+//! The wrapper's lifecycle reports to a daemon on this machine.
+//!
+//! A newer daemon takes them on `POST /v2/events/reports`, which it lists in
+//! `GET /v2/meta` as the `reports` feature. The first report of a session goes with
+//! the person's local token, read from the file the daemon writes beside its
+//! database, and its answer holds the session's wrapper token, which this module
+//! keeps in memory and sends with every later report. The token never reaches the
+//! client process, a file, or a log line.
+//!
+//! An older daemon answers 404, and the reports go to `POST /v1/events/emit` as they
+//! always have. When a newer daemon refuses the route for another reason, the
+//! wrapper says why once and sends that report through v1, where the log marks it
+//! `legacy` and triggers ignore it by default.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use vapor_proto::PoolEvent;
+
+use super::{CONNECT_TIMEOUT, DaemonEndpoint, IO_TIMEOUT, http_request_async_with_auth};
+
+/// Where the daemon writes the person's local token, under the home folder.
+pub(crate) fn local_token_path(home: &Path) -> PathBuf {
+    home.join(".local/share/vapor/local-token")
+}
+
+/// Reads a token file, trimmed; `None` when it is missing, unreadable, or empty.
+pub(crate) fn read_token(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+/// The session token the wrapper of an enclosing session gave this process, if any.
+pub(crate) fn session_token_from_env() -> Option<String> {
+    std::env::var("VAPOR_SESSION_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+/// Whether the wrapper reports `event` on the report route.
+pub(crate) fn reported(event: &PoolEvent) -> bool {
+    matches!(
+        event,
+        PoolEvent::SessionStarted { .. }
+            | PoolEvent::SessionEnded { .. }
+            | PoolEvent::LimitHit { .. }
+            | PoolEvent::SessionStatus { .. }
+            | PoolEvent::SessionTitle { .. }
+            | PoolEvent::HandoffCommitted(_)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Not asked yet, or the daemon could not be reached when it was.
+    Unknown,
+    Reports,
+    /// The daemon predates the route.
+    V1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The local token or the daemon's `--auth-token`: the person.
+    Person,
+    Wrapper,
+}
+
+struct State {
+    route: Route,
+    /// The wrapper token, and the session it was issued for.
+    wrapper: Option<(String, String)>,
+    /// Reasons already given for sending a report through v1.
+    told: Vec<String>,
+}
+
+/// The wrapper's side of the report route. One per client; clones share it.
+pub(crate) struct Reports {
+    state: tokio::sync::Mutex<State>,
+    /// The local token file, or `None` when no home folder is known.
+    token_file: Option<PathBuf>,
+    /// This process runs inside a session that holds a session token, so it never
+    /// sends the local token.
+    in_session: bool,
+    /// `VAPOR_AUTH_TOKEN`, for a daemon started with `--auth-token`. Never the cloud
+    /// token, which the client may hold too.
+    auth: Option<String>,
+    prefix: String,
+    next: AtomicU64,
+    /// The waits before retrying a report the daemon did not answer.
+    retries: Vec<Duration>,
+}
+
+impl std::fmt::Debug for Reports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the wrapper token.
+        f.write_str("Reports")
+    }
+}
+
+/// How a report went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// The report route took it, or it was given up after retries.
+    Done,
+    /// Send it through `POST /v1/events/emit`.
+    UseV1,
+}
+
+impl Reports {
+    /// Reports for this process: the local token under `HOME`, and no local token at
+    /// all when `VAPOR_SESSION_TOKEN` is set.
+    pub(crate) fn from_env() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let auth = std::env::var(super::AUTH_TOKEN_ENV)
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        Self::new(
+            home.as_deref().map(local_token_path),
+            session_token_from_env().is_some(),
+            auth,
+            vec![Duration::from_millis(250), Duration::from_secs(1)],
+        )
+    }
+
+    pub(crate) fn new(
+        token_file: Option<PathBuf>,
+        in_session: bool,
+        auth: Option<String>,
+        retries: Vec<Duration>,
+    ) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Self {
+            state: tokio::sync::Mutex::new(State {
+                route: Route::Unknown,
+                wrapper: None,
+                told: Vec::new(),
+            }),
+            token_file,
+            in_session,
+            auth,
+            prefix: format!("w{:x}-{nanos:x}", std::process::id()),
+            next: AtomicU64::new(1),
+            retries,
+        }
+    }
+
+    /// The reasons given so far for sending a report through v1. For tests.
+    #[cfg(test)]
+    pub(crate) async fn told(&self) -> Vec<String> {
+        self.state.lock().await.told.clone()
+    }
+
+    /// Whether the wrapper holds a wrapper token now. For tests.
+    #[cfg(test)]
+    pub(crate) async fn holds_wrapper_token(&self) -> bool {
+        self.state.lock().await.wrapper.is_some()
+    }
+
+    /// The token for one report: `VAPOR_AUTH_TOKEN` when set (`--auth-token` daemons
+    /// take nothing else), else the session's wrapper token, else the local token
+    /// from its file.
+    fn token(&self, state: &State, session: &str) -> Result<(String, Kind), String> {
+        if self.in_session {
+            return Err(
+                "VAPOR_SESSION_TOKEN is set, and a session token cannot report a session".into(),
+            );
+        }
+        if let Some(auth) = &self.auth {
+            return Ok((auth.clone(), Kind::Person));
+        }
+        if let Some((token, owner)) = &state.wrapper
+            && owner == session
+        {
+            return Ok((token.clone(), Kind::Wrapper));
+        }
+        let file = self
+            .token_file
+            .as_deref()
+            .ok_or("no home folder is set, so the daemon's local token cannot be read")?;
+        read_token(file)
+            .map(|token| (token, Kind::Person))
+            .ok_or_else(|| {
+                format!(
+                    "the daemon's local token could not be read at {}",
+                    file.display()
+                )
+            })
+    }
+
+    /// Sends one report on the route when the daemon serves it. Answers `UseV1` when
+    /// the report should go through `POST /v1/events/emit` instead.
+    pub(crate) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
+        // The local token, and the tokens it buys, never leave this machine.
+        if !ep.is_local() || !reported(event) {
+            return Sent::UseV1;
+        }
+        let Some(session) = vapor_events::map::wrapper_session(event) else {
+            return Sent::UseV1;
+        };
+        let Some(event_type) = vapor_events::map::from_pool_event(event, None)
+            .first()
+            .map(|draft| draft.event_type)
+        else {
+            return Sent::UseV1;
+        };
+        let mut state = self.state.lock().await;
+        if state.route == Route::Unknown {
+            state.route = match http_request_async_with_auth(
+                ep,
+                "GET",
+                "/v2/meta",
+                None,
+                self.auth.as_deref(),
+                CONNECT_TIMEOUT,
+                IO_TIMEOUT,
+            )
+            .await
+            {
+                Ok(answer) if answer.status == 200 => {
+                    let meta = serde_json::from_slice::<Value>(&answer.body).unwrap_or(Value::Null);
+                    let serves = meta["features"].as_array().is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
+                    });
+                    if serves { Route::Reports } else { Route::V1 }
+                }
+                // An older daemon: everything goes through v1, as it always has.
+                Ok(answer) if answer.status == 404 => Route::V1,
+                Ok(answer) => {
+                    self.tell(
+                        &mut state,
+                        format!("the daemon answered {} for /v2/meta", answer.status),
+                    );
+                    Route::V1
+                }
+                // Not reachable now: v1 fails the same way, and the next report asks again.
+                Err(_) => return Sent::UseV1,
+            };
+        }
+        if state.route == Route::V1 {
+            return Sent::UseV1;
+        }
+        let id = format!(
+            "{}-{}",
+            self.prefix,
+            self.next.fetch_add(1, Ordering::Relaxed)
+        );
+        let body = json!({ "id": id, "type": event_type, "event": event }).to_string();
+        let mut refused = false;
+        let mut retries = self.retries.iter();
+        loop {
+            let (token, kind) = match self.token(&state, session) {
+                Ok(found) => found,
+                Err(reason) => {
+                    self.tell(&mut state, reason);
+                    return Sent::UseV1;
+                }
+            };
+            let answer = http_request_async_with_auth(
+                ep,
+                "POST",
+                "/v2/events/reports",
+                Some(body.as_bytes()),
+                Some(&token),
+                CONNECT_TIMEOUT,
+                IO_TIMEOUT,
+            )
+            .await;
+            match answer {
+                Ok(answer) if answer.status == 200 => {
+                    if kind == Kind::Person
+                        && let Some(wrapper) = serde_json::from_slice::<Value>(&answer.body)
+                            .ok()
+                            .and_then(|v| v["wrapper_token"].as_str().map(str::to_owned))
+                    {
+                        state.wrapper = Some((wrapper, session.to_owned()));
+                    }
+                    return Sent::Done;
+                }
+                // The daemon was replaced by one that predates the route.
+                Ok(answer) if answer.status == 404 => {
+                    state.route = Route::V1;
+                    self.tell(&mut state, "the daemon no longer serves reports".into());
+                    return Sent::UseV1;
+                }
+                // The daemon restarted and forgot the wrapper token, or wrote a new
+                // local token: present the local token, read again, once.
+                Ok(answer) if answer.status == 401 && !refused => {
+                    refused = true;
+                    state.wrapper = None;
+                }
+                Ok(answer) if answer.status < 500 => {
+                    let error = serde_json::from_slice::<Value>(&answer.body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    self.tell(
+                        &mut state,
+                        format!("the daemon refused a report ({}): {error}", answer.status),
+                    );
+                    return Sent::UseV1;
+                }
+                // No answer, or the daemon could not store it: the same report again,
+                // which the daemon applies once however often it arrives. After the
+                // last retry it is dropped, as v1 drops what an absent daemon misses;
+                // sending it through v1 could record it a second time.
+                _ => match retries.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => return Sent::Done,
+                },
+            }
+        }
+    }
+
+    /// Says once why reports go through v1, on standard error. The terminal is in raw
+    /// mode during a session, so the line ends with a carriage return too.
+    fn tell(&self, state: &mut State, reason: String) {
+        if !state.told.contains(&reason) {
+            eprint!(
+                "vapor: this session reports through the older event route, which triggers ignore: {reason}\r\n"
+            );
+            state.told.push(reason);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vapor_proto::{AccountId, ProviderKind, SessionId};
+
+    /// One request the mock daemon received: its first line, bearer token, and body.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        line: String,
+        bearer: Option<String>,
+        body: Value,
+    }
+
+    type Handler = dyn Fn(&Seen) -> (u16, Value) + Send + Sync;
+
+    /// A daemon on loopback that answers each request with `handler` and keeps what
+    /// it received.
+    async fn mock(handler: Arc<Handler>) -> (DaemonEndpoint, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|l| l.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length || n == 0 {
+                            break (head.to_owned(), body.to_owned());
+                        }
+                    } else if n == 0 {
+                        break (text, String::new());
+                    }
+                };
+                let request = Seen {
+                    line: head.lines().next().unwrap_or_default().to_owned(),
+                    bearer: head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+                        .map(str::to_owned),
+                    body: serde_json::from_str(&body).unwrap_or(Value::Null),
+                };
+                let (status, answer) = handler(&request);
+                log.lock().unwrap().push(request);
+                let answer = answer.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let ep = DaemonEndpoint::parse(&format!("http://{addr}")).unwrap();
+        (ep, seen)
+    }
+
+    fn token_file(label: &str, token: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vapor-report-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local-token");
+        std::fs::write(&path, format!("{token}\n")).unwrap();
+        path
+    }
+
+    fn started(session: &str) -> PoolEvent {
+        PoolEvent::SessionStarted {
+            session_id: SessionId(session.into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            started_at_secs: 1,
+        }
+    }
+
+    fn ended(session: &str) -> PoolEvent {
+        PoolEvent::SessionEnded {
+            session_id: SessionId(session.into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 2,
+        }
+    }
+
+    fn meta(seen: &Seen) -> Option<(u16, Value)> {
+        (seen.line.starts_with("GET /v2/meta ")).then(|| {
+            (
+                200,
+                json!({"features": [{"name": "events"}, {"name": "reports"}]}),
+            )
+        })
+    }
+
+    fn lines(seen: &Arc<Mutex<Vec<Seen>>>) -> Vec<(String, Option<String>)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let path = s
+                    .line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                (path, s.bearer.clone())
+            })
+            .collect()
+    }
+
+    // The first report goes with the local token and its answer's wrapper token goes
+    // with every later one; the local token is not sent again, and nothing goes to
+    // v1. Off this machine, or inside a session, the local token is never read.
+    #[tokio::test]
+    async fn the_local_token_goes_once_then_the_wrapper_token_and_only_to_this_machine() {
+        let (ep, seen) = mock(Arc::new(|seen: &Seen| {
+            meta(seen).unwrap_or_else(|| match seen.bearer.as_deref() {
+                Some("local-secret") => {
+                    (200, json!({"wrapper_token": "w-1", "session_token": "s-1"}))
+                }
+                Some("w-1") => (200, json!({})),
+                _ => (401, json!({"error": "no"})),
+            })
+        }))
+        .await;
+        let reports = Reports::new(
+            Some(token_file("once", "local-secret")),
+            false,
+            None,
+            vec![],
+        );
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        assert!(reports.holds_wrapper_token().await);
+        assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::Done);
+        assert_eq!(
+            lines(&seen),
+            vec![
+                ("/v2/meta".into(), None),
+                ("/v2/events/reports".into(), Some("local-secret".into())),
+                ("/v2/events/reports".into(), Some("w-1".into())),
+            ]
+        );
+        let bodies: Vec<Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.body.clone())
+            .collect();
+        assert_eq!(bodies[1]["type"], "session.started");
+        assert_eq!(bodies[2]["type"], "session.ended");
+        assert_eq!(
+            bodies[2]["event"]["type"], "session_ended",
+            "the v1 event, as v1 emit takes it"
+        );
+        assert_ne!(bodies[1]["id"], bodies[2]["id"]);
+        // A report for another session does not borrow this session's wrapper token.
+        assert_eq!(reports.send(&ep, &ended("s2")).await, Sent::Done);
+        assert_eq!(lines(&seen)[3].1.as_deref(), Some("local-secret"));
+
+        // The client's own bearer token, which may be the cloud token, is not what a
+        // report sends: the client reports with the local token.
+        let client = super::super::VaporClient {
+            endpoint: Some(ep.clone()),
+            fallback: None,
+            bearer_token: Some("cloud-token".into()),
+            reports: Arc::new(Reports::new(
+                Some(token_file("cloud", "local-secret")),
+                false,
+                None,
+                vec![],
+            )),
+        };
+        let before = seen.lock().unwrap().len();
+        client.emit_event(&started("s3")).await.unwrap();
+        assert_eq!(
+            lines(&seen)[before..].to_vec(),
+            vec![
+                ("/v2/meta".into(), None),
+                ("/v2/events/reports".into(), Some("local-secret".into())),
+            ]
+        );
+
+        // A daemon reached over the network, or a process inside a session, reports
+        // through v1 and never reads or sends the local token.
+        let remote = DaemonEndpoint::parse("http://192.0.2.1:7845").unwrap();
+        assert_eq!(reports.send(&remote, &ended("s1")).await, Sent::UseV1);
+        let inside = Reports::new(
+            Some(token_file("inside", "local-secret")),
+            true,
+            None,
+            vec![],
+        );
+        let before = seen.lock().unwrap().len();
+        assert_eq!(inside.send(&ep, &ended("s1")).await, Sent::UseV1);
+        assert!(inside.told().await[0].contains("VAPOR_SESSION_TOKEN"));
+        assert!(
+            seen.lock().unwrap()[before..]
+                .iter()
+                .all(|s| s.bearer.as_deref() != Some("local-secret"))
+        );
+    }
+
+    // An older daemon gets v1, silently. A daemon that restarted refuses the wrapper
+    // token: the same report goes again with the local token, read afresh. A report
+    // the daemon did not answer goes again with the same id. A refusal sends that
+    // report through v1 and says why.
+    #[tokio::test]
+    async fn older_and_restarted_daemons_and_lost_answers() {
+        let (old, _) = mock(Arc::new(|_: &Seen| (404, json!({})))).await;
+        let reports = Reports::new(None, false, None, vec![]);
+        assert_eq!(reports.send(&old, &started("s1")).await, Sent::UseV1);
+        assert!(reports.told().await.is_empty());
+
+        let file = token_file("restart", "local-1");
+        let unstable = Arc::new(Mutex::new(1));
+        let fail = Arc::clone(&unstable);
+        let (ep, seen) = mock(Arc::new(move |seen: &Seen| {
+            if let Some(answer) = meta(seen) {
+                return answer;
+            }
+            if seen.body["type"] == "session.titled" && seen.bearer.as_deref() == Some("local-2") {
+                // One lost answer, then the daemon applies it.
+                let mut left = fail.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return (503, json!({"error": "busy"}));
+                }
+            }
+            if seen.body["type"] == "session.activity.changed" {
+                return (503, json!({"error": "the store is busy"}));
+            }
+            if seen.body["type"] == "harness.limit.reached" {
+                return (
+                    403,
+                    json!({"error": "a wrapper token reports only its own session"}),
+                );
+            }
+            match seen.bearer.as_deref() {
+                Some("local-1") => (200, json!({"wrapper_token": "w-1"})),
+                Some("local-2") => (200, json!({"wrapper_token": "w-2"})),
+                Some("w-2") => (200, json!({})),
+                _ => (401, json!({"error": "unknown token"})),
+            }
+        }))
+        .await;
+        let reports = Reports::new(Some(file.clone()), false, None, vec![Duration::ZERO]);
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        // The daemon restarts: it forgets w-1 and writes a new local token.
+        std::fs::write(&file, "local-2").unwrap();
+        let titled = PoolEvent::SessionTitle {
+            session_id: SessionId("s1".into()),
+            title: "t".into(),
+        };
+        assert_eq!(reports.send(&ep, &titled).await, Sent::Done);
+        let seen_now = seen.lock().unwrap().clone();
+        let tail: Vec<_> = seen_now[2..]
+            .iter()
+            .map(|s| (s.bearer.clone().unwrap_or_default(), s.body["id"].clone()))
+            .collect();
+        assert_eq!(tail.len(), 3, "{tail:?}");
+        assert_eq!(tail[0].0, "w-1", "refused after the restart");
+        assert_eq!(
+            tail[1].0, "local-2",
+            "the local token, read again; no answer"
+        );
+        assert_eq!(tail[2].0, "local-2", "the same report again");
+        assert!(
+            tail.iter().all(|(_, id)| *id == tail[0].1),
+            "one report id throughout"
+        );
+        let limit = PoolEvent::LimitHit {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            reason: "limit".into(),
+        };
+        assert_eq!(reports.send(&ep, &limit).await, Sent::UseV1);
+        assert!(reports.told().await[0].contains("only its own session"));
+        assert_eq!(
+            reports.send(&ep, &ended("s1")).await,
+            Sent::Done,
+            "the route stays in use"
+        );
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().bearer.as_deref(),
+            Some("w-2")
+        );
+        // A report the daemon never answers is dropped after its retries, never sent
+        // through v1, where it could be recorded a second time.
+        let status = PoolEvent::SessionStatus {
+            session_id: SessionId("s1".into()),
+            activity: vapor_proto::SessionActivity::Working,
+            attention: None,
+            detail: None,
+        };
+        let before = seen.lock().unwrap().len();
+        assert_eq!(reports.send(&ep, &status).await, Sent::Done);
+        assert_eq!(
+            seen.lock().unwrap().len() - before,
+            2,
+            "the report and one retry"
+        );
+        // Debug output never shows the wrapper token.
+        assert!(!format!("{reports:?}").contains("w-2"));
+        let _ = std::fs::remove_file(file);
+    }
+}

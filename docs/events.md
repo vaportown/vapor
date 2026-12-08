@@ -4,8 +4,8 @@
 
 ```console
 $ vapor event ls --type session.
-     412  2026-12-07T21:04:11.120Z  session.started             session/7f2c9a               legacy
-     413  2026-12-07T21:04:11.131Z  session.updated             session/7f2c9a               legacy
+     412  2026-12-07T21:04:11.120Z  session.started             session/7f2c9a               internal
+     413  2026-12-07T21:04:11.131Z  session.updated             session/7f2c9a               internal
 $ vapor event show 412
 $ vapor event tail --type harness.
 $ vapor event types
@@ -18,7 +18,7 @@ Every event has the same envelope:
 ```json
 {
   "seq": 412,
-  "id": "412",
+  "id": "report/sess-01/w1f2a-17e3c9d2a4b5c6d7-1",
   "source": "daemon",
   "type": "session.started",
   "time": "2026-12-07T21:04:11.120Z",
@@ -28,14 +28,15 @@ Every event has the same envelope:
   "refs": {"session": "7f2c9a", "harness": "claude:work"},
   "cause": null,
   "depth": 0,
-  "trust": "legacy",
+  "trust": "internal",
   "verified": null,
   "data": {"provider": "claude", "harness": "claude:work", "wrapper_session": "sess-01"}
 }
 ```
 
 - `subject` names what the event is about as `<kind>/<id>`: `session/<id>`, `harness/<id>`, or `lease/<token>`. A session's id is the id of its session record, the id the session list shows. The wrapper that runs a session reports its own id for it; the daemon files the report under the session record and keeps the wrapper's id in `data.wrapper_session`. A report for a wrapper session that has no record yet has the subject `wrapper-session/<id>`.
-- `trust` says how the event reached the log, and the daemon sets it. `internal` means `vapord` observed the change itself. `legacy` means it arrived through `POST /v1/events/emit`, which any local program can call. The session record update such a report causes directly is `legacy` too and names the report in `cause`. Later work the daemon does on its own, such as naming the session or waking a Mission, is recorded as `internal`.
+- `id` is the event's identity within its `source`. The daemon numbers its own events by position. A wrapper report carries `report/<wrapper session>/<report id>`, so a report the wrapper sends twice is recorded once, even after retention removed the first.
+- `trust` says how the event reached the log, and the daemon sets it. `internal` means `vapord` observed the change itself, or Vapor's wrapper reported it with its token on `POST /v2/events/reports`. `legacy` means it arrived through `POST /v1/events/emit`, which any local program can call. The session record update a report causes directly carries the report's mark and names it in `cause`. Later work the daemon does on its own, such as naming the session or waking a Mission, is recorded as `internal`.
 - `cause` is the position of the event that led to this one, when there is one.
 - `data` holds ids, states, counts, and times. It never holds prompt text, session titles, attention messages, working folders, transcript paths, harness labels, or model output. Released clients and plugins receive those through the v1 socket and plugin payloads, in the same bytes as before.
 
@@ -64,7 +65,7 @@ When `vapor.db` is busy, held by another program or by the daemon's own work wai
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v2/meta` | The features this daemon serves (`events`, and `triggers` from the build that added them), the log's identity, latest position, and lost count, and the type registry |
+| `GET /v2/meta` | The features this daemon serves (`events`, `triggers`, and `reports`, each from the build that added it), the log's identity, latest position, and lost count, and the type registry |
 | `GET /v2/events?after=SEQ` | One page of events after a position. Also takes `limit` (1 to 500), `type` (exact, or a prefix ending in `.`), `subject`, and `wait` (up to 25 seconds for a new event) |
 | `GET /v2/events/stream?after=SEQ` | A WebSocket that sends a `hello` frame, replays events after a position, and then sends each new one |
 
@@ -72,8 +73,36 @@ A page carries `next`, the position to ask after next, `head`, the latest positi
 
 The log keeps events for 30 days and at most 250,000 of them, removing the oldest first. A reader whose position is older than what remains receives a `gap` with the first and last removed positions, then the events after it. The newest state event of each harness and session stays in the database below that point, where no page reads it, so the comparison at start has something to compare with.
 
+## How the wrapper reports a session
+
+`vapor claude`, `vapor codex`, and `vapor agy` tell `vapord` when the session starts, changes activity, gets a title, switches harness, reaches a limit, and ends. A daemon that lists the `reports` feature in `/v2/meta` takes these on `POST /v2/events/reports`:
+
+```json
+{"id": "w1f2a-17e3c9d2a4b5c6d7-1", "type": "session.started", "event": {"type": "session_started", "session_id": "sess-01", ...}}
+```
+
+`event` is the same v1 event the wrapper sends to `POST /v1/events/emit`, so a report changes the session list and reaches v1 subscribers and plugins in the same bytes. `type` names the log event it is recorded as. `id` is 1 to 64 letters, digits, `-`, `_`, `.`, or `:`; a report with an id the session already used changes nothing and is answered as the first was. The body is at most 64 KiB.
+
+A daemon that answers 404 on `/v2/meta` predates the route, and the wrapper reports through v1 as before. When a newer daemon refuses a report, the wrapper prints the reason once and sends that report through v1. When the daemon does not answer, the wrapper sends the same report again, twice at most, and then drops it rather than send it through v1, where it would be recorded a second time.
+
+## Tokens
+
+Every `/v2` request that changes state sends `Authorization: Bearer <token>`. Three tokens exist at this version:
+
+| Token | Who holds it | What it may do |
+| --- | --- | --- |
+| Local token | Your own programs: the `vapor` CLI and the wrapper read it from `~/.local/share/vapor/local-token`, beside `vapor.db` | Acts as you: writes triggers, and sends any session's reports. `vapord` writes a new one at each start, in a file only your user can read |
+| Wrapper token | The wrapper of one session, in its memory only | Sends that session's reports, and nothing else. A report for another session is refused with 403 |
+| Session token | Issued with the wrapper token for the agent inside the session | Nothing yet: the daemon refuses it on reports and trigger writes with 403 and the reason |
+
+The wrapper sends its first report with the local token, and the answer carries the session's wrapper token and session token; later reports carry the wrapper token. No other answer holds a token. The tokens live in the daemon's memory, never on disk, and the wrapper never passes its token to the agent or writes it anywhere. When `vapord` restarts it forgets them, refuses the wrapper token with 401, and the wrapper sends the report again with the new local token, which returns a new pair. A daemon started with `--auth-token` takes that token on every route, so with `VAPOR_AUTH_TOKEN` set the wrapper reports with it instead.
+
+This version does not pass the session token to the agent's process. When `VAPOR_SESSION_TOKEN` is set, the CLI sends it and never reads the local token, and a wrapper started there reports through v1 and says so. An agent runs as your user and could read the local token file, as it can run any command you can; the tokens give each writer its scope on the normal path, not protection from a program that sets out to act as you.
+
+The CLI and the wrapper send the local token only to a daemon on this machine, never to one named by a network address, and never send a cloud token to the daemon. A daemon run with a non-default state path keeps its token beside its own database, where they do not look, so their writes to it need `VAPOR_AUTH_TOKEN`, and the wrapper reports to it through v1.
+
 ## Requests from web pages
 
-Every `/v2` route refuses a request that carries an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` other than the loopback address and the daemon's port, so a web page cannot read the log even when its name resolves to `127.0.0.1`. Requests that change state must also send `Content-Type: application/json` and `Authorization: Bearer <token>`, where the token is in the `local-token` file beside `vapor.db`, readable only by your user and replaced each time `vapord` starts. The [trigger](triggers.md) routes are the `/v2` routes that change state. The v1 routes keep the rules released clients depend on.
+Every `/v2` route refuses a request that carries an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` other than the loopback address and the daemon's port, so a web page cannot read the log even when its name resolves to `127.0.0.1`. Requests that change state must also send `Content-Type: application/json`, which a page cannot send without a preflight that no route grants, and one of the [tokens](#tokens). A page holds none of them and cannot reach a route even with one. The [trigger](triggers.md) routes and the report route are the `/v2` routes that change state. The v1 routes keep the rules released clients depend on.
 
 The log is not readable through Cloud Relay. `/v2/meta` is.

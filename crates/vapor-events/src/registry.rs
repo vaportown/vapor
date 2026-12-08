@@ -364,6 +364,10 @@ pub fn is_reserved(name: &str) -> bool {
 /// The feature this crate registers in `GET /v2/meta`.
 pub const EVENTS_FEATURE: &str = "events";
 
+/// The feature a daemon lists in `GET /v2/meta` when it takes the wrapper's
+/// lifecycle reports on `POST /v2/events/reports`.
+pub const REPORTS_FEATURE: &str = "reports";
+
 /// One entry of the feature list: a name with optional levels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Feature {

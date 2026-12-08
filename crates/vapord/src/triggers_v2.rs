@@ -28,6 +28,7 @@ use vapor_triggers::definition::field;
 use vapor_triggers::{Action, Armed, Definition, FiringKey, Link, Outcome, chain_triggers, decide};
 
 use crate::state::DaemonState;
+use crate::tokens::Writer;
 
 /// How many events the evaluator reads at a time.
 const PAGE: usize = 64;
@@ -44,18 +45,6 @@ const MAX_DEFINITION: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 /// The most firings `GET /v2/triggers/<id>/firings` returns.
 const MAX_FIRINGS: usize = 500;
-
-/// Who wrote a request, as its token says. The page guard adds it to every request
-/// that changes state; owners come from here and never from the request body.
-#[derive(Debug, Clone)]
-pub(crate) struct Writer {
-    pub(crate) owner: &'static str,
-}
-
-impl Writer {
-    /// The person's own token: the local token, or the daemon's `--auth-token`.
-    pub(crate) const PERSON: Self = Self { owner: "user" };
-}
 
 /// A test hook that sees the store and the host, run once.
 #[cfg(test)]
@@ -555,13 +544,27 @@ async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {
     .await
 }
 
-/// A write carries the writer the page guard found.
+/// A write carries the writer the page guard found. Only the person writes, fires,
+/// or tests a trigger in this version: a wrapper token is for its session's reports,
+/// and a session token's owner rules for agents are not built yet, so both are
+/// refused here with the reason rather than acting as the person.
+// spec[impl trigger.write.token]
 async fn write(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
+    if writer != Writer::Person {
+        return error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} cannot write, fire, or test triggers in this version of Vapor; the person does, with the local token",
+                writer.kind()
+            ),
+        )
+        .into_response();
+    }
     let path = uri.path().to_owned();
     answer(
         state,
@@ -746,9 +749,14 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
             "name the trigger to change with \"trigger\"".into()
         }));
     }
+    let owner = match writer {
+        Writer::Person => vapor_store::triggers::PERSON.to_owned(),
+        Writer::Wrapper { session } => format!("wrapper/{session}"),
+        Writer::Session { session } => format!("session/{session}"),
+    };
     let cmd = TriggerCommand {
         request_id,
-        owner: writer.owner.to_owned(),
+        owner,
         target,
         expected_revision,
         change,
@@ -774,6 +782,7 @@ fn command(
         .map_err(|err| match err {
             TriggerError::NotFound(m) => error(StatusCode::NOT_FOUND, m),
             TriggerError::Conflict(m) => error(StatusCode::CONFLICT, m),
+            TriggerError::Forbidden(m) => error(StatusCode::FORBIDDEN, m),
             TriggerError::Store(m) => store_error(m),
         })?;
     if let Some(seq) = written.head {
@@ -952,7 +961,7 @@ mod tests {
         let name = definition.name.clone();
         let cmd = TriggerCommand {
             request_id: format!("create-{name}"),
-            owner: Writer::PERSON.owner.into(),
+            owner: vapor_store::triggers::PERSON.into(),
             target: None,
             expected_revision: None,
             change: TriggerChange::Create {
@@ -1158,7 +1167,7 @@ mod tests {
     ) {
         let cmd = TriggerCommand {
             request_id: request.into(),
-            owner: Writer::PERSON.owner.into(),
+            owner: vapor_store::triggers::PERSON.into(),
             target: Some(target.into()),
             expected_revision: None,
             change,
@@ -1394,6 +1403,33 @@ mod tests {
             fire(&state, &db, &id, &body("d")),
             Err(Refusal(StatusCode::NOT_FOUND, _))
         ));
+    }
+
+    // Retention removes a firing once the evaluator has passed its event, and a pass
+    // after that never fires on the event again.
+    // spec[verify trigger.fire.once]
+    #[tokio::test]
+    async fn a_pruned_firing_never_fires_again() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        create(&state, "on-end");
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        assert_eq!(state.run_triggers().await.unwrap(), 1);
+        let db = state.vapor_store().unwrap();
+        let everything = vapor_store::triggers::TriggerRetention {
+            max_age_ms: 0,
+            kept_per_trigger: 0,
+            min_age_ms: 0,
+        };
+        let later = now().millis() + 1;
+        assert!(
+            db.prune_triggers_until(everything, later, &|| false)
+                .unwrap()
+                >= 1
+        );
+        assert!(firings_of(&state, "on-end").is_empty());
+        assert_eq!(state.run_triggers().await.unwrap(), 0);
+        assert_eq!(count(&state, "user.finished"), 1);
     }
 
     // Retention removed events before the evaluator read them: they are not
