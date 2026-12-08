@@ -188,7 +188,7 @@ mod harness {
             );
             return 0;
         }
-        let mut selected: Vec<Trial> = trials
+        let selected: Vec<Trial> = trials
             .iter()
             .copied()
             .filter(|_| !args.ignored_only)
@@ -197,11 +197,12 @@ mod harness {
             })
             .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
             .collect();
-        selected.sort_unstable_by_key(|(name, _)| *name);
         let filtered_out = trials.len() - selected.len();
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         if args.list {
-            for (name, _) in &selected {
+            let mut names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+            names.sort_unstable();
+            for name in names {
                 println!("{name}: test");
             }
             if !args.terse {
@@ -723,7 +724,7 @@ mod unix_e2e {
         );
 
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -815,20 +816,26 @@ mod unix_e2e {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let (events, sink) = event_log();
-        run_blocked_handoff(&dir, ProviderKind::Claude, Some(rx), move |event| {
-            if let PoolEvent::SessionStatus { activity, .. } = &event {
-                match activity {
-                    SessionActivity::NeedsYou => {
-                        let _ = tx.send(vec![b'r', b'\r']);
+        run_blocked_handoff(
+            &dir,
+            ProviderKind::Claude,
+            QUICK_STEP,
+            Some(rx),
+            move |event| {
+                if let PoolEvent::SessionStatus { activity, .. } = &event {
+                    match activity {
+                        SessionActivity::NeedsYou => {
+                            let _ = tx.send(vec![b'r', b'\r']);
+                        }
+                        SessionActivity::Working => {
+                            let _ = tx.send(vec![b'x']);
+                        }
+                        SessionActivity::Idle => {}
                     }
-                    SessionActivity::Working => {
-                        let _ = tx.send(vec![b'x']);
-                    }
-                    SessionActivity::Idle => {}
                 }
-            }
-            sink(event);
-        });
+                sink(event);
+            },
+        );
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -858,7 +865,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
@@ -925,6 +932,12 @@ mod unix_e2e {
         } else {
             READ_ENTER
         };
+        // Vapor reports a reply it cannot read as unconfirmed, as it would a late reply.
+        let step = if reason == "submitted" {
+            QUICK_STEP
+        } else {
+            ANSWER_STEP
+        };
         let response = frame_file(&dir, "response", response);
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
@@ -947,7 +960,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, provider, None, sink);
+        let captured = run_blocked_handoff(&dir, provider, step, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert_eq!(
@@ -997,7 +1010,7 @@ mod unix_e2e {
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, None, sink);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         assert!(captured.contains("BEFORE_TYPING=[]"), "{captured}");
         assert!(
             captured.contains(&format!(
@@ -1031,9 +1044,20 @@ mod unix_e2e {
             .collect()
     }
 
+    /// Pace step for a replacement whose outcome does not depend on how soon it answers.
+    const QUICK_STEP: Duration = Duration::from_millis(12);
+
+    /// Pace step for a replacement that has to answer inside one of Vapor's windows. Vapor
+    /// presses Enter once seven steps pass with nothing drawn after the typed handoff, as it
+    /// must for a client that echoes late, and after Enter it waits fourteen steps for the
+    /// screen to change before calling the handoff unconfirmed. At 12 ms steps those windows
+    /// were 84 ms and 168 ms, which a loaded runner missed.
+    const ANSWER_STEP: Duration = Duration::from_millis(40);
+
     fn run_blocked_handoff(
         dir: &Path,
         provider: ProviderKind,
+        step: Duration,
         input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
         sink: impl Fn(PoolEvent) + Send + Sync + 'static,
     ) -> String {
@@ -1064,7 +1088,7 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-credits".to_string());
         config.pace = fast_pace();
-        config.pace.enter_delay = Duration::from_millis(12);
+        config.pace.enter_delay = step;
         config.pace.needs_you_hold = Duration::from_millis(20);
         config.answer_status_query = true;
         config.handoff_dir = dir.join("handoffs");
@@ -1369,25 +1393,44 @@ mod unix_e2e {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
 
-        // The question names a folder the session was not started in. The mock waits half a second
-        // for a key (a timed read) and reports any it gets.
+        // The question names a folder the session was not started in. The mock keeps it on
+        // screen until Vapor reports that it needs the person, then reports every key
+        // queued by then or sent in the next 0.1 s. A fixed wait here was shorter than a
+        // loaded runner takes to report, so the session ended before the report.
         let script = dir.join("mock_claude.sh");
         let question = frame_file(
             &dir,
             "question",
             &claude_folder_question("/srv/somewhere-else", false),
         );
+        let fifo = dir.join("needs-you.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
-                 stty -icanon -echo min 0 time 2\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo\n\
                  cat '{question}'\n\
-                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 IFS= read -r ack < '{fifo}' || exit 2\n\
+                 stty min 0 time 1\n\
+                 keys=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
-                 exit 0\n"
+                 exit 0\n",
+                fifo = fifo.display(),
             ),
         );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
 
         let store = LocalPoolStore::in_memory();
         store
@@ -1407,7 +1450,18 @@ mod unix_e2e {
                 spec.program = script_str.clone();
                 spec
             })
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    }
+                ) {
+                    (&ack).write_all(b"needs you\n").unwrap();
+                }
+                sink(event);
+            })
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
@@ -1566,25 +1620,27 @@ mod unix_e2e {
     }
 
     /// Every test in this file. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list.
+    /// `real_pty_` function here is missing from this list. It starts the tests in this
+    /// order, so the list runs from slowest to fastest: a long test started last would
+    /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
-        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
-        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
-        real_pty_rotation_reports_a_codex_refusal_after_enter,
-        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
-        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
-        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
-        real_pty_answers_the_launch_folder_question_for_its_own_folder,
-        real_pty_reports_the_clients_window_title_without_its_animated_glyph,
-        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
+        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
+        real_pty_rotation_reports_a_codex_refusal_after_enter,
+        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_types_nothing_when_auto_continue_is_off,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_reports_the_clients_window_title_without_its_animated_glyph,
+        real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
     ];
 }
