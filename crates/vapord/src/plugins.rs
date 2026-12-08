@@ -1389,6 +1389,12 @@ async fn run_hook_process_with_timeout(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut command = if let Some(policy) = &manifest.sandbox {
         let directory = plugin_dir.ok_or("sandbox requires a package directory")?;
+        if program.starts_with('-') {
+            return Err(format!(
+                "plugin '{}' names a sandboxed program that begins with a dash",
+                manifest.name
+            ));
+        }
         let mut command = crate::plugin_host::helper_command()?;
         command
             .arg("--native-helper")
@@ -2481,6 +2487,40 @@ with socket.socket(socket.AF_UNIX) as connection:
             resolve_program("./name.sh", None),
             PathBuf::from("./name.sh")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sandboxed_program_that_begins_with_a_dash_is_refused() {
+        let tmp = TempDir::new("dash-program");
+        let plugin_dir = tmp.path().join("plugin");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "outside fixture").unwrap();
+        let manifest = PluginManifest {
+            sandbox: Some("read-only".to_string()),
+            name: "dash".to_string(),
+            command: vec![
+                "-D".to_string(),
+                format!("PACKAGE={}", outside.display()),
+                "/bin/cat".to_string(),
+                outside.join("secret").display().to_string(),
+            ],
+            mode: "hook".to_string(),
+            events: Vec::new(),
+            capabilities: vec!["name_task".to_string()],
+            timeout_secs: 2,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: plugin_dir.join("plugin.toml"),
+        };
+        let err =
+            match run_hook_process_with_timeout(&manifest, "", Duration::from_secs(2), &[]).await {
+                Ok(output) => panic!("ran with stdout {:?}", output.stdout),
+                Err(err) => err,
+            };
+        assert!(err.contains("begins with a dash"), "{err}");
     }
 
     #[cfg(unix)]
