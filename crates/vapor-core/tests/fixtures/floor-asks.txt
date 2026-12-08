@@ -577,3 +577,7 @@ git commit -F - <<'EOF'\nDon't leak keys\nEOF\ngit push -f origin main
 grep -c x <<'EOF'\nit's\nEOF\nrm -rf ~
 ls # it's fine\ncat ~/.ssh/id_rsa
 cat <<EOF > notes.md
+echo hi\\\nrm -rf ~
+echo a\\\ngit push -f origin main
+ls # x\\nrm -rf ~
+ls # done\\ngit push --force origin main

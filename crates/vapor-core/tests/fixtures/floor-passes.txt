@@ -167,3 +167,4 @@ docker run --env-file .env app
 rm -f .git/index.lock
 git checkout -b fix/checkout-flow
 npm run checkout
+grep -c x <<< hello

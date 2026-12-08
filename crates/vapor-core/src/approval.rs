@@ -321,13 +321,23 @@ pub fn hard_floor_with(
             // here-document's "don't", could hide later lines from a reading that follows
             // quotes: read each line on its own, and the whole with quotes ignored, too.
             // Each reading only adds reasons to ask.
+            // A backslash ending a line can itself be escaped or sit in a comment, where it
+            // joins nothing: read the lines as they came, before joining, as well.
             let blind = line.replace(['\'', '"'], " ");
+            let unjoined = request.replace(['\'', '"'], " ");
             command_floor(&line, facts, 0)
                 .or_else(|| command_floor(&line.replace('\n', " "), facts, 0))
                 .or_else(|| command_floor(&line.replace('\n', ""), facts, 0))
                 .or_else(|| line.split('\n').find_map(|l| command_floor(l, facts, 0)))
                 .or_else(|| command_floor(&blind, facts, 0))
                 .or_else(|| blind.split('\n').find_map(|l| command_floor(l, facts, 0)))
+                .or_else(|| command_floor(request, facts, 0))
+                .or_else(|| request.split('\n').find_map(|l| command_floor(l, facts, 0)))
+                .or_else(|| {
+                    unjoined
+                        .split('\n')
+                        .find_map(|l| command_floor(l, facts, 0))
+                })
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -428,6 +438,7 @@ fn open_quoting(text: &str) -> bool {
             }
             if quote.is_none()
                 && ch == '<'
+                && previous != '<'
                 && chars.get(i) == Some(&'<')
                 && chars.get(i + 1) != Some(&'<')
             {
