@@ -156,6 +156,9 @@ pub(crate) struct RunNotes {
     /// Tests set the wait before a troubled firing is tried again.
     #[cfg(test)]
     pub(crate) retry: StdMutex<Option<Duration>>,
+    /// Tests run this as a firing's task leaves, once the live map shows it.
+    #[cfg(test)]
+    left: StdMutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl std::fmt::Debug for RunNotes {
@@ -196,24 +199,7 @@ impl RunNotes {
 
     fn note_trouble_reason(&self, id: &str, reason: String) -> Duration {
         let first = self.first_retry();
-        let mut live = self.live();
-        let attempts = live.troubled.get(id).map_or(0, |t| t.attempts) + 1;
-        let wait = if attempts > MAX_ATTEMPTS {
-            RETRY_MAX
-        } else {
-            first
-                .saturating_mul(1 << (attempts - 1).min(16))
-                .min(RETRY_MAX)
-        };
-        live.troubled.insert(
-            id.to_owned(),
-            Trouble {
-                reason,
-                until: Instant::now() + wait,
-                attempts,
-            },
-        );
-        wait
+        note_trouble_in(&mut self.live(), first, id, reason)
     }
 
     fn first_retry(&self) -> Duration {
@@ -223,6 +209,30 @@ impl RunNotes {
         }
         RETRY_FIRST
     }
+}
+
+/// Records that a firing's store work failed once more and returns how long it
+/// waits: `first`, doubled after each failure up to [`RETRY_MAX`]. The last of
+/// [`MAX_ATTEMPTS`] failures waits for nothing, since the next admission settles
+/// the firing; a firing that cannot be settled waits [`RETRY_MAX`] each time.
+fn note_trouble_in(live: &mut Live, first: Duration, id: &str, reason: String) -> Duration {
+    let attempts = live.troubled.get(id).map_or(0, |t| t.attempts) + 1;
+    let wait = match attempts.cmp(&MAX_ATTEMPTS) {
+        std::cmp::Ordering::Greater => RETRY_MAX,
+        std::cmp::Ordering::Equal => Duration::ZERO,
+        std::cmp::Ordering::Less => first
+            .saturating_mul(1 << (attempts - 1).min(16))
+            .min(RETRY_MAX),
+    };
+    live.troubled.insert(
+        id.to_owned(),
+        Trouble {
+            reason,
+            until: Instant::now() + wait,
+            attempts,
+        },
+    );
+    wait
 }
 
 /// How much of each stream a command's firing keeps.
@@ -303,7 +313,7 @@ async fn run_in_sandbox(job: Job) -> Ran {
     }
     let mut command = match crate::plugin_host::helper_command() {
         Ok(command) => command,
-        Err(err) => return Ran::ended(Ended::Failed(err)),
+        Err(err) => return Ran::ended(Ended::Failed(logged(SANDBOX_MISSING.into(), &err))),
     };
     let (program, args) = job.argv.split_first().unwrap_or((&job.argv[0], &[]));
     command
@@ -318,7 +328,7 @@ async fn run_in_sandbox(job: Job) -> Ran {
     command.process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) => return Ran::ended(Ended::Failed(format!("could not start: {err}"))),
+        Err(err) => return Ran::ended(Ended::Failed(start_trouble(&err))),
     };
     let deadline = tokio::time::Instant::now() + job.timeout;
     let keep = KEEP;
@@ -342,8 +352,32 @@ async fn run_in_sandbox(job: Job) -> Ran {
             }
         }
         Err(crate::plugins::Stopped::TimedOut(_)) => Ran::ended(Ended::TimedOut),
-        Err(crate::plugins::Stopped::Failed(err)) => Ran::ended(Ended::Failed(err)),
+        Err(crate::plugins::Stopped::Failed(err)) => {
+            Ran::ended(Ended::Failed(logged(LOST_TRACK.into(), &err)))
+        }
     }
+}
+
+/// Why a command did not run when the daemon could not find its sandbox helper.
+const SANDBOX_MISSING: &str = "the daemon could not find its sandbox helper";
+/// Why a command's end is not known when the daemon could not read its output or
+/// wait for it.
+const LOST_TRACK: &str = "the daemon could not read the command's output or wait for it to end";
+
+/// A firing's reason, which any local program can read, for a command that could
+/// not start: the kind of failure, never the error's own text, which can name a
+/// file. The full text goes to the daemon's log.
+fn start_trouble(err: &std::io::Error) -> String {
+    logged(
+        format!("the command could not start ({})", err.kind()),
+        &err.to_string(),
+    )
+}
+
+/// Logs `detail` and returns `reason`, a fixed account of it for a firing.
+fn logged(reason: String, detail: &str) -> String {
+    eprintln!("vapord: trigger command: {reason}: {detail}");
+    reason
 }
 
 /// Kept output with a mark where it was cut.
@@ -691,8 +725,9 @@ fn store_trouble(err: &str) -> String {
 }
 
 /// Settles a firing whose store work failed [`MAX_ATTEMPTS`] times, so its trigger
-/// is not held for ever: failed with the reason, or unknown when a command was in
-/// flight. Returns whether it was settled.
+/// is not held for ever: unknown when a command was in flight, since its end could
+/// not be recorded, and failed otherwise. A change to the trigger meanwhile leaves
+/// an unknown result unknown. Returns whether it was settled.
 fn give_up(
     state: &DaemonState,
     db: &VaporStore,
@@ -700,33 +735,43 @@ fn give_up(
     firing: &FiringRow,
     trouble: &str,
 ) -> Result<bool, String> {
-    let reason = format!("{trouble} {MAX_ATTEMPTS} times; it is not tried again");
     let mut results = match &firing.result {
         Some(Value::Array(list)) => list.clone(),
         _ => Vec::new(),
     };
-    let mut effects = Vec::new();
-    if results.last().is_some_and(|r| r["run"] == "running") {
+    let done = if results.last().is_some_and(|r| r["run"] == "running") {
         let index = results.len() - 1;
         results[index] = json!({ "run": "unknown" });
         let trigger = triggers.iter().find(|t| t.id == firing.trigger);
         let name = trigger.map_or("", |t| t.definition.name.as_str());
-        effects.push(ended_event(
+        let report = ended_event(
             &state.host_id().0,
             firing,
             name,
             index,
             true,
             json!({ "outcome": "unknown" }),
-        )?);
-    }
-    let done = db.finish_firing(
-        &firing.id,
-        &effects,
-        Some(&reason),
-        &Value::Array(results),
-        now(),
-    )?;
+        )?;
+        let reason = format!(
+            "{trouble} {MAX_ATTEMPTS} times, so whether the command finished is not known; it is not run again"
+        );
+        db.finish_unknown(
+            &firing.id,
+            &[report],
+            &reason,
+            &Value::Array(results),
+            now(),
+        )?
+    } else {
+        let reason = format!("{trouble} {MAX_ATTEMPTS} times; it is not tried again");
+        db.finish_firing(
+            &firing.id,
+            &[],
+            Some(&reason),
+            &Value::Array(results),
+            now(),
+        )?
+    };
     if let Some((_, Some(seq))) = done {
         state.event_log().note_head(seq);
     }
@@ -767,16 +812,26 @@ impl Drop for Leaving {
             (!self.done).then(|| "the task running the firing's actions failed".to_owned())
         });
         let notes = &self.state.triggers().runs;
-        let stopping = {
+        let first = notes.first_retry();
+        // One change to the map, so an admission never sees the firing neither
+        // live nor waiting: it would settle or claim what is due a wait.
+        let (stopping, wait) = {
             let mut live = notes.live();
             live.firings.remove(&self.id);
-            if trouble.is_none() {
-                // It ended cleanly: settled, finished, or put back to wait by shutdown.
-                live.troubled.remove(&self.id);
-            }
-            live.stopping
+            let wait = match trouble {
+                Some(reason) => Some(note_trouble_in(&mut live, first, &self.id, reason)),
+                None => {
+                    // It ended cleanly: settled, finished, or put back to wait by shutdown.
+                    live.troubled.remove(&self.id);
+                    None
+                }
+            };
+            (live.stopping, wait)
         };
-        let wait = trouble.map(|reason| notes.note_trouble_reason(&self.id, reason));
+        #[cfg(test)]
+        if let Some(left) = &*notes.left.lock().unwrap_or_else(|e| e.into_inner()) {
+            left();
+        }
         notes.ended.notify_waiters();
         if stopping {
             return;
@@ -1860,10 +1915,10 @@ mod tests {
     }
 
     // R3: each failed attempt at a firing's store work doubles the wait before the
-    // next, the count is kept across claims, and after MAX_ATTEMPTS the firing is
-    // settled as failed with a reason that names the kind of failure and no path,
-    // so its trigger is not held for ever. The test moves each wait's end instead
-    // of sleeping.
+    // next, the count is kept across claims, and the last of MAX_ATTEMPTS failures
+    // waits for nothing: the firing is settled at once as failed, with a reason that
+    // names the kind of failure and no path, so its trigger is not held for ever.
+    // The test moves each wait's end instead of sleeping.
     #[tokio::test]
     async fn a_firing_whose_store_work_keeps_failing_waits_longer_then_fails() {
         let dir = temp_dir("backoff");
@@ -1877,22 +1932,33 @@ mod tests {
              WHEN NEW.result LIKE '%\"running\"%' \
              BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
         );
+        // Each wait as the failed attempt's task leaves, in whole seconds.
+        let waits = Arc::new(StdMutex::new(Vec::new()));
+        let (seen, notes) = (Arc::clone(&waits), state.clone());
+        *state.triggers().runs.left.lock().unwrap() = Some(Box::new(move || {
+            let live = notes.triggers().runs.live();
+            let trouble = live.troubled.values().next().unwrap();
+            let left = trouble.until.saturating_duration_since(Instant::now());
+            seen.lock()
+                .unwrap()
+                .push((trouble.attempts, left.as_secs_f64().ceil() as u64));
+        }));
         ended(&state);
         state.run_triggers().await.unwrap();
-        let mut waits = Vec::new();
-        for attempt in 1..=MAX_ATTEMPTS {
+        for _ in 1..MAX_ATTEMPTS {
             state.runs_settled(0).await;
-            {
-                let mut live = state.triggers().runs.live();
-                let trouble = live.troubled.values_mut().next().unwrap();
-                assert_eq!(trouble.attempts, attempt);
-                let left = trouble.until.saturating_duration_since(Instant::now());
-                waits.push(left.as_secs_f64().ceil() as u64);
+            for trouble in state.triggers().runs.live().troubled.values_mut() {
                 trouble.until = Instant::now();
             }
             state.start_runs().await;
         }
-        assert_eq!(waits, vec![1, 2, 4, 8, 16]);
+        state.runs_settled(0).await;
+        // The admission the last failure asked for, or this one, settles it.
+        state.start_runs().await;
+        assert_eq!(
+            *waits.lock().unwrap(),
+            vec![(1, 1), (2, 2), (3, 4), (4, 8), (5, 0)]
+        );
         let firing = &firings_of(&state, "r")[0];
         assert_eq!(firing.state, "failed");
         assert_eq!(
@@ -1903,6 +1969,99 @@ mod tests {
         );
         assert!(started.try_recv().is_err(), "the command never started");
         assert!(state.triggers().runs.live().troubled.is_empty());
+        *state.triggers().runs.left.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // F1: a firing given up on while its command was in flight is unknown, since
+    // the command's end could not be recorded: its run entry is unknown, the end is
+    // reported as unknown, and the reason says why. A change to the trigger
+    // meanwhile does not hide that.
+    // spec[verify trigger.fire.unknown-reported]
+    #[tokio::test]
+    async fn a_firing_given_up_with_its_command_in_flight_is_unknown() {
+        for changed in [false, true] {
+            let dir = temp_dir(&format!("give-up-{changed}"));
+            let state = file_state(&dir);
+            let mut started = held(&state);
+            create_with(&state, runner_spec("r", json!({})));
+            state.run_triggers().await.unwrap();
+            sql(
+                &state,
+                "CREATE TRIGGER no_end BEFORE UPDATE OF result ON trigger_firings \
+                 WHEN OLD.result LIKE '%\"running\"%' \
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+            );
+            ended(&state);
+            state.run_triggers().await.unwrap();
+            let (_, end) = started.recv().await.unwrap();
+            end.send(exited(0, "")).unwrap();
+            state.runs_settled(0).await;
+            assert_eq!(firings_of(&state, "r")[0].state, "running");
+            for trouble in state.triggers().runs.live().troubled.values_mut() {
+                trouble.attempts = MAX_ATTEMPTS;
+                trouble.until = Instant::now();
+            }
+            sql(&state, "DROP TRIGGER no_end");
+            if changed {
+                let off = Bytes::from_static(
+                    br#"{"request_id": "off", "command": "disable", "trigger": "r"}"#,
+                );
+                crate::triggers_v2::tests::command_as(&state, &Writer::Person, &off).unwrap();
+            }
+            state.start_runs().await;
+            let firing = &firings_of(&state, "r")[0];
+            assert_eq!(firing.state, "unknown", "changed: {changed}");
+            assert_eq!(firing.result.as_ref().unwrap()[1]["run"], "unknown");
+            assert_eq!(
+                firing.reason.as_deref(),
+                Some(
+                    "the daemon could not record the firing (a database error) 5 times, so whether the command finished is not known; it is not run again"
+                )
+            );
+            assert_eq!(count(&state, "trigger.action.failed"), 1);
+            assert_eq!(count(&state, "user.after"), 0);
+            assert!(state.triggers().runs.live().troubled.is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // F4: a firing's task records its trouble in the same change to the live map
+    // that removes it, so an admission right after it leaves finds it waiting: it
+    // neither settles it as stopped by the daemon nor claims it again at once.
+    #[tokio::test]
+    async fn an_admission_as_a_troubled_task_leaves_finds_it_waiting() {
+        let dir = temp_dir("leave-trouble");
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        sql(
+            &state,
+            "CREATE TRIGGER no_end BEFORE UPDATE OF result ON trigger_firings \
+             WHEN OLD.result LIKE '%\"running\"%' AND NEW.result NOT LIKE '%\"unknown\"%' \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        // Only the command's end is refused: settling the firing unknown would work.
+        let admitted = state.clone();
+        *state.triggers().runs.left.lock().unwrap() =
+            Some(Box::new(move || assert_eq!(admit(&admitted), 0)));
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (_, end) = started.recv().await.unwrap();
+        end.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        *state.triggers().runs.left.lock().unwrap() = None;
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "running", "{:?}", firing.reason);
+        assert!(
+            state
+                .triggers()
+                .runs
+                .live()
+                .troubled
+                .contains_key(&firing.id)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1956,6 +2115,20 @@ mod tests {
         assert_eq!(firings_of(&state, "r")[0].state, "starting");
         assert!(started.try_recv().is_err());
         state.triggers().runs.live().firings.remove(&id);
+    }
+
+    // A reason for a command that could not start or be followed names the kind of
+    // failure, never the error's text, which can name a file on this machine.
+    #[test]
+    fn a_reason_for_a_command_that_could_not_run_names_no_path() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/private/folder/triggers/r/run.sh",
+        );
+        assert_eq!(
+            start_trouble(&err),
+            "the command could not start (permission denied)"
+        );
     }
 
     // The cap applies where a command's output is read: 2048 bytes of each stream

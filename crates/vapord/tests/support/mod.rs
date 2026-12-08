@@ -17,10 +17,20 @@ pub fn in_installed_layout() -> bool {
 /// need it share one process. Returns `false` inside that copy.
 #[allow(dead_code)]
 pub fn rerun_tests_in_installed_layout(tests: &[&str]) -> bool {
-    let exe = std::env::current_exe().unwrap();
     if in_installed_layout() {
         return false;
     }
+    if let Err(failed) = installed_copy(tests) {
+        panic!("{failed}");
+    }
+    true
+}
+
+/// Runs `tests` in one copy of this binary in the installed layout and fails
+/// unless each of them ran there and passed. The error holds the copy's output.
+#[allow(dead_code)]
+pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().unwrap();
     let dir = std::env::temp_dir().join(format!(
         "vapor-installed-test-{}-{}",
         std::process::id(),
@@ -37,13 +47,22 @@ pub fn rerun_tests_in_installed_layout(tests: &[&str]) -> bool {
             std::fs::copy(source, target).unwrap();
         }
     }
-    let status = std::process::Command::new(installed)
+    let output = std::process::Command::new(installed)
         .arg("--exact")
         .args(tests)
-        .arg("--nocapture")
-        .status()
+        .output()
         .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(status.success(), "installed page fixture failed");
-    true
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<&&str> = tests
+        .iter()
+        .filter(|test| !stdout.contains(&format!("test {test} ... ok")))
+        .collect();
+    if output.status.success() && missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the installed copy did not run and pass {missing:?}\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }

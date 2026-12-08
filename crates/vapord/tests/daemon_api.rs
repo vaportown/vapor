@@ -41,6 +41,46 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static NATIVE_FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
+/// The tests that need the daemon beside its sandbox helper, as installed. They
+/// run together in one copy of this binary in that layout, which the first of them
+/// to run here starts; the other waits for its result. The copy fails unless each
+/// of them ran in it and passed.
+#[cfg(unix)]
+const INSTALLED: [&str; 2] = [
+    "dispatch_persists_model_title_and_content_addressed_icon",
+    "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
+];
+#[cfg(unix)]
+static INSTALLED_COPY: tokio::sync::OnceCell<Result<(), String>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Outside the installed copy, runs it once for every test in [`INSTALLED`] and
+/// returns `true` when each passed there, so the caller returns. Inside the copy,
+/// returns `false` and the caller runs its body.
+#[cfg(unix)]
+pub(crate) async fn ran_in_installed_copy() -> bool {
+    if support::in_installed_layout() {
+        return false;
+    }
+    let ran = INSTALLED_COPY
+        .get_or_init(|| async {
+            // The copy starts native fixtures for each test in it.
+            #[cfg(target_os = "macos")]
+            let _slots = NATIVE_FIXTURES
+                .acquire_many(INSTALLED.len() as u32)
+                .await
+                .unwrap();
+            tokio::task::spawn_blocking(|| support::installed_copy(&INSTALLED))
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()))
+        })
+        .await;
+    if let Err(failed) = ran {
+        panic!("{failed}");
+    }
+    true
+}
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -3170,16 +3210,11 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
-    #[cfg(target_os = "macos")]
-    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    // The trigger command test needs the installed layout too and shares this
-    // copy of the binary, so the suite starts one.
-    if support::rerun_tests_in_installed_layout(&[
-        "dispatch_persists_model_title_and_content_addressed_icon",
-        "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
-    ]) {
+    if ran_in_installed_copy().await {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use axum::{Json, Router, routing::post};
     use base64::Engine;
     let root = std::path::Path::new("/tmp").join(format!("vapor-name-{}", std::process::id()));

@@ -704,12 +704,14 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
         "-D",
         "PACKAGE=/",
     ];
-    // The daemon finds the sandbox helper beside its own executable, as installed:
-    // `dispatch_persists_model_title_and_content_addressed_icon` runs this test in
-    // the copy of this binary it starts in that layout.
-    if !crate::support::in_installed_layout() {
+    // The daemon finds the sandbox helper beside its own executable, as installed,
+    // so this runs in the one copy of this binary in that layout that it shares
+    // with the other tests needing it.
+    if crate::ran_in_installed_copy().await {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let _slot = crate::NATIVE_FIXTURES.acquire().await.unwrap();
     let dir = temp_dir("run");
     let state =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
