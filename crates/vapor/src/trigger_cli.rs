@@ -325,40 +325,42 @@ fn answer(status: u16, body: &[u8], what: &str) -> Result<Value, String> {
     Err(format!("The daemon refused to {what}: {message}."))
 }
 
-async fn get(client: &VaporClient, path: &str, what: &str) -> Result<Value, String> {
-    let (status, body) = client.v2_get(path, Duration::from_secs(10)).await?;
-    answer(status, &body, what)
-}
-
-async fn post(client: &VaporClient, path: &str, body: Value, what: &str) -> Result<Value, String> {
-    let token = token(client)?;
-    let bytes = body.to_string().into_bytes();
-    let (status, reply) = client
-        .v2_send(
-            "POST",
-            path,
-            Some(&bytes),
-            Some(&token),
-            Duration::from_secs(10),
-        )
-        .await?;
-    answer(status, &reply, what)
-}
-
-async fn check_daemon(client: &VaporClient) -> Result<(), String> {
+/// Checks that the daemon serves triggers, then sends one request: a write with
+/// the person's token when there is a body, a read otherwise.
+async fn exchange(
+    client: &VaporClient,
+    path: &str,
+    body: Option<Value>,
+    what: &str,
+) -> Result<Value, String> {
     const RESTART: &str = "Install this version of Vapor and run `vapor daemon restart`.";
-    let (status, body) = client.v2_get("/v2/meta", Duration::from_secs(5)).await?;
-    let meta = serde_json::from_slice::<vapor_events::Meta>(&body).ok();
-    match (status, meta) {
-        (200..=299, Some(meta)) if meta.has_feature("triggers") => Ok(()),
-        (404, _) | (200..=299, Some(_)) => {
-            Err(format!("The running daemon predates triggers. {RESTART}"))
+    let wait = Duration::from_secs(10);
+    let (status, meta) = client.v2_get("/v2/meta", wait).await?;
+    let meta = serde_json::from_slice::<Value>(&meta).unwrap_or(Value::Null);
+    let serves = meta["features"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|f| f["name"] == "triggers"));
+    match status {
+        200..=299 if serves => {}
+        200..=299 | 404 => return Err(format!("The running daemon predates triggers. {RESTART}")),
+        403 => {
+            return Err(
+                "Triggers are reachable only on their own host, not through Cloud Relay.".into(),
+            );
         }
-        (403, _) => {
-            Err("Triggers are reachable only on their own host, not through Cloud Relay.".into())
-        }
-        (status, _) => Err(format!("The daemon answered {status} for /v2/meta.")),
+        status => return Err(format!("The daemon answered {status} for /v2/meta.")),
     }
+    let (status, reply) = match body {
+        Some(body) => {
+            let token = token(client)?;
+            let bytes = body.to_string().into_bytes();
+            client
+                .v2_send("POST", path, Some(&bytes), Some(&token), wait)
+                .await?
+        }
+        None => client.v2_get(path, wait).await?,
+    };
+    answer(status, &reply, what)
 }
 
 fn path_part(trigger: &str) -> Result<&str, String> {
@@ -399,7 +401,7 @@ fn summary(trigger: &Value) -> String {
         "{:<24}  {:<8}  {:<9}  on {}  do {}",
         trigger["name"].as_str().unwrap_or_default(),
         state,
-        def["overlap"].as_str().unwrap_or_default(),
+        def["overlap"].as_str().unwrap_or("coalesce"),
         on.join(", "),
         actions.join(", ")
     )
@@ -422,92 +424,94 @@ fn firing_line(firing: &Value) -> String {
     )
 }
 
-/// Runs `vapor trigger ...` and returns the exit code.
-pub async fn run(args: &[String]) -> Result<i32, String> {
-    let command = parse(args)?;
-    if command == TriggerCommand::Help {
-        println!("{HELP}");
-        return Ok(0);
-    }
-    let client = VaporClient::from_env()?;
-    check_daemon(&client).await?;
-    match command {
-        TriggerCommand::Help => unreachable!("handled above"),
+/// What a command sends: the path, the body of a write, and what the request does,
+/// for a refusal's message.
+fn request(command: &TriggerCommand) -> Result<(String, Option<Value>, String), String> {
+    let commands = "/v2/triggers/commands".to_owned();
+    Ok(match command {
+        TriggerCommand::Help => unreachable!("handled before any request"),
         TriggerCommand::Add {
             definition,
             enabled,
-        } => {
-            let body = json!({ "request_id": request_id(), "command": "create", "definition": definition, "enabled": enabled });
-            let trigger = post(&client, "/v2/triggers/commands", body, "add the trigger").await?;
-            println!(
-                "Added trigger {} ({}).",
-                trigger["name"].as_str().unwrap_or_default(),
-                trigger["id"].as_str().unwrap_or_default()
-            );
+        } => (
+            commands,
+            Some(
+                json!({ "request_id": request_id(), "command": "create", "definition": definition, "enabled": enabled }),
+            ),
+            "add the trigger".into(),
+        ),
+        TriggerCommand::Ls { .. } => ("/v2/triggers".into(), None, "list triggers".into()),
+        TriggerCommand::Show { trigger } => (
+            format!("/v2/triggers/{}", path_part(trigger)?),
+            None,
+            "show the trigger".into(),
+        ),
+        TriggerCommand::Change { trigger, command } => (
+            commands,
+            Some(
+                json!({ "request_id": request_id(), "command": command, "trigger": path_part(trigger)? }),
+            ),
+            format!("{command} the trigger"),
+        ),
+        TriggerCommand::Fire { trigger, id } => (
+            format!("/v2/triggers/{}/fire", path_part(trigger)?),
+            Some(json!({ "request_id": id.clone().unwrap_or_else(request_id) })),
+            "fire the trigger".into(),
+        ),
+        TriggerCommand::Test { trigger, event } => (
+            format!("/v2/triggers/{}/test", path_part(trigger)?),
+            Some(json!({ "event": event })),
+            "test the trigger".into(),
+        ),
+        TriggerCommand::Firings { trigger, limit, .. } => (
+            format!("/v2/triggers/{}/firings?limit={limit}", path_part(trigger)?),
+            None,
+            "list firings".into(),
+        ),
+    })
+}
+
+fn rows(answer: &Value, key: &str, json: bool, empty: &str, line: fn(&Value) -> String) {
+    let rows = answer[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if json {
+        println!("{}", answer[key]);
+    } else if rows.is_empty() {
+        println!("{empty}");
+    } else {
+        for row in rows {
+            println!("{}", line(row));
         }
-        TriggerCommand::Ls { json } => {
-            let list = get(&client, "/v2/triggers", "list triggers").await?;
-            let triggers = list["triggers"].as_array().cloned().unwrap_or_default();
-            if json {
-                println!("{}", Value::Array(triggers));
-            } else if triggers.is_empty() {
-                println!("No triggers. Add one with `vapor trigger add`.");
-            } else {
-                for trigger in &triggers {
-                    println!("{}", summary(trigger));
-                }
-            }
-        }
-        TriggerCommand::Show { trigger } => {
-            let row = get(
-                &client,
-                &format!("/v2/triggers/{}", path_part(&trigger)?),
-                "show the trigger",
-            )
-            .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&row).map_err(|e| e.to_string())?
-            );
-        }
+    }
+}
+
+/// Prints the daemon's answer to a command.
+fn render(command: &TriggerCommand, answer: &Value) {
+    let text = |key: &str| answer[key].as_str().unwrap_or_default().to_owned();
+    match command {
+        TriggerCommand::Help => {}
+        TriggerCommand::Add { .. } => println!("Added trigger {} ({}).", text("name"), text("id")),
+        TriggerCommand::Ls { json } => rows(
+            answer,
+            "triggers",
+            *json,
+            "No triggers. Add one with `vapor trigger add`.",
+            summary,
+        ),
+        TriggerCommand::Show { .. } => println!("{answer:#}"),
         TriggerCommand::Change { trigger, command } => {
-            let body = json!({ "request_id": request_id(), "command": command, "trigger": path_part(&trigger)? });
-            post(
-                &client,
-                "/v2/triggers/commands",
-                body,
-                &format!("{command} the trigger"),
-            )
-            .await?;
-            let done = match command {
+            let done = match *command {
                 "remove" => "Removed",
                 "enable" => "Enabled",
                 _ => "Disabled",
             };
             println!("{done} trigger {trigger}.");
         }
-        TriggerCommand::Fire { trigger, id } => {
-            let id = id.unwrap_or_else(request_id);
-            let path = format!("/v2/triggers/{}/fire", path_part(&trigger)?);
-            let firing = post(
-                &client,
-                &path,
-                json!({ "request_id": id }),
-                "fire the trigger",
-            )
-            .await?;
-            println!("{}", firing_line(&firing));
-        }
-        TriggerCommand::Test { trigger, event } => {
-            let path = format!("/v2/triggers/{}/test", path_part(&trigger)?);
-            let answer = post(
-                &client,
-                &path,
-                json!({ "event": event }),
-                "test the trigger",
-            )
-            .await?;
-            let outcome = answer["outcome"].as_str().unwrap_or_default();
+        TriggerCommand::Fire { .. } => println!("{}", firing_line(answer)),
+        TriggerCommand::Test { event, .. } => {
+            let outcome = text("outcome");
             match (answer["source"].as_str(), answer["reason"].as_str()) {
                 (Some(source), Some(reason)) => {
                     println!("Event {event}: {outcome} on source {source}: {reason}.")
@@ -523,28 +527,27 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 println!("The trigger is disabled, so the evaluator would not fire it now.");
             }
         }
-        TriggerCommand::Firings {
-            trigger,
-            limit,
-            json,
-        } => {
-            let path = format!(
-                "/v2/triggers/{}/firings?limit={limit}",
-                path_part(&trigger)?
-            );
-            let list = get(&client, &path, "list firings").await?;
-            let firings = list["firings"].as_array().cloned().unwrap_or_default();
-            if json {
-                println!("{}", Value::Array(firings));
-            } else if firings.is_empty() {
-                println!("Trigger {trigger} has not fired.");
-            } else {
-                for firing in &firings {
-                    println!("{}", firing_line(firing));
-                }
-            }
-        }
+        TriggerCommand::Firings { trigger, json, .. } => rows(
+            answer,
+            "firings",
+            *json,
+            &format!("Trigger {trigger} has not fired."),
+            firing_line,
+        ),
     }
+}
+
+/// Runs `vapor trigger ...` and returns the exit code.
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    let command = parse(args)?;
+    if command == TriggerCommand::Help {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    let (path, body, what) = request(&command)?;
+    let client = VaporClient::from_env()?;
+    let answer = exchange(&client, &path, body, &what).await?;
+    render(&command, &answer);
     Ok(0)
 }
 

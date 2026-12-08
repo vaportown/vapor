@@ -11,18 +11,19 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::State;
 use axum::http::StatusCode;
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
 use vapor_events::{Append, Draft, Event, Origin, Refs, Subject, Timestamp};
-use vapor_store::EventFilter;
 use vapor_store::triggers::{
     EVALUATOR, FiringRow, NewFiring, RecordError, TriggerChange, TriggerCommand, TriggerError,
     TriggerRow,
 };
+use vapor_store::{EventFilter, VaporStore};
 use vapor_triggers::{Action, Armed, Definition, FiringKey, Link, Outcome, chain_triggers, decide};
 
 use crate::state::DaemonState;
@@ -413,46 +414,95 @@ fn store_error(err: String) -> Refusal {
     error(StatusCode::SERVICE_UNAVAILABLE, err)
 }
 
-/// Runs store work on the blocking pool; the store's lock can be held for a while
-/// by a write waiting on another process, and that must not hold an async worker.
-async fn on_store<T: Send + 'static>(
-    state: &DaemonState,
-    work: impl FnOnce(DaemonState, vapor_store::VaporStore) -> Result<T, Refusal> + Send + 'static,
-) -> Result<T, Refusal> {
-    let state = state.clone();
-    crate::blocking::run(move || {
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/triggers", get(read))
+        .route("/triggers/{*rest}", get(read).post(write))
+}
+
+/// One request to a trigger route, as the store work that answers it needs it.
+struct Request {
+    path: String,
+    query: Option<String>,
+    body: Option<Bytes>,
+    writer: Option<Writer>,
+}
+
+async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {
+    answer(
+        state,
+        Request {
+            path: uri.path().to_owned(),
+            query: uri.query().map(str::to_owned),
+            body: None,
+            writer: None,
+        },
+    )
+    .await
+}
+
+async fn write(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    answer(
+        state,
+        Request {
+            path: uri.path().to_owned(),
+            query: None,
+            body: Some(body),
+            writer: Some(writer),
+        },
+    )
+    .await
+}
+
+/// Answers on the blocking pool: the store's lock can be held for a while by a
+/// write waiting on another process, and that must not hold an async worker.
+async fn answer(state: DaemonState, request: Request) -> Response {
+    let done = crate::blocking::run(move || {
         let db = state
             .vapor_store()
             .map_err(|e| store_error(e.to_string()))?;
-        work(state, db)
+        dispatch(&state, &db, request)
     })
     .await
-    .map_err(|e| store_error(e.to_string()))?
-}
-
-pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
-        .route("/triggers", get(list))
-        .route("/triggers/commands", post(command))
-        .route("/triggers/{id}", get(show))
-        .route("/triggers/{id}/fire", post(fire))
-        .route("/triggers/{id}/test", post(test))
-        .route("/triggers/{id}/firings", get(firings))
-}
-
-async fn list(State(state): State<DaemonState>) -> Response {
-    match on_store(&state, |_, db| db.triggers().map_err(store_error)).await {
-        Ok((_, rows)) => Json(json!({ "triggers": rows })).into_response(),
+    .map_err(|e| store_error(e.to_string()))
+    .and_then(|answer| answer);
+    match done {
+        Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
     }
 }
 
-async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Response {
-    match on_store(&state, move |_, db| db.trigger(&id).map_err(store_error)).await {
-        Ok(Some(row)) => Json(row).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "no such trigger").into_response(),
-        Err(refusal) => refusal.into_response(),
+fn to_value<T: serde::Serialize>(row: &T) -> Result<Value, Refusal> {
+    serde_json::to_value(row).map_err(|e| store_error(e.to_string()))
+}
+
+fn dispatch(state: &DaemonState, db: &VaporStore, request: Request) -> Result<Value, Refusal> {
+    let rest = request.path.trim_start_matches("/triggers");
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    match (request.body, request.writer, parts.as_slice()) {
+        (None, _, []) => Ok(json!({ "triggers": db.triggers().map_err(store_error)?.1 })),
+        (None, _, [id]) => to_value(&trigger_row(db, id)?),
+        (None, _, [id, "firings"]) => {
+            let limit = firings_limit(request.query.as_deref())?;
+            let row = trigger_row(db, id)?;
+            Ok(json!({ "firings": db.firings(&row.id, limit).map_err(store_error)? }))
+        }
+        (Some(body), Some(writer), ["commands"]) => command(state, db, &writer, &body),
+        (Some(body), Some(_), [id, "fire"]) => fire(state, db, id, &body),
+        (Some(body), Some(_), [id, "test"]) => test(state, db, id, &body),
+        (None, _, _) | (Some(_), _, _) => Err(error(StatusCode::NOT_FOUND, "no such route")),
     }
+}
+
+fn trigger_row(db: &VaporStore, id: &str) -> Result<TriggerRow, Refusal> {
+    db.trigger(id)
+        .map_err(store_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))
 }
 
 fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, Refusal> {
@@ -508,31 +558,34 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
                 .ok_or_else(|| bad("expected_revision is a whole number".into()))?,
         ),
     };
-    let definition = || -> Result<Definition, Refusal> {
+    // The definition is stored as sent, once it parses; the evaluator parses it
+    // again when it loads, so a former type name resolves the same way each time.
+    let definition = || -> Result<(String, Value), Refusal> {
         let value = map
             .get("definition")
             .ok_or_else(|| bad("send the trigger's definition".into()))?;
-        Definition::parse(value).map_err(bad)
+        let name = Definition::parse(value).map_err(bad)?.name;
+        Ok((name, value.clone()))
     };
     let change = match map.get("command").and_then(Value::as_str) {
         Some("create") => {
-            let definition = definition()?;
+            let (name, spec) = definition()?;
             let enabled = match map.get("enabled") {
                 None => true,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(bad("enabled is true or false".into())),
             };
             TriggerChange::Create {
-                name: definition.name.clone(),
-                spec: definition.to_json(),
+                name,
+                spec,
                 enabled,
             }
         }
         Some("update") => {
-            let definition = definition()?;
+            let (name, spec) = definition()?;
             TriggerChange::Update {
-                name: definition.name.clone(),
-                spec: definition.to_json(),
+                name,
+                spec,
             }
         }
         Some("enable") => TriggerChange::Enable,
@@ -563,151 +616,116 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<TriggerCommand, Refusa
 }
 
 // spec[impl trigger.write.token]
-async fn command(
-    State(state): State<DaemonState>,
-    Extension(writer): Extension<Writer>,
-    body: Bytes,
-) -> Response {
-    let cmd = match parse_command(&writer, &body) {
-        Ok(cmd) => cmd,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let written = on_store(&state, move |state, db| {
-        db.trigger_command(&state.host_id().0, &cmd, now())
-            .map_err(|err| match err {
-                TriggerError::NotFound(m) => error(StatusCode::NOT_FOUND, m),
-                TriggerError::Conflict(m) => error(StatusCode::CONFLICT, m),
-                TriggerError::Store(m) => store_error(m),
-            })
-    })
-    .await;
-    match written {
-        Ok(written) => {
-            if let Some(seq) = written.head {
-                state.event_log().note_head(seq);
-            }
-            Json(written.response).into_response()
-        }
-        Err(refusal) => refusal.into_response(),
+fn command(
+    state: &DaemonState,
+    db: &VaporStore,
+    writer: &Writer,
+    body: &Bytes,
+) -> Result<Value, Refusal> {
+    let cmd = parse_command(writer, body)?;
+    let written = db
+        .trigger_command(&state.host_id().0, &cmd, now())
+        .map_err(|err| match err {
+            TriggerError::NotFound(m) => error(StatusCode::NOT_FOUND, m),
+            TriggerError::Conflict(m) => error(StatusCode::CONFLICT, m),
+            TriggerError::Store(m) => store_error(m),
+        })?;
+    if let Some(seq) = written.head {
+        state.event_log().note_head(seq);
     }
+    Ok(written.response)
 }
 
 // spec[impl trigger.manual.fire]
-async fn fire(
-    State(state): State<DaemonState>,
-    Extension(_writer): Extension<Writer>,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
-    let key = match body_object(&body).and_then(|map| request_id(&map)) {
-        Ok(rid) => FiringKey::Manual(rid),
-        Err(refusal) => return refusal.into_response(),
-    };
-    let fired = on_store(&state, move |state, db| {
-        let row = db
-            .trigger(&id)
-            .map_err(store_error)?
-            .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
-        if !row.enabled {
-            return Err(error(
-                StatusCode::CONFLICT,
-                "the trigger is disabled; enable it to fire it",
-            ));
-        }
-        let trigger = arm(&row).map_err(store_error)?;
-        let firing = new_firing(&trigger, key, "manual".into(), None);
-        let (rows, last) = db
-            .record_firings(
-                &state.host_id().0,
-                None,
-                None,
-                std::slice::from_ref(&firing),
-                now(),
-            )
-            .map_err(|e| store_error(format!("{e:?}")))?;
-        if let Some(seq) = last {
-            state.event_log().note_head(seq);
-        }
-        for row in &rows {
-            finish(&state, &db, row).map_err(store_error)?;
-        }
-        db.firing(&firing.id)
-            .map_err(store_error)?
-            .ok_or_else(|| store_error("the firing was not recorded".into()))
-    })
-    .await;
-    match fired {
-        Ok(row) => Json(row).into_response(),
-        Err(refusal) => refusal.into_response(),
+fn fire(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<Value, Refusal> {
+    let key = FiringKey::Manual(request_id(&body_object(body)?)?);
+    let row = trigger_row(db, id)?;
+    if !row.enabled {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the trigger is disabled; enable it to fire it",
+        ));
     }
+    let trigger = arm(&row).map_err(store_error)?;
+    let firing = new_firing(&trigger, key, "manual".into(), None);
+    let (rows, last) = db
+        .record_firings(
+            &state.host_id().0,
+            None,
+            None,
+            std::slice::from_ref(&firing),
+            now(),
+        )
+        .map_err(|e| store_error(format!("{e:?}")))?;
+    if let Some(seq) = last {
+        state.event_log().note_head(seq);
+    }
+    for row in &rows {
+        finish(state, db, row).map_err(store_error)?;
+    }
+    let row = db
+        .firing(&firing.id)
+        .map_err(store_error)?
+        .ok_or_else(|| store_error("the firing was not recorded".into()))?;
+    to_value(&row)
 }
 
 /// What a recorded event would do to a trigger, with nothing recorded or run. The
 /// trigger is tested as if enabled and created before the event.
 // spec[impl trigger.manual.test]
-async fn test(State(state): State<DaemonState>, Path(id): Path<String>, body: Bytes) -> Response {
-    let seq = match body_object(&body).map(|map| map.get("event").and_then(Value::as_u64)) {
-        Ok(Some(seq)) if seq > 0 => seq,
-        Ok(_) => {
-            return error(
+fn test(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<Value, Refusal> {
+    let seq = body_object(body)?
+        .get("event")
+        .and_then(Value::as_u64)
+        .filter(|seq| *seq > 0)
+        .ok_or_else(|| {
+            error(
                 StatusCode::BAD_REQUEST,
                 "event is the position of a recorded event",
             )
-            .into_response();
-        }
-        Err(refusal) => return refusal.into_response(),
+        })?;
+    let row = trigger_row(db, id)?;
+    let page = db
+        .events_after(&state.host_id().0, seq - 1, 1, &EventFilter::default())
+        .map_err(store_error)?;
+    let event = page
+        .events
+        .into_iter()
+        .find(|e| e.seq == seq)
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                "the log holds no event at that position",
+            )
+        })?;
+    let mut trigger = arm(&row).map_err(store_error)?;
+    trigger.enabled = true;
+    trigger.since = 0;
+    let chain = chain_triggers(&event, |s| link_of(db, s));
+    let (outcome, source, reason) = match decide(&trigger, &event, &chain, 0) {
+        Outcome::NoMatch(miss) => ("no_match", None, Some(miss.as_str())),
+        Outcome::Fire { source } => ("fire", Some(source), None),
+        Outcome::Merge { source } => ("merge", Some(source), None),
+        Outcome::Suppress { source, reason } => ("suppress", Some(source), Some(reason.as_str())),
     };
-    let answer = on_store(&state, move |state, db| {
-        let row = db
-            .trigger(&id)
-            .map_err(store_error)?
-            .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
-        let page = db
-            .events_after(&state.host_id().0, seq - 1, 1, &EventFilter::default())
-            .map_err(store_error)?;
-        let event = page
-            .events
-            .into_iter()
-            .find(|e| e.seq == seq)
-            .ok_or_else(|| {
-                error(
-                    StatusCode::NOT_FOUND,
-                    "the log holds no event at that position",
-                )
-            })?;
-        let mut trigger = arm(&row).map_err(store_error)?;
-        trigger.enabled = true;
-        trigger.since = 0;
-        let chain = chain_triggers(&event, |s| link_of(&db, s));
-        let outcome = decide(&trigger, &event, &chain, 0);
-        let mut out = match outcome {
-            Outcome::NoMatch(miss) => json!({ "outcome": "no_match", "reason": miss.as_str() }),
-            Outcome::Fire { source } => json!({ "outcome": "fire", "source": source }),
-            Outcome::Merge { source } => json!({ "outcome": "merge", "source": source }),
-            Outcome::Suppress { source, reason } => {
-                json!({ "outcome": "suppress", "source": source, "reason": reason.as_str() })
-            }
-        };
-        out["trigger"] = json!(row.id);
-        out["event"] = json!(seq);
-        out["enabled"] = json!(row.enabled);
-        Ok(out)
-    })
-    .await;
-    match answer {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
+    let mut out = json!({
+        "outcome": outcome,
+        "trigger": row.id,
+        "event": seq,
+        "enabled": row.enabled,
+    });
+    if let Some(source) = source {
+        out["source"] = json!(source);
     }
+    if let Some(reason) = reason {
+        out["reason"] = json!(reason);
+    }
+    Ok(out)
 }
 
-async fn firings(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> Response {
+fn firings_limit(query: Option<&str>) -> Result<usize, Refusal> {
     let mut limit = 50;
-    for pair in raw
-        .as_deref()
+    for pair in query
         .unwrap_or_default()
         .split('&')
         .filter(|p| !p.is_empty())
@@ -716,31 +734,21 @@ async fn firings(
             Some(("limit", n)) => match n.parse::<usize>() {
                 Ok(n) if (1..=MAX_FIRINGS).contains(&n) => limit = n,
                 _ => {
-                    return error(
+                    return Err(error(
                         StatusCode::BAD_REQUEST,
                         format!("limit is 1 to {MAX_FIRINGS}"),
-                    )
-                    .into_response();
+                    ));
                 }
             },
             _ => {
-                return error(StatusCode::BAD_REQUEST, "the only query parameter is limit")
-                    .into_response();
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "the only query parameter is limit",
+                ));
             }
         }
     }
-    let rows = on_store(&state, move |_, db| {
-        let row = db
-            .trigger(&id)
-            .map_err(store_error)?
-            .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such trigger"))?;
-        db.firings(&row.id, limit).map_err(store_error)
-    })
-    .await;
-    match rows {
-        Ok(rows) => Json(json!({ "firings": rows })).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    Ok(limit)
 }
 
 #[cfg(test)]
