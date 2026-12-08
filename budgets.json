@@ -66,9 +66,9 @@
       "executablesMiB": 10.5
     },
     "aarch64-unknown-linux-musl": {
-      "imageMiB": 7.34,
-      "executablesMiB": 13.5,
-      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes)."
+      "imageMiB": 7.4,
+      "executablesMiB": 13.55,
+      "note": "Raised 7.25 -> 7.28 MiB image for the trigger core, by its measured growth on ARM64 musl (7,492,696 -> 7,623,768 bytes; the image grows in 64 KiB pages). Raised 7.28 -> 7.34 MiB image for the report route, by its measured growth on ARM64 musl (7,623,768 -> 7,689,304 bytes). Raised 7.34 -> 7.4 MiB image and 13.5 -> 13.55 MiB executables for trigger actions, by their measured growth on ARM64 musl (image 7,689,304 -> 7,754,840 bytes; executables 14,133,040 -> 14,198,576 bytes)."
     }
   }
 }
