@@ -8,6 +8,7 @@ Vapor is a source-available (FSL-1.1-MIT) subscription router, shared client sta
    Use each verification tool strictly where it has the highest bug-catching return. Never burden fast-iterating UI or glue code with heavy formal proofs, and never skip formal invariants on load-bearing concurrency or untrusted-input parsers.
 2. **Sub-5-second inner loop:**
    - Local `cargo test --workspace` must stay **under 5 seconds** (no sleeps, no external network calls, and no flaky wall-clock timing).
+   - Real-PTY session tests wait on pacing timers rather than the CPU, so `crates/vapor/tests/e2e_pty_rotation.rs` has its own harness that runs up to two per CPU at once. Add a test there as a plain `fn real_pty_...()` named in `trials!`, not `#[test]`; the harness refuses to run otherwise. Wait-bound tests elsewhere belong in that file or a harness like it, not in a binary that runs one test per CPU.
    - Keep `vapor-proto`, `vapor-core`, and `vapor-vt` **zero-I/O** with near-zero dependencies so incremental checks stay under **1 second**.
    - Heavy formal checks (**TLA+ TLC**, **Lean 4**, and **Kani**) run in parallel GitHub Actions Linux CI jobs and must never slow local iteration.
 3. **Stable Rust only:**

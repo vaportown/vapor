@@ -20,3 +20,8 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+# Starts every real-PTY test at once instead of one per CPU: see the file's header.
+[[test]]
+name = "e2e_pty_rotation"
+harness = false
