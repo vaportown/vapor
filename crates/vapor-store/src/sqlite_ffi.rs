@@ -198,6 +198,10 @@ impl SqliteConn {
         .map_err(|e| e.to_string())?;
         Ok(Self(conn))
     }
+    /// Sets how long a statement waits for another connection's lock.
+    pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<(), String> {
+        self.0.busy_timeout(timeout).map_err(|e| e.to_string())
+    }
     pub fn exec_batch(&self, sql: &str) -> Result<(), String> {
         self.0.execute_batch(sql).map_err(|e| e.to_string())
     }

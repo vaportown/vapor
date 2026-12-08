@@ -4,11 +4,24 @@
 use super::VaporStore;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use vapor_events::{
     Append, Event, EventType, Page, Recorded, Refs, Retention, Subject, Timestamp, Trust, gap_after,
 };
 
 const PRUNED_KEY: &str = "events_pruned_through";
+const LOG_ID_KEY: &str = "events_log_id";
+/// How long the store waits for another connection's lock outside an append that
+/// names its own limit.
+const DEFAULT_BUSY: Duration = Duration::from_secs(5);
+/// How many rows one retention transaction removes, so a writer waiting on the
+/// store's lock never waits on one large delete.
+pub const PRUNE_BATCH: u64 = 2_000;
+/// The state events reconciliation reads. Retention keeps the newest `updated` row
+/// of each subject below its watermark, where pages never reach it, so an unchanged
+/// harness or session is not "corrected" at the next start.
+const KEPT_STATE: &str =
+    "('harness.updated', 'harness.removed', 'session.updated', 'session.removed')";
 const COLUMNS: &str = "seq, id, source, type, time, received, host, subject, session, mission, \
     harness, project, cause, depth, trust, verified, data";
 
@@ -33,6 +46,17 @@ fn head(conn: &SqliteConn) -> Result<u64, String> {
         .query("SELECT seq FROM sqlite_sequence WHERE name='events'", &[])?
         .first()
         .map_or(0, |row| row.get_u64(0)))
+}
+
+fn log_id(conn: &SqliteConn) -> Result<String, String> {
+    Ok(conn
+        .query(
+            "SELECT value FROM _vapor_meta WHERE key=?1",
+            &[LOG_ID_KEY.into()],
+        )?
+        .first()
+        .and_then(|row| row.get_opt_string(0))
+        .unwrap_or_default())
 }
 
 fn pruned_through(conn: &SqliteConn) -> Result<u64, String> {
@@ -78,6 +102,57 @@ fn decode(row: &SqlRow) -> Result<Event, String> {
     })
 }
 
+fn insert(conn: &SqliteConn, append: &Append, data: &str) -> Result<Option<Event>, String> {
+    if let Some(id) = &append.id {
+        let fresh = conn.execute(
+            "INSERT OR IGNORE INTO event_ids(source, id, seen) VALUES (?1, ?2, ?3)",
+            &[
+                append.source.as_str().into(),
+                id.as_str().into(),
+                int(append.received.millis()),
+            ],
+        )?;
+        if fresh == 0 {
+            return Ok(None);
+        }
+    }
+    conn.execute(
+        "INSERT INTO events(id, source, type, class, time, received, host, subject, \
+         session, mission, harness, project, cause, depth, trust, verified, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        &[
+            text(append.id.as_deref()),
+            append.source.as_str().into(),
+            append.event_type.as_str().into(),
+            append.class.as_str().into(),
+            int(append.time.millis()),
+            int(append.received.millis()),
+            append.host.as_str().into(),
+            append.subject.to_string().into(),
+            text(append.refs.session.as_deref()),
+            text(append.refs.mission.as_deref()),
+            text(append.refs.harness.as_deref()),
+            text(append.refs.project.as_deref()),
+            append.cause.map_or(SqlVal::Null, int),
+            SqlVal::Int(i64::from(append.depth)),
+            append.trust.as_str().into(),
+            SqlVal::Null,
+            data.into(),
+        ],
+    )?;
+    // An event the daemon records without a producer id is named by its
+    // position, which AUTOINCREMENT never hands out twice.
+    conn.execute(
+        "UPDATE events SET id = CAST(seq AS TEXT) WHERE seq = last_insert_rowid() AND id IS NULL",
+        &[],
+    )?;
+    let row = conn.query(
+        &format!("SELECT {COLUMNS} FROM events WHERE seq = last_insert_rowid()"),
+        &[],
+    )?;
+    row.first().map(decode).transpose()
+}
+
 impl VaporStore {
     /// Appends one event and returns it with its position, or `None` when an event
     /// with the same source and id is already recorded (or was, before retention).
@@ -87,61 +162,41 @@ impl VaporStore {
     /// smaller position.
     // spec[impl event.log.single]
     // spec[impl event.envelope.identity]
-    // spec[impl event.log.keyed]
     pub fn append_event(&self, append: &Append) -> Result<Option<Event>, String> {
-        append.check()?;
-        let data = serde_json::to_string(&append.data).map_err(|e| e.to_string())?;
+        let mut appended = self.append_events(std::slice::from_ref(append), None)?;
+        Ok(appended.pop().flatten())
+    }
+
+    /// Appends events in one transaction, all or none, and returns each with its
+    /// position (`None` for a repeated producer id).
+    ///
+    /// `busy_timeout` bounds how long the append waits when another connection holds
+    /// the database's write lock; the store's other work waits up to five seconds.
+    pub fn append_events(
+        &self,
+        appends: &[Append],
+        busy_timeout: Option<Duration>,
+    ) -> Result<Vec<Option<Event>>, String> {
+        let mut rows = Vec::with_capacity(appends.len());
+        for append in appends {
+            append.check()?;
+            rows.push(serde_json::to_string(&append.data).map_err(|e| e.to_string())?);
+        }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-            if let Some(id) = &append.id {
-                let fresh = conn.execute(
-                    "INSERT OR IGNORE INTO event_ids(source, id, seen) VALUES (?1, ?2, ?3)",
-                    &[
-                        append.source.as_str().into(),
-                        id.as_str().into(),
-                        int(append.received.millis()),
-                    ],
-                )?;
-                if fresh == 0 {
-                    return Ok(None);
-                }
-            }
-            conn.execute(
-                "INSERT INTO events(id, source, type, class, time, received, host, subject, \
-                 session, mission, harness, project, cause, depth, trust, verified, data) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                &[
-                    text(append.id.as_deref()),
-                    append.source.as_str().into(),
-                    append.event_type.as_str().into(),
-                    append.class.as_str().into(),
-                    int(append.time.millis()),
-                    int(append.received.millis()),
-                    append.host.as_str().into(),
-                    append.subject.to_string().into(),
-                    text(append.refs.session.as_deref()),
-                    text(append.refs.mission.as_deref()),
-                    text(append.refs.harness.as_deref()),
-                    text(append.refs.project.as_deref()),
-                    append.cause.map_or(SqlVal::Null, int),
-                    SqlVal::Int(i64::from(append.depth)),
-                    append.trust.as_str().into(),
-                    SqlVal::Null,
-                    data.as_str().into(),
-                ],
-            )?;
-            // An event the daemon records without a producer id is named by its
-            // position, which AUTOINCREMENT never hands out twice.
-            conn.execute(
-                "UPDATE events SET id = CAST(seq AS TEXT) WHERE seq = last_insert_rowid() AND id IS NULL",
-                &[],
-            )?;
-            let row = conn.query(
-                &format!("SELECT {COLUMNS} FROM events WHERE seq = last_insert_rowid()"),
-                &[],
-            )?;
-            row.first().map(decode).transpose()
-        })
+        if let Some(timeout) = busy_timeout {
+            guard.conn.set_busy_timeout(timeout)?;
+        }
+        let result = guard.conn.with_tx(|conn| {
+            appends
+                .iter()
+                .zip(&rows)
+                .map(|(append, data)| insert(conn, append, data))
+                .collect()
+        });
+        if busy_timeout.is_some() {
+            guard.conn.set_busy_timeout(DEFAULT_BUSY)?;
+        }
+        result
     }
 
     /// Returns retained events after `after`, in position order, at most `limit`.
@@ -197,6 +252,7 @@ impl VaporStore {
         };
         Ok(Page {
             host: host.to_owned(),
+            log: log_id(conn)?,
             events,
             next,
             head,
@@ -208,6 +264,12 @@ impl VaporStore {
     pub fn event_head(&self) -> Result<u64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         head(&guard.conn)
+    }
+
+    /// The identity of this log, made when the database was created.
+    pub fn event_log_id(&self) -> Result<String, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        log_id(&guard.conn)
     }
 
     /// For each subject, the latest retained event whose type is one of `types`.
@@ -243,33 +305,59 @@ impl VaporStore {
 
     /// Removes the oldest events beyond `policy` and returns how many it removed.
     ///
-    /// Retention removes a prefix and records how far it reached, so a reader whose
-    /// position is older learns of the removal as one gap.
+    /// Retention moves a watermark first and records it, so a reader whose position
+    /// is older learns of the removal as one gap, and pages never read below it. Rows
+    /// below the watermark are then deleted in transactions of at most
+    /// [`PRUNE_BATCH`] rows, releasing the store between them. The newest
+    /// `harness.updated` or `session.updated` of each subject stays below the
+    /// watermark for reconciliation at start.
     pub fn prune_events(&self, policy: Retention, now_ms: u64) -> Result<u64, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-            let head = head(conn)?;
-            let previous = pruned_through(conn)?;
-            let aged = conn
-                .query(
-                    "SELECT MAX(seq) FROM events WHERE received < ?1",
-                    &[int(now_ms.saturating_sub(policy.max_age_ms))],
-                )?
-                .first()
-                .and_then(|row| row.0.first().and_then(SqlVal::as_i64))
-                .map(|seq| seq.max(0) as u64);
-            let through = policy.prune_through(aged, head, previous);
-            if through <= previous {
-                return Ok(0);
+        let through = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.conn.with_tx(|conn| {
+                let head = head(conn)?;
+                let previous = pruned_through(conn)?;
+                let aged = conn
+                    .query(
+                        "SELECT MAX(seq) FROM events WHERE received < ?1",
+                        &[int(now_ms.saturating_sub(policy.max_age_ms))],
+                    )?
+                    .first()
+                    .and_then(|row| row.0.first().and_then(SqlVal::as_i64))
+                    .map(|seq| seq.max(0) as u64);
+                let through = policy.prune_through(aged, head, previous);
+                if through > previous {
+                    conn.execute(
+                        "INSERT INTO _vapor_meta(key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        &[PRUNED_KEY.into(), through.to_string().into()],
+                    )?;
+                }
+                Ok(through)
+            })?
+        };
+        let mut removed = 0;
+        loop {
+            let batch = {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.conn.with_tx(|conn| {
+                    conn.execute(
+                        &format!(
+                            "DELETE FROM events WHERE seq IN (SELECT seq FROM events \
+                             WHERE seq <= ?1 AND seq NOT IN (SELECT seq FROM \
+                             (SELECT MAX(seq) AS seq, type FROM events WHERE type IN {KEPT_STATE} \
+                             GROUP BY subject) WHERE type LIKE '%.updated') \
+                             ORDER BY seq LIMIT ?2)"
+                        ),
+                        &[int(through), int(PRUNE_BATCH)],
+                    )
+                })? as u64
+            };
+            removed += batch;
+            if batch < PRUNE_BATCH {
+                return Ok(removed);
             }
-            let removed = conn.execute("DELETE FROM events WHERE seq <= ?1", &[int(through)])?;
-            conn.execute(
-                "INSERT INTO _vapor_meta(key, value) VALUES (?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                &[PRUNED_KEY.into(), through.to_string().into()],
-            )?;
-            Ok(removed as u64)
-        })
+        }
     }
 }
 
@@ -341,7 +429,7 @@ mod tests {
     fn a_repeated_producer_id_is_recorded_once_even_after_pruning() {
         let store = VaporStore::open_in_memory("h").unwrap();
         let mut keyed = Append::built_in(
-            draft("harness.updated", "a", 1),
+            draft("harness.usage.observed", "a", 1),
             "h",
             Origin::INTERNAL,
             Timestamp::from_millis(1),
@@ -467,6 +555,141 @@ mod tests {
             .unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest["harness/claude:work"].data, json!({ "n": 2 }));
+    }
+
+    // Retention keeps the newest `updated` row of each subject below its watermark,
+    // where no page reaches it, so reconciliation still sees an unchanged harness.
+    #[test]
+    fn retention_keeps_the_newest_state_of_each_subject_out_of_sight() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        append(&store, 1, 1);
+        append(&store, 2, 2);
+        let removed_harness = Append::built_in(
+            Draft {
+                event_type: "harness.removed",
+                ..draft("harness.removed", "gone", 0)
+            },
+            "h",
+            Origin::INTERNAL,
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+        store.append_event(&removed_harness).unwrap();
+        for n in 4..=6 {
+            let usage = Append::built_in(
+                draft("harness.usage.observed", "claude:work", n),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(n),
+            )
+            .unwrap();
+            store.append_event(&usage).unwrap();
+        }
+        let all = Retention {
+            max_age_ms: 0,
+            max_rows: 0,
+        };
+        assert_eq!(store.prune_events(all, 100).unwrap(), 5, "all but seq 2");
+        let page = store
+            .events_after("h", 0, 10, &EventFilter::default())
+            .unwrap();
+        assert!(
+            page.events.is_empty(),
+            "pages never read below the watermark"
+        );
+        assert_eq!(page.gap, Some(vapor_events::Gap { from: 1, to: 6 }));
+        let latest = store
+            .latest_events_by_subject(&["harness.updated", "harness.removed"])
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest["harness/claude:work"].data, json!({ "n": 2 }));
+        assert_eq!(store.prune_events(all, 100).unwrap(), 0);
+    }
+
+    // A batch is one transaction: an event the log refuses takes the batch with it.
+    #[test]
+    fn a_batch_of_appends_is_recorded_whole_or_not_at_all() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let good = Append::built_in(
+            draft("harness.updated", "a", 1),
+            "h",
+            Origin::INTERNAL,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        let mut repeated = good.clone();
+        repeated.id = Some("x".into());
+        let mut bad = good.clone();
+        bad.event_type = EventType::parse("harness.updated").unwrap();
+        bad.data = json!([1]);
+        assert!(store.append_events(&[good.clone(), bad], None).is_err());
+        assert_eq!(store.event_head().unwrap(), 0);
+        let both = store
+            .append_events(&[good, repeated.clone(), repeated], None)
+            .unwrap();
+        assert_eq!(both.len(), 3);
+        assert!(
+            both[2].is_none(),
+            "the second copy of a producer id is skipped"
+        );
+        assert_eq!(store.event_head().unwrap(), 2);
+    }
+
+    // With another process holding the write lock, an append with its own limit
+    // fails within that limit instead of the store's five seconds.
+    #[test]
+    fn an_append_gives_up_within_its_own_busy_timeout() {
+        let path = temp_db("busy");
+        let store = VaporStore::open(&path, "h").unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let one = Append::built_in(
+            draft("harness.updated", "a", 1),
+            "h",
+            Origin::INTERNAL,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            store
+                .append_events(std::slice::from_ref(&one), Some(Duration::from_millis(50)))
+                .is_err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(store.append_event(&one).unwrap().is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_log_has_one_identity_until_its_database_is_made_again() {
+        let path = temp_db("identity");
+        let first = VaporStore::open(&path, "h")
+            .unwrap()
+            .event_log_id()
+            .unwrap();
+        assert_eq!(first.len(), 32);
+        let again = VaporStore::open(&path, "h").unwrap();
+        assert_eq!(again.event_log_id().unwrap(), first);
+        let page = again
+            .events_after("h", 0, 1, &EventFilter::default())
+            .unwrap();
+        assert_eq!(page.log, first);
+        drop(again);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let made_again = VaporStore::open(&path, "h")
+            .unwrap()
+            .event_log_id()
+            .unwrap();
+        assert_ne!(made_again, first);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[derive(Debug, Clone)]

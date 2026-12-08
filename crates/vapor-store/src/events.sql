@@ -37,3 +37,6 @@ CREATE TABLE IF NOT EXISTS event_ids (
     seen INTEGER NOT NULL,
     PRIMARY KEY(source, id)
 ) WITHOUT ROWID;
+-- The identity of this log, made once. A reader whose position came from another
+-- log (this file was deleted and created again) sees it change.
+INSERT OR IGNORE INTO _vapor_meta(key, value) VALUES ('events_log_id', lower(hex(randomblob(16))));
