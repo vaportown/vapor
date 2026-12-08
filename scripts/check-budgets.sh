@@ -13,6 +13,12 @@ cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --no
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
 MAX_MS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["budgets"]["workspace_test_ms"]["max"])' "$ROOT_DIR/budgets.json")"
+# Hosted runners come in several CPU classes; print the class so a ratchet hint can
+# be judged against runs on the slowest one.
+# Each probe may be missing or fail (Linux has sysctl without the machdep keys), and
+# under `set -e -o pipefail` that would end the script, so neither may fail it.
+CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; } | head -n 1)"
+echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 ELAPSED_MS=""
 for _ in 1 2 3; do
   START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"

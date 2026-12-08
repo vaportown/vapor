@@ -8,7 +8,7 @@
       "max": 10000,
       "unit": "ms",
       "goal": 4000,
-      "note": "Warm cargo test --workspace --all-targets wall-clock duration; rustdoc is checked separately before timing so compiler work is excluded (ratcheted 15000 -> 10000 ms)."
+      "note": "Warm cargo test --workspace --all-targets wall-clock duration, fastest of up to three runs; rustdoc is checked separately before timing so compiler work is excluded (ratcheted 15000 -> 10000 ms). Hosted runners come in several CPU classes and the same code runs about 1.5x slower on the slowest; the step prints the CPU model, so judge a ratchet hint only from runs on the slowest class."
     },
     "route_dispatch_us_p99": {
       "max": 6,
@@ -20,7 +20,7 @@
       "min": 130,
       "unit": "MB/s",
       "goal": 200,
-      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 -> 130 MB/s; measured ~170 MB/s)."
+      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput, best of five 2 MiB parses after a warm-up (release; ratcheted 80 -> 110 -> 130 MB/s). Single cold samples on hosted runners clustered near 142, 200, and 285 MB/s by CPU class and once fell to 122 MB/s; best-of-five was added 2026-12-08."
     },
     "vapor_bin_mb": {
       "max": 3.5,
