@@ -1,32 +1,39 @@
 //! Asking a model, headless and without tools, whether Vapor approves a client's request.
 //!
-//! A judge runs on one of the person's pooled harnesses: the first configured client with a
-//! ready harness answers, and a judge that fails or times out passes the question to the
-//! next. Each run starts in an empty private folder with no tools, no MCP servers and no
-//! hooks the client lets a caller turn off, and is asked for one JSON verdict.
+//! A judge runs on one of the person's pooled Claude harnesses, preferably not the one the
+//! session runs on. Claude is the only client that can be started with no tools at all:
+//! Codex keeps a code-execution tool and Antigravity keeps web search and subagents with
+//! every switch Vapor can reach turned off, and a judge reads untrusted screen text, so
+//! neither judges. A configured Codex or Antigravity judge is skipped with a reason.
 //!
-//! The decision rules live in [`vapor_core::approval`]; this module only runs the clients.
+//! Each run starts in an empty private folder with no tools, no MCP servers and no hooks,
+//! reads its prompt from stdin, and is asked for one JSON verdict. It runs in a process
+//! group of its own, and the whole group is killed when it runs out of time.
+//!
+//! The decision rules live in [`vapor_core::approval`]; this module only runs the client.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vapor_core::approval::{VERDICT_SCHEMA, Verdict, parse_verdict};
-use vapor_proto::{AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind};
 
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
 /// One client and model that may judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgeChoice {
     pub provider: ProviderKind,
-    /// The model as the client names it. Codex also takes a family word such as `sol`,
-    /// resolved to the newest model of that family the client lists.
+    /// The model as the client names it.
     pub model: String,
 }
 
@@ -46,66 +53,94 @@ impl Default for JudgeConfig {
     }
 }
 
-/// A mid-tier model from each client: Claude Opus, Codex Sol, Gemini Neon.
+/// Claude Opus, the mid-tier model of the one client that runs without tools.
 #[must_use]
 pub fn default_judges() -> Vec<JudgeChoice> {
-    vec![
-        JudgeChoice {
-            provider: ProviderKind::Claude,
-            model: "opus".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Codex,
-            model: "sol".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Antigravity,
-            model: "Gemini 4 Neon (Medium)".into(),
-        },
-    ]
+    vec![JudgeChoice {
+        provider: ProviderKind::Claude,
+        model: "opus".into(),
+    }]
 }
 
 /// Most bytes of a judge's output read.
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// The harness a judge may run on for `provider`: ready, and for Codex not a managed one,
-/// whose client runs through a wrapper of its own.
-fn harness_for(provider: ProviderKind, accounts: &[AccountRecord]) -> Option<&AccountRecord> {
-    accounts.iter().find(|account| {
-        account.provider == provider
-            && matches!(account.readiness, AccountReadiness::Ready)
-            && !account.id.0.starts_with(crate::managed_codex::PREFIX)
-    })
+/// Credentials and switches in the environment that would make a client bill an API
+/// account instead of the harness's subscription. A judge never inherits them.
+pub const API_KEY_VARS: [&str; 10] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// Why `provider` cannot judge, when it cannot.
+fn cannot_judge(provider: ProviderKind) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Claude => None,
+        ProviderKind::Codex => Some("Codex cannot run without a code-execution tool"),
+        ProviderKind::Antigravity => Some("Antigravity cannot run without web search"),
+    }
 }
 
-/// Asks each configured judge in turn until one answers with a verdict.
+/// The harness a judge runs on for `provider`: a ready one, other than `session` when
+/// there is another.
+fn harness_for<'a>(
+    provider: ProviderKind,
+    accounts: &'a [AccountRecord],
+    session: Option<&AccountId>,
+) -> Option<&'a AccountRecord> {
+    let ready = |account: &&AccountRecord| {
+        account.provider == provider && matches!(account.readiness, AccountReadiness::Ready)
+    };
+    accounts
+        .iter()
+        .filter(ready)
+        .find(|account| Some(&account.id) != session)
+        .or_else(|| accounts.iter().find(ready))
+}
+
+/// Asks each configured judge in turn until one answers with a verdict. `session` is the
+/// harness the session runs on, which judges only when no other harness can.
 ///
 /// # Errors
-/// Every judge failed: no ready harness, the client failed or timed out, or its answer was
-/// not a verdict. The error lists each failure.
+/// Every judge failed: it cannot run without tools, has no ready harness, failed, timed
+/// out, or did not answer with a verdict. The error lists each failure.
 pub fn run_judge(
     config: &JudgeConfig,
     accounts: &[AccountRecord],
+    session: Option<&AccountId>,
     prompt: &str,
 ) -> Result<(Verdict, ApprovalJudge), String> {
     let mut failures = Vec::new();
     for choice in &config.judges {
-        let Some(account) = harness_for(choice.provider, accounts) else {
-            failures.push(format!("{}: no ready harness", choice.provider.as_str()));
+        let name = choice.provider.as_str();
+        if let Some(reason) = cannot_judge(choice.provider) {
+            failures.push(format!("{name}: {reason}"));
+            continue;
+        }
+        let Some(account) = harness_for(choice.provider, accounts, session) else {
+            failures.push(format!("{name}: no ready harness"));
             continue;
         };
         match run_one(choice, account, prompt, config.timeout) {
-            Ok((verdict, model)) => {
+            Ok(verdict) => {
                 return Ok((
                     verdict,
                     ApprovalJudge {
                         provider: choice.provider,
-                        model,
+                        model: choice.model.clone(),
                         account_id: account.id.clone(),
                     },
                 ));
             }
-            Err(e) => failures.push(format!("{}: {e}", choice.provider.as_str())),
+            Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
     Err(if failures.is_empty() {
@@ -120,184 +155,118 @@ fn run_one(
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
-) -> Result<(Verdict, String), String> {
+) -> Result<Verdict, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the judge's folder: {e}"))?;
-    let schema = dir.path().join("verdict.schema.json");
-    fs::write(&schema, VERDICT_SCHEMA).map_err(|e| format!("cannot write the schema: {e}"))?;
-    let answer = dir.path().join("answer.txt");
-
     let spec = adapter_for(choice.provider).build_spawn_spec(
         account,
         &work.to_string_lossy(),
         None,
         &[],
     )?;
-    let home = spec
-        .env
-        .iter()
-        .find(|(key, _)| key == "CODEX_HOME")
-        .map(|(_, value)| PathBuf::from(value))
-        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
-    let model = match choice.provider {
-        ProviderKind::Codex => home
-            .as_deref()
-            .and_then(|home| resolve_codex_model(home, &choice.model))
-            .unwrap_or_else(|| choice.model.clone()),
-        _ => choice.model.clone(),
-    };
-    let codex_servers = match (choice.provider, home.as_deref()) {
-        (ProviderKind::Codex, Some(home)) => fs::read_to_string(home.join("config.toml"))
-            .map_or_else(|_| Vec::new(), |t| mcp_server_names(&t)),
-        _ => Vec::new(),
-    };
-    let argv = judge_argv(
-        choice.provider,
-        &model,
-        prompt,
-        &schema,
-        &answer,
-        &codex_servers,
-    );
 
     let mut command = Command::new(&spec.program);
     command
-        .args(&argv)
+        .args(judge_argv(&choice.model))
         .current_dir(&work)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for (key, value) in &spec.env {
-        command.env(key, value);
+    for key in API_KEY_VARS {
+        command.env_remove(key);
     }
+    for (key, value) in &spec.env {
+        if !API_KEY_VARS.contains(&key.as_str()) {
+            command.env(key, value);
+        }
+    }
+    let stdout =
+        run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
+    let output = String::from_utf8_lossy(&stdout);
+    parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())
+}
+
+/// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
+/// it printed. When it runs past `timeout` the whole group is killed and the run fails.
+fn run_process(mut command: Command, prompt: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .process_group(0);
     let mut child = command
         .spawn()
-        .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "no output pipe".to_string())?;
-    let reader = thread::spawn(move || read_bounded(stdout, MAX_OUTPUT_BYTES));
+        .map_err(|e| format!("cannot start `{{program}}`: {e}"))?;
+    let group = child.id();
+    let kill_group = || {
+        // SAFETY: `killpg` takes plain integers and touches no memory of this process.
+        // The group is the child's own, made by `process_group(0)` above.
+        unsafe {
+            libc::killpg(group as libc::pid_t, libc::SIGKILL);
+        }
+    };
+
+    // The prompt goes in on stdin, never in arguments other processes can read.
+    let mut stdin = child.stdin.take().ok_or("no input pipe")?;
+    let input = prompt.as_bytes().to_vec();
+    thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let stdout = child.stdout.take().ok_or("no output pipe")?;
+    let (sent, output) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sent.send(read_bounded(stdout, MAX_OUTPUT_BYTES));
+    });
+
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_group();
                 let _ = child.wait();
-                let _ = reader.join();
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                let _ = child.kill();
+                kill_group();
                 let _ = child.wait();
                 return Err(format!("cannot wait for the client: {e}"));
             }
         }
     };
-    let stdout = reader
-        .join()
-        .map_err(|_| "the output reader failed".to_string())??;
+    // Whatever the client left running goes with it, so its output pipe closes.
+    kill_group();
+    let left = deadline.saturating_duration_since(Instant::now());
+    let stdout = output
+        .recv_timeout(left.max(Duration::from_secs(1)))
+        .map_err(|_| "the client's output did not end".to_string())??;
     if !status.success() {
         return Err(format!("the client exited with {status}"));
     }
-    let output = if choice.provider == ProviderKind::Codex {
-        fs::read_to_string(&answer).map_err(|e| format!("no answer was written: {e}"))?
-    } else {
-        String::from_utf8_lossy(&stdout).into_owned()
-    };
-    let verdict = parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())?;
-    Ok((verdict, model))
+    Ok(stdout)
 }
 
-/// The arguments that run `provider` headless on `prompt`, with no tools it lets a caller
-/// remove and its answer held to the verdict schema at `schema`. Codex writes its answer to
-/// `answer`; the others print it.
+/// The arguments that run Claude Code headless with no tools, MCP servers, hooks or
+/// settings files, its answer held to the verdict schema. The prompt is read from stdin.
 #[must_use]
-pub fn judge_argv(
-    provider: ProviderKind,
-    model: &str,
-    prompt: &str,
-    schema: &Path,
-    answer: &Path,
-    codex_mcp_servers: &[String],
-) -> Vec<String> {
-    let schema = schema.to_string_lossy().into_owned();
-    match provider {
-        ProviderKind::Claude => {
-            let mut argv: Vec<String> = CLAUDE_USAGE_FLAGS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-            argv.extend(
-                [
-                    "--no-session-persistence",
-                    "--output-format",
-                    "json",
-                    "--model",
-                    model,
-                    "--json-schema",
-                    VERDICT_SCHEMA,
-                    "-p",
-                    prompt,
-                ]
-                .map(str::to_string),
-            );
-            argv
-        }
-        ProviderKind::Codex => {
-            let mut argv: Vec<String> = [
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--model",
-                model,
-                "-c",
-                "model_reasoning_effort=\"low\"",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "web_search=\"disabled\"",
-            ]
-            .map(str::to_string)
-            .to_vec();
-            for server in codex_mcp_servers {
-                argv.push("-c".into());
-                argv.push(format!("mcp_servers.{server}.enabled=false"));
-            }
-            argv.extend([
-                "--output-schema".to_string(),
-                schema,
-                "-o".to_string(),
-                answer.to_string_lossy().into_owned(),
-                "--".to_string(),
-                prompt.to_string(),
-            ]);
-            argv
-        }
-        ProviderKind::Antigravity => [
-            "-p",
-            prompt,
-            "--model",
-            model,
-            "--mode",
-            "plan",
-            "--disable-slash-commands",
+pub fn judge_argv(model: &str) -> Vec<String> {
+    let mut argv: Vec<String> = CLAUDE_USAGE_FLAGS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    argv.extend(
+        [
+            "--no-session-persistence",
             "--output-format",
             "json",
+            "--model",
+            model,
             "--json-schema",
-            &schema,
-            "--print-timeout",
-            "90s",
+            VERDICT_SCHEMA,
+            "-p",
         ]
-        .map(str::to_string)
-        .to_vec(),
-    }
+        .map(str::to_string),
+    );
+    argv
 }
 
 /// The verdict text inside a client's JSON envelope: its structured output when it has one,
@@ -319,84 +288,30 @@ pub fn answer_text(output: &str) -> String {
         .map_or_else(String::new, str::to_string)
 }
 
-/// The newest Codex model of a family such as `sol`, from the client's own model list.
-/// A name that already holds a dash is used as given.
-fn resolve_codex_model(codex_home: &Path, family: &str) -> Option<String> {
-    if family.contains('-') || family.is_empty() {
-        return None;
-    }
-    let cache = fs::read_to_string(codex_home.join("models_cache.json")).ok()?;
-    codex_family_model(&cache, family)
-}
-
-/// The first slug in a Codex model list that ends in `-<family>`. The list is newest first.
-#[must_use]
-pub fn codex_family_model(cache_json: &str, family: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(cache_json).ok()?;
-    let mut slugs = Vec::new();
-    collect_slugs(&value, &mut slugs);
-    let suffix = format!("-{family}");
-    slugs.into_iter().find(|slug| slug.ends_with(&suffix))
-}
-
-fn collect_slugs(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::String(slug)) = map.get("slug") {
-                out.push(slug.clone());
-            }
-            for child in map.values() {
-                collect_slugs(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_slugs(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Names of the MCP servers a Codex `config.toml` declares, from its `[mcp_servers.<name>]`
-/// tables.
-#[must_use]
-pub fn mcp_server_names(config_toml: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in config_toml.lines() {
-        let line = line.trim();
-        let Some(name) = line
-            .strip_prefix("[mcp_servers.")
-            .and_then(|rest| rest.strip_suffix(']'))
-        else {
-            continue;
-        };
-        if !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            && !names.iter().any(|n| n == name)
-        {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn account(id: &str, provider: ProviderKind) -> AccountRecord {
+        AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
     #[test]
-    fn claude_runs_without_tools_mcp_or_hooks() {
-        let argv = judge_argv(
-            ProviderKind::Claude,
-            "opus",
-            "PROMPT",
-            Path::new("/s.json"),
-            Path::new("/a.txt"),
-            &[],
-        );
+    fn claude_runs_without_tools_mcp_or_hooks_and_reads_the_prompt_from_stdin() {
+        let argv = judge_argv("opus");
         let joined = argv.join(" ");
         for needle in [
             "--tools ",
@@ -406,38 +321,55 @@ mod tests {
         ] {
             assert!(joined.contains(needle), "{needle}");
         }
-        assert_eq!(
-            argv[argv.len() - 2..],
-            ["-p".to_string(), "PROMPT".to_string()]
-        );
+        assert_eq!(argv.last().map(String::as_str), Some("-p"));
     }
 
+    // Regression: Codex and Antigravity judged with tools they keep however they are
+    // started, on prompts that hold untrusted screen text.
     #[test]
-    fn codex_runs_read_only_and_turns_off_each_mcp_server() {
-        let argv = judge_argv(
-            ProviderKind::Codex,
-            "gpt-6.2-sol",
-            "-PROMPT",
-            Path::new("/s.json"),
-            Path::new("/a.txt"),
-            &["posthog".into()],
-        );
-        let joined = argv.join(" ");
-        assert!(joined.contains("--sandbox read-only"));
-        assert!(joined.contains("mcp_servers.posthog.enabled=false"));
-        assert!(joined.contains("approval_policy=\"never\""));
-        // A prompt that starts with a dash is still the prompt.
-        assert_eq!(
-            argv[argv.len() - 2..],
-            ["--".to_string(), "-PROMPT".to_string()]
-        );
+    fn only_a_client_without_tools_judges() {
+        let config = JudgeConfig {
+            judges: vec![
+                JudgeChoice {
+                    provider: ProviderKind::Codex,
+                    model: "sol".into(),
+                },
+                JudgeChoice {
+                    provider: ProviderKind::Antigravity,
+                    model: "neon".into(),
+                },
+            ],
+            timeout: Duration::from_secs(5),
+        };
+        let accounts = [
+            account("codex:a", ProviderKind::Codex),
+            account("agy:a", ProviderKind::Antigravity),
+        ];
+        let err = run_judge(&config, &accounts, None, "p").unwrap_err();
+        assert!(err.contains("code-execution tool"), "{err}");
+        assert!(err.contains("web search"), "{err}");
+        assert_eq!(default_judges().len(), 1);
+    }
+
+    // Regression: the session's own harness judged even when another was ready.
+    #[test]
+    fn a_judge_prefers_a_harness_other_than_the_sessions() {
+        let accounts = [
+            account("claude:work", ProviderKind::Claude),
+            account("claude:home", ProviderKind::Claude),
+        ];
+        let own = AccountId("claude:work".into());
+        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own)).unwrap();
+        assert_eq!(chosen.id.0, "claude:home");
+        let alone = harness_for(ProviderKind::Claude, &accounts[..1], Some(&own)).unwrap();
+        assert_eq!(alone.id.0, "claude:work");
     }
 
     #[test]
     fn envelopes_yield_the_verdict_text() {
-        let agy = r#"{"status":"SUCCESS","response":"{\"decision\":\"approve\",\"rationale\":\"x\"}\n","structured_output":{"decision":"approve","rationale":"x"}}"#;
+        let structured = r#"{"status":"SUCCESS","response":"{\"decision\":\"approve\",\"rationale\":\"x\"}\n","structured_output":{"decision":"approve","rationale":"x"}}"#;
         assert_eq!(
-            parse_verdict(&answer_text(agy)),
+            parse_verdict(&answer_text(structured)),
             Ok(Verdict::Approve {
                 rationale: "x".into()
             })
@@ -454,25 +386,29 @@ mod tests {
         );
     }
 
+    // Regression: a judge that outlived its time was killed alone, and the wait for its
+    // output then hung on whatever it had started.
     #[test]
-    fn codex_families_resolve_to_the_newest_listed_model() {
-        let cache = r#"{"models":[{"slug":"gpt-6.2-sol"},{"slug":"gpt-6.2-astra"},{"slug":"gpt-6.1-sol"}]}"#;
-        assert_eq!(
-            codex_family_model(cache, "sol").as_deref(),
-            Some("gpt-6.2-sol")
-        );
-        assert_eq!(codex_family_model(cache, "luna"), None);
+    fn a_judge_past_its_time_is_killed_with_everything_it_started() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & cat >/dev/null; sleep 30"]);
+        let started = Instant::now();
+        let err = run_process(command, "prompt", Duration::from_millis(300)).unwrap_err();
+        assert!(err.starts_with("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
-    fn mcp_servers_are_read_from_their_tables() {
-        let config = "[features]\n[mcp_servers.posthog]\nurl='x'\n[mcp_servers.posthog.http_headers]\n[mcp_servers.node_repl]\n";
-        assert_eq!(mcp_server_names(config), vec!["posthog", "node_repl"]);
+    fn a_judge_reads_its_prompt_from_stdin() {
+        let mut command = Command::new("cat");
+        command.stderr(Stdio::null());
+        let out = run_process(command, "the prompt", Duration::from_secs(5)).unwrap();
+        assert_eq!(out, b"the prompt");
     }
 
     #[test]
     fn no_ready_harness_means_no_verdict() {
-        let err = run_judge(&JudgeConfig::default(), &[], "p").unwrap_err();
+        let err = run_judge(&JudgeConfig::default(), &[], None, "p").unwrap_err();
         assert!(err.contains("no ready harness"));
     }
 }

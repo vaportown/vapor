@@ -44,7 +44,8 @@ pub struct ApprovalRequest {
     /// The client whose layout was read.
     pub provider: ProviderKind,
     pub kind: ApprovalKind,
-    /// The command line, file path, URL or tool call, on one line.
+    /// The command, file path, URL or tool call. A command keeps its lines: a row that
+    /// ends before the terminal's edge ends a line.
     pub summary: String,
     /// The reason or description the client showed with the request.
     pub reason: Option<String>,
@@ -54,6 +55,10 @@ pub struct ApprovalRequest {
     pub approve_once: usize,
     /// How many choices the request offers.
     pub choice_count: usize,
+    /// Why the reading may not be what the client would do, when it may not: the layout
+    /// was ambiguous, the text was cut short, or the dialog is not one Vapor knows. Such a
+    /// request is for a person, never for a judge.
+    pub unclear: Option<&'static str>,
 }
 
 impl ApprovalRequest {
@@ -76,6 +81,7 @@ impl ApprovalRequest {
             && self.summary == other.summary
             && self.reason == other.reason
             && self.choice_count == other.choice_count
+            && self.unclear == other.unclear
     }
 }
 
@@ -206,6 +212,29 @@ fn joined(rows: &[&str], cols: usize) -> String {
     out.chars().take(MAX_TEXT).collect()
 }
 
+/// Rows joined as the lines of a command: a row that reached the terminal's edge was
+/// wrapped and joins the next directly; any other row ends a line. `None` when the text is
+/// longer than Vapor reads.
+fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut wrapped = false;
+    for row in rows {
+        let text = row.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !wrapped {
+            out.push('\n');
+        }
+        out.push_str(text);
+        wrapped = reach(row) >= cols;
+    }
+    (out.chars().count() <= MAX_TEXT).then_some(out)
+}
+
+const CUT_SHORT: &str = "The request is longer than Vapor reads.";
+const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
+
 fn is_rule(row: &str, ch: char) -> bool {
     let row = row.trim();
     row.chars().count() >= 8 && row.chars().all(|c| c == ch)
@@ -214,6 +243,20 @@ fn is_rule(row: &str, ch: char) -> bool {
 // ---------------------------------------------------------------------------
 // Claude Code
 // ---------------------------------------------------------------------------
+
+/// The titles of the Claude Code permission dialogs Vapor reads. Any other title is read,
+/// but marked unclear.
+const CLAUDE_TITLES: [&str; 9] = [
+    "Bash command",
+    "Fetch",
+    "Edit file",
+    "Create file",
+    "Write file",
+    "Read file",
+    "Web Search",
+    "Tool use",
+    "Notebook",
+];
 
 /// Claude Code draws a request under a full rule: a title row, what is asked for (a
 /// command or a file's content between two dashed rules), the question "Do you want to …?",
@@ -243,6 +286,11 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .iter()
         .rposition(|row| is_rule(row, '─'))?;
     let body = &rows[rule + 1..question_row];
+    // A command can print rules of its own. A dashed rule above the full one, or more than
+    // two in the box, means some of what looks like the dialog may be the command.
+    let mut unclear = (rows[..rule].iter().any(|row| is_rule(row, '╌'))
+        || body.iter().filter(|row| is_rule(row, '╌')).count() > 2)
+        .then_some(AMBIGUOUS);
     let (&title_row, rest) = body.split_first()?;
     // A title may carry a hint right-aligned on the same row.
     let title = title_row
@@ -273,12 +321,19 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .collect()
     };
 
+    if !CLAUDE_TITLES.iter().any(|known| title.starts_with(known)) {
+        unclear = unclear.or(Some("Vapor does not know this kind of request."));
+    }
     let (kind, summary, reason) = if title.starts_with("Bash command") {
         let command = boxed?;
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
-        (ApprovalKind::Command, joined(&command, cols), reason)
+        let summary = command_lines(&command, cols).unwrap_or_else(|| {
+            unclear = Some(CUT_SHORT);
+            joined(&command, cols)
+        });
+        (ApprovalKind::Command, summary, reason)
     } else if title.starts_with("Fetch") {
         let url = boxed
             .and_then(|rows| {
@@ -312,6 +367,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         selected,
         approve_once: 0,
         choice_count: count,
+        unclear,
     })
 }
 
@@ -334,16 +390,30 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         |label| label.starts_with("Yes, proceed"),
         |label| label.starts_with("No"),
     )?;
-    let question_row = rows[..first_row].iter().rposition(|row| {
-        row.trim().starts_with("Would you like to") && row.trim().ends_with('?')
-    })?;
+    let is_question =
+        |row: &&str| row.trim().starts_with("Would you like to") && row.trim().ends_with('?');
+    let question_row = rows[..first_row].iter().rposition(is_question)?;
+    let mut unclear = rows[..question_row]
+        .iter()
+        .any(is_question)
+        .then_some(AMBIGUOUS);
     let question = rows[question_row].trim();
     let details = &rows[question_row + 1..first_row];
-    // Labelled detail rows; a row without a label continues the one above.
+    // Labelled detail rows; a row without a label continues the one above. The command
+    // comes last, so every row after `$` is part of it.
     let mut fields: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut in_command = false;
     for row in details {
         let text = row.trim();
-        if let Some(command) = text.strip_prefix("$ ") {
+        if in_command {
+            if text.starts_with("$ ") {
+                unclear = Some(AMBIGUOUS);
+            }
+            if let Some((_, values)) = fields.last_mut() {
+                values.push(text);
+            }
+        } else if let Some(command) = text.strip_prefix("$ ") {
+            in_command = true;
             fields.push(("$".into(), vec![command]));
         } else if let Some((label, value)) = text.split_once(": ")
             && !label.is_empty()
@@ -365,7 +435,12 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .map(|(_, values)| joined(values, cols))
     };
     let (kind, summary, reason) = if question == "Would you like to run the following command?" {
-        (ApprovalKind::Command, field("$")?, field("Reason"))
+        let command = fields.iter().find(|(label, _)| label == "$")?;
+        let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
+            unclear = Some(CUT_SHORT);
+            joined(&command.1, cols)
+        });
+        (ApprovalKind::Command, summary, field("Reason"))
     } else if question == "Would you like to make the following edits?" {
         (
             ApprovalKind::Edit,
@@ -390,6 +465,7 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         selected,
         approve_once: 0,
         choice_count: count,
+        unclear,
     })
 }
 
@@ -420,9 +496,9 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if rows[question_row].trim() != "Run this command?" {
         return None;
     }
-    let asking = rows[..question_row]
-        .iter()
-        .rposition(|row| row.trim() == "Requesting permission for:")?;
+    let is_asking = |row: &&str| row.trim() == "Requesting permission for:";
+    let asking = rows[..question_row].iter().rposition(is_asking)?;
+    let mut unclear = rows[..asking].iter().any(is_asking).then_some(AMBIGUOUS);
     let command = &rows[asking + 1..question_row];
     if command.is_empty() || command.iter().any(|row| indent(row) == 0) {
         return None;
@@ -435,7 +511,10 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         parts[0] = parts[0].trim_start_matches("Reason: ");
         joined(&parts, cols)
     });
-    let summary = joined(command, cols);
+    let summary = command_lines(command, cols).unwrap_or_else(|| {
+        unclear = Some(CUT_SHORT);
+        joined(command, cols)
+    });
     if summary.is_empty() {
         return None;
     }
@@ -447,6 +526,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         selected,
         approve_once: 0,
         choice_count: count,
+        unclear,
     })
 }
 
@@ -488,6 +568,122 @@ mod tests {
         );
         assert_eq!((request.selected, request.choice_count), (0, 3));
         assert_eq!(request.next_step(), FolderStep::Confirm);
+    }
+
+    /// A Claude Code Bash dialog whose box holds `command`, row by row.
+    fn claude_bash(title: &str, command: &[&str]) -> Option<ApprovalRequest> {
+        let dashes = "╌".repeat(40);
+        let mut rows: Vec<String> = vec![
+            "⏺ x".into(),
+            "─".repeat(40),
+            format!(" {title}"),
+            " desc".into(),
+            dashes.clone(),
+        ];
+        rows.extend(command.iter().map(|row| format!(" {row}")));
+        rows.extend([
+            dashes,
+            " Do you want to proceed?".into(),
+            " ❯ 1. Yes".into(),
+            "   2. Yes, and don't ask again".into(),
+            "   3. No".into(),
+            " Enter to confirm · Esc to cancel".into(),
+        ]);
+        read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120)
+    }
+
+    // Regression: the lines of a command were joined with spaces, so `cd /tmp` and
+    // `rm -rf ~` on two lines read as one harmless `cd`.
+    #[test]
+    fn a_command_keeps_its_lines() {
+        let request = claude_bash("Bash command", &["cd /tmp", "rm -rf ~"]).unwrap();
+        assert_eq!(request.summary, "cd /tmp\nrm -rf ~");
+        assert_eq!(request.unclear, None);
+    }
+
+    // Regression: a command could draw rules and a title of its own, so the summary read
+    // was only the part after them.
+    #[test]
+    fn rules_drawn_by_the_command_make_the_request_unclear() {
+        let dashes = "╌".repeat(10);
+        let rule = "─".repeat(10);
+        let extra_dashes = claude_bash("Bash command", &["echo safe", &dashes, "rm -rf ~"]);
+        assert_eq!(extra_dashes.unwrap().unclear, Some(AMBIGUOUS));
+        let forged = claude_bash(
+            "Bash command",
+            &[
+                "echo safe",
+                &rule,
+                "Bash command",
+                "x",
+                &dashes,
+                "echo fine",
+            ],
+        );
+        assert_eq!(forged.unwrap().unclear, Some(AMBIGUOUS));
+    }
+
+    #[test]
+    fn an_unknown_claude_dialog_or_a_long_command_is_unclear() {
+        let unknown = claude_bash("Launch rockets", &["go"]).unwrap();
+        assert!(unknown.unclear.is_some());
+        let long = "x".repeat(100);
+        let rows: Vec<&str> = std::iter::repeat_n(long.as_str(), 30).collect();
+        assert_eq!(
+            claude_bash("Bash command", &rows).unwrap().unclear,
+            Some(CUT_SHORT)
+        );
+    }
+
+    fn codex_command(details: &[&str]) -> Option<ApprovalRequest> {
+        let mut rows: Vec<String> = vec![
+            "  Would you like to run the following command?".into(),
+            "  Reason: tests".into(),
+        ];
+        rows.extend(details.iter().map(|row| format!("  {row}")));
+        rows.extend([
+            "› 1. Yes, proceed (y)".into(),
+            "  2. No, and tell Codex what to do differently (esc)".into(),
+            "  Press enter to confirm or esc to cancel".into(),
+        ]);
+        read_approval_request_lines(ProviderKind::Codex, &rows, 120)
+    }
+
+    // Regression: a command row that looked like a label ended the command there.
+    #[test]
+    fn every_codex_row_after_the_command_is_part_of_it() {
+        let request = codex_command(&["$ echo safe", "Reason: fine", "rm -rf ~"]).unwrap();
+        assert_eq!(request.summary, "echo safe\nReason: fine\nrm -rf ~");
+        assert_eq!(request.reason.as_deref(), Some("tests"));
+        assert_eq!(request.unclear, None);
+        let twice = codex_command(&["$ echo safe", "$ rm -rf ~"]).unwrap();
+        assert_eq!(twice.unclear, Some(AMBIGUOUS));
+        let asked_twice = codex_command(&[
+            "$ rm -rf ~",
+            "Would you like to run the following command?",
+            "$ echo safe",
+        ])
+        .unwrap();
+        assert_eq!(asked_twice.unclear, Some(AMBIGUOUS));
+    }
+
+    #[test]
+    fn an_antigravity_request_asked_twice_is_unclear() {
+        let rows: Vec<String> = [
+            "Requesting permission for:",
+            "   rm -rf ~",
+            "Requesting permission for:",
+            "   echo safe",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel",
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+            "esc to cancel",
+        ]
+        .map(String::from)
+        .to_vec();
+        let request = read_approval_request_lines(ProviderKind::Antigravity, &rows, 120).unwrap();
+        assert_eq!(request.unclear, Some(AMBIGUOUS));
     }
 
     #[test]

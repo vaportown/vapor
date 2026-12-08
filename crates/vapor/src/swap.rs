@@ -1148,11 +1148,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
         // Requests for permission: judged off this thread, answered here.
+        let judges = &self.config.approvals.judges;
+        // Each judge gets its own time; past all of them, and a margin, the person decides.
+        let judge_deadline = judges.timeout
+            * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
+            + Duration::from_secs(15);
         let mut approver = Approver::new(
             self.config.approvals.mode,
             self.config.session_id.clone(),
             self.config.pace,
-        );
+        )
+        .with_judge_deadline(judge_deadline);
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
             cwd: self.config.cwd.clone(),
@@ -1418,12 +1424,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let transport = Arc::clone(&self.transport);
                     let judges = self.config.approvals.judges.clone();
                     let judge = self.judge.clone();
+                    let session_account = active.account.id.clone();
                     let done = judged_tx.clone();
                     std::thread::spawn(move || {
                         let result = match judge {
                             Some(judge) => judge(&prompt),
                             None => transport.list_accounts().and_then(|accounts| {
-                                vapor_providers::judge::run_judge(&judges, &accounts, &prompt)
+                                vapor_providers::judge::run_judge(
+                                    &judges,
+                                    &accounts,
+                                    Some(&session_account),
+                                    &prompt,
+                                )
                             }),
                         };
                         let _ = done.send((approval_id, result));

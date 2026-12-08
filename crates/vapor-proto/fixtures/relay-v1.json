@@ -174,16 +174,14 @@
         "provider": "claude",
         "account_id": "claude:work",
         "kind": "command",
-        "summary": "cargo test --workspace",
-        "client_reason": "Run the tests after the lint fix",
-        "cwd": "/Users/dev/src/vapor",
+        "summary": "",
+        "cwd": "",
         "state": "approved",
         "judge": {
           "provider": "codex",
           "model": "sol",
           "account_id": "codex:team"
         },
-        "rationale": "Running the tests is part of the lint fix the person asked for.",
         "requested_at_secs": 1765000116,
         "decided_at_secs": 1765000119
       }

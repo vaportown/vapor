@@ -817,7 +817,7 @@ struct Autopilot {
 fn extract_autopilot_flags(
     args: &mut Vec<String>,
     env_value: impl Fn(&str) -> Option<String>,
-) -> Autopilot {
+) -> Result<Autopilot, String> {
     // Somebody who set the variable meant something by it: only an unset or empty value,
     // or one that plainly says "on", leaves the behaviour on. A spelling this does not
     // know (`disable`, `n`, a typo) switches it off rather than being ignored.
@@ -840,6 +840,9 @@ fn extract_autopilot_flags(
     for arg in std::mem::take(args) {
         if want_mode {
             want_mode = false;
+            if arg.is_empty() || arg.starts_with('-') {
+                return Err("flag `--approvals` requires auto, review or off".into());
+            }
             // An unknown word turns approvals off rather than being ignored.
             autopilot.approvals = Some(
                 crate::approvals::ApprovalMode::parse(&arg)
@@ -865,8 +868,11 @@ fn extract_autopilot_flags(
             _ => kept.push(arg),
         }
     }
+    if want_mode {
+        return Err("flag `--approvals` requires auto, review or off".into());
+    }
     *args = kept;
-    autopilot
+    Ok(autopilot)
 }
 
 fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
@@ -1736,7 +1742,7 @@ async fn run_provider(
     spawned: Arc<AtomicBool>,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
-    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok());
+    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
 
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
@@ -2895,7 +2901,7 @@ mod tests {
         let none = |_: &str| None;
         let mut args = vec_s(&["--model", "opus"]);
         assert_eq!(
-            extract_autopilot_flags(&mut args, none),
+            extract_autopilot_flags(&mut args, none).unwrap(),
             Autopilot {
                 approve_folder: true,
                 continue_turns: true,
@@ -2906,7 +2912,7 @@ mod tests {
 
         let mut args = vec_s(&["--no-auto-approve", "--resume", "--no-auto-continue"]);
         assert_eq!(
-            extract_autopilot_flags(&mut args, none),
+            extract_autopilot_flags(&mut args, none).unwrap(),
             Autopilot {
                 approve_folder: false,
                 continue_turns: false,
@@ -2920,7 +2926,7 @@ mod tests {
         for off in ["0", "false", "OFF", "no", "n", "disable", "nope"] {
             let env = |name: &str| (name == "VAPOR_AUTO_APPROVE").then(|| off.to_string());
             assert_eq!(
-                extract_autopilot_flags(&mut Vec::new(), env),
+                extract_autopilot_flags(&mut Vec::new(), env).unwrap(),
                 Autopilot {
                     approve_folder: false,
                     continue_turns: true,
@@ -2932,7 +2938,7 @@ mod tests {
         for on in ["", " 1 ", "true", "On", "yes", "enabled"] {
             let env = |name: &str| (name == "VAPOR_AUTO_CONTINUE").then(|| on.to_string());
             assert_eq!(
-                extract_autopilot_flags(&mut Vec::new(), env),
+                extract_autopilot_flags(&mut Vec::new(), env).unwrap(),
                 Autopilot {
                     approve_folder: true,
                     continue_turns: true,
@@ -2944,20 +2950,27 @@ mod tests {
 
         let mut args = vec_s(&["--approvals", "review", "--approvals=nope", "--resume"]);
         assert_eq!(
-            extract_autopilot_flags(&mut args, none).approvals,
+            extract_autopilot_flags(&mut args, none).unwrap().approvals,
             Some(crate::approvals::ApprovalMode::Off)
         );
         assert_eq!(args, vec_s(&["--resume"]));
+        for missing in [&["--approvals"][..], &["--approvals", "--resume"]] {
+            let mut args = vec_s(missing);
+            assert!(
+                extract_autopilot_flags(&mut args, none).is_err(),
+                "{missing:?}"
+            );
+        }
         let mut args = vec_s(&["--approvals=review"]);
         assert_eq!(
-            extract_autopilot_flags(&mut args, none).approvals,
+            extract_autopilot_flags(&mut args, none).unwrap().approvals,
             Some(crate::approvals::ApprovalMode::Review)
         );
 
         // After `--` everything is the provider's, including a look-alike flag.
         let mut args = vec_s(&["--", "--no-auto-approve"]);
         assert_eq!(
-            extract_autopilot_flags(&mut args, none),
+            extract_autopilot_flags(&mut args, none).unwrap(),
             Autopilot {
                 approve_folder: true,
                 continue_turns: true,
@@ -2973,7 +2986,7 @@ mod tests {
         };
         let mut args = Vec::new();
         assert_eq!(
-            extract_autopilot_flags(&mut args, env),
+            extract_autopilot_flags(&mut args, env).unwrap(),
             Autopilot {
                 approve_folder: false,
                 continue_turns: true,

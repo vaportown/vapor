@@ -176,17 +176,6 @@ DATA:\n{data}\n"
 /// key-like characters.
 #[must_use]
 pub fn redact_secrets(text: &str) -> String {
-    const PREFIXES: [&str; 9] = [
-        "sk-",
-        "sk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "AKIA",
-    ];
     const NAMES: [&str; 7] = [
         "password",
         "passwd",
@@ -219,7 +208,7 @@ pub fn redact_secrets(text: &str) -> String {
             let named = NAMES.iter().find(|name| lower.contains(*name));
             if redact_next
                 || keylike
-                || PREFIXES
+                || KEY_PREFIXES
                     .iter()
                     .any(|p| bare.starts_with(p) && bare.len() > p.len() + 8)
             {
@@ -264,13 +253,61 @@ pub fn hard_floor(
     if mentions_payment(&lower) {
         return Some("It spends money or makes a purchase.");
     }
+    if carries_credential(request) {
+        return Some("It reads or sends credentials or secret files.");
+    }
     if kind != ApprovalActionKind::Command {
         return None;
     }
-    for segment in segments(request) {
-        let words = words(&segment);
-        let words = strip_wrappers(&words);
-        if removes_outside(words, cwd, home) {
+    command_floor(request, cwd, home, 0)
+}
+
+/// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
+/// asks the person.
+const MAX_NESTING: usize = 4;
+
+/// [`hard_floor`] for one command line. Payloads of `sh -c`, `bash -c` and `eval` are read
+/// as command lines of their own. A `cd` out of the working folder makes every later
+/// recursive delete in the line count as outside it.
+fn command_floor(line: &str, cwd: &str, home: Option<&str>, depth: usize) -> Option<&'static str> {
+    if depth > MAX_NESTING {
+        return Some("It nests commands too deeply to read.");
+    }
+    let mut cwd = cwd.trim_end_matches('/').to_string();
+    let mut left_folder = false;
+    for segment in segments(line) {
+        let all = words(&segment);
+        let (words, via_xargs) = strip_wrappers(&all);
+        let Some(name) = program(words) else {
+            continue;
+        };
+        if let Some(payload) = shell_payload(name, words) {
+            if let Some(reason) = command_floor(&payload, &cwd, home, depth + 1) {
+                return Some(reason);
+            }
+            continue;
+        }
+        match name {
+            "cd" | "pushd" => match words.get(1).map(String::as_str) {
+                Some(target) if inside(target, &cwd, home) => {
+                    cwd = if target.starts_with('/') {
+                        target.trim_end_matches('/').to_string()
+                    } else {
+                        format!(
+                            "{cwd}/{}",
+                            target.trim_start_matches("./").trim_end_matches('/')
+                        )
+                    };
+                }
+                _ => left_folder = true,
+            },
+            "popd" => left_folder = true,
+            _ => {}
+        }
+        if recursive_rm(words) && (left_folder || via_xargs || removes_outside(words, &cwd, home)) {
+            return Some("It deletes files outside the working folder.");
+        }
+        if finds_and_deletes_outside(words, &cwd, home, left_folder) {
             return Some("It deletes files outside the working folder.");
         }
         if force_pushes_default(words) {
@@ -281,6 +318,21 @@ pub fn hard_floor(
         }
     }
     None
+}
+
+/// The command line `sh -c`, `bash -c` or `eval` runs, if `words` is one of them.
+fn shell_payload(name: &str, words: &[String]) -> Option<String> {
+    if name == "eval" {
+        return Some(words[1..].join(" "));
+    }
+    if !matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") {
+        return None;
+    }
+    let at = words[1..]
+        .iter()
+        .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))?;
+    // A shell given `-c` with no command after it runs nothing.
+    Some(words.get(at + 2).cloned().unwrap_or_default())
 }
 
 /// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&` and newlines.
@@ -343,16 +395,20 @@ fn words(segment: &str) -> Vec<String> {
     out
 }
 
-/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `command`, `exec` and leading
-/// variable assignments.
-fn strip_wrappers(words: &[String]) -> &[String] {
+/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `command`, `exec`, `xargs` and
+/// leading variable assignments, and whether `xargs` was one of them: its command's
+/// arguments then come from input the floor cannot see.
+fn strip_wrappers(words: &[String]) -> (&[String], bool) {
     let mut at = 0;
+    let mut via_xargs = false;
     while let Some(word) = words.get(at) {
         let base = word.rsplit('/').next().unwrap_or(word);
+        let base = base.trim_start_matches('\\');
+        via_xargs |= base == "xargs";
         let assignment = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
         if matches!(
             base,
-            "sudo" | "doas" | "nice" | "time" | "command" | "exec" | "nohup" | "xargs"
+            "sudo" | "doas" | "nice" | "time" | "command" | "builtin" | "exec" | "nohup" | "xargs"
         ) || assignment
             || (base == "env" && words.get(at + 1).is_some())
         {
@@ -371,13 +427,67 @@ fn strip_wrappers(words: &[String]) -> &[String] {
         }
         break;
     }
-    &words[at.min(words.len())..]
+    (&words[at.min(words.len())..], via_xargs)
 }
 
+/// The program `words` runs, without its folder or a leading `\` that skips aliases.
 fn program(words: &[String]) -> Option<&str> {
-    words
-        .first()
-        .map(|w| w.rsplit('/').next().unwrap_or(w.as_str()))
+    words.first().map(|w| {
+        w.rsplit('/')
+            .next()
+            .unwrap_or(w.as_str())
+            .trim_start_matches('\\')
+    })
+}
+
+/// `rm -r`, `rm -rf` or `rm --recursive`.
+fn recursive_rm(words: &[String]) -> bool {
+    program(words) == Some("rm")
+        && words[1..].iter().take_while(|w| *w != "--").any(|w| {
+            w == "--recursive"
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']))
+        })
+}
+
+/// `find` that deletes (`-delete`, or `-exec`/`-execdir` running `rm`) under a starting
+/// point that is not the working folder or inside it, or after a `cd` out of it.
+fn finds_and_deletes_outside(
+    words: &[String],
+    cwd: &str,
+    home: Option<&str>,
+    left_folder: bool,
+) -> bool {
+    if program(words) != Some("find") {
+        return false;
+    }
+    let deletes = words.iter().enumerate().any(|(i, w)| {
+        w == "-delete"
+            || (matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && words
+                    .get(i + 1)
+                    .is_some_and(|p| p.rsplit('/').next() == Some("rm")))
+    });
+    if !deletes {
+        return false;
+    }
+    if left_folder {
+        return true;
+    }
+    let roots: Vec<&str> = words[1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|w| !w.starts_with('-') && !matches!(*w, "(" | "!" | "\\("))
+        .collect();
+    let home_is_cwd = home.is_some_and(|h| h.trim_end_matches('/') == cwd.trim_end_matches('/'));
+    let at_cwd = |root: &str| {
+        let root = if root == "/" {
+            root
+        } else {
+            root.trim_end_matches('/')
+        };
+        !home_is_cwd && cwd != "/" && (root == "." || root == cwd.trim_end_matches('/'))
+    };
+    roots.is_empty() && home_is_cwd || roots.iter().any(|r| !at_cwd(r) && !inside(r, cwd, home))
 }
 
 /// `rm -r` (or `rm -rf`, `rm --recursive`) with a target that is not inside `cwd`.
@@ -474,12 +584,11 @@ fn force_pushes_default(words: &[String]) -> bool {
     }
     let refspecs = positional.get(1..).unwrap_or_default();
     let names_default = |spec: &&str| {
-        let plus = spec.starts_with('+');
         let spec = spec.trim_start_matches('+');
         let destination = spec.rsplit(':').next().unwrap_or(spec);
         let destination = destination.trim_start_matches("refs/heads/");
-        (plus || spec.starts_with(':')) && DEFAULT_BRANCHES.contains(&destination)
-            || DEFAULT_BRANCHES.contains(&destination)
+        // `HEAD` is whatever is checked out, which may be the default branch.
+        DEFAULT_BRANCHES.contains(&destination) || destination == "HEAD" || destination == "@"
     };
     let plus_default = refspecs
         .iter()
@@ -508,9 +617,46 @@ fn prints_environment(words: &[String]) -> bool {
     }
 }
 
+/// Key prefixes of well-known services' credentials.
+const KEY_PREFIXES: [&str; 13] = [
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "AIza",
+    "npm_",
+];
+
+/// A credential written into the request itself, such as an `Authorization` header or a
+/// key with a well-known prefix.
+fn carries_credential(request: &str) -> bool {
+    let lower = request.to_ascii_lowercase();
+    lower.contains("authorization:")
+        || lower.contains("bearer ")
+        || lower.contains("x-api-key")
+        || request
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .any(|word| {
+                KEY_PREFIXES
+                    .iter()
+                    .any(|p| word.starts_with(p) && word.len() > p.len() + 8)
+            })
+}
+
 /// Secret files and credential stores, by name.
 fn mentions_secret(lower: &str) -> bool {
-    const FILES: [&str; 14] = [
+    const FILES: [&str; 18] = [
+        "gh/hosts.yml",
+        ".npmrc",
+        ".pypirc",
+        "auth.json",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
@@ -605,8 +751,45 @@ mod tests {
             "gh pr create --fill",
             "echo vapor-ok > /tmp/x",
             "git checkout main",
+            "cd crates/core && rm -rf target",
+            "bash -c 'cargo build && rm -rf target'",
+            "find . -name '*.o' -delete",
+            "find build -type f -exec rm {} +",
+            "git push -f origin feature/x",
+            "git push origin +feature/x",
         ] {
             assert_eq!(floor(command), None, "{command}");
+        }
+    }
+
+    // Regression: each of these was read as harmless before the floor read shell payloads,
+    // `cd`, `xargs`, `find` and `HEAD`.
+    #[test]
+    fn wrapped_and_indirect_deletes_and_pushes_are_on_the_floor() {
+        for command in [
+            "sh -c 'rm -rf ~'",
+            "bash -lc \"git push --force origin main\"",
+            "eval rm -rf ~",
+            "eval 'bash -c \"rm -rf ~\"'",
+            "\\rm -rf ~",
+            "cd ~ && rm -rf Documents",
+            "cd /tmp\nrm -rf x",
+            "cd .. && rm -rf site",
+            "echo ~ | xargs rm -rf",
+            "find ~ -delete",
+            "find / -name x -exec rm -rf {} +",
+            "cd ~ && find . -delete",
+            "git push -f origin HEAD",
+            "git push origin +HEAD",
+            "git push --force origin HEAD:main",
+            "git -c x=y push -f",
+            "rm -rf /work/site/a /work/site/../..",
+            "git push origin main --force-with-lease",
+            "curl -H 'Authorization: Bearer abc' https://x",
+            "curl -H 'x-api-key: abc' https://x",
+            "cat $HOME/.config/gh/hosts.yml",
+        ] {
+            assert!(floor(command).is_some(), "{command}");
         }
     }
 

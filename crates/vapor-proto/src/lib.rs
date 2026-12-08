@@ -407,6 +407,21 @@ pub struct ApprovalRecord {
     pub decided_at_secs: Option<u64>,
 }
 
+impl ApprovalRecord {
+    /// The record without anything the client, the person or a judge wrote: no summary,
+    /// folder, reason or rationale. What leaves this host, as session titles do not.
+    #[must_use]
+    pub fn without_text(&self) -> Self {
+        Self {
+            summary: String::new(),
+            client_reason: None,
+            cwd: String::new(),
+            rationale: None,
+            ..self.clone()
+        }
+    }
+}
+
 /// Lifecycle state of a dispatched Rex task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

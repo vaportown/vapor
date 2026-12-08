@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use vapor_core::approval::{ApprovalContext, Verdict, hard_floor, judge_prompt};
+use vapor_core::approval::{ApprovalContext, Verdict, hard_floor, judge_prompt, redact_secrets};
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
     SessionId,
@@ -100,14 +100,23 @@ impl ApprovalSettings {
         home.join(".config/vapor/approvals.json")
     }
 
-    /// The settings from `file_text` (the settings file, when there is one), then
-    /// `VAPOR_APPROVALS`, each overriding the one before. A file that cannot be read is
-    /// reported and otherwise ignored; a mode word nobody knows turns approvals off.
-    pub fn resolve(file_text: Option<&str>, env_mode: Option<&str>) -> (Self, Vec<String>) {
+    /// The settings from `file` (the settings file's text, or why it could not be read;
+    /// `None` when there is none), then `VAPOR_APPROVALS`, each overriding the one before.
+    /// A file that exists but cannot be read or understood, and a mode word nobody knows,
+    /// turn approvals off: whoever wrote them meant something Vapor cannot tell.
+    pub fn resolve(
+        file: Option<Result<&str, String>>,
+        env_mode: Option<&str>,
+    ) -> (Self, Vec<String>) {
         let mut settings = Self::default();
         let mut problems = Vec::new();
-        if let Some(text) = file_text {
-            match serde_json::from_str::<SettingsFile>(text) {
+        match file {
+            None => {}
+            Some(Err(e)) => {
+                problems.push(format!("approvals.json could not be read: {e}; using off"));
+                settings.mode = ApprovalMode::Off;
+            }
+            Some(Ok(text)) => match serde_json::from_str::<SettingsFile>(text) {
                 Ok(file) => {
                     if let Some(mode) = file.mode {
                         settings.mode = ApprovalMode::parse(&mode).unwrap_or_else(|| {
@@ -122,8 +131,11 @@ impl ApprovalSettings {
                         settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
                     }
                 }
-                Err(e) => problems.push(format!("approvals.json is not valid: {e}")),
-            }
+                Err(e) => {
+                    problems.push(format!("approvals.json is not valid: {e}; using off"));
+                    settings.mode = ApprovalMode::Off;
+                }
+            },
         }
         if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
             settings.mode = ApprovalMode::parse(mode).unwrap_or_else(|| {
@@ -140,11 +152,22 @@ impl ApprovalSettings {
     pub fn load() -> (Self, Vec<String>) {
         let file = std::env::var_os("HOME")
             .map(|home| Self::path(Path::new(&home)))
-            .and_then(|path| std::fs::read_to_string(path).ok());
+            .and_then(|path| match std::fs::read_to_string(path) {
+                Ok(text) => Some(Ok(text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(Err(e.to_string())),
+            });
         let env = std::env::var("VAPOR_APPROVALS").ok();
-        Self::resolve(file.as_deref(), env.as_deref())
+        Self::resolve(
+            file.as_ref().map(|r| r.as_deref().map_err(Clone::clone)),
+            env.as_deref(),
+        )
     }
 }
+
+/// How long a request may stand on screen after Vapor stopped acting on it, or while Vapor
+/// still waits to answer it, before it is left to the person.
+pub const LEFT_STANDING: Duration = Duration::from_secs(90);
 
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
@@ -170,8 +193,9 @@ enum Phase {
     Pressed(Instant),
     /// Left to the person.
     Escalated,
-    /// A person typed while the request stood: whatever happens next is their answer.
-    PersonTook,
+    /// A person typed while the request stood, at this instant: whatever happens next is
+    /// their answer.
+    PersonTook(Instant),
 }
 
 #[derive(Debug)]
@@ -204,6 +228,8 @@ pub struct Approver {
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
+    /// How long a judge may take before the request is left to the person.
+    judge_deadline: Duration,
 }
 
 impl Approver {
@@ -215,7 +241,15 @@ impl Approver {
             session_id,
             seq: 0,
             current: None,
+            judge_deadline: LEFT_STANDING,
         }
+    }
+
+    /// Leaves a request to the person when no verdict came within `deadline`.
+    #[must_use]
+    pub const fn with_judge_deadline(mut self, deadline: Duration) -> Self {
+        self.judge_deadline = deadline;
+        self
     }
 
     #[must_use]
@@ -296,7 +330,7 @@ impl Approver {
                 let state = match done.phase {
                     Phase::Pressed(_) => ApprovalState::Approved,
                     Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
-                    Phase::Escalated | Phase::PersonTook => ApprovalState::Answered,
+                    Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
                 };
                 step.records
                     .push(settled(done.record, state, None, now_secs));
@@ -328,6 +362,7 @@ impl Approver {
         }
 
         let pace = self.pace;
+        let judge_deadline = self.judge_deadline;
         let Some(pending) = self.current.as_mut() else {
             return step;
         };
@@ -344,7 +379,26 @@ impl Approver {
                 .is_some_and(|at| at >= pending.first_seen)
         });
         if typed_after && matches!(pending.phase, Phase::Judging | Phase::Approving) {
-            pending.phase = Phase::PersonTook;
+            pending.phase = Phase::PersonTook(now);
+            return step;
+        }
+        // A request Vapor stopped acting on, still on screen long after: the person who took
+        // it, or the client, left it, and it needs someone.
+        let stalled = match pending.phase {
+            Phase::Judging => now.duration_since(pending.first_seen) >= judge_deadline,
+            Phase::PersonTook(at) => now.duration_since(at) >= LEFT_STANDING,
+            Phase::Approving => now.duration_since(pending.first_seen) >= LEFT_STANDING,
+            _ => false,
+        };
+        if stalled {
+            pending.phase = Phase::Escalated;
+            pending.record = settled(
+                pending.record.clone(),
+                ApprovalState::Escalated,
+                Some("The request is still waiting for an answer."),
+                now_secs,
+            );
+            step.records.push(pending.record.clone());
             return step;
         }
 
@@ -462,8 +516,8 @@ impl Approver {
             provider,
             account_id: account.clone(),
             kind,
-            summary: request.summary.clone(),
-            client_reason: request.reason.clone(),
+            summary: redact_secrets(&request.summary),
+            client_reason: request.reason.as_deref().map(redact_secrets),
             cwd: facts.cwd.clone(),
             state: ApprovalState::Reviewing,
             judge: None,
@@ -477,19 +531,25 @@ impl Approver {
                 record.rationale = Some("Auto-approval is off.".into());
                 (Phase::Escalated, None)
             }
+            (_, _) if request.unclear.is_some() => {
+                let why = request.unclear.unwrap_or_default();
+                record.rationale = Some(format!("Vapor could not read the request: {why}"));
+                (Phase::Escalated, None)
+            }
             (_, Some(reason)) => {
                 record.rationale = Some(format!("Vapor's fixed rules: {reason}"));
                 (Phase::Escalated, None)
             }
             _ => {
-                let tail = vapor_core::approval::redact_secrets(screen_tail);
+                let tail = redact_secrets(screen_tail);
+                let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt(&ApprovalContext {
                     client: provider.as_str(),
                     kind,
-                    request: &request.summary,
-                    client_reason: request.reason.as_deref(),
+                    request: &record.summary,
+                    client_reason: record.client_reason.as_deref(),
                     cwd: &facts.cwd,
-                    task: facts.task.as_deref(),
+                    task: task.as_deref(),
                     screen_tail: &tail,
                 });
                 (Phase::Judging, Some((record.approval_id.clone(), prompt)))
@@ -555,6 +615,7 @@ mod tests {
             selected,
             approve_once: 0,
             choice_count: 3,
+            unclear: None,
         }
     }
 
@@ -607,6 +668,70 @@ mod tests {
             model: "gpt-6.2-sol".into(),
             account_id: AccountId("codex:team".into()),
         }
+    }
+
+    // Regression: a reading that could be the client's or the command's own drawing went
+    // to the judge, who saw only part of what would run.
+    #[test]
+    fn an_unclear_request_goes_to_the_person_without_a_judge() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let mut r = request("echo safe", 0);
+        r.unclear = Some("ambiguous");
+        let step = rig.at(0, Some(&r), None);
+        assert!(step.judge.is_none());
+        assert_eq!(step.records[1].state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    // Regression: secrets in the command, the client's reason and the task reached the
+    // judge's prompt.
+    #[test]
+    fn the_judge_never_sees_a_secret() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.facts.task = Some("deploy with token=hunter2hunter2".into());
+        let mut r = request("deploy --password=hunter2hunter2", 0);
+        r.reason = Some("uses api_key: hunter2hunter2".into());
+        let step = rig.at(0, Some(&r), None);
+        let (_, prompt) = step.judge.expect("judged");
+        assert!(!prompt.contains("hunter2"), "{prompt}");
+        assert!(!step.records[0].summary.contains("hunter2"));
+    }
+
+    // Regression: once a person typed into a request, nothing ever said it still waited.
+    #[test]
+    fn a_request_left_standing_goes_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        rig.at(0, Some(&r), None);
+        rig.at(500, Some(&r), Some(100));
+        assert!(!rig.approver.engaged());
+        assert!(rig.approver.waiting_on_person().is_none());
+        let late = 400 + LEFT_STANDING.as_millis() as u64 + 100;
+        let step = rig.at(late, Some(&r), None);
+        assert_eq!(step.records[0].state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    // Regression: a judge that never answered kept the request out of needs-you for good.
+    #[test]
+    fn a_judge_that_never_answers_leaves_the_request_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = Approver::new(ApprovalMode::Auto, SessionId("s".into()), Pace::default())
+            .with_judge_deadline(Duration::from_secs(5));
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        assert!(rig.at(4_000, Some(&r), None).records.is_empty());
+        let step = rig.at(5_000, Some(&r), None);
+        assert_eq!(step.records[0].state, ApprovalState::Escalated);
+        assert!(!rig.approver.engaged());
+        // A verdict that comes after changes nothing.
+        let late = Ok((
+            Verdict::Approve {
+                rationale: "x".into(),
+            },
+            judge(),
+        ));
+        assert!(rig.approver.judged(&id, late, 1_006).is_none());
     }
 
     #[test]
@@ -807,15 +932,32 @@ mod tests {
         assert!(problems.is_empty());
         let file =
             r#"{"mode":"review","judges":[{"provider":"codex","model":"sol"}],"timeout_secs":20}"#;
-        let (s, _) = ApprovalSettings::resolve(Some(file), None);
+        let (s, _) = ApprovalSettings::resolve(Some(Ok(file)), None);
         assert_eq!(s.mode, ApprovalMode::Review);
         assert_eq!(s.judges.judges.len(), 1);
         assert_eq!(s.judges.timeout, Duration::from_secs(20));
-        let (s, _) = ApprovalSettings::resolve(Some(file), Some("auto"));
+        let (s, _) = ApprovalSettings::resolve(Some(Ok(file)), Some("auto"));
         assert_eq!(s.mode, ApprovalMode::Auto);
-        let (s, problems) = ApprovalSettings::resolve(Some("{"), Some("maybe"));
+        let (s, problems) = ApprovalSettings::resolve(None, Some("maybe"));
         assert_eq!(s.mode, ApprovalMode::Off);
-        assert_eq!(problems.len(), 2);
+        assert_eq!(problems.len(), 1);
+    }
+
+    // Regression: a settings file that could not be read or understood left the default,
+    // auto, in force.
+    #[test]
+    fn a_settings_file_vapor_cannot_use_turns_approvals_off() {
+        for file in [
+            Ok("{"),
+            Ok(r#"{"mode":"auto","judge":[]}"#),
+            Ok(r#"{"mode":"review","judges":[{"provider":"codex","model":"sol","x":1}]}"#),
+            Err("permission denied".to_string()),
+        ] {
+            let (s, problems) =
+                ApprovalSettings::resolve(Some(file.as_deref().map_err(Clone::clone)), None);
+            assert_eq!(s.mode, ApprovalMode::Off, "{file:?}");
+            assert_eq!(problems.len(), 1, "{file:?}");
+        }
     }
 
     #[test]
