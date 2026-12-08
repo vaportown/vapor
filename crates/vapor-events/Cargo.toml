@@ -1,0 +1,15 @@
+[package]
+name = "vapor-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The event log's envelope, type registry, and pure log rules. No I/O: the store
+# keeps the rows and the daemon serves them.
+[dependencies]
+vapor-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

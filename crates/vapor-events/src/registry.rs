@@ -1,0 +1,377 @@
+//! The one list of built-in event types, grouped by family, with each family's
+//! append guarantee, and the feature list a daemon serves at `GET /v2/meta`.
+
+use crate::envelope::Class;
+use serde::Serialize;
+
+/// How a family's events are tied to the change they describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guarantee {
+    /// Appended in the store transaction of the change.
+    Atomic,
+    /// The producer commits first, then appends with an id derived from the change,
+    /// and re-sends at start what the log lacks.
+    Keyed,
+    /// Appended after an in-memory change, and corrected at start by reconciliation.
+    After,
+    /// What the daemon saw when it saw it. Nothing is reconstructed after a crash.
+    Observed,
+}
+
+/// One registered event type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TypeSpec {
+    pub name: &'static str,
+    pub class: Class,
+    /// `true` when this daemon emits the type today. The rest are registered so
+    /// the names are settled before their producers ship.
+    pub emitted: bool,
+}
+
+/// A family of built-in types that share a producer and an append guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Family {
+    pub name: &'static str,
+    pub guarantee: Guarantee,
+    pub producer: &'static str,
+    pub types: &'static [TypeSpec],
+}
+
+const fn fact(name: &'static str) -> TypeSpec {
+    TypeSpec {
+        name,
+        class: Class::Fact,
+        emitted: false,
+    }
+}
+
+const fn state(name: &'static str) -> TypeSpec {
+    TypeSpec {
+        name,
+        class: Class::State,
+        emitted: false,
+    }
+}
+
+const fn live(spec: TypeSpec) -> TypeSpec {
+    TypeSpec {
+        emitted: true,
+        ..spec
+    }
+}
+
+/// Every built-in family. The session and harness families exist today and are
+/// appended after their change, because the pool ledger and the session table live
+/// outside the store's transactions.
+pub const FAMILIES: &[Family] = &[
+    Family {
+        name: "session",
+        guarantee: Guarantee::After,
+        producer: "The daemon's session table and the wrapper's reports",
+        types: &[
+            live(fact("session.started")),
+            live(state("session.updated")),
+            live(fact("session.titled")),
+            live(state("session.activity.changed")),
+            fact("session.paused"),
+            fact("session.resumed"),
+            live(fact("session.ended")),
+            live(fact("session.removed")),
+        ],
+    },
+    Family {
+        name: "session turn",
+        guarantee: Guarantee::Keyed,
+        producer: "The trail store",
+        types: &[fact("session.turn.started"), fact("session.turn.ended")],
+    },
+    Family {
+        name: "session switch",
+        guarantee: Guarantee::After,
+        producer: "The switch flow",
+        types: &[
+            fact("session.switch.requested"),
+            live(fact("session.switch_committed")),
+            fact("session.switch.failed"),
+            fact("session.switch.cancelled"),
+        ],
+    },
+    Family {
+        name: "trail",
+        guarantee: Guarantee::Keyed,
+        producer: "The trail store",
+        types: &[
+            fact("trail.opened"),
+            fact("trail.extended"),
+            state("trail.updated"),
+            fact("trail.closed"),
+            fact("trail.routing.recorded"),
+            fact("trail.outcome.recorded"),
+            fact("trail.adapter.unknown-seen"),
+        ],
+    },
+    Family {
+        name: "harness",
+        guarantee: Guarantee::After,
+        producer: "The pool ledger",
+        types: &[
+            fact("harness.added"),
+            live(state("harness.updated")),
+            live(fact("harness.removed")),
+            fact("harness.held"),
+            fact("harness.released"),
+            fact("harness.signed_out"),
+            live(state("harness.usage.observed")),
+            live(fact("harness.limit.reached")),
+            fact("harness.limit.reset"),
+            live(fact("harness.reset_eligible")),
+            live(fact("harness.lease.acquired")),
+            live(fact("harness.lease.released")),
+        ],
+    },
+    Family {
+        name: "routing",
+        guarantee: Guarantee::Keyed,
+        producer: "The router",
+        types: &[fact("routing.decided"), fact("routing.config.changed")],
+    },
+    Family {
+        name: "mission",
+        guarantee: Guarantee::Atomic,
+        producer: "The mission store",
+        types: &[
+            fact("mission.created"),
+            fact("mission.updated"),
+            fact("mission.woken"),
+            fact("mission.run.started"),
+            fact("mission.run.paused"),
+            fact("mission.run.resumed"),
+            fact("mission.run.ended"),
+            fact("mission.run.stale"),
+            fact("mission.session.ended"),
+            fact("mission.paused"),
+            fact("mission.resumed"),
+            fact("mission.ended"),
+        ],
+    },
+    Family {
+        name: "fuel",
+        guarantee: Guarantee::Atomic,
+        producer: "The mission fuel ledger",
+        types: &[
+            fact("fuel.recorded"),
+            fact("fuel.budget.crossed"),
+            fact("fuel.replenished"),
+        ],
+    },
+    Family {
+        name: "forum",
+        guarantee: Guarantee::Atomic,
+        producer: "The record engine, from Forum's declarations",
+        types: &[
+            fact("forum.post.added"),
+            fact("forum.post.changed"),
+            fact("forum.post.removed"),
+            fact("forum.relation.added"),
+            fact("forum.relation.removed"),
+            fact("forum.space.changed"),
+        ],
+    },
+    Family {
+        name: "plugin",
+        guarantee: Guarantee::After,
+        producer: "The plugin registry",
+        types: &[
+            fact("plugin.installed"),
+            fact("plugin.updated"),
+            fact("plugin.enabled"),
+            fact("plugin.disabled"),
+            fact("plugin.removed"),
+            fact("plugin.failed"),
+            fact("plugin.permission.requested"),
+        ],
+    },
+    Family {
+        name: "schedule",
+        guarantee: Guarantee::Atomic,
+        producer: "The clock",
+        types: &[
+            fact("schedule.due"),
+            fact("schedule.deferred"),
+            fact("schedule.missed"),
+        ],
+    },
+    Family {
+        name: "webhook",
+        guarantee: Guarantee::Atomic,
+        producer: "Webhook ingress",
+        types: &[fact("webhook.received")],
+    },
+    Family {
+        name: "trigger",
+        guarantee: Guarantee::Atomic,
+        producer: "The trigger evaluator",
+        types: &[
+            fact("trigger.created"),
+            fact("trigger.updated"),
+            fact("trigger.removed"),
+            fact("trigger.fired"),
+            fact("trigger.suppressed"),
+            fact("trigger.held"),
+            fact("trigger.action.finished"),
+            fact("trigger.action.failed"),
+        ],
+    },
+    Family {
+        name: "notification",
+        guarantee: Guarantee::Atomic,
+        producer: "The notification store",
+        types: &[
+            fact("notification.opened"),
+            fact("notification.updated"),
+            fact("notification.delivered"),
+            fact("notification.acknowledged"),
+            fact("notification.snoozed"),
+            fact("notification.reminded"),
+            fact("notification.answered"),
+            fact("notification.resolved"),
+        ],
+    },
+    Family {
+        name: "machine",
+        guarantee: Guarantee::Observed,
+        producer: "The daemon's observers",
+        types: &[
+            fact("daemon.started"),
+            fact("daemon.stopping"),
+            fact("machine.woke"),
+            fact("machine.sleeping"),
+            fact("machine.power.changed"),
+            fact("machine.presence.changed"),
+        ],
+    },
+    Family {
+        name: "browser",
+        guarantee: Guarantee::Keyed,
+        producer: "Vapor Browser",
+        types: &[
+            fact("browser.handoff.requested"),
+            fact("browser.handoff.finished"),
+        ],
+    },
+];
+
+/// Top-level names only built-in producers may use. A plugin or a local program
+/// cannot record an event under these with any trust mark other than `legacy`.
+pub const RESERVED_PREFIXES: &[&str] = &[
+    "session.",
+    "trail.",
+    "harness.",
+    "routing.",
+    "mission.",
+    "fuel.",
+    "forum.",
+    "plugin.",
+    "schedule.",
+    "webhook.",
+    "trigger.",
+    "notification.",
+    "daemon.",
+    "machine.",
+    "browser.",
+];
+
+/// Open name spaces: events a person or a script emits, and types a plugin declares.
+/// No route in this version records them; they are listed so the names are settled.
+pub const OPEN_PREFIXES: &[(&str, &str)] = &[
+    ("user.<name>", "Events a person or a script emits"),
+    ("ext.<plugin-id>.<name>", "Types a plugin declares"),
+];
+
+/// Names that flat plugin manifests and v1 clients use, and the types they resolve to.
+pub const V1_ALIASES: &[(&str, &[&str])] = &[
+    ("session_started", &["session.started"]),
+    ("session_ended", &["session.ended"]),
+    ("limit_hit", &["harness.limit.reached"]),
+    ("handoff_committed", &["session.switch_committed"]),
+    ("reset_eligible", &["harness.reset_eligible"]),
+    ("task_updated", &["session.updated"]),
+    ("task_removed", &["session.removed"]),
+    (
+        "task_lifecycle",
+        &[
+            "session.started",
+            "session.titled",
+            "session.activity.changed",
+            "session.ended",
+        ],
+    ),
+    ("account_updated", &["harness.updated"]),
+    ("usage_observed", &["harness.usage.observed"]),
+    ("lease_acquired", &["harness.lease.acquired"]),
+    ("lease_released", &["harness.lease.released"]),
+];
+
+/// Finds a built-in type and its family.
+pub fn lookup(name: &str) -> Option<(&'static Family, &'static TypeSpec)> {
+    FAMILIES.iter().find_map(|family| {
+        family
+            .types
+            .iter()
+            .find(|spec| spec.name == name)
+            .map(|spec| (family, spec))
+    })
+}
+
+/// Returns `true` when `name` falls under a reserved top-level name.
+pub fn is_reserved(name: &str) -> bool {
+    RESERVED_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// The feature this crate registers in `GET /v2/meta`.
+pub const EVENTS_FEATURE: &str = "events";
+
+/// One entry of the feature list: a name with optional levels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Feature {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::EventType;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_type_is_unique_well_formed_and_under_its_reserved_prefix() {
+        let mut seen = BTreeSet::new();
+        for family in FAMILIES {
+            for spec in family.types {
+                assert!(seen.insert(spec.name), "{} registered twice", spec.name);
+                EventType::parse(spec.name).unwrap();
+                assert!(
+                    is_reserved(spec.name),
+                    "{} is outside the reserved names",
+                    spec.name
+                );
+            }
+        }
+        for (alias, targets) in V1_ALIASES {
+            for target in *targets {
+                assert!(
+                    lookup(target).is_some(),
+                    "{alias} resolves to unknown {target}"
+                );
+            }
+        }
+        assert!(!is_reserved("user.deploy"));
+        assert!(!is_reserved("ext.forum-lens.saved"));
+        assert!(is_reserved("session.anything"));
+    }
+}
