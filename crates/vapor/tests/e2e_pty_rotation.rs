@@ -1622,26 +1622,42 @@ mod unix_e2e {
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
-    /// second for one key, and reports the key it got.
-    fn approval_script(dir: &Path, frame: &str, tenths: u32) -> PathBuf {
+    /// second for one key, and reports the key it got. Once `stop` exists it listens for
+    /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
+    /// after the session hands the request to the person.
+    fn approval_script(dir: &Path, frame: &str, tenths: u32, stop: &Path) -> PathBuf {
         let script = dir.join("mock_claude_approval.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
-                 stty -icanon -echo min 0 time {tenths}\n\
+                 stty -icanon -echo min 0 time 1\n\
                  cat '{question}'\n\
-                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 keys=''\n\
+                 left={tenths}\n\
+                 while [ \"$left\" -gt 0 ]; do\n\
+                   keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                   [ -n \"$keys\" ] && break\n\
+                   left=$((left - 1))\n\
+                   if [ -f '{stop}' ] && [ \"$left\" -gt {STOP_GRACE_TENTHS} ]; then left={STOP_GRACE_TENTHS}; fi\n\
+                 done\n\
                  cat '{idle}'\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
                  exit 0\n",
                 question = frame_file(dir, "approval", frame),
                 idle = frame_file(dir, "idle", samples::CLAUDE_IDLE),
+                stop = stop.display(),
             ),
         );
         script
     }
+
+    /// How long, in tenths of a second, the approval mock keeps listening for a key after
+    /// the session reports that the request needs the person. The wrapper presses the key
+    /// for a request it answers once the client has been quiet for `output_quiet` (40 ms
+    /// at `fast_pace`), so a key sent by mistake after the escalation lands inside this.
+    const STOP_GRACE_TENTHS: u32 = 5;
 
     /// Runs one approval question through a session whose judge approves everything, and
     /// returns what the client printed and the approval records the session reported.
@@ -1654,7 +1670,8 @@ mod unix_e2e {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
-        let script = approval_script(&dir, frame, tenths);
+        let stop = dir.join("needs-you");
+        let script = approval_script(&dir, frame, tenths, &stop);
 
         let store = LocalPoolStore::in_memory();
         store
@@ -1668,6 +1685,14 @@ mod unix_e2e {
 
         let script_str = script.to_string_lossy().into_owned();
         let (events, sink) = event_log();
+        // The mock stops waiting for a key soon after the request is handed to the
+        // person, instead of sitting out its whole wait.
+        let sink = move |event: PoolEvent| {
+            if needs_you_kinds(std::slice::from_ref(&event)).contains(&AttentionKind::Permission) {
+                let _ = fs::write(&stop, "");
+            }
+            sink(event);
+        };
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
