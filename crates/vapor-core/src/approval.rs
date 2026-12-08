@@ -1934,7 +1934,7 @@ fn payment_url(url: &str) -> bool {
 }
 
 /// Key prefixes of well-known services' credentials.
-const KEY_PREFIXES: [&str; 13] = [
+pub(crate) const KEY_PREFIXES: [&str; 13] = [
     "sk-",
     "sk_live_",
     "rk_live_",
