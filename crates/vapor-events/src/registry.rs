@@ -219,8 +219,8 @@ pub const FAMILIES: &[Family] = &[
             live(fact("trigger.fired")),
             live(fact("trigger.suppressed")),
             fact("trigger.held"),
-            fact("trigger.action.finished"),
-            fact("trigger.action.failed"),
+            live(fact("trigger.action.finished")),
+            live(fact("trigger.action.failed")),
         ],
     },
     Family {

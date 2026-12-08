@@ -475,32 +475,60 @@ impl VaporStore {
             .map(|next| format!("{}{next}", &prefix[..prefix.len() - last.len_utf8()]))
             .ok_or("a producer id prefix ends in a character with no successor")?;
         let mut removed = 0;
+        // Each batch visits the next PRUNE_BATCH ids after the last one it visited,
+        // so ids it keeps (fresh ones, or ones the log holds) are read once per
+        // run, never again by each later batch.
+        let mut after: Option<String> = None;
         loop {
-            let gone = {
+            let (gone, visited, last) = {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.conn.execute(
-                    "DELETE FROM event_ids WHERE source = ?1 AND id IN \
-                     (SELECT id FROM event_ids WHERE source = ?1 AND id >= ?2 AND id < ?3 \
-                      AND seen < ?4 AND NOT EXISTS (SELECT 1 FROM events \
-                        WHERE events.source = ?1 AND events.id = event_ids.id) \
-                      LIMIT ?5)",
-                    &[
-                        source.into(),
-                        prefix.into(),
-                        end.as_str().into(),
-                        int(before_ms),
-                        int(PRUNE_BATCH),
-                    ],
-                )? as u64
+                guard.conn.with_tx(|conn| {
+                    let rows = conn.query(
+                        "SELECT id FROM event_ids WHERE source = ?1 AND id >= ?2 AND id < ?3 \
+                         AND (?4 IS NULL OR id > ?4) ORDER BY id LIMIT ?5",
+                        &[
+                            source.into(),
+                            prefix.into(),
+                            end.as_str().into(),
+                            after.as_deref().map_or(SqlVal::Null, SqlVal::from),
+                            int(PRUNE_BATCH),
+                        ],
+                    )?;
+                    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+                        return Ok((0, 0, None));
+                    };
+                    let (first, last) = (first.get_string(0), last.get_string(0));
+                    let gone = conn.execute(
+                        "DELETE FROM event_ids WHERE source = ?1 AND id >= ?2 AND id <= ?3 \
+                         AND seen < ?4 AND NOT EXISTS (SELECT 1 FROM events \
+                           WHERE events.source = ?1 AND events.id = event_ids.id)",
+                        &[
+                            source.into(),
+                            first.as_str().into(),
+                            last.as_str().into(),
+                            int(before_ms),
+                        ],
+                    )? as u64;
+                    Ok::<_, String>((gone, rows.len() as u64, Some(last)))
+                })?
             };
+            #[cfg(test)]
+            VISITED.with(|v| v.borrow_mut().push(visited));
             removed += gone;
-            if gone < PRUNE_BATCH || stop() {
+            after = last;
+            if visited < PRUNE_BATCH || stop() {
                 return Ok(removed);
             }
             // The store's lock is not fair: leave a gap a waiting append can use.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many ids each batch of `prune_event_ids_until` read, for tests.
+    static VISITED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One retention batch: removes the rows in `(?1, ?2]` except the newest state row of
@@ -697,15 +725,16 @@ mod tests {
                 true
             })
             .unwrap();
+        // The first batch visits the kept `held` and `new` and 198 old ids.
         assert_eq!(
             (first, stops.get()),
-            (PRUNE_BATCH, 1),
+            (PRUNE_BATCH - 2, 1),
             "stops between batches"
         );
         let rest = store
             .prune_event_ids_until("daemon", "report/", 500, &|| false)
             .unwrap();
-        assert_eq!(rest, 5);
+        assert_eq!(rest, 7);
         assert_eq!(
             ids(),
             [
@@ -729,6 +758,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // Fresh ids that sort before old ones are read once per run, not once per
+    // batch: each batch visits at most PRUNE_BATCH ids after the last one the batch
+    // before visited, so a batch costs the same however many fresh ids there are.
+    #[test]
+    fn a_batch_of_report_id_pruning_never_rereads_the_ids_it_keeps() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let keyed = |id: String, at_ms: u64| {
+            let mut append = Append::built_in(
+                draft("harness.usage.observed", "a", 1),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(at_ms),
+            )
+            .unwrap();
+            append.id = Some(id);
+            append
+        };
+        let fresh = PRUNE_BATCH * 5;
+        let mut all: Vec<Append> = (0..fresh)
+            .map(|n| keyed(format!("report/a/{n:05}"), 1_000))
+            .collect();
+        all.extend((0..5).map(|n| keyed(format!("report/b/{n}"), 10)));
+        store.append_events(&all, None).unwrap();
+        let newest = Retention {
+            max_age_ms: u64::MAX,
+            max_rows: 1,
+        };
+        store.prune_events(newest, 20).unwrap();
+        VISITED.with(|v| v.borrow_mut().clear());
+        let batches = std::cell::Cell::new(0);
+        let removed = store
+            .prune_event_ids_until("daemon", "report/", 500, &|| {
+                batches.set(batches.get() + 1);
+                assert!(batches.get() <= 6, "a batch read the kept ids again");
+                false
+            })
+            .unwrap();
+        assert_eq!(
+            removed, 4,
+            "the newest event, kept in the log, keeps its id"
+        );
+        let visited = VISITED.with(|v| v.borrow().clone());
+        assert!(visited.iter().all(|n| *n <= PRUNE_BATCH), "{visited:?}");
+        assert_eq!(visited.iter().sum::<u64>(), fresh + 5, "each id read once");
     }
 
     #[test]

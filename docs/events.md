@@ -55,11 +55,12 @@ Every event has the same envelope:
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
 | `trigger.created`, `trigger.updated`, `trigger.removed` | A trigger is written, changed, enabled, disabled, or removed |
 | `trigger.fired`, `trigger.suppressed` | A trigger fires or is held back. See [triggers](triggers.md) |
+| `trigger.action.finished`, `trigger.action.failed` | A trigger's command ended, or failed, timed out, was stopped, or left a result that cannot be known. Holds the outcome and exit status, never the command's output |
 | `user.<name>` | A trigger's `emit` action records it. The `user.` family is open: any well-formed name under it is a type |
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 
-When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost.
+When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost. A wrapper report counts once, from its first failed write until a repeat records it, however often its repeats fail; one held past the 256 the daemon keeps and then applied again counts again.
 
 ## Reading the log over HTTP
 
@@ -83,7 +84,7 @@ The log keeps events for 30 days and at most 250,000 of them, removing the oldes
 
 `event` is the same v1 event the wrapper sends to `POST /v1/events/emit`, so a report changes the session list and reaches v1 subscribers and plugins in the same bytes. `type` names the log event it is recorded as. `id` is 1 to 64 letters, digits, `-`, `_`, `.`, or `:`; a report with an id the session already used changes nothing and is answered as the first was. The body is at most 64 KiB.
 
-A report is answered once the log holds its event. When the store does not take the event in time, the daemon answers 503, and the wrapper sends the same report again; the session list change and the broadcast are made once, and the repeat only records the event. When the store cannot say whether it holds a report, the daemon answers 503 and applies nothing.
+A report is answered once the log holds its event. When the store does not take the event in time, the daemon answers 503, and the wrapper sends the same report again; the session list change and the broadcast are made once, and the repeat only records the event. The daemon keeps up to 256 such reports in memory for their repeats: a repeat after a daemon restart, or after more than 256 others were held, is applied again, so its session list change and broadcast happen a second time. When the store cannot say whether it holds a report, the daemon answers 503 and applies nothing. Either way the wrapper sends a report answered 503 twice more at most and then drops it, without sending it through v1.
 
 A daemon that answers 404 on `/v2/meta` predates the route, and the wrapper reports through v1 as before. When a newer daemon refuses a report, the wrapper prints a line of its own once, naming the status code, never the daemon's words, and sends that report through v1; it prints four such lines at most. When the connection fails at once or the daemon answers 503, the wrapper sends the same report again, twice at most, and then drops it rather than send it through v1, where it would be recorded a second time. A report or `/v2/meta` request that times out is not sent again, so a daemon that hangs costs a report one timeout, as v1 does, and after a `/v2/meta` timeout the wrapper reports through v1 for 30 seconds before it asks again.
 

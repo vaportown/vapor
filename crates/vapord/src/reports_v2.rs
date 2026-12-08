@@ -213,16 +213,30 @@ fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Re
                     )
                 })?;
         if !known {
+            // A report whose event the log did not take counts in `log.lost` once,
+            // from its first failed write until a repeat records it.
+            let lost = |event: &vapor_proto::PoolEvent| {
+                vapor_events::map::from_pool_event(event, None).len() as u64
+            };
             let recorded = match tokens.take_unlogged(&report.session, &report.id) {
                 // Applied and broadcast before: record the log event, nothing else.
-                Some(held) => state
-                    .record_report(&held.event, held.record.as_deref(), &id)
-                    .ok_or(held),
+                Some(held) => match state.record_report(&held.event, held.record.as_deref(), &id) {
+                    Some(seq) => {
+                        state.event_log().note_found(lost(&held.event));
+                        Ok(seq)
+                    }
+                    None => Err(held),
+                },
                 None => {
                     let event = report.event.clone();
                     match state.emit_report(report.event, &id) {
                         (Some(_), _) => Ok(0),
-                        (None, record) => Err(crate::tokens::Unlogged { event, record }),
+                        (None, record) => {
+                            state
+                                .event_log()
+                                .note_lost(lost(&event), crate::triggers_v2::now());
+                            Err(crate::tokens::Unlogged { event, record })
+                        }
                     }
                 }
             };
@@ -444,11 +458,27 @@ mod tests {
                 "{event_type}"
             );
             let applied = broadcasts(&mut rx);
+            // `log.lost` counts the report once, however often its repeats fail, and
+            // takes it back when a repeat records it.
+            let n = vapor_events::map::from_pool_event(event, None).len() as u64;
+            let lost = state.event_log().lost().0;
+            assert!(lost >= n, "{event_type}");
+            assert!(accept(&state, &Writer::Person, &report).is_err());
+            assert_eq!(
+                state.event_log().lost().0,
+                lost,
+                "{event_type}: counted twice"
+            );
             other
                 .execute_batch("ALTER TABLE events_away RENAME TO events")
                 .unwrap();
             drop(other);
             accepted(&state, &Writer::Person, &report);
+            assert_eq!(
+                state.event_log().lost().0,
+                lost - n,
+                "{event_type}: counted after it was recorded"
+            );
             assert_eq!(broadcasts(&mut rx), 0, "{event_type}: applied again");
             accepted(&state, &Writer::Person, &report);
             let rows = logged(&dir, &format!("report/s1/{id}"));

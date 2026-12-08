@@ -820,6 +820,16 @@ mod tests {
         assert_eq!(text.matches("\r\n").count(), MAX_TOLD, "{text}");
         assert_eq!(printable("a\u{1b}[2Jb\u{7}"), "a?[2Jb?");
         assert_eq!(printable(&"x".repeat(500)).len(), MAX_REASON);
+        // `tell` itself filters what it prints, whatever reason it is given.
+        let screen = Screen::default();
+        let reports = Reports::new(None, false, None, vec![])
+            .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+        {
+            let mut state = reports.state.lock().await;
+            reports.tell(&mut state, "a\u{1b}]52;c;cm0g\u{7}\u{9b}2J".into());
+        }
+        let printed = String::from_utf8(screen.0.lock().unwrap().clone()).unwrap();
+        assert!(printed.ends_with("a?]52;c;cm0g??2J\r\n"), "{printed:?}");
     }
 
     // A hanging daemon costs one timeout per report, as v1 emit does: a probe that

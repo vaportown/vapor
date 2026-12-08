@@ -597,6 +597,15 @@ impl DaemonState {
         Ok(db)
     }
 
+    /// A new daemon in this test process that opens the same database as `self`,
+    /// as a daemon started after `self` crashed would, without a file to reopen.
+    #[cfg(test)]
+    pub(crate) fn restarted(&self) -> Self {
+        let next = Self::new(RoutingPolicy::default(), None, None);
+        *next.inner.runtime.database.lock().unwrap() = Some(self.vapor_store().unwrap());
+        next
+    }
+
     /// Loads persisted account state from `state_path` if present, or starts with an empty ledger.
     pub fn load_or_new(
         policy: RoutingPolicy,

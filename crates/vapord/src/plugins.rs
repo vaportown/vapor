@@ -1351,7 +1351,10 @@ fn parse_json_response<Resp: DeserializeOwned>(stdout: &str) -> Result<Resp, Str
 pub(crate) struct ProcessOutput {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: String,
-    stderr: String,
+    pub(crate) stderr: String,
+    /// Bytes past [`Keep::Truncate`]'s limit, read and dropped.
+    pub(crate) stdout_dropped: u64,
+    pub(crate) stderr_dropped: u64,
 }
 
 async fn run_hook_process(
@@ -1366,7 +1369,7 @@ async fn run_hook_process(
 /// The program a manifest names. A relative path with a slash (`./namer.sh`) is taken from
 /// the plugin's own folder, so a plugin can be copied anywhere and still find its script; a
 /// bare name is looked up on `PATH`.
-fn resolve_program(program: &str, plugin_dir: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_program(program: &str, plugin_dir: Option<&Path>) -> PathBuf {
     let path = Path::new(program);
     match plugin_dir {
         Some(dir) if path.is_relative() && program.contains('/') => dir.join(path),
@@ -1442,8 +1445,90 @@ pub(crate) async fn collect_bounded_output(
     name: &str,
     max_stdout: u64,
 ) -> Result<ProcessOutput, String> {
+    collect_output(
+        child,
+        stdin_payload,
+        deadline,
+        name,
+        Keep::Refuse(max_stdout),
+    )
+    .await
+    .map_err(Stopped::into_message)
+}
+
+/// What a process's output beyond its limit does.
+#[derive(Clone, Copy)]
+pub(crate) enum Keep {
+    /// More standard output than this many bytes, or standard error past
+    /// [`MAX_HOOK_OUTPUT_BYTES`], fails the process.
+    Refuse(u64),
+    /// Each stream keeps its first this many bytes and counts the rest, which it
+    /// reads and drops so the process never blocks on a full pipe.
+    Truncate(u64),
+}
+
+/// Why a process gave no output: it ran past its deadline, or it failed.
+pub(crate) enum Stopped {
+    TimedOut(String),
+    Failed(String),
+}
+
+impl Stopped {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::TimedOut(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+/// Reads one stream within `keep`: the bytes kept and how many were dropped.
+pub(crate) async fn read_stream(
+    stream: Option<impl tokio::io::AsyncRead + Unpin>,
+    keep: Keep,
+    max: u64,
+    what: &str,
+) -> Result<(Vec<u8>, u64), String> {
+    let mut buf = Vec::new();
+    let Some(stream) = stream else {
+        return Ok((buf, 0));
+    };
+    let limit = match keep {
+        Keep::Refuse(_) => max,
+        Keep::Truncate(n) => n,
+    };
+    let mut taken = stream.take(limit + 1);
+    taken
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| format!("failed reading {what}: {err}"))?;
+    if buf.len() as u64 <= limit {
+        return Ok((buf, 0));
+    }
+    match keep {
+        Keep::Refuse(_) => Err(if what == "stdout" {
+            format!("plugin stdout exceeds {} MiB", max / (1024 * 1024))
+        } else {
+            "plugin stderr exceeds 1 MiB".into()
+        }),
+        Keep::Truncate(_) => {
+            buf.truncate(limit as usize);
+            let rest = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
+                .await
+                .map_err(|err| format!("failed reading {what}: {err}"))?;
+            Ok((buf, rest + 1))
+        }
+    }
+}
+
+pub(crate) async fn collect_output(
+    child: &mut Child,
+    stdin_payload: &str,
+    deadline: tokio::time::Instant,
+    name: &str,
+    keep: Keep,
+) -> Result<ProcessOutput, Stopped> {
     #[cfg(unix)]
-    let mut group = OwnedHookGroup::for_spawned_group_leader(child)?;
+    let mut group = OwnedHookGroup::for_spawned_group_leader(child).map_err(Stopped::Failed)?;
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     // Reserve cleanup inside the caller's budget, including short routing caps.
     let grace = HOOK_TERMINATE_GRACE.min(timeout / 4);
@@ -1451,6 +1536,10 @@ pub(crate) async fn collect_bounded_output(
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
+    let max_stdout = match keep {
+        Keep::Refuse(max) => max,
+        Keep::Truncate(_) => MAX_HOOK_OUTPUT_BYTES,
+    };
 
     let io_and_wait = async {
         let write_stdin = async {
@@ -1469,41 +1558,11 @@ pub(crate) async fn collect_bounded_output(
             Ok::<(), String>(())
         };
 
-        let read_stdout = async {
-            let mut buf = Vec::new();
-            if let Some(stdout) = child_stdout {
-                stdout
-                    .take(max_stdout + 1)
-                    .read_to_end(&mut buf)
-                    .await
-                    .map_err(|err| format!("failed reading stdout: {err}"))?;
-            }
-            if buf.len() > max_stdout as usize {
-                return Err(format!(
-                    "plugin stdout exceeds {} MiB",
-                    max_stdout / (1024 * 1024)
-                ));
-            }
-            Ok::<Vec<u8>, String>(buf)
-        };
-
-        let read_stderr = async {
-            let mut buf = Vec::new();
-            if let Some(stderr) = child_stderr {
-                stderr
-                    .take(MAX_HOOK_OUTPUT_BYTES + 1)
-                    .read_to_end(&mut buf)
-                    .await
-                    .map_err(|err| format!("failed reading stderr: {err}"))?;
-            }
-            if buf.len() > MAX_HOOK_OUTPUT_BYTES as usize {
-                return Err("plugin stderr exceeds 1 MiB".into());
-            }
-            Ok::<Vec<u8>, String>(buf)
-        };
-
-        let ((), stdout_bytes, stderr_bytes) =
-            tokio::try_join!(write_stdin, read_stdout, read_stderr)?;
+        let ((), (stdout_bytes, stdout_dropped), (stderr_bytes, stderr_dropped)) = tokio::try_join!(
+            write_stdin,
+            read_stream(child_stdout, keep, max_stdout, "stdout"),
+            read_stream(child_stderr, keep, MAX_HOOK_OUTPUT_BYTES, "stderr"),
+        )?;
         // Do not reap while descendants can keep inherited pipes open. A pending
         // wait retains the leader; a completed wait disarms synchronously before
         // any further await, including exceptional loss of child ownership.
@@ -1518,16 +1577,18 @@ pub(crate) async fn collect_bounded_output(
             status,
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdout_dropped,
+            stderr_dropped,
         })
     };
 
     let result = match tokio::time::timeout_at(io_deadline, io_and_wait).await {
-        Ok(result) => result,
-        Err(_) => Err(format!(
+        Ok(result) => result.map_err(Stopped::Failed),
+        Err(_) => Err(Stopped::TimedOut(format!(
             "plugin '{}' timed out after {}ms",
             name,
             timeout.as_millis()
-        )),
+        ))),
     };
     let error = match result {
         Ok(output) => return Ok(output),
@@ -1540,7 +1601,10 @@ pub(crate) async fn collect_bounded_output(
         let stop_result = group.force_stop();
         let _ = tokio::time::timeout_at(deadline, child.wait()).await;
         if let Err(cleanup_error) = terminate_result.and(stop_result) {
-            return Err(format!("{error}; {cleanup_error}"));
+            return Err(match error {
+                Stopped::TimedOut(m) => Stopped::TimedOut(format!("{m}; {cleanup_error}")),
+                Stopped::Failed(m) => Stopped::Failed(format!("{m}; {cleanup_error}")),
+            });
         }
     }
     #[cfg(not(unix))]

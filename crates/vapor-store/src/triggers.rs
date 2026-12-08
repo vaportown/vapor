@@ -21,7 +21,63 @@ pub const CORE: &str = "core";
 const GENERATION_KEY: &str = "triggers_generation";
 const TRIGGER_COLUMNS: &str = "id, name, owner, spec, enabled, revision, since, created, updated";
 const FIRING_COLUMNS: &str = "id, trigger_id, firing_key, source, revision, state, reason, count, \
-    first_event, last_event, first_at, last_at, recorded, trust, depth, result, created, updated";
+    first_event, last_event, first_at, last_at, recorded, trust, depth, result, created, updated, phase";
+
+/// The `phase` of a stored `starting` firing whose command runs.
+const RUNNING: &str = "running";
+/// The `phase` of a stored `failed` firing whose command's result is unknown.
+const UNKNOWN: &str = "unknown";
+
+/// Adds what this build keeps beside the tables `triggers.sql` makes, to a database
+/// any build wrote. Additive and idempotent: an older build ignores the column, and
+/// its states stay within the table's `CHECK`, so that build opens the file.
+pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    let has_phase = !conn
+        .query(
+            "SELECT 1 FROM pragma_table_info('trigger_firings') WHERE name = 'phase'",
+            &[],
+        )?
+        .is_empty();
+    if !has_phase {
+        add_phase(conn)?;
+    }
+    Ok(())
+}
+
+/// Adds the `phase` column. Another process opening the same file may add it first,
+/// between the check and this: the column is there either way.
+fn add_phase(conn: &SqliteConn) -> Result<(), String> {
+    // A running command is stored `starting` with phase `running`; an unknown
+    // result is stored `failed` with phase `unknown`.
+    match conn.exec_batch("ALTER TABLE trigger_firings ADD COLUMN phase TEXT") {
+        Err(err) if err.contains("duplicate column") => Ok(()),
+        other => other,
+    }
+}
+
+/// What claiming a waiting firing for its commands found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// It was waiting and is this caller's to run.
+    Claimed,
+    /// Its trigger changed or went since it was recorded.
+    Changed,
+    /// It is claimed already, or finished.
+    Taken,
+}
+
+/// The reason a firing gives when its trigger changed after one of its commands ran.
+pub const CHANGED_WHILE_RAN: &str =
+    "the trigger changed while its command ran; the actions after it did not run";
+
+/// What recording a command's end left.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunEnd {
+    /// The chain goes on to the next action.
+    Next,
+    /// The firing finished: the command failed, or its trigger changed.
+    Finished(Box<FiringRow>),
+}
 
 /// One stored trigger.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -48,7 +104,9 @@ pub struct FiringRow {
     /// The source that matched, or `manual`.
     pub source: String,
     pub revision: u64,
-    /// `starting`, `done`, `suppressed`, or `failed`.
+    /// `starting` (recorded, its actions not started), `running` (its command
+    /// runs), `done`, `suppressed`, `failed`, or `unknown` (the daemon stopped while
+    /// its command ran, so whether it finished is not known).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -151,10 +209,10 @@ pub struct NewFiring {
     /// The position of the earliest event in its cause chain, or `None` for a
     /// firing by hand. Firings are counted per root against [`MAX_ROOT_FIRINGS`].
     pub root: Option<u64>,
-    /// Folds the event into the trigger's oldest firing still `starting`, raising
-    /// its count, in the same transaction as the cursor. When none is starting any
-    /// more, the firing is recorded as a new one, so a matched event always leaves
-    /// a record.
+    /// Folds the event into the trigger's oldest firing left `starting` whose
+    /// command has not started, raising its count, in the same transaction as the
+    /// cursor. When there is none, the firing is recorded as a new one, which waits
+    /// for the running ones, so a matched event always leaves a record.
     pub merge: bool,
 }
 
@@ -210,13 +268,19 @@ fn decode_trigger(row: &SqlRow) -> Result<TriggerRow, String> {
 
 fn decode_firing(row: &SqlRow) -> Result<FiringRow, String> {
     let trust = row.get_string(13);
+    let stored = row.get_string(5);
+    let state = match (stored.as_str(), row.get_opt_string(18).as_deref()) {
+        ("starting", Some(RUNNING)) => RUNNING.to_owned(),
+        ("failed", Some(UNKNOWN)) => UNKNOWN.to_owned(),
+        _ => stored,
+    };
     Ok(FiringRow {
         id: row.get_string(0),
         trigger: row.get_string(1),
         key: row.get_string(2),
         source: row.get_string(3),
         revision: row.get_u64(4),
-        state: row.get_string(5),
+        state,
         reason: row.get_opt_string(6),
         count: row.get_u64(7),
         first_event: opt_u64(row, 8),
@@ -479,7 +543,8 @@ impl VaporStore {
         }
     }
 
-    /// Firings whose actions have not finished: recorded, and not yet done or failed.
+    /// Firings whose actions have not finished: recorded and waiting (`starting`),
+    /// or running a command (`running`), in the order they were recorded.
     pub fn starting_firings(&self) -> Result<Vec<FiringRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -527,11 +592,168 @@ impl VaporStore {
             .collect()
     }
 
-    /// Finishes a firing that is still `starting`: appends its actions' events and
-    /// writes its state and result, in one transaction. Each event carries an id
-    /// derived from the firing, so it is recorded at most once whatever happens
-    /// around it. Returns `None` when the firing is no longer starting (another
-    /// caller finished it, or its trigger was removed).
+    /// Claims a waiting firing for the caller that runs its commands: only a firing
+    /// that is `starting`, not claimed, and of its trigger's current revision is
+    /// claimed, by one conditional write, so two callers never both claim it. The
+    /// result it holds (what an earlier attempt finished) is kept.
+    pub fn claim_firing(&self, id: &str, now: Timestamp) -> Result<Claim, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let claimed = conn.execute(
+                "UPDATE trigger_firings SET phase = ?1, updated = ?2 \
+                 WHERE id = ?3 AND state = 'starting' AND phase IS NULL AND revision = \
+                   (SELECT revision FROM trigger_records t WHERE t.id = trigger_firings.trigger_id)",
+                &[RUNNING.into(), int(now.millis()), id.into()],
+            )?;
+            if claimed > 0 {
+                return Ok(Claim::Claimed);
+            }
+            let open = conn.query(
+                "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
+                 WHERE f.id = ?1 AND f.state = 'starting' AND t.revision = f.revision",
+                &[id.into()],
+            )?;
+            let waiting = conn.query(
+                "SELECT 1 FROM trigger_firings WHERE id = ?1 AND state = 'starting' AND phase IS NULL",
+                &[id.into()],
+            )?;
+            Ok(if open.is_empty() && !waiting.is_empty() {
+                Claim::Changed
+            } else {
+                Claim::Taken
+            })
+        })
+    }
+
+    /// Starts a claimed firing's command: appends the events of the actions before it
+    /// and records `result` so far, in one transaction. Returns `None`, writing
+    /// nothing, when the firing is not claimed or its trigger changed since it was
+    /// recorded; [`Self::finish_firing`] then says why.
+    pub fn begin_run(
+        &self,
+        id: &str,
+        effects: &[Append],
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let current = conn.query(
+                "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
+                 WHERE f.id = ?1 AND f.state = 'starting' AND f.phase = ?2 \
+                 AND t.revision = f.revision",
+                &[id.into(), RUNNING.into()],
+            )?;
+            if current.is_empty() {
+                return Ok(None);
+            }
+            let last = append_effects(conn, effects)?;
+            conn.execute(
+                "UPDATE trigger_firings SET result = ?1, updated = ?2 WHERE id = ?3",
+                &[result.to_string().into(), int(now.millis()), id.into()],
+            )?;
+            Ok(read_firing(conn, id)?.map(|row| (row, last)))
+        })
+    }
+
+    /// Records a claimed firing's command's end: appends `effects` (the event that
+    /// reports it) and writes `result`, in one transaction. A failed command finishes
+    /// the firing as failed with `failed`; a trigger changed while the command ran
+    /// finishes it with [`CHANGED_WHILE_RAN`], keeping the end and its event. Returns
+    /// `None`, writing nothing, when the firing is not claimed.
+    pub fn end_run(
+        &self,
+        id: &str,
+        effects: &[Append],
+        failed: Option<&str>,
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(RunEnd, Option<u64>)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let claimed = conn.query(
+                "SELECT 1 FROM trigger_firings WHERE id = ?1 AND state = 'starting' AND phase = ?2",
+                &[id.into(), RUNNING.into()],
+            )?;
+            if claimed.is_empty() {
+                return Ok(None);
+            }
+            let current = !conn
+                .query(
+                    "SELECT 1 FROM trigger_firings f JOIN trigger_records t \
+                     ON t.id = f.trigger_id WHERE f.id = ?1 AND t.revision = f.revision",
+                    &[id.into()],
+                )?
+                .is_empty();
+            let last = append_effects(conn, effects)?;
+            let failed = failed.or((!current).then_some(CHANGED_WHILE_RAN));
+            let Some(reason) = failed else {
+                conn.execute(
+                    "UPDATE trigger_firings SET result = ?1, updated = ?2 WHERE id = ?3",
+                    &[result.to_string().into(), int(now.millis()), id.into()],
+                )?;
+                return Ok(Some((RunEnd::Next, last)));
+            };
+            conn.execute(
+                "UPDATE trigger_firings SET state = 'failed', reason = ?1, result = ?2, \
+                 updated = ?3, phase = NULL WHERE id = ?4",
+                &[
+                    reason.into(),
+                    result.to_string().into(),
+                    int(now.millis()),
+                    id.into(),
+                ],
+            )?;
+            Ok(read_firing(conn, id)?.map(|row| (RunEnd::Finished(Box::new(row)), last)))
+        })
+    }
+
+    /// Firings whose command this or an earlier daemon process started and has not
+    /// recorded the end of.
+    pub fn running_firings(&self) -> Result<Vec<FiringRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .conn
+            .query(
+                &format!(
+                    "SELECT {FIRING_COLUMNS} FROM trigger_firings \
+                     WHERE state = 'starting' AND phase = ?1 ORDER BY recorded"
+                ),
+                &[RUNNING.into()],
+            )?
+            .iter()
+            .map(decode_firing)
+            .collect()
+    }
+
+    /// Puts a claimed firing back to waiting, so it resumes at the action its
+    /// `result` has not finished, with `result` (or, when `None`, what the store
+    /// holds) as what the earlier attempt finished. Returns whether it was claimed.
+    pub fn requeue_firing(
+        &self,
+        id: &str,
+        result: Option<&Value>,
+        now: Timestamp,
+    ) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.conn.execute(
+            "UPDATE trigger_firings SET phase = NULL, result = coalesce(?1, result), \
+             updated = ?2 WHERE id = ?3 AND state = 'starting' AND phase = ?4",
+            &[
+                result.map_or(SqlVal::Null, |r| r.to_string().into()),
+                int(now.millis()),
+                id.into(),
+                RUNNING.into(),
+            ],
+        )? > 0)
+    }
+
+    /// Finishes a firing that is `starting` or `running`: appends its actions'
+    /// events and writes its state and result, in one transaction. Each event carries
+    /// an id derived from the firing, so it is recorded at most once whatever happens
+    /// around it. `unknown` records a failure whose command may or may not have
+    /// finished. Returns `None` when the firing is not open (another caller
+    /// finished it, or its trigger was removed).
     // spec[impl trigger.fire.effect-once]
     pub fn finish_firing(
         &self,
@@ -541,56 +763,86 @@ impl VaporStore {
         result: &Value,
         now: Timestamp,
     ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
+        self.end_firing(id, effects, failed, false, result, now)
+    }
+
+    /// Finishes a firing whose command's result is unknown: it is stored `failed`,
+    /// shown `unknown`, and never run again. `effects` report it.
+    // spec[impl trigger.fire.unknown-no-repeat]
+    pub fn finish_unknown(
+        &self,
+        id: &str,
+        effects: &[Append],
+        reason: &str,
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
+        self.end_firing(id, effects, Some(reason), true, result, now)
+    }
+
+    fn end_firing(
+        &self,
+        id: &str,
+        effects: &[Append],
+        failed: Option<&str>,
+        unknown: bool,
+        result: &Value,
+        now: Timestamp,
+    ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             let open = conn.query(
-                "SELECT 1 FROM trigger_firings WHERE id = ?1 AND state = 'starting'",
+                "SELECT result FROM trigger_firings WHERE id = ?1 AND state = 'starting'",
                 &[id.into()],
             )?;
-            if open.is_empty() {
+            let Some(open) = open.first() else {
                 return Ok(None);
-            }
+            };
+            // A command started: a firing keeps an empty result until its first
+            // command starts, and what its commands did after.
+            let stored = open
+                .get_opt_string(0)
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                .filter(|r| r.as_array().is_some_and(|a| !a.is_empty()));
             // A change to the trigger after its firing was recorded (an update, an
             // enable or disable) commits before this or waits for it: either way the
-            // replaced actions never run.
+            // replaced actions never run. A command that already ran keeps its result.
             let current = conn.query(
                 "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
                  WHERE f.id = ?1 AND t.revision = f.revision",
                 &[id.into()],
             )?;
             let nothing = json!([]);
-            let (effects, failed, result) = if current.is_empty() {
+            let (effects, failed, result) = if !current.is_empty() || unknown {
+                (effects, failed, result)
+            } else if let Some(stored) = &stored {
+                // What the commands did stays; the actions after them never run.
+                (&[][..], Some(CHANGED_WHILE_RAN), stored)
+            } else {
                 (
                     &[][..],
                     Some("the trigger changed before its actions ran"),
                     &nothing,
                 )
-            } else {
-                (effects, failed, result)
             };
-            let mut last = None;
-            for effect in effects {
-                effect.check()?;
-                let data = serde_json::to_string(&effect.data).map_err(|e| e.to_string())?;
-                if let Some(event) = insert(conn, effect, &data)? {
-                    last = Some(event.seq);
-                }
-            }
+            let last = append_effects(conn, effects)?;
             conn.execute(
-                "UPDATE trigger_firings SET state = ?1, reason = ?2, result = ?3, updated = ?4 WHERE id = ?5",
+                "UPDATE trigger_firings SET state = ?1, reason = ?2, result = ?3, updated = ?4, \
+                 phase = ?5 WHERE id = ?6",
                 &[
                     if failed.is_some() { "failed" } else { "done" }.into(),
                     failed.map_or(SqlVal::Null, SqlVal::from),
                     result.to_string().into(),
                     int(now.millis()),
+                    if unknown {
+                        SqlVal::from(UNKNOWN)
+                    } else {
+                        SqlVal::Null
+                    },
                     id.into(),
                 ],
             )?;
-            let row = conn.query(
-                &format!("SELECT {FIRING_COLUMNS} FROM trigger_firings WHERE id = ?1"),
-                &[id.into()],
-            )?;
-            Ok(row.first().map(decode_firing).transpose()?.map(|row| (row, last)))
+            Ok(read_firing(conn, id)?.map(|row| (row, last)))
         })
     }
 
@@ -705,6 +957,30 @@ impl VaporStore {
     }
 }
 
+/// Appends a firing's action events inside the caller's transaction and returns the
+/// latest position written. An event already recorded, by its derived id, is skipped.
+fn append_effects(conn: &SqliteConn, effects: &[Append]) -> Result<Option<u64>, String> {
+    let mut last = None;
+    for effect in effects {
+        effect.check()?;
+        let data = serde_json::to_string(&effect.data).map_err(|e| e.to_string())?;
+        if let Some(event) = insert(conn, effect, &data)? {
+            last = Some(event.seq);
+        }
+    }
+    Ok(last)
+}
+
+fn read_firing(conn: &SqliteConn, id: &str) -> Result<Option<FiringRow>, String> {
+    conn.query(
+        &format!("SELECT {FIRING_COLUMNS} FROM trigger_firings WHERE id = ?1"),
+        &[id.into()],
+    )?
+    .first()
+    .map(decode_firing)
+    .transpose()
+}
+
 /// How long finished firings and stored commands are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerRetention {
@@ -799,10 +1075,14 @@ fn insert_firing(
         return Ok((false, None));
     }
     if firing.merge {
+        // A firing whose command runs has read its event already, and one that ran
+        // any action (it waits to resume) has done part of its work for the events it
+        // holds: the event waits in a firing that has not started, or becomes one.
         let folded = conn.execute(
             "UPDATE trigger_firings SET count = count + 1, last_event = ?2, last_at = ?3, updated = ?4 \
-             WHERE rowid = (SELECT rowid FROM trigger_firings \
-                            WHERE trigger_id = ?1 AND state = 'starting' ORDER BY rowid LIMIT 1)",
+             WHERE rowid = (SELECT rowid FROM trigger_firings WHERE trigger_id = ?1 \
+                            AND state = 'starting' AND phase IS NULL \
+                            AND (result IS NULL OR result = '[]') ORDER BY rowid LIMIT 1)",
             &[
                 firing.trigger.as_str().into(),
                 opt_int(firing.last_event),
@@ -1696,5 +1976,340 @@ mod tests {
             .record_firings(HOST, None, None, &[firing(&row, "manual/b", None)], now(4))
             .unwrap();
         assert!(recorded.is_empty());
+    }
+
+    fn record(store: &VaporStore, f: &NewFiring) {
+        store
+            .record_firings(HOST, None, None, std::slice::from_ref(f), now(2))
+            .unwrap();
+    }
+
+    // A firing whose command runs has read its event, so a merged event never folds
+    // into it: it waits in the one firing that has not started, or becomes it.
+    // spec[verify trigger.overlap.policy]
+    #[test]
+    fn a_merge_never_folds_into_a_running_firing() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let first = firing(&row, "event/1", Some(1));
+        record(&store, &first);
+        assert_eq!(
+            store.claim_firing(&first.id, now(3)).unwrap(),
+            Claim::Claimed
+        );
+        assert_eq!(store.firing(&first.id).unwrap().unwrap().state, "running");
+        let merged = |seq: u64| NewFiring {
+            merge: true,
+            ..firing(&row, &format!("event/{seq}"), Some(seq))
+        };
+        record(&store, &merged(2));
+        record(&store, &merged(3));
+        let firings = store.firings(&row.id, 10).unwrap();
+        let states: Vec<(&str, u64)> = firings
+            .iter()
+            .map(|f| (f.state.as_str(), f.count))
+            .collect();
+        assert_eq!(states, vec![("starting", 2), ("running", 1)]);
+        assert_eq!(firings[0].first_event, Some(2));
+        assert_eq!(firings[0].last_event, Some(3));
+        assert_eq!(store.running_firings().unwrap().len(), 1);
+        assert_eq!(
+            store.starting_firings().unwrap().len(),
+            2,
+            "both are unfinished"
+        );
+    }
+
+    // A firing waiting to resume has run some of its actions for the events it
+    // holds, so a merged event never folds into it: it waits in a new firing.
+    #[test]
+    fn a_merge_never_folds_into_a_firing_waiting_to_resume() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let first = firing(&row, "event/1", Some(1));
+        record(&store, &first);
+        store.claim_firing(&first.id, now(3)).unwrap();
+        store
+            .begin_run(&first.id, &[], &json!([{"run": "running"}]), now(3))
+            .unwrap()
+            .unwrap();
+        store
+            .end_run(&first.id, &[], None, &json!([{"run": "exited"}]), now(4))
+            .unwrap()
+            .unwrap();
+        assert!(store.requeue_firing(&first.id, None, now(5)).unwrap());
+        let merged = |seq: u64| NewFiring {
+            merge: true,
+            ..firing(&row, &format!("event/{seq}"), Some(seq))
+        };
+        record(&store, &merged(2));
+        record(&store, &merged(3));
+        let states: Vec<(String, u64)> = store
+            .firings(&row.id, 10)
+            .unwrap()
+            .iter()
+            .map(|f| (f.state.clone(), f.count))
+            .collect();
+        assert_eq!(
+            states,
+            vec![("starting".into(), 2), ("starting".into(), 1)],
+            "the resuming firing keeps its one event"
+        );
+    }
+
+    // A result that cannot be known is recorded as unknown, never run again, and
+    // kept by retention like any finished firing; a command safe to repeat goes
+    // back to waiting instead.
+    // spec[verify trigger.fire.unknown-no-repeat]
+    #[test]
+    fn an_unknown_result_finishes_the_firing_and_a_safe_one_waits_again() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let (lost, safe) = (
+            firing(&row, "manual/a", None),
+            firing(&row, "manual/b", None),
+        );
+        record(&store, &lost);
+        record(&store, &safe);
+        for f in [&lost, &safe] {
+            store.claim_firing(&f.id, now(3)).unwrap();
+            store
+                .begin_run(&f.id, &[], &json!([{"run": "running"}]), now(3))
+                .unwrap()
+                .unwrap();
+        }
+        let (row_lost, _) = store
+            .finish_unknown(&lost.id, &[], "the daemon stopped", &json!([]), now(4))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_lost.state, "unknown");
+        assert_eq!(row_lost.reason.as_deref(), Some("the daemon stopped"));
+        assert_eq!(store.claim_firing(&lost.id, now(5)).unwrap(), Claim::Taken);
+        assert!(
+            store
+                .begin_run(&lost.id, &[], &json!([]), now(5))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .requeue_firing(&safe.id, Some(&json!(["kept"])), now(4))
+                .unwrap()
+        );
+        let waiting = store.firing(&safe.id).unwrap().unwrap();
+        assert_eq!(
+            (waiting.state.as_str(), waiting.result),
+            ("starting", Some(json!(["kept"])))
+        );
+        assert!(
+            !store.requeue_firing(&safe.id, None, now(4)).unwrap(),
+            "only a running one"
+        );
+        assert!(store.running_firings().unwrap().is_empty());
+    }
+
+    // A trigger changed while its command ran keeps the command's end, its event,
+    // and the results before it; the actions after it never run. A finish after
+    // such a change keeps what the store holds, never an empty result.
+    #[test]
+    fn a_change_while_a_command_runs_keeps_its_end_and_stops_the_actions_after_it() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let disable = |request: &str, at| {
+            let cmd = TriggerCommand {
+                request_id: request.into(),
+                owner: "user".into(),
+                target: Some(row.id.clone()),
+                expected_revision: None,
+                change: TriggerChange::Disable,
+                body: request.into(),
+            };
+            store.trigger_command(HOST, &cmd, now(at)).unwrap();
+        };
+        let f = firing(&row, "manual/a", None);
+        record(&store, &f);
+        store.claim_firing(&f.id, now(3)).unwrap();
+        store
+            .begin_run(&f.id, &[], &json!([{"run": "running"}]), now(3))
+            .unwrap()
+            .unwrap();
+        disable("off", 4);
+        let ran = json!([{"run": "exited", "exit_code": 0}]);
+        let end = Append::built_in(
+            Draft {
+                event_type: "trigger.action.finished",
+                subject: Subject::new("trigger", &row.id).unwrap(),
+                refs: Refs::default(),
+                time: None,
+                data: json!({"action": 0}),
+            },
+            HOST,
+            Origin::INTERNAL,
+            now(5),
+        )
+        .map(|mut a| {
+            a.id = Some(format!("{}/action/0", f.id));
+            a
+        })
+        .unwrap();
+        let (ended, last) = store
+            .end_run(&f.id, std::slice::from_ref(&end), None, &ran, now(5))
+            .unwrap()
+            .unwrap();
+        let RunEnd::Finished(done) = ended else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(done.state, "failed");
+        assert_eq!(done.reason.as_deref(), Some(CHANGED_WHILE_RAN));
+        assert_eq!(done.result, Some(ran.clone()));
+        assert!(last.is_some(), "the command's end is recorded");
+        // A second firing: its first command ended and was recorded, then the
+        // trigger changed before the next began; the finish keeps the first's end.
+        let g = firing(&row, "manual/b", None);
+        let row = store.trigger(&row.id).unwrap().unwrap();
+        let g = NewFiring {
+            revision: row.revision,
+            ..g
+        };
+        record(&store, &g);
+        assert_eq!(store.claim_firing(&g.id, now(6)).unwrap(), Claim::Claimed);
+        store
+            .begin_run(&g.id, &[], &json!([{"run": "running"}]), now(6))
+            .unwrap()
+            .unwrap();
+        let (next, _) = store
+            .end_run(&g.id, &[], None, &ran, now(7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, RunEnd::Next);
+        disable("off-again", 8);
+        assert!(
+            store
+                .begin_run(&g.id, &[], &json!([1, 2]), now(9))
+                .unwrap()
+                .is_none()
+        );
+        let (done, _) = store
+            .finish_firing(&g.id, &[], None, &json!([]), now(9))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (done.state.as_str(), done.reason.as_deref(), done.result),
+            ("failed", Some(CHANGED_WHILE_RAN), Some(ran))
+        );
+    }
+
+    // A claim is one conditional write: a second claim of a claimed firing fails in
+    // the store whoever asks, a firing whose trigger changed is not claimed, and a
+    // firing put back to waiting is claimed again with what it had finished.
+    #[test]
+    fn a_firing_is_claimed_once() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let row = create(&store, "r1", "on-end");
+        let f = firing(&row, "manual/a", None);
+        record(&store, &f);
+        assert!(
+            store
+                .begin_run(&f.id, &[], &json!([]), now(3))
+                .unwrap()
+                .is_none(),
+            "a command starts only in a claimed firing"
+        );
+        assert_eq!(store.claim_firing(&f.id, now(3)).unwrap(), Claim::Claimed);
+        assert_eq!(store.claim_firing(&f.id, now(3)).unwrap(), Claim::Taken);
+        store
+            .begin_run(&f.id, &[], &json!([{"run": "running"}]), now(3))
+            .unwrap()
+            .unwrap();
+        assert!(store.requeue_firing(&f.id, None, now(4)).unwrap());
+        assert_eq!(store.claim_firing(&f.id, now(5)).unwrap(), Claim::Claimed);
+        assert_eq!(
+            store.firing(&f.id).unwrap().unwrap().result,
+            Some(json!([{"run": "running"}]))
+        );
+        let g = firing(&row, "manual/b", None);
+        record(&store, &g);
+        let cmd = TriggerCommand {
+            request_id: "off".into(),
+            owner: "user".into(),
+            target: Some(row.id.clone()),
+            expected_revision: None,
+            change: TriggerChange::Disable,
+            body: "off".into(),
+        };
+        store.trigger_command(HOST, &cmd, now(6)).unwrap();
+        assert_eq!(store.claim_firing(&g.id, now(7)).unwrap(), Claim::Changed);
+        assert_eq!(store.claim_firing("no-such", now(7)).unwrap(), Claim::Taken);
+    }
+
+    // Two processes opening an earlier build's file at once both see no column and
+    // both add it: the second finds it there and opens the file.
+    #[test]
+    fn adding_the_phase_column_twice_is_not_an_error() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let guard = store.inner.lock().unwrap();
+        add_phase(&guard.conn).unwrap();
+        add_phase(&guard.conn).unwrap();
+    }
+
+    // The firing table as an earlier build made it has no phase column: opening the
+    // file adds it, once, and keeps every row; and what this build stores stays
+    // within that build's states, so the earlier build opens the file.
+    #[test]
+    fn a_database_an_earlier_build_wrote_gains_the_phase_column_and_stays_readable() {
+        let dir = std::env::temp_dir().join(format!("vapor-store-phase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vapor.db");
+        let id = {
+            let store = VaporStore::open(&path, HOST).unwrap();
+            let row = create(&store, "r1", "on-end");
+            record(&store, &firing(&row, "manual/old", None));
+            row.id
+        };
+        let earlier = rusqlite::Connection::open(&path).unwrap();
+        earlier
+            .execute_batch("ALTER TABLE trigger_firings DROP COLUMN phase")
+            .unwrap();
+        drop(earlier);
+        for _ in 0..2 {
+            let store = VaporStore::open(&path, HOST).unwrap();
+            let firings = store.firings(&id, 10).unwrap();
+            assert_eq!(firings.len(), 1);
+            assert_eq!(firings[0].state, "starting");
+        }
+        let store = VaporStore::open(&path, HOST).unwrap();
+        let row = store.trigger(&id).unwrap().unwrap();
+        let (running, lost) = (
+            firing(&row, "manual/r", None),
+            firing(&row, "manual/u", None),
+        );
+        record(&store, &running);
+        record(&store, &lost);
+        assert_eq!(
+            store.claim_firing(&running.id, now(3)).unwrap(),
+            Claim::Claimed
+        );
+        assert_eq!(
+            store.claim_firing(&lost.id, now(3)).unwrap(),
+            Claim::Claimed
+        );
+        store
+            .finish_unknown(&lost.id, &[], "unknown", &json!([]), now(4))
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let earlier = rusqlite::Connection::open(&path).unwrap();
+        earlier.execute_batch(include_str!("triggers.sql")).unwrap();
+        let mut states: Vec<String> = earlier
+            .prepare("SELECT state FROM trigger_firings ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        states.sort();
+        assert_eq!(states, vec!["failed", "starting", "starting"]);
+        drop(earlier);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
