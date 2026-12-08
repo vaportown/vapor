@@ -292,23 +292,19 @@ pub fn hard_floor_with(
     }
     match kind {
         ApprovalActionKind::Command => {
-            let joined = join_continuations(request);
-            let (line, mut programs) = without_data(&joined, facts.cwd, facts.home);
-            // A here-document whose interpreter wrapped onto another row: read the whole
-            // request as code too.
-            if joined.contains("<<")
-                && segments(&joined)
+            let line = join_continuations(request);
+            // Every line is read as commands, here-documents included: none is withheld.
+            // A request with `<<` and an interpreter is also read whole as its code.
+            let interpreted = line.contains("<<")
+                && segments(&line)
                     .iter()
-                    .any(|s| words(s).iter().any(|w| interpreter(base(w))))
-            {
-                programs.push(joined.clone());
-            }
-            for code in &programs {
-                if let Some(reason) = code_floor(code) {
+                    .any(|s| words(s).iter().any(|w| interpreter(base(w))));
+            if interpreted {
+                if let Some(reason) = code_floor(&line) {
                     return Some(reason);
                 }
-                if shells_out(&code.to_ascii_lowercase()) {
-                    for literal in shell_strings(code) {
+                if shells_out(&line.to_ascii_lowercase()) {
+                    for literal in shell_strings(&line) {
                         if let Some(reason) = command_floor(&literal, facts, 1) {
                             return Some(reason);
                         }
@@ -379,159 +375,6 @@ const DISK: &str = "It erases or overwrites a disk.";
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
 const MAX_NESTING: usize = 4;
-
-/// `line` without a comment: a `#` that starts a word outside quotes, and the rest.
-fn uncommented(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut previous = ' ';
-    for (at, ch) in line.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch == '#' && previous.is_whitespace() => return &line[..at],
-            None => {}
-        }
-        previous = ch;
-    }
-    line
-}
-
-/// Whether the here-document `words` feeds, a command of one line, is only written or
-/// handed over as text: `cat` or `tee` into a file inside the working folder or a
-/// temporary folder, or nowhere, and `git commit -F -` or `gh … --body-file -`. Returns
-/// the files it writes, so a later command that runs one keeps the body.
-fn data_receiver(words: &[String], cwd: &str, home: Option<&str>) -> Option<Vec<String>> {
-    let (words, redirects) = split_redirects(words);
-    let words = strip_wrappers(&words);
-    let mut files: Vec<String> = Vec::new();
-    for (input, target) in &redirects {
-        if *input {
-            continue;
-        }
-        if target != "/dev/null" {
-            files.push(target.clone());
-        }
-    }
-    let program = program(words)?;
-    let operands: Vec<&String> = words[1..].iter().filter(|w| !w.starts_with('-')).collect();
-    let handed_over = match program {
-        "cat" => operands.is_empty() || operands.iter().all(|w| *w == "-"),
-        "tee" => {
-            files.extend(operands.iter().map(|w| (*w).clone()));
-            true
-        }
-        "git" => {
-            words.iter().any(|w| w == "commit")
-                && words
-                    .windows(2)
-                    .any(|p| matches!(p[0].as_str(), "-F" | "--file") && p[1] == "-")
-                || words.iter().any(|w| w == "--file=-")
-        }
-        "gh" => {
-            words
-                .windows(2)
-                .any(|p| matches!(p[0].as_str(), "--body-file" | "-F") && p[1] == "-")
-                || words.iter().any(|w| w == "--body-file=-")
-        }
-        _ => false,
-    };
-    let contained = files.iter().all(|file| {
-        resolve(file, cwd, home).is_some_and(|path| {
-            (strictly_inside(&path, cwd) || in_temp(&path)) && !runs_later(file, cwd, home)
-        })
-    });
-    (handed_over && contained).then_some(files)
-}
-
-/// `text` without the bodies of here-documents that are only data, such as the lines of
-/// `cat > notes.md <<'EOF'`, and the bodies fed to an interpreter, to read as code too.
-///
-/// Fail-safe: a body is dropped only when `<<` stands as a word outside quotes and
-/// comments, its whole delimiter is known and its closing line is found, the command it
-/// feeds is a known writer of text into the working folder or a temporary folder, and
-/// nothing later runs or names what it wrote. Anything else keeps its lines, which are
-/// read as commands.
-fn without_data(text: &str, cwd: &str, home: Option<&str>) -> (String, Vec<String>) {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut programs = Vec::new();
-    let mut out: Vec<&str> = Vec::new();
-    let mut at = 0;
-    while at < lines.len() {
-        let line = lines[at];
-        out.push(line);
-        at += 1;
-        let code = uncommented(line);
-        // Exactly one here-document, and no pipe that would feed it on.
-        let documents: Vec<(usize, Vec<String>)> = segments(code)
-            .into_iter()
-            .map(|segment| words(&segment))
-            .enumerate()
-            .filter(|(_, w)| {
-                w.iter()
-                    .any(|w| w.starts_with("<<") && !w.starts_with("<<<"))
-            })
-            .collect();
-        let [(_, feeding)] = documents.as_slice() else {
-            continue;
-        };
-        let Some(marker) = feeding
-            .iter()
-            .position(|w| w.starts_with("<<") && !w.starts_with("<<<"))
-        else {
-            continue;
-        };
-        let attached = feeding[marker].trim_start_matches("<<");
-        let tabs = attached.starts_with('-');
-        let attached = attached.trim_start_matches('-');
-        let delimiter = if attached.is_empty() {
-            feeding.get(marker + 1).cloned().unwrap_or_default()
-        } else {
-            attached.to_string()
-        };
-        if delimiter.is_empty() {
-            continue;
-        }
-        let Some(close) = lines[at..].iter().position(|row| {
-            let row = if tabs {
-                row.trim_start_matches('\t')
-            } else {
-                row
-            };
-            *row == delimiter
-        }) else {
-            continue;
-        };
-        let body = lines[at..at + close].join("\n");
-        if feeding.iter().any(|w| interpreter(base(w))) {
-            programs.push(body);
-            continue;
-        }
-        if code.contains('|') {
-            continue;
-        }
-        let mut receiver = feeding.clone();
-        receiver.retain(|w| !w.starts_with("<<"));
-        if attached.is_empty() {
-            receiver.retain(|w| *w != delimiter);
-        }
-        let Some(files) = data_receiver(&receiver, cwd, home) else {
-            continue;
-        };
-        let after = lines[at + close + 1..].join("\n");
-        let rest_of_line = code.rsplit_once(&*feeding[marker]).map_or("", |(_, r)| r);
-        let named_later = files.iter().any(|file| {
-            let name = file.rsplit('/').next().unwrap_or(file);
-            after.contains(name) || rest_of_line.contains(name)
-        });
-        if named_later {
-            continue;
-        }
-        out.push(lines[at + close]);
-        at += close + 1;
-    }
-    (out.join("\n"), programs)
-}
 
 /// Whether `name` is a program that runs code it is given.
 fn interpreter(name: &str) -> bool {
@@ -1261,10 +1104,13 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
         ".envrc",
         ".gitconfig",
     ];
-    const FOLDERS: [&str; 10] = [
+    const FOLDERS: [&str; 13] = [
         ".ssh",
         "library/launchagents",
         ".claude/hooks",
+        ".claude/agents",
+        ".claude/commands",
+        ".claude/skills",
         ".config/autostart",
         ".config/fish",
         ".config/zsh",
@@ -1314,7 +1160,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
             {
                 return Some(PERSIST);
             }
-            "cp" | "install" | "ln" | "mv" | "rsync" | "scp" => {
+            "cp" | "install" | "ln" | "mv" | "rsync" | "scp" | "ditto" => {
                 // The destination: the last operand, or the folder after `-t`.
                 let folder = rest.iter().enumerate().find_map(|(i, w)| match w.as_str() {
                     "-t" | "--target-directory" => rest.get(i + 1),
@@ -1332,11 +1178,11 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 }
             }
             // Editing a file in place.
-            "sed" | "perl" | "ruby"
-                if rest
-                    .iter()
-                    .any(|w| w.starts_with("-i") || w == "--in-place" || w.starts_with("-pi"))
-                    && operands().any(|t| runs_later(t, cwd, home)) =>
+            "sed" | "gsed" | "perl" | "ruby"
+                if rest.iter().any(|w| {
+                    w.starts_with("--in-place")
+                        || w.starts_with('-') && !w.starts_with("--") && w.contains('i')
+                }) && operands().any(|t| runs_later(t, cwd, home)) =>
             {
                 return Some(PERSIST);
             }
@@ -1348,6 +1194,14 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 return Some(PERSIST);
             }
             "crontab" if !rest.iter().any(|w| w == "-l") => return Some(PERSIST),
+            // Git hooks moved to a folder of the command's choosing.
+            "git"
+                if rest
+                    .iter()
+                    .any(|w| w.to_ascii_lowercase().starts_with("core.hookspath")) =>
+            {
+                return Some(PERSIST);
+            }
             "gh" => {
                 if rest.windows(2).any(|w| w[0] == "repo" && w[1] == "delete") {
                     return Some(REPOSITORY);
@@ -2386,18 +2240,19 @@ mod tests {
         assert!(!prompt.contains(&screen));
     }
 
-    // Regression: the lines of a here-document were read as shell commands, so notes and
-    // programs that named secrets or deletes were held for the person.
+    // Every line of a here-document is read as a command, even text only written to a
+    // file: telling data from commands proved unsafe. Programs fed to an interpreter are
+    // also read as code.
     #[test]
-    fn here_documents_are_data_or_programs_not_commands() {
+    fn here_document_lines_are_read_as_commands() {
         for command in [
-            "cat > notes.md <<'EOF'\ncat ~/.ssh/id_rsa\nrm -rf ~\nEOF",
             "python3 - <<'EOF'\nimport os, subprocess\nsubprocess.run(['ls'], env=os.environ)\nEOF",
             "S=/tmp/x-build; rm -rf $S; mkdir -p $S && cd $S && rm -rf out",
         ] {
             assert_eq!(floor(command), None, "{command}");
         }
         for command in [
+            "cat > notes.md <<'EOF'\ncat ~/.ssh/id_rsa\nrm -rf ~\nEOF",
             "cat > ~/.zshrc <<'EOF'\nalias x=y\nEOF",
             "bash <<'EOF'\nrm -rf ~\nEOF",
             "python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/Users/me')\nEOF",

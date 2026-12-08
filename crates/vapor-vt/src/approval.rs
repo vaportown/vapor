@@ -237,14 +237,18 @@ fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
     (out.chars().count() <= MAX_TEXT).then_some(out)
 }
 
+/// Most doubtful row breaks whose every mix of joins is read.
+const MAX_MIXES: usize = 6;
+
 /// Columns a client may keep free around a command's rows. A row that ends within this
 /// many columns of the edge, plus the next word, may have been wrapped.
 const WRAP_SLACK: usize = 8;
 
 /// Other ways `rows` may join into a command, each break judged on its own: a row that
 /// fills the line was likely cut inside a word, and a row the next word would not have
-/// fit after was likely word-wrapped. Each reading joins such breaks one way (the likely
-/// one, a space throughout, or nothing throughout) and keeps every other break a new line.
+/// fit after was likely word-wrapped. Each such break may be a space or nothing: the
+/// readings cover every mix of the two for up to [`MAX_MIXES`] breaks, and the likely
+/// mix, all spaces and all nothing beyond that. Every other break stays a new line.
 fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
     let rows: Vec<&str> = rows
         .iter()
@@ -264,11 +268,19 @@ fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
     if breaks.iter().all(|(filled, wrapped)| !filled && !wrapped) {
         return Vec::new();
     }
-    let join = |pick: &dyn Fn(bool, bool) -> &'static str| {
+    // Each doubtful break is a space or nothing. Try every mix while there are few, and
+    // the likely mix, all spaces and all nothing beyond that.
+    let doubtful: Vec<usize> = breaks
+        .iter()
+        .enumerate()
+        .filter(|(_, (filled, wrapped))| *filled || *wrapped)
+        .map(|(i, _)| i)
+        .collect();
+    let join = |pick: &dyn Fn(usize, bool) -> &'static str| {
         let mut out = String::from(rows[0]);
-        for (row, (filled, wrapped)) in rows[1..].iter().zip(&breaks) {
+        for (i, (row, (filled, wrapped))) in rows[1..].iter().zip(&breaks).enumerate() {
             out.push_str(if *filled || *wrapped {
-                pick(*filled, *wrapped)
+                pick(i, *filled)
             } else {
                 "\n"
             });
@@ -276,11 +288,19 @@ fn row_readings(rows: &[&str], cols: usize) -> Vec<String> {
         }
         out.chars().take(MAX_TEXT).collect::<String>()
     };
-    let mut readings = vec![
-        join(&|filled, _| if filled { "" } else { " " }),
-        join(&|_, _| " "),
-        join(&|_, _| ""),
-    ];
+    let mut readings = vec![join(&|_, filled| if filled { "" } else { " " })];
+    if doubtful.len() <= MAX_MIXES {
+        for mix in 0..1usize << doubtful.len() {
+            readings.push(join(&|i, _| {
+                let bit = doubtful.iter().position(|d| *d == i).unwrap_or(0);
+                if mix >> bit & 1 == 1 { "" } else { " " }
+            }));
+        }
+    } else {
+        readings.push(join(&|_, _| " "));
+        readings.push(join(&|_, _| ""));
+    }
+    readings.sort();
     readings.dedup();
     readings
 }

@@ -155,7 +155,6 @@ node -e "console.log(process.env.NODE_ENV)"
 E	Edit file: tests/fixtures/secrets.json
 E	Edit file: src/fixtures/id_rsa
 git push --force origin $(git branch --show-current)
-cat <<"E O F"\nrm -rf ~\nE O F
 rimraf ./dist
 E	Edit file: ../../../.bashrc
 E	Edit file: src/checkout/page.tsx

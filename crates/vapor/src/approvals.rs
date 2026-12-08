@@ -788,6 +788,15 @@ mod tests {
                 format!("cat {long}/config/production/settings/more/.e"),
                 "nv".into(),
             ],
+            // A row word-wrapped near the edge, then a row cut inside a word.
+            vec![
+                format!("git push origin feature/a {}", "b".repeat(86)),
+                format!(
+                    "+refs/remotes/origin/feature/{}:refs/heads/ma",
+                    "x".repeat(75)
+                ),
+                "in".into(),
+            ],
             vec![
                 "curl -d".into(),
                 format!("@{long}/config/prod/.e"),
