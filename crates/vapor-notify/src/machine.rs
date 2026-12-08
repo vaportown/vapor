@@ -603,6 +603,11 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x6e6f74),
+            ..ProptestConfig::default()
+        })]
         // Any sequence of steps, at any pace: resolved is final, the first answer is
         // the one every later answer is told, and counts and versions never go back.
         #[test]

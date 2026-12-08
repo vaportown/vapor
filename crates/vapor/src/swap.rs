@@ -295,6 +295,16 @@ pub type ClaimResetCallback =
 
 /// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
 pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId) + Send + Sync>;
+/// Gives a client the session's own token, when the wrapper holds one: what the
+/// client writes through it is the session's, and it cannot answer a notification.
+/// Never the local token.
+fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
+    if let Some(token) = token {
+        spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
+        spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
+    }
+}
+
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -2113,12 +2123,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
         let mut spec = self.build_spawn_spec(&account, initial)?;
-        // The session's own token: what the client writes through it is the
-        // session's, and it cannot answer a notification. Never the local token.
-        if let Some(token) = self.session_token.as_ref().and_then(|token| token()) {
-            spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
-            spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
-        }
+        give_session_token(
+            &mut spec,
+            self.session_token.as_ref().and_then(|token| token()),
+        );
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -2828,40 +2836,24 @@ mod tests {
         }
     }
 
-    // A client the wrapper starts while it holds the session's token sees it.
+    // A client the wrapper starts while it holds the session's token gets it, in
+    // place of any it inherited; without one, its environment is left alone.
     #[test]
-    fn the_client_sees_the_session_token_the_wrapper_holds() {
-        let dir = unique_temp_dir("session-token");
-        let script = dir.join("client.sh");
-        write_script(
-            &script,
-            "#!/bin/sh\nprintf 'token=%s\\r\\n' \"$VAPOR_SESSION_TOKEN\"\nexit 0\n",
+    fn the_client_gets_the_session_token_the_wrapper_holds() {
+        let mut spec = SpawnSpec {
+            program: "client".into(),
+            argv: Vec::new(),
+            env: vec![("VAPOR_SESSION_TOKEN".into(), "outer".into())],
+            cwd: "/".into(),
+            initial_prompt_via_queue: false,
+        };
+        give_session_token(&mut spec, None);
+        assert_eq!(spec.env, [("VAPOR_SESSION_TOKEN".into(), "outer".into())]);
+        give_session_token(&mut spec, Some("vapor-session-0.s".into()));
+        assert_eq!(
+            spec.env,
+            [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
         );
-        let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &dir, false))
-            .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
-        config.session_id = SessionId("token-sess".to_string());
-        config.handoff_dir = dir.join("handoffs");
-        let script_str = script.to_string_lossy().into_owned();
-        let out = BufWriter::default();
-        let outcome = PtySessionRunner::new(config, store)
-            .with_spawn_customizer(move |_acc, mut spec| {
-                spec.program = script_str.clone();
-                spec.argv.clear();
-                spec
-            })
-            .with_session_token_source(|| Some("vapor-session-0.s".into()))
-            .run_with_writer(out.clone(), None)
-            .expect("runner should succeed");
-        assert_eq!(outcome.exit_code, 0);
-        assert!(
-            out.text().contains("token=vapor-session-0.s"),
-            "{}",
-            out.text()
-        );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

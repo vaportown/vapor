@@ -633,7 +633,7 @@ impl DaemonState {
 }
 
 /// A refused request: its status and the message the body carries.
-struct Refusal(StatusCode, String);
+pub(crate) struct Refusal(StatusCode, String);
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
@@ -965,7 +965,7 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
 // or with the operator's `--auth-token` value when the daemon runs with one. The
 // operator chose that token rather than Vapor issuing it; the pull request lists
 // this as an open point against the statement.
-fn command(
+pub(crate) fn command(
     state: &DaemonState,
     db: &VaporStore,
     writer: &Writer,
@@ -986,8 +986,12 @@ fn command(
         }
         TriggerChange::Update { .. } | TriggerChange::Remove => {
             let target = cmd.target.as_deref().unwrap_or("");
+            // A trigger of another owner that holds a `core.` name, written by a
+            // daemon that allowed the name, can still be removed, so the built-in
+            // trigger it blocks is written at the next start.
+            let removing = matches!(cmd.change, TriggerChange::Remove);
             if let Ok(Some(row)) = db.trigger(target)
-                && (row.owner == vapor_store::triggers::CORE || built_in(&row.name))
+                && (row.owner == vapor_store::triggers::CORE || (built_in(&row.name) && !removing))
             {
                 return Err(error(
                     StatusCode::FORBIDDEN,

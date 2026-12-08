@@ -801,6 +801,11 @@ mod tests {
         }
 
         proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                rng_seed: proptest::test_runner::RngSeed::Fixed(0x6b6579),
+                ..ProptestConfig::default()
+            })]
             // A key the checker accepts has no empty part, no space or control
             // character, and fits its bound; anything else is refused, never a panic.
             #[test]

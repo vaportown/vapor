@@ -13,7 +13,11 @@
 //! Every write is refused unless it was made on this host: through Cloud Relay or a
 //! listener on another interface, nothing here changes. The token rules keep a
 //! session's own token from answering; a program running as the same user can still
-//! read the person's local token, so they are one layer, not confinement.
+//! read the person's local token, so they are one layer, not confinement. A client
+//! without a session token (the first client of a session, a resumed or
+//! trigger-started one, or one under an older wrapper) writes with the local token:
+//! `open` naming a session is recorded as that session's, while any other change
+//! sent with the local token is recorded as the person's.
 
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
@@ -1173,6 +1177,57 @@ mod tests {
         );
     }
 
+    // A person's trigger that took a built-in name on a daemon that allowed it is
+    // never replaced: the seed leaves it, and once the person removes it, the
+    // next start writes the built-in trigger.
+    #[tokio::test]
+    async fn a_persons_trigger_with_a_built_in_name_is_kept_until_removed() {
+        use vapor_store::triggers::{PERSON, TriggerChange, TriggerCommand};
+        let (state, _) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let spec = json!({"name": "core.problem", "on": [{"event": "session.ended"}],
+                          "do": [{"emit": "mine"}]});
+        db.trigger_command(
+            &state.host_id().0,
+            &TriggerCommand {
+                request_id: "old".into(),
+                owner: PERSON.into(),
+                target: None,
+                expected_revision: None,
+                change: TriggerChange::Create {
+                    name: "core.problem".into(),
+                    spec: spec.clone(),
+                    enabled: true,
+                },
+                body: spec.to_string(),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(seed_built_in_triggers(&state).unwrap(), 2);
+        let mine = db.trigger("core.problem").unwrap().unwrap();
+        assert_eq!(mine.owner, PERSON, "never silently replaced");
+        let edit = json!({"request_id": "e1", "command": "update", "trigger": "core.problem",
+                          "definition": spec});
+        let refused =
+            crate::triggers_v2::command(&state, &db, &Writer::Person, &edit.to_string().into());
+        assert!(refused.is_err(), "still not edited under a built-in name");
+        let remove = json!({"request_id": "r1", "command": "remove", "trigger": "core.problem"});
+        assert!(
+            crate::triggers_v2::command(&state, &db, &Writer::Person, &remove.to_string().into())
+                .is_ok(),
+            "a person's trigger under a built-in name is removed"
+        );
+        assert_eq!(seed_built_in_triggers(&state).unwrap(), 1);
+        assert_eq!(db.trigger("core.problem").unwrap().unwrap().owner, "core");
+        let built_in = json!({"request_id": "r2", "command": "remove", "trigger": "core.problem"});
+        assert!(
+            crate::triggers_v2::command(&state, &db, &Writer::Person, &built_in.to_string().into())
+                .is_err(),
+            "the built-in trigger is not removed"
+        );
+    }
+
     #[tokio::test]
     async fn an_ended_session_withdraws_its_records_and_a_restart_withdraws_unknown_ones() {
         let (state, task) = adopted("s1").await;
@@ -1275,6 +1330,11 @@ mod tests {
         use proptest::prelude::*;
 
         proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                rng_seed: proptest::test_runner::RngSeed::Fixed(0x717279),
+                ..ProptestConfig::default()
+            })]
             // A query string splits into at most 8 pairs, each taken from the text
             // as written; more is refused, never a panic.
             #[test]

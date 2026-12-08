@@ -13,6 +13,11 @@
  * takes at most one answer and keeps it, and that an answer that names a version
  * applies only to that version. Clearing a resolved record's text after the
  * retention period is not modelled: it changes no field here.
+ *
+ * `CheckWriter` is the store's check that a repeated request id comes from the
+ * writer that first sent it. NotificationRecord.cfg sets it; the mutant
+ * configuration NotificationRecordMutant.cfg clears it, and TLC must then find
+ * a writer handed another writer's record.
  *)
 
 EXTENDS Integers, FiniteSets
@@ -24,7 +29,8 @@ CONSTANTS
     Surfaces,       \* Finite set of places an answer comes from (e.g., {"mac", "tui"})
     Values,         \* Finite set of answer values (e.g., {"a", "b"})
     MaxRecords,     \* Upper bound on records opened, for finite checking
-    MaxVersion      \* Upper bound on a record's content version, for finite checking
+    MaxVersion,     \* Upper bound on a record's content version, for finite checking
+    CheckWriter     \* TRUE: a request id another writer sent is refused
 
 NoAnswer == [surface |-> "none", value |-> "none", version |-> 0]
 States == {"open", "acknowledged", "resolved"}
@@ -34,9 +40,10 @@ VARIABLES
     records,        \* [1..MaxRecords -> record], the first `opened` of them in use
     opened,         \* How many records were opened
     applied,        \* [1..MaxRecords -> Nat], answers applied to each record
-    requests        \* [RequestIds -> [writer, record]], who sent each id, and its record
+    requests,       \* [RequestIds -> [writer, record]], who sent each id, and its record
+    handed          \* Set of <<writer, record>>: each record a write's answer gave a writer
 
-vars == <<records, opened, applied, requests>>
+vars == <<records, opened, applied, requests, handed>>
 
 Ids == 1..MaxRecords
 Used == 1..opened
@@ -63,10 +70,10 @@ Init ==
     /\ opened = 0
     /\ applied = [i \in Ids |-> 0]
     /\ requests = [r \in RequestIds |-> Unsent]
+    /\ handed = {}
 
-(* Writer `w` reports a need under key `k` with request id `r`. An id already
-   sent changes nothing: the store answers its writer's repeat with what it
-   answered before and refuses another writer's, so neither is a step. Otherwise the
+(* Writer `w` reports a need under key `k` with a new request id `r`, which then
+   belongs to `w` (a sent id is `Resend`). The
    report updates the unresolved record of `w`'s key `k`, or opens one. *)
 Report(w, k, r) ==
     /\ requests[r].writer \in {"none"}
@@ -76,6 +83,7 @@ Report(w, k, r) ==
                /\ records[i].version < MaxVersion
                /\ records' = [records EXCEPT ![i].version = @ + 1]
                /\ requests' = [requests EXCEPT ![r] = [writer |-> w, record |-> i]]
+               /\ handed' = handed \cup {<<w, i>>}
                /\ UNCHANGED <<opened, applied>>
        ELSE /\ opened < MaxRecords
             /\ opened' = opened + 1
@@ -83,7 +91,18 @@ Report(w, k, r) ==
                    [writer |-> w, key |-> k, state |-> "open", reason |-> "none",
                     version |-> 1, answer |-> NoAnswer]]
             /\ requests' = [requests EXCEPT ![r] = [writer |-> w, record |-> opened + 1]]
+            /\ handed' = handed \cup {<<w, opened + 1>>}
             /\ UNCHANGED applied
+
+(* Writer `w` sends request id `r` again, or sends an id another writer sent. The
+   store answers its own writer with the record the id named, and refuses anyone
+   else: nothing changes and nothing is handed over. *)
+Resend(w, r) ==
+    /\ requests[r].writer # "none"
+    /\ IF ~CheckWriter \/ requests[r].writer = w
+       THEN handed' = handed \cup {<<w, requests[r].record>>}
+       ELSE UNCHANGED handed
+    /\ UNCHANGED <<records, opened, applied, requests>>
 
 (* A surface answers what it saw at version `seen`, or at no version (0). The
    store applies it only to an unresolved record whose version it names. *)
@@ -96,13 +115,13 @@ Answer(i, s, v, seen) ==
                                version |-> records[i].version]]
             /\ applied' = [applied EXCEPT ![i] = @ + 1]
        ELSE UNCHANGED <<records, applied>>
-    /\ UNCHANGED <<opened, requests>>
+    /\ UNCHANGED <<opened, requests, handed>>
 
 Acknowledge(i) ==
     /\ i \in Used
     /\ records[i].state = "open"
     /\ records' = [records EXCEPT ![i].state = "acknowledged"]
-    /\ UNCHANGED <<opened, applied, requests>>
+    /\ UNCHANGED <<opened, applied, requests, handed>>
 
 (* The terminal shows the need was met, the request expired, the asker took it
    back, or a newer request replaced it. A resolved record does not change. *)
@@ -110,10 +129,11 @@ Resolve(i, r) ==
     /\ i \in Used
     /\ Unresolved(i)
     /\ records' = [records EXCEPT ![i].state = "resolved", ![i].reason = r]
-    /\ UNCHANGED <<opened, applied, requests>>
+    /\ UNCHANGED <<opened, applied, requests, handed>>
 
 Next ==
     \/ \E w \in Writers, k \in Keys, r \in RequestIds : Report(w, k, r)
+    \/ \E w \in Writers, r \in RequestIds : Resend(w, r)
     \/ \E i \in Ids, s \in Surfaces, v \in Values, seen \in 0..MaxVersion :
         Answer(i, s, v, seen)
     \/ \E i \in Ids : Acknowledge(i)
@@ -131,10 +151,12 @@ OneOpenPerKey ==
         (i # j /\ records[i].writer = records[j].writer /\ records[i].key = records[j].key)
             => ~(Unresolved(i) /\ Unresolved(j))
 
-\* A request id names only a record of the writer that sent it.
+\* A request id names only a record of the writer that sent it, and no write's
+\* answer hands a writer another writer's record.
 RequestIdIsOneWriters ==
-    \A r \in RequestIds :
+    /\ \A r \in RequestIds :
         requests[r].record # 0 => records[requests[r].record].writer = requests[r].writer
+    /\ \A h \in handed : records[h[2]].writer = h[1]
 
 \* A record takes at most one answer, and an answered record is resolved as such.
 FirstAnswerWins ==
