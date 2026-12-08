@@ -863,17 +863,16 @@ impl DaemonState {
             {
                 self.mission_wake().notify_one();
             }
-            let task_event = if ended && task.origin == TaskOrigin::Terminal {
+            if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
                 }
                 // The row goes away, but plugins still hear that the session ended.
                 self.note_lifecycle(&task);
-                PoolEvent::TaskRemoved { task_id: task.id }
+                self.publish_removal(&task.id, origin);
             } else {
-                PoolEvent::TaskUpdated(task)
-            };
-            self.publish_as(task_event, origin, None);
+                self.publish_session(&task.id, origin);
+            }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
                 spawn_background(async move {
@@ -895,6 +894,11 @@ impl DaemonState {
     /// before any reader is told. Returns its position in the log, if it has one.
     /// The broadcast itself is unchanged: v1 subscribers and plugins receive the same
     /// `PoolEvent` they always have. Never call it holding the session table's lock.
+    ///
+    /// A session update or removal is published under the publish order lock (see
+    /// [`crate::events_v2::EventLogNotes`]). The daemon's own session changes go through
+    /// [`Self::publish_session`] or [`Self::publish_removal`]; a session event that
+    /// reaches here as it is, from the v1 emit route, is only ordered.
     // spec[impl event.compat.released-readers]
     fn publish_as(
         &self,
@@ -902,14 +906,34 @@ impl DaemonState {
         origin: vapor_events::Origin,
         session: Option<&str>,
     ) -> Option<u64> {
-        // A removal waits for a session record update that already looked at the table
-        // to go out first; see [`Self::publish_if_present`].
-        let _order = matches!(event, PoolEvent::TaskRemoved { .. }).then(|| {
-            self.event_log()
-                .order
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        });
+        let _order = matches!(
+            event,
+            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+        )
+        .then(|| self.publish_order());
+        self.broadcast(event, origin, session)
+    }
+
+    fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.event_log()
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The session record as the table holds it now, read under the publish order lock.
+    fn current_task(&self, id: &str) -> Option<TaskRecord> {
+        self.inner.tasks.read().ok()?.get(id)
+    }
+
+    /// Records and sends one event. Callers hold the publish order lock for session
+    /// updates and removals.
+    fn broadcast(
+        &self,
+        event: PoolEvent,
+        origin: vapor_events::Origin,
+        session: Option<&str>,
+    ) -> Option<u64> {
         let seq = crate::events_v2::record(self, &event, origin, session);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
@@ -928,25 +952,37 @@ impl DaemonState {
         seq
     }
 
-    /// Publishes a session record change made under the table's lock and released
-    /// before publishing, unless the record was removed since. The check and the
-    /// broadcast hold the publish order lock, which every removal's publish takes, so
-    /// readers never hear of an update after the record's removal.
-    fn publish_if_present(&self, task: TaskRecord) -> bool {
-        let _order = self
-            .event_log()
-            .order
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let present = self
-            .inner
-            .tasks
-            .read()
-            .is_ok_and(|tasks| tasks.get(&task.id).is_some());
-        if present {
-            self.publish(PoolEvent::TaskUpdated(task));
+    /// Publishes that session record `id` changed: the record as the table holds it
+    /// now, or nothing when it is gone (its removal was, or will be, published).
+    /// Returns whether an update went out, and its position in the log.
+    fn publish_session(&self, id: &str, origin: vapor_events::Origin) -> (bool, Option<u64>) {
+        let _order = self.publish_order();
+        match self.current_task(id) {
+            Some(task) => (
+                true,
+                self.broadcast(PoolEvent::TaskUpdated(task), origin, None),
+            ),
+            None => (false, None),
         }
-        present
+    }
+
+    /// Publishes that session record `id` was removed, or, when the table holds a
+    /// record with that id again, that record as it is now.
+    fn publish_removal(&self, id: &str, origin: vapor_events::Origin) -> Option<u64> {
+        let _order = self.publish_order();
+        let event = match self.current_task(id) {
+            Some(task) => PoolEvent::TaskUpdated(task),
+            None => PoolEvent::TaskRemoved {
+                task_id: id.to_owned(),
+            },
+        };
+        self.broadcast(event, origin, None)
+    }
+
+    /// [`Self::publish_session`] for the daemon's own work; whether an update went out.
+    fn publish_if_present(&self, task: TaskRecord) -> bool {
+        self.publish_session(&task.id, vapor_events::Origin::INTERNAL)
+            .0
     }
 
     /// Works out what changed about `task` since plugins last saw it and sends each change
@@ -1342,7 +1378,7 @@ impl DaemonState {
             tasks.upsert(current.clone());
             drop(notes);
             drop(tasks);
-            state.publish(PoolEvent::TaskUpdated(current));
+            state.publish_if_present(current);
             Some(())
         })
         .await;
@@ -1981,7 +2017,7 @@ impl DaemonState {
                 if let Err(err) = self.persist_tasks().await {
                     eprintln!("vapord: failed to persist vapor.db after dispatch: {err}");
                 }
-                self.emit_event(PoolEvent::TaskUpdated(updated.clone()));
+                self.publish_if_present(updated.clone());
                 Ok(DispatchResponse { task: updated })
             }
             Err(err) if mission.is_some() => Err(DispatchError::Failed(format!(
@@ -2000,7 +2036,7 @@ impl DaemonState {
                     rec
                 };
                 let _ = self.persist_tasks().await;
-                self.emit_event(PoolEvent::TaskUpdated(failed));
+                self.publish_if_present(failed);
                 Err(DispatchError::Failed(err))
             }
         }
@@ -2082,7 +2118,7 @@ impl DaemonState {
 
         if let Some(ref task) = updated {
             self.persist_tasks().await?;
-            self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+            self.publish_if_present(task.clone());
         }
 
         Ok(updated)
@@ -2109,7 +2145,7 @@ impl DaemonState {
             store.adopt(&req, Some(self.inner.host_id.clone()), active_tier, now)
         };
         self.persist_tasks().await?;
-        self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        self.publish_if_present(task.clone());
         Ok(task)
     }
 
@@ -2214,7 +2250,7 @@ impl DaemonState {
         let Some(closed) = closed else {
             return Ok(self.get_task(id));
         };
-        self.publish(PoolEvent::TaskUpdated(closed.clone()));
+        self.publish_if_present(closed.clone());
         self.persist_tasks()
             .await
             .map_err(TaskControlError::Store)?;
@@ -2270,9 +2306,7 @@ impl DaemonState {
 
         if removed {
             self.persist_tasks().await?;
-            self.emit_event(PoolEvent::TaskRemoved {
-                task_id: id.to_string(),
-            });
+            self.publish_removal(id, vapor_events::Origin::INTERNAL);
         }
 
         Ok(removed)
@@ -2327,7 +2361,25 @@ impl DaemonState {
             });
         }
         drop(tasks);
+        // Records synced from another host belong to its log, so these are only sent,
+        // but under the same rule as every session publish: the table's current record,
+        // or the removal while it is gone, in order.
+        let _order = self.publish_order();
         for event in events {
+            let event = match event {
+                PoolEvent::TaskUpdated(task) => match self.current_task(&task.id) {
+                    Some(task) => PoolEvent::TaskUpdated(task),
+                    None => continue,
+                },
+                PoolEvent::TaskRemoved { task_id } => match self.current_task(&task_id) {
+                    Some(task) => PoolEvent::TaskUpdated(task),
+                    None => {
+                        self.event_log().note_session(&task_id, None);
+                        PoolEvent::TaskRemoved { task_id }
+                    }
+                },
+                other => other,
+            };
             let _ = self.inner.events.send(event);
         }
         Ok(())
@@ -3707,7 +3759,15 @@ impl DaemonState {
         }
         let count = settled.len();
         for event in settled {
-            self.publish(event);
+            match event {
+                PoolEvent::TaskRemoved { task_id } => {
+                    self.publish_removal(&task_id, vapor_events::Origin::INTERNAL);
+                }
+                PoolEvent::TaskUpdated(task) => {
+                    self.publish_if_present(task);
+                }
+                other => self.publish(other),
+            }
         }
         self.persist_tasks().await?;
         Ok(count)
@@ -4137,43 +4197,155 @@ mod tests {
         }
     }
 
-    // A session record change published after the table's lock was released is never
-    // heard after the record's removal: it goes out before the removal, or not at all.
-    #[test]
-    fn a_session_update_is_never_heard_after_the_record_is_removed() {
+    // Wrapper reports, removals, and adoptions race: four threads send status and title
+    // reports while the records are dismissed and adopted again, and retention runs.
+    // After the last removals, which overlap the reports, the broadcasts replay to the
+    // table's own state, the log's newest state for every session agrees with the
+    // table, and the wrapper map holds one entry per live record. A stale update after
+    // a removal would leave a ghost row in all three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn session_updates_never_follow_their_removal_while_reports_race() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vapor_proto::{SessionActivity, SessionId};
         let state = DaemonState::new(Default::default(), None, None);
-        let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
-        let mut task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
-        task.host_id = None;
-        let removed = || PoolEvent::TaskRemoved {
-            task_id: task.id.clone(),
+        let account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:work".into()),
+            label: "work".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: Default::default(),
         };
+        state.upsert_account(account).await.unwrap();
+        let adopt = |wrapper: String| {
+            let state = state.clone();
+            async move {
+                state
+                    .adopt_session(AdoptSessionRequest {
+                        pid: std::process::id(),
+                        host_id: Some(state.host_id().clone()),
+                        session_id: SessionId(wrapper),
+                        account_id: AccountId("claude:work".into()),
+                        provider: ProviderKind::Claude,
+                        cwd: "/work/project".into(),
+                        rex_session: None,
+                        rex_block: None,
+                    })
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let wrappers: Vec<String> = (0..6).map(|n| format!("race-{n}")).collect();
+        let kept = adopt("race-kept".into()).await;
+        let mut records = Vec::new();
+        for wrapper in &wrappers {
+            records.push(adopt(wrapper.clone()).await);
+        }
         let mut rx = state.subscribe();
 
-        // Removed between the rename's change and its publish: no update goes out.
-        state.inner.tasks.write().unwrap().upsert(task.clone());
-        state.inner.tasks.write().unwrap().remove(&task.id);
-        state.emit_event(removed());
-        assert!(!state.publish_if_present(task.clone()));
-        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
-        assert!(rx.try_recv().is_err());
+        let done = Arc::new(AtomicBool::new(false));
+        let reporters: Vec<_> = (0..4)
+            .map(|r| {
+                let (state, done) = (state.clone(), done.clone());
+                let mut wrappers = wrappers.clone();
+                wrappers.push("race-kept".into());
+                std::thread::spawn(move || {
+                    let mut n = 0usize;
+                    while !done.load(Ordering::Relaxed) {
+                        let session_id = SessionId(wrappers[(n + r) % wrappers.len()].clone());
+                        state.emit_event(if n.is_multiple_of(2) {
+                            PoolEvent::SessionStatus {
+                                session_id,
+                                activity: if n.is_multiple_of(4) {
+                                    SessionActivity::Working
+                                } else {
+                                    SessionActivity::Idle
+                                },
+                                attention: None,
+                                detail: None,
+                            }
+                        } else {
+                            PoolEvent::SessionTitle {
+                                session_id,
+                                title: format!("title {n}"),
+                            }
+                        });
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        let rounds = 12;
+        for round in 0..rounds {
+            for (wrapper, record) in wrappers.iter().zip(&records) {
+                state.dismiss_task(record).await.unwrap();
+                if round + 1 < rounds {
+                    assert_eq!(&adopt(wrapper.clone()).await, record);
+                }
+            }
+            let db = state.vapor_store().unwrap();
+            db.prune_events(
+                vapor_events::Retention {
+                    max_age_ms: u64::MAX,
+                    max_rows: 64,
+                },
+                0,
+            )
+            .unwrap();
+        }
+        // The last removals overlap reports still being sent.
+        for wrapper in &wrappers {
+            state.emit_event(PoolEvent::SessionStatus {
+                session_id: SessionId(wrapper.clone()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: None,
+            });
+        }
+        done.store(true, Ordering::Relaxed);
+        for reporter in reporters {
+            reporter.join().unwrap();
+        }
 
-        // Removed after the rename looked at the table: the removal waits for the
-        // update, which holds the publish order lock from its look through its publish.
-        state.inner.tasks.write().unwrap().upsert(task.clone());
-        let order = state.event_log().order.lock().unwrap();
-        state.inner.tasks.write().unwrap().remove(&task.id);
-        let remover = {
-            let state = state.clone();
-            let event = removed();
-            std::thread::spawn(move || state.emit_event(event))
-        };
-        state.publish(PoolEvent::TaskUpdated(task.clone()));
-        drop(order);
-        remover.join().unwrap();
-        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskUpdated(_))));
-        assert!(matches!(rx.try_recv(), Ok(PoolEvent::TaskRemoved { .. })));
+        let mut heard = std::collections::BTreeSet::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                PoolEvent::TaskUpdated(task) => {
+                    heard.insert(task.id);
+                }
+                PoolEvent::TaskRemoved { task_id } => {
+                    heard.remove(&task_id);
+                }
+                _ => {}
+            }
+        }
+        let live: std::collections::BTreeSet<String> =
+            state.list_tasks().into_iter().map(|task| task.id).collect();
+        assert_eq!(live, std::collections::BTreeSet::from([kept.clone()]));
+        assert!(heard.is_subset(&live), "heard {heard:?}, table {live:?}");
+        let logged = state
+            .vapor_store()
+            .unwrap()
+            .latest_events_by_subject(&["session.updated", "session.removed"])
+            .unwrap();
+        // Retention may have taken a removal itself; never may an update follow it.
+        for record in &records {
+            if let Some(latest) = logged.get(&format!("session/{record}")) {
+                assert_eq!(latest.event_type, "session.removed", "{record}");
+            }
+        }
+        assert_eq!(
+            logged[&format!("session/{kept}")].event_type,
+            "session.updated"
+        );
+        assert_eq!(state.event_log().session_count(), 1);
     }
 
     #[tokio::test]

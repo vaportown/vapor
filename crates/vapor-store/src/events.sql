@@ -29,6 +29,10 @@ CREATE INDEX IF NOT EXISTS events_session ON events(session, seq) WHERE session 
 CREATE INDEX IF NOT EXISTS events_mission ON events(mission, seq) WHERE mission IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_harness ON events(harness, seq) WHERE harness IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_project ON events(project, seq) WHERE project IS NOT NULL;
+-- State rows by subject, for retention's "is this the newest state row" test; the
+-- list must match KEPT_STATE in events.rs word for word for SQLite to use it.
+CREATE INDEX IF NOT EXISTS events_state ON events(subject, seq)
+    WHERE type IN ('harness.updated', 'harness.removed', 'session.updated', 'session.removed');
 -- Identities a producer gave its events. They outlive pruned rows, so a producer
 -- that re-sends an old change after retention removed it records nothing.
 CREATE TABLE IF NOT EXISTS event_ids (

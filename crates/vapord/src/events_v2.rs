@@ -50,9 +50,12 @@ pub(crate) struct EventLogNotes {
     /// Wrapper session id to session record id, as the log last heard of them, so a
     /// wrapper report finds its subject without waiting on the session table's lock.
     sessions: StdMutex<HashMap<String, String>>,
-    /// Held by a publish of a session record change made after the table's lock was
-    /// released, from its last look at the table through the broadcast, and by every
-    /// publish of a removal, so a removal is never followed by a stale update.
+    /// The publish order lock. The rule: every publish of a session record update or
+    /// removal holds it from reading the record's current state in the table through
+    /// the broadcast, and sends that state: the record as the table holds it now,
+    /// nothing when it is gone, a removal only while it is gone. So readers hear
+    /// session changes in the table's order, and no update follows a removal. Lock
+    /// order: this lock, then the table's; never take it holding the table's lock.
     pub(crate) order: StdMutex<()>,
 }
 
@@ -100,8 +103,25 @@ impl EventLogNotes {
             .cloned()
     }
 
+    /// Forgets wrapper sessions whose record is no longer in `records`.
+    pub(crate) fn keep_sessions(&self, records: &std::collections::HashSet<String>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, id| records.contains(id));
+    }
+
+    /// How many wrapper sessions the map holds.
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// Notes which wrapper session a record has, or that the record is gone.
-    fn note_session(&self, record: &str, wrapper: Option<&str>) {
+    pub(crate) fn note_session(&self, record: &str, wrapper: Option<&str>) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.retain(|_, id| id != record);
         if let Some(wrapper) = wrapper {
@@ -294,8 +314,14 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
             let Ok(db) = state.vapor_store() else {
                 continue;
             };
-            let pruned = tokio::task::spawn_blocking(move || {
-                db.prune_events(Retention::DEFAULT, now().millis())
+            // Records the table dropped without a removal leave the wrapper map here.
+            let records: std::collections::HashSet<String> =
+                state.list_tasks().into_iter().map(|task| task.id).collect();
+            state.event_log().keep_sessions(&records);
+            let closing = state.event_log().closing.subscribe();
+            let pruned = crate::blocking::run(move || {
+                // Shutdown does not wait for a long run: it stops between batches.
+                db.prune_events_until(Retention::DEFAULT, now().millis(), &|| *closing.borrow())
             })
             .await
             .map_err(|e| e.to_string())
@@ -492,13 +518,22 @@ fn unavailable(message: String) -> Response {
         .into_response()
 }
 
+/// The log's identity and latest position. Like every `/v2` read of the store it runs
+/// on the blocking pool: the store's lock can be held for seconds by a write waiting
+/// on another process, and that must not hold an async worker.
+async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        Ok((db.event_log_id()?, db.event_head()?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
-    let (id, head) = state
-        .vapor_store()
-        .map_err(|e| e.to_string())
-        .and_then(|db| Ok((db.event_log_id()?, db.event_head()?)))
-        .unwrap_or_default();
+    let (id, head) = log_position(&state).await.unwrap_or_default();
     Json(Meta::for_host(
         &state.host_id().0,
         LogStatus {
@@ -517,16 +552,22 @@ fn filter(query: &PageQuery) -> EventFilter {
     }
 }
 
-fn read_page(
+/// One page of the log, read on the blocking pool (see [`log_position`]).
+async fn read_page(
     state: &DaemonState,
     after: u64,
     limit: usize,
     filter: &EventFilter,
 ) -> Result<Page, String> {
-    state
-        .vapor_store()
-        .map_err(|e| e.to_string())?
-        .events_after(&state.host_id().0, after, limit, filter)
+    let (state, filter) = (state.clone(), filter.clone());
+    crate::blocking::run(move || {
+        state
+            .vapor_store()
+            .map_err(|e| e.to_string())?
+            .events_after(&state.host_id().0, after, limit, &filter)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // spec[impl event.log.single]
@@ -543,7 +584,7 @@ async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(query.wait_secs);
     loop {
         head.mark_unchanged();
-        let page = match read_page(&state, query.after, query.limit, &filter) {
+        let page = match read_page(&state, query.after, query.limit, &filter).await {
             Ok(page) => page,
             Err(err) => return unavailable(err),
         };
@@ -593,11 +634,7 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
     let mut after = query.after;
     let mut head = state.event_log().head.subscribe();
     let closed = state.event_log().closing.subscribe();
-    let hello = state
-        .vapor_store()
-        .map_err(|e| e.to_string())
-        .and_then(|db| Ok((db.event_log_id()?, db.event_head()?)));
-    let Ok((log, at)) = hello else {
+    let Ok((log, at)) = log_position(&state).await else {
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
@@ -614,7 +651,7 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
             break;
         }
         head.mark_unchanged();
-        let page = match read_page(&state, after, STREAM_BATCH, &filter) {
+        let page = match read_page(&state, after, STREAM_BATCH, &filter).await {
             Ok(page) => page,
             Err(_) => break,
         };
@@ -677,7 +714,8 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
 }
 
 impl DaemonState {
-    /// How many page waits and streams are following the log now.
+    /// How many page waits and streams are following the log now. For tests.
+    #[doc(hidden)]
     pub fn event_followers(&self) -> usize {
         self.event_log().head.receiver_count()
     }

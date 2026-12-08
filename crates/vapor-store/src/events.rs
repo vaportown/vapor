@@ -327,6 +327,29 @@ impl VaporStore {
     /// `harness.updated` or `session.updated` of each subject stays below the
     /// watermark for reconciliation at start.
     pub fn prune_events(&self, policy: Retention, now_ms: u64) -> Result<u64, String> {
+        self.prune(policy, now_ms, &|| false)
+            .map(|(removed, _)| removed)
+    }
+
+    /// [`Self::prune_events`] that stops between batches once `stop` says so, as when
+    /// the daemon shuts down. The watermark has moved already, so readers see the same
+    /// gap; the rows left below it go at the next run.
+    pub fn prune_events_until(
+        &self,
+        policy: Retention,
+        now_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        self.prune(policy, now_ms, stop).map(|(removed, _)| removed)
+    }
+
+    /// Prunes and returns how many rows went and in how many transactions.
+    fn prune(
+        &self,
+        policy: Retention,
+        now_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(u64, u64), String> {
         let through = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.conn.with_tx(|conn| {
@@ -352,9 +375,12 @@ impl VaporStore {
             })?
         };
         // The newest state row of each subject below the watermark stays: an
-        // `*.updated` row with no later state row for its subject, found on the
-        // subject index row by row, so no batch rereads every state row.
+        // `*.updated` row with no later state row for its subject. The test reads the
+        // `events_state` index, so it costs one probe per row, whatever else the
+        // subject recorded. Below an earlier watermark only kept rows remain, one per
+        // subject; each is looked at again, since a newer state row frees it.
         let mut removed = 0;
+        let mut batches = 0;
         let mut from = 0u64;
         loop {
             let (batch, next) = {
@@ -371,27 +397,35 @@ impl VaporStore {
                     let Some(last) = last else {
                         return Ok((0, None));
                     };
-                    let gone = conn.execute(
-                        &format!(
-                            "DELETE FROM events WHERE seq > ?1 AND seq <= ?2 AND NOT \
-                             (type IN {KEPT_STATE} AND type LIKE '%.updated' AND NOT EXISTS \
-                             (SELECT 1 FROM events AS later WHERE later.subject = events.subject \
-                             AND later.seq > events.seq AND later.type IN {KEPT_STATE}))"
-                        ),
-                        &[int(from), int(last)],
-                    )? as u64;
+                    let gone = conn.execute(&prune_batch_sql(), &[int(from), int(last)])? as u64;
                     Ok((gone, (last < through).then_some(last)))
                 })?
             };
             removed += batch;
+            batches += 1;
             let Some(next) = next else {
-                return Ok(removed);
+                return Ok((removed, batches));
             };
+            if stop() {
+                return Ok((removed, batches));
+            }
             from = next;
             // The store's lock is not fair: leave a gap a waiting append can use.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// One retention batch: removes the rows in `(?1, ?2]` except the newest state row of
+/// each subject.
+fn prune_batch_sql() -> String {
+    format!(
+        "DELETE FROM events WHERE seq > ?1 AND seq <= ?2 AND NOT \
+         (type IN {KEPT_STATE} AND type LIKE '%.updated' AND NOT EXISTS \
+         (SELECT 1 FROM events AS later INDEXED BY events_state \
+         WHERE later.subject = events.subject AND later.seq > events.seq \
+         AND later.type IN {KEPT_STATE}))"
+    )
 }
 
 fn seq_of(row: &SqlRow) -> Option<u64> {
@@ -767,69 +801,75 @@ mod tests {
         );
     }
 
-    // Retention over a larger log works in batches and lets appends in between them, so
-    // an append waits at most about one batch. The limit here is ten times the daemon's
-    // 50 ms, for an unoptimized build on a busy machine; holding the store for the whole
-    // run, or rescanning every state row per batch, runs past it on larger logs.
+    // Retention over a log shaped like a busy host's: each subject has one state row
+    // and many other rows after it. Every batch removes at most PRUNE_BATCH rows by
+    // position and tests each row on the state index, so its hold on the store does not
+    // grow with what else a subject recorded; and a stop request ends it between
+    // batches.
     #[test]
-    fn appends_keep_their_limit_while_retention_removes_a_large_log() {
-        let path = temp_db("prune-large");
-        let store = VaporStore::open(&path, "h").unwrap();
-        let subjects = 300;
-        let rows = 15 * PRUNE_BATCH;
-        for chunk in 0..rows / 1_000 {
-            let appends: Vec<Append> = (chunk * 1_000..(chunk + 1) * 1_000)
-                .map(|n| {
-                    Append::built_in(
-                        draft("harness.updated", &format!("h{}", n % subjects), n),
-                        "h",
-                        Origin::INTERNAL,
-                        Timestamp::from_millis(n + 1),
-                    )
-                    .unwrap()
-                })
-                .collect();
-            store.append_events(&appends, None).unwrap();
+    fn retention_works_in_bounded_batches_on_the_state_index_and_stops_between_them() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let subjects = 10u64;
+        let per_subject = 60u64;
+        let mut appends = Vec::new();
+        for s in 0..subjects {
+            let id = format!("h{s}");
+            appends.push(draft("harness.updated", &id, 0));
+            appends.extend((1..=per_subject).map(|n| draft("harness.usage.observed", &id, n)));
         }
-        let pruner = {
-            let store = store.clone();
-            std::thread::spawn(move || {
-                store
-                    .prune_events(
-                        Retention {
-                            max_age_ms: u64::MAX,
-                            max_rows: 0,
-                        },
-                        0,
-                    )
-                    .unwrap()
+        let appends: Vec<Append> = appends
+            .into_iter()
+            .enumerate()
+            .map(|(n, draft)| {
+                Append::built_in(
+                    draft,
+                    "h",
+                    Origin::INTERNAL,
+                    Timestamp::from_millis(n as u64 + 1),
+                )
+                .unwrap()
             })
-        };
-        let mut appended = 0;
-        loop {
-            let one = Append::built_in(
-                draft("harness.usage.observed", "late", appended),
-                "h",
-                Origin::INTERNAL,
-                Timestamp::from_millis(rows + appended + 1),
-            )
-            .unwrap();
-            store
-                .append_events(&[one], Some(Duration::from_millis(500)))
-                .expect("an append waits less than its limit while retention runs");
-            appended += 1;
-            if pruner.is_finished() {
-                break;
-            }
+            .collect();
+        let rows = appends.len() as u64;
+        store.append_events(&appends, None).unwrap();
+
+        {
+            let guard = store.inner.lock().unwrap();
+            let plan: Vec<String> = guard
+                .conn
+                .query(
+                    &format!("EXPLAIN QUERY PLAN {}", prune_batch_sql()),
+                    &[int(0), int(1)],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| row.get_string(3))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING INTEGER PRIMARY KEY")),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(|step| step.contains("events_state")),
+                "{plan:?}"
+            );
         }
-        // Appends made before retention set its watermark are below it too.
-        let removed = pruner.join().unwrap();
-        assert!(
-            (rows - subjects..=rows - subjects + appended).contains(&removed),
-            "{removed} removed, {appended} appended"
-        );
-        drop(store);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let all = Retention {
+            max_age_ms: u64::MAX,
+            max_rows: 0,
+        };
+        let (first, batches) = store.prune(all, 0, &|| true).unwrap();
+        assert_eq!(batches, 1);
+        assert!(first > 0 && first <= PRUNE_BATCH, "{first}");
+        let (removed, batches) = store.prune(all, 0, &|| false).unwrap();
+        assert_eq!(first + removed, rows - subjects);
+        assert_eq!(batches, (rows - first).div_ceil(PRUNE_BATCH));
+        let kept = store
+            .latest_events_by_subject(&["harness.updated"])
+            .unwrap();
+        assert_eq!(kept.len() as u64, subjects);
     }
 
     #[test]
