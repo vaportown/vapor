@@ -554,10 +554,13 @@ impl LivePty {
             {
                 return Ok(PromptDelivery::EnterWithheld);
             }
-            // Only a finished frame without a draft counts: a frame part-way drawn, or not
-            // yet redrawn at a new width, shows no draft either.
+            // Only a finished frame without a draft, drawn after the Enter, counts: a frame
+            // part-way drawn, not yet redrawn at a new width, or left from before the
+            // client took the text in shows no draft either.
+            let entered_at = Instant::now();
             let sent = self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
-                pty.screen.frame_complete()
+                pty.last_output > entered_at
+                    && pty.screen.frame_complete()
                     && pty.screen.drawn_since_resize()
                     && !shows_draft(provider, &pty.screen)
             })?;

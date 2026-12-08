@@ -331,6 +331,7 @@ mod unix_e2e {
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-enter".to_string());
+        config.pace = fast_pace();
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
 
@@ -392,7 +393,7 @@ mod unix_e2e {
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let script_b = dir.join("mock_claude_b.sh");
         // After the first read (the typed handoff) the menu comes up; whatever arrives in
-        // the next three seconds is reported.
+        // the next second is reported.
         write_executable_script(
             &script_b,
             &format!(
@@ -402,7 +403,7 @@ mod unix_e2e {
                  stty raw -echo\n\
                  dd bs=65536 count=1 >/dev/null 2>&1\n\
                  cat '{limit}'\n\
-                 stty raw -echo min 0 time 30\n\
+                 stty raw -echo min 0 time 10\n\
                  more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  stty sane\n\
                  printf \"\\r\\nAFTER_MENU=[%s]\\r\\n\" \"$more\"\n\
@@ -419,6 +420,7 @@ mod unix_e2e {
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-credits".to_string());
+        config.pace = fast_pace();
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
         let script_a_str = script_a.to_string_lossy().into_owned();
