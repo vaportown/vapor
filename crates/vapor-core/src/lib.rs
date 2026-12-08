@@ -1,4 +1,5 @@
 #[allow(clippy::large_enum_variant)]
+pub mod approval;
 pub mod contracts;
 pub mod dispatch;
 pub mod lease;
