@@ -1295,6 +1295,15 @@ exit 1
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// Waits for a fixture process to create `path`. It polls on a timer rather than
+    /// spinning: a spin held a CPU the fixture needed on a four-CPU runner.
+    #[cfg(unix)]
+    async fn until_exists(path: &Path) {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_respects_native_claude_signout_and_profile_scope() {
@@ -1547,7 +1556,7 @@ fi
             tokio::select! {
                 _ = &mut pending => panic!("unhold finished before checking native auth"),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("native check never started"),
-                _ = async { while !entered.exists() { tokio::task::yield_now().await; } } => {}
+                _ = until_exists(&entered) => {}
             }
             assert_eq!(
                 state
@@ -1599,10 +1608,11 @@ fi
                 .await
                 .unwrap()
         });
+        let entered = profile.join("entered");
         tokio::select! {
             _ = &mut pending => panic!("probe finished before checking native auth"),
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("native probe never started"),
-            _ = async { while !profile.join("entered").exists() { tokio::task::yield_now().await; } } => {}
+            _ = until_exists(&entered) => {}
         }
         state.remove_account(&native.id, false).await.unwrap();
         state.upsert_account(native.clone()).await.unwrap();

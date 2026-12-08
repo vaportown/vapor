@@ -39,9 +39,9 @@ Run the built-in self-test suite (zero external dependencies, Python 3 only):
 python3 specs/validate_trace.py --self-test
 ```
 
-Validate a JSONL trace emitted by `vapor-core` or `vapor-sim`:
+Validate one or more JSONL traces emitted by `vapor-core` or `vapor-sim`. Each file is checked from a fresh state, and the exit status is nonzero if any file fails:
 ```bash
-python3 specs/validate_trace.py path/to/trace.jsonl
+python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
 ```
 
 ### Combined check script (trace validator and TLC)
