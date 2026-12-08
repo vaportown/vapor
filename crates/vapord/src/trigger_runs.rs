@@ -1373,8 +1373,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_left_running_by_an_earlier_process_is_unknown_unless_safe() {
         for safe in [false, true] {
-            let dir = temp_dir(&format!("unknown-{safe}"));
-            let first = file_state(&dir);
+            let first = DaemonState::new(RoutingPolicy::default(), None, None);
             let mut first_started = held(&first);
             let mut spec = runner_spec("r", json!({}));
             spec["do"][1]["safe_to_repeat"] = json!(safe);
@@ -1384,7 +1383,7 @@ mod tests {
             first.run_triggers().await.unwrap();
             let _still_running = first_started.recv().await.unwrap();
 
-            let second = file_state(&dir);
+            let second = first.restarted();
             let mut second_started = held(&second);
             second.run_triggers().await.unwrap();
             if safe {
@@ -1402,7 +1401,6 @@ mod tests {
                 second.run_triggers().await.unwrap();
                 assert!(second_started.try_recv().is_err(), "it never runs again");
             }
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -1565,8 +1563,7 @@ mod tests {
     // spec[verify trigger.fire.unknown-no-repeat]
     #[tokio::test]
     async fn a_safe_command_resumes_without_running_the_finished_ones_again() {
-        let dir = temp_dir("resume");
-        let first = file_state(&dir);
+        let first = DaemonState::new(RoutingPolicy::default(), None, None);
         let mut first_started = held(&first);
         create_with(
             &first,
@@ -1586,7 +1583,7 @@ mod tests {
         let mut crashed = vec![first_started.recv().await.unwrap()];
         let mut daemons = vec![first];
         for restart in 1..=MAX_INTERRUPTIONS + 1 {
-            let next = file_state(&dir);
+            let next = daemons.last().unwrap().restarted();
             let mut started = held(&next);
             next.run_triggers().await.unwrap();
             let firing = &firings_of(&next, "r")[0];
@@ -1608,7 +1605,6 @@ mod tests {
             daemons.push(next);
         }
         drop((crashed, daemons));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A store error partway through an admission leaves no firing marked live
@@ -1798,8 +1794,7 @@ mod tests {
     // in a firing of their own, which runs every action for them.
     #[tokio::test]
     async fn events_after_a_firing_ran_part_of_its_actions_wait_in_a_new_firing() {
-        let dir = temp_dir("resume-merge");
-        let first = file_state(&dir);
+        let first = DaemonState::new(RoutingPolicy::default(), None, None);
         let (tx, _polled) = mpsc::unbounded_channel();
         *first.triggers().runs.runner.lock().unwrap() =
             Some(Arc::new(StopsAsItEnds(first.clone(), tx)));
@@ -1812,7 +1807,7 @@ mod tests {
         first.run_triggers().await.unwrap();
         first.runs_settled(0).await;
         assert_eq!(states(&first, "r"), vec![("starting".into(), 1)]);
-        let second = file_state(&dir);
+        let second = first.restarted();
         let mut started = held(&second);
         ended(&second);
         ended(&second);
@@ -1833,7 +1828,6 @@ mod tests {
         b.send(exited(0, "")).unwrap();
         second.runs_settled(0).await;
         drop(first);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // R2: a firing claimed in the store and waiting to be tried again after a store
