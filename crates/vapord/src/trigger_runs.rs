@@ -3841,7 +3841,9 @@ mod tests {
         assert_eq!(row.state, "failed");
         assert_eq!(row.reason.as_deref(), Some(FOREIGN_KEY));
         assert_eq!(row.result.as_ref().unwrap()[1], json!({"start": "failed"}));
-        assert!(rex.launched().is_empty());
+        // The event waiting behind it may start its own session once the trigger
+        // is free; the foreign record's id is never launched.
+        assert!(!rex.launched().contains(&key));
     }
 
     // A firing that finishes while admission counts, its session's record written
