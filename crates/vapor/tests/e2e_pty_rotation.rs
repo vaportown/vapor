@@ -312,8 +312,8 @@ mod unix_e2e {
     use std::io::{self, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use vapor::approvals::ApprovalMode;
     use vapor::autopilot::Pace;
@@ -322,7 +322,8 @@ mod unix_e2e {
     use vapor_core::approval::Verdict;
     use vapor_proto::{
         AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ApprovalRecord, ApprovalState,
-        AttentionKind, PoolEvent, ProviderKind, SessionActivity, SessionId, SwapEpoch,
+        AttentionKind, InboxMessage, InboxSettle, PoolEvent, ProviderKind, SessionActivity,
+        SessionId, SwapEpoch,
     };
     use vapor_providers::claude::slug_for_cwd;
     use vapor_providers::interrupted::CONTINUE_PROMPT;
@@ -1621,6 +1622,123 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A message the daemon holds for the session is typed and submitted once the prompt
+    /// is empty, not into the approval menu that stood before it, and not a second time
+    /// when the daemon offers it again.
+    fn real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu() {
+        let dir = unique_temp_dir("inbox");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Shows an approval menu for 0.5 s and records every key sent into it. Then an
+        // empty prompt, where the first line typed is read. Then a turn, and the prompt
+        // again, where anything typed in the next 0.4 s is recorded. A message goes in
+        // within 0.1 s of a prompt it may be typed at.
+        let frame =
+            samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo min 0 time 1\n\
+                 cat '{menu}'\n\
+                 keys=''\n\
+                 left=5\n\
+                 while [ \"$left\" -gt 0 ]; do\n\
+                   keys=\"$keys$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"\n\
+                   left=$((left - 1))\n\
+                 done\n\
+                 stty icanon\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line\n\
+                 cat '{working}'\n\
+                 sleep 0.1\n\
+                 stty -icanon -echo min 0 time 4\n\
+                 cat '{idle}'\n\
+                 more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HMENU keys=[%s]\\r\\nTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$keys\" \"$line\" \"$more\"\n\
+                 exit 0\n",
+                menu = frame_file(&dir, "menu", &frame),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-inbox".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
+        config.approvals.mode = ApprovalMode::Auto;
+
+        // The daemon hands the message over before the session starts, twice, and once
+        // more after it hears the outcome, as it does when a report gets lost.
+        let message = InboxMessage {
+            id: "landing/7/failed/abc1234/1".to_string(),
+            text: "Check lint failed on abc1234.\n  Log: /tmp/lint.log".to_string(),
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(message.clone()).unwrap();
+        tx.send(message.clone()).unwrap();
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&settled);
+        let tx = Mutex::new(tx);
+        let settle = move |id: String, outcome: &'static str| {
+            let mut settled = sink.lock().unwrap();
+            if settled.is_empty() {
+                let _ = tx.lock().unwrap().send(message.clone());
+            }
+            settled.push((id, outcome));
+        };
+        let idle = Arc::new(AtomicBool::new(false));
+
+        let script_str = script.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_judge(|_| panic!("a command on the hard floor is never judged"))
+            .with_inbox(rx, settle, Arc::clone(&idle))
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains("MENU keys=[]"),
+            "nothing may be typed into the menu:\n{captured}"
+        );
+        assert!(
+            captured.contains("TYPED: Check lint failed on abc1234. Log: /tmp/lint.log\r"),
+            "the message should be typed as one line and submitted:\n{captured}"
+        );
+        assert!(
+            captured.contains("AFTER more=[]"),
+            "one message is typed once, however often it is offered:\n{captured}"
+        );
+        let id = "landing/7/failed/abc1234/1".to_string();
+        assert_eq!(
+            *settled.lock().unwrap(),
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)],
+            "the outcome is reported, and reported again when the message comes back"
+        );
+        assert!(
+            !idle.load(Ordering::Relaxed),
+            "a session that ended takes no more messages"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
     /// second for one key, and reports the key it got. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
@@ -1817,6 +1935,7 @@ mod unix_e2e {
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,

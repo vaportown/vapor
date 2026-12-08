@@ -1938,6 +1938,50 @@ impl VaporClient {
             .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
     }
 
+    /// Claims the next message the daemon holds for wrapper session `session`
+    /// (`GET /v1/sessions/{id}/inbox`). `None` when nothing waits, or when the daemon is
+    /// not on this machine. A daemon without the route answers 404, which is an error
+    /// here like any other, for the caller to pass over.
+    pub async fn session_inbox(
+        &self,
+        session: &str,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(None);
+        };
+        let resp = self
+            .req_async(ep, "GET", &inbox_path(session, None), None)
+            .await?;
+        if resp.status != 200 {
+            return Err(format!("vapord inbox returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+    }
+
+    /// Reports what became of a claimed message
+    /// (`POST /v1/sessions/{id}/inbox/{message}`).
+    pub async fn settle_inbox(
+        &self,
+        session: &str,
+        message: &str,
+        outcome: &str,
+    ) -> Result<(), String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(());
+        };
+        let body = serde_json::to_vec(&vapor_proto::InboxSettle {
+            outcome: outcome.to_owned(),
+        })
+        .map_err(|e| format!("failed to serialize inbox outcome: {e}"))?;
+        let path = inbox_path(session, Some(message));
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
+        if resp.status != 204 {
+            return Err(format!("vapord inbox returned HTTP {}", resp.status));
+        }
+        Ok(())
+    }
+
     /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
     /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
     /// everything on an older daemon, on `POST /v1/events/emit`.
@@ -2047,6 +2091,17 @@ fn workspace_page_path(
         route.push_str(&query.join("&"));
     }
     Ok(route)
+}
+
+/// The inbox route of wrapper session `session`, or of one message in it. A message id
+/// holds slashes, and goes in as one path segment.
+fn inbox_path(session: &str, message: Option<&str>) -> String {
+    let mut path = format!("/v1/sessions/{}/inbox", encode_path_segment(session));
+    if let Some(message) = message {
+        path.push('/');
+        path.push_str(&encode_path_segment(message));
+    }
+    path
 }
 
 fn encode_path_segment(raw: &str) -> String {
@@ -3437,6 +3492,98 @@ exit 1
         assert_eq!(removed.revoked_leases, 1);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn an_inbox_message_id_is_one_path_segment() {
+        assert_eq!(inbox_path("s-1", None), "/v1/sessions/s-1/inbox");
+        assert_eq!(
+            inbox_path("s 1/x", Some("landing/7/failed/ab c?d#e%2F/1")),
+            "/v1/sessions/s%201%2Fx/inbox/landing%2F7%2Ffailed%2Fab%20c%3Fd%23e%252F%2F1"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_session_inbox_is_claimed_and_settled_and_an_older_daemon_is_an_error() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        match TcpStream::connect(addr).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = listener.accept().await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("probe connect failed: {e}"),
+        }
+
+        // A message, then nothing, then the settle, then a daemon without the routes.
+        let server = tokio::spawn(async move {
+            let answers = [
+                (
+                    "200 OK",
+                    r#"{"id":"landing/7/failed/abc/1","text":"Check lint failed."}"#,
+                ),
+                ("200 OK", "null"),
+                ("204 No Content", ""),
+                ("404 Not Found", ""),
+                ("404 Not Found", ""),
+            ];
+            let mut seen = Vec::new();
+            for (status, body) in answers {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or("").to_owned();
+                let sent = req.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+                seen.push((first, sent));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        let message = client.session_inbox("wrap-1").await.unwrap().unwrap();
+        assert_eq!(message.id, "landing/7/failed/abc/1");
+        assert_eq!(message.text, "Check lint failed.");
+        assert_eq!(client.session_inbox("wrap-1").await.unwrap(), None);
+        client
+            .settle_inbox("wrap-1", &message.id, vapor_proto::InboxSettle::SENT)
+            .await
+            .unwrap();
+        assert!(client.session_inbox("wrap-1").await.is_err());
+        assert!(
+            client
+                .settle_inbox("wrap-1", "gone", vapor_proto::InboxSettle::SENT)
+                .await
+                .is_err()
+        );
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].0, "GET /v1/sessions/wrap-1/inbox HTTP/1.1");
+        assert_eq!(
+            seen[2],
+            (
+                "POST /v1/sessions/wrap-1/inbox/landing%2F7%2Ffailed%2Fabc%2F1 HTTP/1.1".to_owned(),
+                r#"{"outcome":"sent"}"#.to_owned()
+            )
+        );
+
+        // No daemon on this machine: there is no inbox to ask, and that is not an error.
+        let standalone = VaporClient::standalone(LocalPoolStore::in_memory());
+        assert_eq!(standalone.session_inbox("wrap-1").await.unwrap(), None);
+        standalone
+            .settle_inbox("wrap-1", "m", "sent")
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]

@@ -10,10 +10,16 @@
 //!
 //! All three act on structure the session loop has already read. None of them matches
 //! phrases, and each stops for good once a person types.
+//!
+//! A fourth, [`Inbox`], types the one-line messages the daemon holds for the session,
+//! under the same rules as [`Continuation`].
 
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use vapor_proto::{AttentionKind, PoolEvent, SessionActivity, SessionId, TaskAttention};
+use vapor_proto::{
+    AttentionKind, InboxMessage, InboxSettle, PoolEvent, SessionActivity, SessionId, TaskAttention,
+};
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
@@ -606,6 +612,12 @@ impl Continuation {
         self.turn_seen = false;
     }
 
+    /// The continue sentence is in the composer and its Enter is still to come.
+    #[must_use]
+    pub fn typing(&self) -> bool {
+        self.pending_enter.is_some()
+    }
+
     /// One supervision step.
     ///
     /// `read_failure` reads the latest failure from the session's own conversation.
@@ -707,6 +719,258 @@ impl Continuation {
                 ContinueAction::Nothing
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typing the messages the daemon holds for the session
+// ---------------------------------------------------------------------------
+
+/// A message is typed only once the person's last keystroke is older than this.
+const INBOX_PERSON_QUIET_MS: u64 = 3_000;
+/// The longest message typed, in characters. The daemon cuts at the same length.
+const INBOX_MAX_TEXT: usize = 1_000;
+/// Outcome of a message with nothing in it to type.
+pub const INBOX_EMPTY: &str = "empty";
+/// Outcome of a message whose bytes the client's terminal refused.
+pub const INBOX_WRITE_FAILED: &str = "write_failed";
+
+/// What [`Inbox::tick`] wants done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxAction {
+    Nothing,
+    /// Write these bytes to the client. Call [`Inbox::withheld`] if they were refused,
+    /// or [`Inbox::write_failed`] if writing them failed.
+    Type(Vec<u8>),
+    /// Tell the daemon what became of the message with this id.
+    Settled {
+        id: String,
+        outcome: &'static str,
+    },
+}
+
+/// The last bytes [`Inbox::tick`] asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboxWrite {
+    Text,
+    Enter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboxStep {
+    /// The text is in the composer and Enter is still to go in.
+    Enter,
+    /// Enter went in; the session has until this instant to start working.
+    Started { until: Instant },
+}
+
+#[derive(Debug)]
+struct InboxTyping {
+    message: InboxMessage,
+    /// When the text went in, in Unix milliseconds.
+    typed_ms: u64,
+    /// Enter is due at this instant.
+    enter_due: Instant,
+    /// An Enter the client's terminal keeps refusing is given up at this instant.
+    enter_by: Instant,
+    step: InboxStep,
+}
+
+/// Types the messages the daemon holds for this session, one at a time: the text at an
+/// empty prompt the person has left alone, then Enter, unless the person typed or a
+/// question appeared in between. Each message id is typed at most once, however often
+/// the daemon offers it again.
+#[derive(Debug)]
+pub struct Inbox {
+    pace: Pace,
+    waiting: VecDeque<InboxMessage>,
+    /// Every id ever offered, with its outcome once it has one. The daemon offers a
+    /// message again when it has not heard what became of it.
+    known: HashMap<String, Option<&'static str>>,
+    /// Outcomes still to be reported.
+    settled: VecDeque<(String, &'static str)>,
+    idle_since: Option<Instant>,
+    typing: Option<InboxTyping>,
+    unconfirmed: Option<InboxWrite>,
+}
+
+/// `text` as one line that is safe to type: control characters and line separators
+/// become spaces, runs of spaces collapse, and the rest is cut at [`INBOX_MAX_TEXT`]
+/// characters. The daemon does the same; an escape sequence must never reach the
+/// client from here whatever the daemon sent.
+fn inbox_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let words = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty());
+    for word in words {
+        if !out.is_empty() {
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= INBOX_MAX_TEXT {
+                return out.trim_end().to_owned();
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+impl Inbox {
+    #[must_use]
+    pub fn new(pace: Pace) -> Self {
+        Self {
+            pace,
+            waiting: VecDeque::new(),
+            known: HashMap::new(),
+            settled: VecDeque::new(),
+            idle_since: None,
+            typing: None,
+            unconfirmed: None,
+        }
+    }
+
+    /// Takes a message the daemon handed over. One whose id was offered before is not
+    /// typed again: if its outcome is known, the outcome is reported once more.
+    pub fn offer(&mut self, message: InboxMessage) {
+        match self.known.get(&message.id) {
+            Some(Some(outcome)) => self.settled.push_back((message.id, outcome)),
+            Some(None) => {}
+            None => {
+                let text = inbox_line(&message.text);
+                if text.is_empty() {
+                    self.settle(message.id, INBOX_EMPTY);
+                } else {
+                    self.known.insert(message.id.clone(), None);
+                    self.waiting.push_back(InboxMessage {
+                        id: message.id,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    /// A message is waiting, being typed, or has an outcome still to report. The daemon
+    /// is not asked for another one meanwhile.
+    #[must_use]
+    pub fn holding(&self) -> bool {
+        !self.waiting.is_empty() || self.typing.is_some() || !self.settled.is_empty()
+    }
+
+    /// A message's text is in the composer and the message is not settled.
+    #[must_use]
+    pub fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    /// The bytes [`InboxAction::Type`] asked for were refused and none were written: a
+    /// frame was part-way drawn, or the screen offered paid usage. Text that never went
+    /// in is typed later, from the start. An Enter that never went in is tried again on
+    /// a later step, under every rule it was first sent under, for a few seconds.
+    pub fn withheld(&mut self) {
+        match (self.unconfirmed.take(), self.typing.take()) {
+            (Some(InboxWrite::Text), Some(typing)) => {
+                self.waiting.push_front(typing.message);
+                self.idle_since = None;
+            }
+            (Some(InboxWrite::Enter), Some(mut typing)) => {
+                typing.step = InboxStep::Enter;
+                self.typing = Some(typing);
+            }
+            (_, typing) => self.typing = typing,
+        }
+    }
+
+    /// Writing the bytes [`InboxAction::Type`] asked for failed part-way. How much of
+    /// them the client holds is unknown, so the message is given up.
+    pub fn write_failed(&mut self) {
+        if self.unconfirmed.take().is_some()
+            && let Some(typing) = self.typing.take()
+        {
+            self.settle(typing.message.id, INBOX_WRITE_FAILED);
+        }
+    }
+
+    fn settle(&mut self, id: String, outcome: &'static str) {
+        self.known.insert(id.clone(), Some(outcome));
+        self.settled.push_back((id, outcome));
+        self.idle_since = None;
+    }
+
+    /// One supervision step.
+    pub fn tick(&mut self, seen: Observed, modes: &TermModes) -> InboxAction {
+        let Observed {
+            now,
+            now_ms,
+            at_empty_prompt,
+            working,
+            last_typed_ms,
+            clear_to_submit,
+        } = seen;
+        self.unconfirmed = None;
+        if let Some((id, outcome)) = self.settled.pop_front() {
+            return InboxAction::Settled { id, outcome };
+        }
+        if let Some(typing) = &mut self.typing {
+            let outcome = match typing.step {
+                InboxStep::Enter => {
+                    // The same rule as the continue sentence: Enter goes in only if the
+                    // message is still all the composer holds and nothing else has focus.
+                    let person_typed_since = last_typed_ms
+                        .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
+                    if !person_typed_since && clear_to_submit && !working && now < typing.enter_by {
+                        if now < typing.enter_due {
+                            return InboxAction::Nothing;
+                        }
+                        typing.step = InboxStep::Started {
+                            until: now + self.pace.answer_grace,
+                        };
+                        self.unconfirmed = Some(InboxWrite::Enter);
+                        return InboxAction::Type(b"\r".to_vec());
+                    }
+                    InboxSettle::LEFT_IN_EDITOR
+                }
+                InboxStep::Started { .. } if working => InboxSettle::SENT,
+                InboxStep::Started { until } if now < until => return InboxAction::Nothing,
+                InboxStep::Started { .. } => InboxSettle::LEFT_IN_EDITOR,
+            };
+            if let Some(typing) = self.typing.take() {
+                self.settle(typing.message.id, outcome);
+            }
+            return match self.settled.pop_front() {
+                Some((id, outcome)) => InboxAction::Settled { id, outcome },
+                None => InboxAction::Nothing,
+            };
+        }
+        if !at_empty_prompt || !clear_to_submit || working {
+            self.idle_since = None;
+            return InboxAction::Nothing;
+        }
+        let idle_since = *self.idle_since.get_or_insert(now);
+        if self.waiting.is_empty() || now.duration_since(idle_since) < self.pace.idle_settle {
+            return InboxAction::Nothing;
+        }
+        if last_typed_ms.is_some_and(|at| now_ms.saturating_sub(at) <= INBOX_PERSON_QUIET_MS) {
+            return InboxAction::Nothing;
+        }
+        let Some(message) = self.waiting.pop_front() else {
+            return InboxAction::Nothing;
+        };
+        let bytes = modes.typed_text(&message.text);
+        self.typing = Some(InboxTyping {
+            message,
+            typed_ms: now_ms,
+            enter_due: now + self.pace.enter_delay,
+            enter_by: now + self.pace.enter_delay + self.pace.answer_grace,
+            step: InboxStep::Enter,
+        });
+        self.unconfirmed = Some(InboxWrite::Text);
+        InboxAction::Type(bytes)
     }
 }
 
@@ -1510,6 +1774,440 @@ mod tests {
                 &mut too_many
             ),
             ContinueAction::Nothing
+        );
+    }
+
+    // ---- Inbox ----
+
+    const ANSWER_GRACE: Duration = Duration::from_secs(3);
+    const INBOX_AT_MS: u64 = 5_000_000;
+
+    fn message(id: &str, text: &str) -> InboxMessage {
+        InboxMessage {
+            id: id.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    /// An empty prompt nobody has typed at, `after` past `start`.
+    fn quiet(start: Instant, after: Duration) -> Observed {
+        Observed {
+            now: start + after,
+            now_ms: INBOX_AT_MS + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: true,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        }
+    }
+
+    fn settled(id: &str, outcome: &'static str) -> InboxAction {
+        InboxAction::Settled {
+            id: id.to_string(),
+            outcome,
+        }
+    }
+
+    /// An inbox whose message `landing/7/failed/abc/1` has been typed and awaits Enter.
+    /// Returns it with the instant the session went idle and the delay to the typing.
+    fn inbox_typed() -> (Inbox, Instant, Duration) {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("landing/7/failed/abc/1", "Check lint failed."));
+        assert!(inbox.holding() && !inbox.typing());
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::ZERO), &modes),
+            InboxAction::Nothing,
+            "the prompt has to stand a moment first"
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, IDLE_SETTLE), &modes),
+            InboxAction::Type(b"Check lint failed.".to_vec())
+        );
+        assert!(inbox.typing());
+        (inbox, start, IDLE_SETTLE)
+    }
+
+    #[test]
+    fn an_inbox_message_is_typed_at_a_settled_empty_prompt_then_entered_and_settled_sent() {
+        let (mut inbox, start, typed) = inbox_typed();
+        let modes = TermModes::default();
+        assert_eq!(
+            inbox.tick(quiet(start, typed + ENTER_DELAY / 2), &modes),
+            InboxAction::Nothing,
+            "Enter waits for the client to draw the text"
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, typed + ENTER_DELAY), &modes),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        // Not settled until the session is seen working, and Enter is not repeated.
+        assert_eq!(
+            inbox.tick(quiet(start, typed + ENTER_DELAY * 2), &modes),
+            InboxAction::Nothing
+        );
+        let working = Observed {
+            at_empty_prompt: false,
+            working: true,
+            clear_to_submit: false,
+            ..quiet(start, typed + ENTER_DELAY * 3)
+        };
+        assert_eq!(
+            inbox.tick(working, &modes),
+            settled("landing/7/failed/abc/1", InboxSettle::SENT)
+        );
+        assert!(!inbox.holding());
+        assert_eq!(inbox.tick(working, &modes), InboxAction::Nothing);
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::from_secs(60)), &modes),
+            InboxAction::Nothing
+        );
+    }
+
+    #[test]
+    fn an_inbox_message_goes_in_as_one_bracketed_paste_without_control_characters() {
+        let start = Instant::now();
+        let modes = TermModes {
+            bracketed_paste: true,
+            ..TermModes::default()
+        };
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message(
+            "m1",
+            "  one\r\ntwo\x1b[201~\x07 three\t\u{2028}four  ",
+        ));
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::ZERO), &modes),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, IDLE_SETTLE), &modes),
+            InboxAction::Type(b"\x1b[200~one two [201~ three four\x1b[201~".to_vec())
+        );
+
+        assert_eq!(inbox_line(&"x".repeat(2_000)).chars().count(), 1_000);
+        assert_eq!(inbox_line("é ".repeat(700).as_str()).chars().count(), 999);
+
+        // Nothing to type: reported, and never typed.
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("m2", " \x1b\r\n "));
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::from_secs(10)), &modes),
+            settled("m2", INBOX_EMPTY)
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::from_secs(20)), &modes),
+            InboxAction::Nothing
+        );
+    }
+
+    #[test]
+    fn an_inbox_message_waits_while_the_session_is_busy_blocked_or_the_person_is_typing() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("m1", "hello"));
+        let long = Duration::from_secs(30);
+
+        // A turn is running, a draft is in the composer, or a menu, approval request or
+        // account switch stands in the way: each alone keeps the message back, however
+        // long it lasts.
+        for blocked in [
+            Observed {
+                working: true,
+                ..quiet(start, long)
+            },
+            Observed {
+                at_empty_prompt: false,
+                ..quiet(start, long)
+            },
+            Observed {
+                clear_to_submit: false,
+                ..quiet(start, long)
+            },
+        ] {
+            assert_eq!(inbox.tick(blocked, &modes), InboxAction::Nothing);
+            assert!(inbox.holding() && !inbox.typing());
+        }
+        // The prompt then has to stand again from scratch.
+        let t0 = long + Duration::from_secs(1);
+        assert_eq!(inbox.tick(quiet(start, t0), &modes), InboxAction::Nothing);
+        assert_eq!(
+            inbox.tick(
+                quiet(start, t0 + IDLE_SETTLE - Duration::from_millis(1)),
+                &modes
+            ),
+            InboxAction::Nothing
+        );
+
+        // The person typed three seconds ago or less: still theirs.
+        let at = t0 + IDLE_SETTLE;
+        let now_ms = quiet(start, at).now_ms;
+        for ago in [0, 1, 2_999, 3_000] {
+            let seen = Observed {
+                last_typed_ms: Some(now_ms - ago),
+                ..quiet(start, at)
+            };
+            assert_eq!(
+                inbox.tick(seen, &modes),
+                InboxAction::Nothing,
+                "{ago} ms ago"
+            );
+        }
+        let seen = Observed {
+            last_typed_ms: Some(now_ms - 3_001),
+            ..quiet(start, at)
+        };
+        assert_eq!(
+            inbox.tick(seen, &modes),
+            InboxAction::Type(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn inbox_enter_is_withheld_when_the_person_typed_after_the_text_went_in() {
+        let modes = TermModes::default();
+        let id = "landing/7/failed/abc/1";
+        let (mut inbox, start, typed) = inbox_typed();
+        let typed_ms = quiet(start, typed).now_ms;
+        let seen = Observed {
+            at_empty_prompt: false,
+            last_typed_ms: Some(typed_ms + 40),
+            ..quiet(start, typed + ENTER_DELAY)
+        };
+        assert_eq!(
+            inbox.tick(seen, &modes),
+            settled(id, InboxSettle::LEFT_IN_EDITOR)
+        );
+        // No Enter later either, and the text is not typed a second time.
+        for after in [1, 5, 60] {
+            assert_eq!(
+                inbox.tick(quiet(start, typed + Duration::from_secs(after)), &modes),
+                InboxAction::Nothing
+            );
+        }
+
+        // A key from the instant before the text can look a millisecond older. It counts,
+        // and it is not waited out: the answer comes before Enter is even due.
+        let (mut inbox, start, typed) = inbox_typed();
+        let seen = Observed {
+            last_typed_ms: Some(typed_ms - 1),
+            ..quiet(start, typed + Duration::from_millis(1))
+        };
+        assert_eq!(
+            inbox.tick(seen, &modes),
+            settled(id, InboxSettle::LEFT_IN_EDITOR)
+        );
+    }
+
+    #[test]
+    fn inbox_enter_is_withheld_when_a_menu_appeared_or_a_turn_began_after_the_text_went_in() {
+        let modes = TermModes::default();
+        let id = "landing/7/failed/abc/1";
+        for (clear_to_submit, working) in [(false, false), (true, true)] {
+            let (mut inbox, start, typed) = inbox_typed();
+            let seen = Observed {
+                at_empty_prompt: false,
+                clear_to_submit,
+                working,
+                ..quiet(start, typed + ENTER_DELAY)
+            };
+            assert_eq!(
+                inbox.tick(seen, &modes),
+                settled(id, InboxSettle::LEFT_IN_EDITOR)
+            );
+            assert_eq!(
+                inbox.tick(quiet(start, typed + Duration::from_secs(5)), &modes),
+                InboxAction::Nothing
+            );
+        }
+    }
+
+    #[test]
+    fn an_inbox_message_that_starts_no_turn_is_settled_as_left_in_the_editor() {
+        let modes = TermModes::default();
+        let (mut inbox, start, typed) = inbox_typed();
+        let entered = typed + ENTER_DELAY;
+        assert_eq!(
+            inbox.tick(quiet(start, entered), &modes),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        assert_eq!(
+            inbox.tick(
+                quiet(start, entered + ANSWER_GRACE - Duration::from_millis(1)),
+                &modes
+            ),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, entered + ANSWER_GRACE), &modes),
+            settled("landing/7/failed/abc/1", InboxSettle::LEFT_IN_EDITOR)
+        );
+    }
+
+    #[test]
+    fn an_inbox_id_is_typed_once_however_often_it_is_offered() {
+        let modes = TermModes::default();
+        let id = "landing/7/failed/abc/1";
+        let (mut inbox, start, typed) = inbox_typed();
+        // Offered again while it is being typed (the daemon's claim ran out): ignored.
+        inbox.offer(message(id, "Check lint failed."));
+        assert_eq!(
+            inbox.tick(quiet(start, typed + ENTER_DELAY), &modes),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        let working = Observed {
+            at_empty_prompt: false,
+            working: true,
+            clear_to_submit: false,
+            ..quiet(start, typed + ENTER_DELAY * 2)
+        };
+        assert_eq!(inbox.tick(working, &modes), settled(id, InboxSettle::SENT));
+        assert!(!inbox.holding());
+
+        // Offered again after it settled (the daemon never heard): the outcome is
+        // reported again, and nothing is typed, even with different text under the id.
+        inbox.offer(message(id, "Different text."));
+        assert!(inbox.holding() && !inbox.typing());
+        let much_later = Duration::from_secs(600);
+        assert_eq!(
+            inbox.tick(quiet(start, much_later), &modes),
+            settled(id, InboxSettle::SENT)
+        );
+        for after in [1, 2, 10] {
+            assert_eq!(
+                inbox.tick(
+                    quiet(start, much_later + Duration::from_secs(after)),
+                    &modes
+                ),
+                InboxAction::Nothing
+            );
+        }
+
+        // Offered twice before it is typed: one copy waits.
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("a", "first"));
+        inbox.offer(message("a", "first"));
+        inbox.offer(message("b", "second"));
+        assert_eq!(inbox.waiting.len(), 2);
+    }
+
+    #[test]
+    fn inbox_messages_go_one_at_a_time_each_at_a_prompt_that_has_settled_again() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("a", "first"));
+        inbox.offer(message("b", "second"));
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::ZERO), &modes),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, IDLE_SETTLE), &modes),
+            InboxAction::Type(b"first".to_vec())
+        );
+        let entered = IDLE_SETTLE + ENTER_DELAY;
+        assert_eq!(
+            inbox.tick(quiet(start, entered), &modes),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        let working = Observed {
+            at_empty_prompt: false,
+            working: true,
+            clear_to_submit: false,
+            ..quiet(start, entered + ENTER_DELAY)
+        };
+        assert_eq!(inbox.tick(working, &modes), settled("a", InboxSettle::SENT));
+        assert_eq!(inbox.tick(working, &modes), InboxAction::Nothing);
+        // Back at the prompt: the second waits for it to stand, as the first did.
+        let back = Duration::from_secs(40);
+        assert_eq!(inbox.tick(quiet(start, back), &modes), InboxAction::Nothing);
+        assert_eq!(
+            inbox.tick(quiet(start, back + IDLE_SETTLE), &modes),
+            InboxAction::Type(b"second".to_vec())
+        );
+    }
+
+    #[test]
+    fn refused_inbox_text_is_typed_later_and_a_refused_enter_leaves_it_in_the_editor() {
+        let modes = TermModes::default();
+        let id = "landing/7/failed/abc/1";
+        // The text was refused (a frame part-way drawn, or a paid-usage choice on
+        // screen): nothing went in, so it is typed once the prompt has stood again.
+        let (mut inbox, start, typed) = inbox_typed();
+        inbox.withheld();
+        assert!(inbox.holding() && !inbox.typing());
+        assert_eq!(
+            inbox.tick(quiet(start, typed + Duration::from_millis(1)), &modes),
+            InboxAction::Nothing
+        );
+        let again = typed + Duration::from_millis(1) + IDLE_SETTLE;
+        assert_eq!(
+            inbox.tick(quiet(start, again), &modes),
+            InboxAction::Type(b"Check lint failed.".to_vec())
+        );
+        // Enter refused: it is tried again while every rule still holds, and no longer
+        // than a few seconds. The text then stays in the composer.
+        let enter = again + ENTER_DELAY;
+        for after in [
+            Duration::ZERO,
+            ENTER_DELAY,
+            ANSWER_GRACE - Duration::from_millis(1),
+        ] {
+            assert_eq!(
+                inbox.tick(quiet(start, enter + after), &modes),
+                InboxAction::Type(b"\r".to_vec())
+            );
+            inbox.withheld();
+        }
+        assert_eq!(
+            inbox.tick(quiet(start, enter + ANSWER_GRACE), &modes),
+            settled(id, InboxSettle::LEFT_IN_EDITOR)
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, again + Duration::from_secs(30)), &modes),
+            InboxAction::Nothing
+        );
+
+        // A refused Enter that is tried again is withheld like the first one if the
+        // person typed meanwhile.
+        let (mut inbox, start, typed) = inbox_typed();
+        assert_eq!(
+            inbox.tick(quiet(start, typed + ENTER_DELAY), &modes),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        inbox.withheld();
+        let seen = Observed {
+            last_typed_ms: Some(quiet(start, typed + ENTER_DELAY).now_ms + 10),
+            ..quiet(start, typed + ENTER_DELAY * 2)
+        };
+        assert_eq!(
+            inbox.tick(seen, &modes),
+            settled(id, InboxSettle::LEFT_IN_EDITOR)
+        );
+
+        // A refusal reported when nothing was asked for changes nothing.
+        let (mut inbox, start, typed) = inbox_typed();
+        assert_eq!(
+            inbox.tick(quiet(start, typed + Duration::from_millis(1)), &modes),
+            InboxAction::Nothing
+        );
+        inbox.withheld();
+        inbox.write_failed();
+        assert!(inbox.typing());
+
+        // A write that failed part-way is given up, not retried.
+        let (mut inbox, start, typed) = inbox_typed();
+        inbox.write_failed();
+        assert_eq!(
+            inbox.tick(quiet(start, typed + Duration::from_millis(1)), &modes),
+            settled(id, INBOX_WRITE_FAILED)
+        );
+        assert_eq!(
+            inbox.tick(quiet(start, typed + Duration::from_secs(30)), &modes),
+            InboxAction::Nothing
         );
     }
 }
