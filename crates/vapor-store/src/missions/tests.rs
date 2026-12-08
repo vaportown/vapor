@@ -1265,4 +1265,25 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
         plan.contains("mission_pass_order") && !plan.contains("TEMP B-TREE"),
         "{plan}"
     );
+    let cursor_plan = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query(
+            &format!(
+                "EXPLAIN QUERY PLAN SELECT {RUN_COLS} FROM mission_runs WHERE host='{HOST}' AND mission_id='m'
+                 AND (started,rowid)<(200,2) ORDER BY started DESC,rowid DESC LIMIT 16"
+            ),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get_string(3))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        cursor_plan.contains("mission_pass_order") && !cursor_plan.contains("TEMP B-TREE"),
+        "{cursor_plan}"
+    );
 }

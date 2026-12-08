@@ -837,8 +837,8 @@ impl VaporStore {
             .transpose()
     }
     /// Newest first. An opaque run ID resumes the same host and Mission in strict order.
-    /// Newest first. `started` is in whole seconds and run ids are random, so passes that
-    /// start in the same second are ordered by insertion (`rowid`), never by id.
+    /// `started` is in whole seconds and run ids are random, so passes that start in the
+    /// same second are ordered by insertion (`rowid`), never by id.
     pub fn mission_passes(
         &self,
         host: &str,

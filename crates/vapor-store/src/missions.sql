@@ -62,6 +62,8 @@ CREATE INDEX IF NOT EXISTS forum_active_tasks
 ON plugin_forum__tasks(project, updated_at_secs DESC, id) WHERE status IN ('claimed','in_progress');
 -- Pass history reads newest first by (started, rowid); read backwards, this index gives
 -- that order. It replaces mission_pass_history, which ordered same-second passes by id.
+-- Rows in mission_runs are never deleted or rebuilt, so rowid is insertion order; a
+-- retention job or table rebuild must keep that, or give runs an explicit sequence.
 DROP INDEX IF EXISTS mission_pass_history;
 CREATE INDEX IF NOT EXISTS mission_pass_order ON mission_runs(host, mission_id, started);
 
