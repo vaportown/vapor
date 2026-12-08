@@ -2822,7 +2822,9 @@ mod tests {
     #[test]
     fn codex_input_is_clear_only_as_one_printable_line() {
         assert_eq!(codex_input("\"ls -la\\n\"").unclear, None);
-        assert_eq!(codex_input("\"ls -la\\r\"").unclear, None);
+        // A trailing carriage return is a control character to the check every reader
+        // shares, so it goes to the person too.
+        assert_eq!(codex_input("\"ls -la\\r\"").unclear, Some(HIDDEN_TEXT));
         assert_eq!(codex_input("\"ls -la\"").unclear, None);
         for input in [
             "\"ok\\u{3}rm -rf ~\\r\"",
