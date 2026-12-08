@@ -41,22 +41,22 @@
       "note": "Installed CLI share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together."
     },
     "vapord_bin_mb": {
-      "max": 4.19,
+      "max": 4.21,
       "unit": "MiB",
       "goal": 3.0,
-      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB)."
+      "note": "Installed daemon share of the release image. Charge its standalone build less half the measured net savings from linking the CLI and daemon together. Raised 4.0 -> 4.19 MiB for the event log, by its measured growth on Linux (3.853 -> 4.038 MiB). Raised 4.19 -> 4.21 MiB for the report route, by its measured growth on Linux (4,387,672 -> 4,412,264 bytes)."
     },
     "runtime_image_mb": {
-      "max": 7.31,
+      "max": 7.37,
       "unit": "MiB",
       "goal": 6.0,
-      "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB. Raised 7.0 -> 7.26 MiB for the event log, by its measured growth on x86_64 glibc (7,197,984 -> 7,466,448 bytes). Raised 7.26 -> 7.31 MiB for the trigger core, by its measured growth on x86_64 glibc (7,479,512 -> 7,656,592 bytes)."
+      "note": "Whole release runtime shared by the two public executable names. The previous two file limits summed to 7.5 MiB. Raised 7.0 -> 7.26 MiB for the event log, by its measured growth on x86_64 glibc (7,197,984 -> 7,466,448 bytes). Raised 7.26 -> 7.31 MiB for the trigger core, by its measured growth on x86_64 glibc (7,479,512 -> 7,656,592 bytes). Raised 7.31 -> 7.37 MiB for the report route, by its measured growth on x86_64 glibc (7,658,984 -> 7,719,096 bytes)."
     },
     "installed_executables_mb": {
-      "max": 13.27,
+      "max": 13.33,
       "unit": "MiB",
       "goal": 12.0,
-      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes. Raised 13.0 -> 13.26 MiB for the event log, by its measured growth on x86_64 glibc (13,437,496 -> 13,708,680 bytes). Raised 13.26 -> 13.27 MiB for the trigger core, by its measured growth on x86_64 glibc (13,732,128 -> 13,913,592 bytes)."
+      "note": "Vapor's own installed native executables, including the separate plugin host. The pinned Vapor Trail binary is checked separately against trailExecutableMiB. The published 0.6.6 Linux executables occupied 13,863,704 bytes. Raised 13.0 -> 13.26 MiB for the event log, by its measured growth on x86_64 glibc (13,437,496 -> 13,708,680 bytes). Raised 13.26 -> 13.27 MiB for the trigger core, by its measured growth on x86_64 glibc (13,732,128 -> 13,913,592 bytes). Raised 13.27 -> 13.33 MiB for the report route, by its measured growth on x86_64 glibc (13,914,360 -> 13,974,472 bytes)."
     }
   },
   "releaseTargets": {
