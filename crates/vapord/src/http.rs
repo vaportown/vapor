@@ -174,7 +174,12 @@ fn scoped_router(
             .route(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
-            );
+            )
+            .route(
+                "/v1/landings",
+                get(crate::landing::list).post(crate::landing::register),
+            )
+            .route("/v1/landings/{id}", delete(crate::landing::cancel));
     }
     let mut protected = protected.with_state(state);
 

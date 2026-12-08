@@ -1,0 +1,560 @@
+//! `vapor land`: hand a pushed pull request to this host's daemon.
+//!
+//! The daemon watches the checks, messages the session that ran this command
+//! when one fails, queues the merge when the required checks pass, and says when
+//! the pull request merged. The CLI finds the pull request, says which session
+//! asks, and sends one request; every decision after that is the daemon's.
+use crate::VaporClient;
+use serde_json::{Value, json};
+use std::time::Duration;
+use vapor_core::landing::valid_repo;
+
+const HELP: &str = "Hand a pushed pull request to vapord and end the turn.
+
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge]
+  vapor land --list
+  vapor land --cancel [<number> | <url>] [--repo <owner/name>]
+
+Run it inside a Vapor session after pushing a pull request, then end the turn.
+vapord watches the checks of the head commit. When one fails, it types one line
+into this session naming the check and a file with the end of its log. When the
+required checks pass, it queues the squash merge for that commit, and it types one
+line when the pull request merged. A draft and a pull request labelled `hold` are
+watched and not merged, and --no-merge watches without merging.
+
+Without a number or URL, the pull request is the one `gh pr view` finds for the
+branch in this folder. --list prints this host's landings, and --cancel stops
+watching one. If this command fails, watch the checks with `gh pr checks --watch`.
+See docs/landing.md.";
+
+const USE: &str = "Run `vapor land --help` for the forms.";
+const FALLBACK: &str = "Watch the checks yourself with `gh pr checks --watch`.";
+const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`): vapord messages the session that ran it. Outside one, watch the checks with `gh pr checks --watch`.";
+
+/// The pull request an argument names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// A number, in the repository `--repo` names or the one in this folder.
+    Number(u64),
+    /// An address, which names the repository too.
+    Url { repo: String, pr: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Plan {
+    Help,
+    List,
+    Cancel {
+        target: Option<Target>,
+        repo: Option<String>,
+    },
+    Land {
+        target: Option<Target>,
+        repo: Option<String>,
+        merge: bool,
+    },
+}
+
+/// The repository and number in `https://github.com/<owner>/<name>/pull/<n>`,
+/// with or without a path, query, or fragment after the number.
+fn parse_url(url: &str) -> Option<(String, u64)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let rest = rest.split(['?', '#']).next()?;
+    let mut parts = rest.split('/');
+    let repo = format!("{}/{}", parts.next()?, parts.next()?);
+    if parts.next()? != "pull" || !valid_repo(&repo) {
+        return None;
+    }
+    Some((repo, number(parts.next()?)?))
+}
+
+/// A pull request number: digits only, above zero.
+fn number(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n > 0)
+}
+
+fn parse(args: &[String]) -> Result<Plan, String> {
+    let mut target = None;
+    let mut repo = None;
+    let (mut merge, mut list, mut cancel) = (true, false, false);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(Plan::Help),
+            "--no-merge" => merge = false,
+            "--list" | "ls" | "list" => list = true,
+            "--cancel" => cancel = true,
+            "--repo" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("--repo needs owner/name. {USE}"))?;
+                if !valid_repo(value) {
+                    return Err(format!(
+                        "--repo takes owner/name, as GitHub writes it. {USE}"
+                    ));
+                }
+                repo = Some(value.clone());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("{flag} does not go with `vapor land`. {USE}"));
+            }
+            _ if target.is_some() => return Err(format!("Name one pull request. {USE}")),
+            text => {
+                target = Some(match (number(text), parse_url(text)) {
+                    (Some(pr), _) => Target::Number(pr),
+                    (None, Some((repo, pr))) => Target::Url { repo, pr },
+                    (None, None) => {
+                        return Err(format!(
+                            "{text:?} is not a pull request number or a github.com pull request URL. {USE}"
+                        ));
+                    }
+                });
+            }
+        }
+    }
+    if let (Some(Target::Url { repo: named, .. }), Some(repo)) = (&target, &repo)
+        && !named.eq_ignore_ascii_case(repo)
+    {
+        return Err(format!(
+            "The URL and --repo name different repositories. {USE}"
+        ));
+    }
+    match (list, cancel) {
+        (true, true) => Err(format!("Use --list or --cancel, not both. {USE}")),
+        (true, false) if target.is_some() || repo.is_some() || !merge => {
+            Err(format!("--list takes nothing else. {USE}"))
+        }
+        (true, false) => Ok(Plan::List),
+        (false, true) if !merge => Err(format!("--no-merge does not go with --cancel. {USE}")),
+        (false, true) => Ok(Plan::Cancel { target, repo }),
+        (false, false) => Ok(Plan::Land {
+            target,
+            repo,
+            merge,
+        }),
+    }
+}
+
+/// Which session asks: the wrapper session and, in a dispatched pane, its record.
+/// An empty value counts as unset.
+fn identity(
+    session: Option<String>,
+    record: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    match (set(session), set(record)) {
+        (None, None) => Err(OUTSIDE.into()),
+        found => Ok(found),
+    }
+}
+
+/// Reads what `gh pr view --json number,url` printed.
+fn parse_view(out: &str) -> Option<(String, u64)> {
+    let value: Value = serde_json::from_str(out.trim()).ok()?;
+    let (repo, pr) = parse_url(value["url"].as_str()?)?;
+    (value["number"].as_u64() == Some(pr)).then_some((repo, pr))
+}
+
+/// Asks `gh` which pull request the branch in this folder has, or which
+/// repository `pr` belongs to. The arguments go to `gh` as a list.
+async fn view(pr: Option<u64>) -> Result<(String, u64), String> {
+    let mut command = tokio::process::Command::new("gh");
+    command.args(["pr", "view"]);
+    if let Some(pr) = pr {
+        command.arg(pr.to_string());
+    }
+    command
+        .args(["--json", "number,url"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), command.output())
+        .await
+        .map_err(|_| "gh did not answer within 20 seconds.".to_owned())?
+        .map_err(|err| format!("Could not run gh: {err}."))?;
+    parse_view(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        let reason = terminal_safe(String::from_utf8_lossy(&out.stderr).trim());
+        let reason = reason.lines().next().unwrap_or("").to_owned();
+        if reason.is_empty() {
+            "gh found no github.com pull request for this branch. Name one by number or URL."
+                .to_owned()
+        } else {
+            format!("gh found no pull request here: {reason}")
+        }
+    })
+}
+
+/// The repository and number a target names, asking `gh` only for what the
+/// arguments leave out.
+async fn resolve(target: Option<Target>, repo: Option<String>) -> Result<(String, u64), String> {
+    match (target, repo) {
+        (Some(Target::Url { repo, pr }), _) => Ok((repo, pr)),
+        (Some(Target::Number(pr)), Some(repo)) => Ok((repo, pr)),
+        (Some(Target::Number(pr)), None) => view(Some(pr)).await,
+        (None, Some(repo)) => {
+            let (found, pr) = view(None).await?;
+            if found.eq_ignore_ascii_case(&repo) {
+                Ok((found, pr))
+            } else {
+                Err(format!(
+                    "The branch in this folder has its pull request in {found}, not {repo}."
+                ))
+            }
+        }
+        (None, None) => view(None).await,
+    }
+}
+
+/// Text the daemon sent, made safe to print: newlines stay and every other
+/// control character is dropped.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect()
+}
+
+/// Sends one request to the daemon on this host and returns its JSON answer.
+async fn exchange(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    if !client.endpoint().is_some_and(|e| e.is_local()) {
+        return Err(
+            "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
+        );
+    }
+    let body = body.map(Value::to_string);
+    // A registration waits for the daemon's own read of the pull request.
+    let wait = Duration::from_secs(30);
+    let (status, reply) = client
+        .v2_send(
+            method,
+            path,
+            body.as_deref().map(str::as_bytes),
+            client.bearer_token(),
+            wait,
+        )
+        .await?;
+    let reply = String::from_utf8_lossy(&reply);
+    if (200..300).contains(&status) {
+        return serde_json::from_str(&reply)
+            .map_err(|_| "The daemon's answer was not JSON.".to_owned());
+    }
+    let reason = terminal_safe(reply.trim());
+    Err(match (status, reason.is_empty()) {
+        (404 | 405, true) => {
+            "The running daemon predates `vapor land`. Install this version of Vapor and run `vapor daemon restart`.".into()
+        }
+        (_, true) => format!("The daemon answered {status}."),
+        (_, false) => format!("The daemon refused the request: {reason}."),
+    })
+}
+
+/// One landing as `--list` prints it.
+fn line(landing: &Value) -> String {
+    let text = |key: &str| terminal_safe(landing[key].as_str().unwrap_or(""));
+    let mut out = format!(
+        "{}#{}  {}  {}/{} checks",
+        text("repo"),
+        landing["pr"].as_u64().unwrap_or(0),
+        text("phase"),
+        landing["checks_passed"].as_u64().unwrap_or(0),
+        landing["checks_total"].as_u64().unwrap_or(0),
+    );
+    if landing["merge"] == false {
+        out.push_str("  watch only");
+    }
+    let detail = text("detail").replace('\n', " ");
+    if !detail.is_empty() {
+        out.push_str("  ");
+        out.push_str(&detail);
+    }
+    out
+}
+
+fn running(landing: &Value) -> bool {
+    !matches!(landing["phase"].as_str(), Some("merged" | "abandoned"))
+}
+
+/// The id of the one running landing a `--cancel` names.
+fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String> {
+    let found: Vec<&Value> = list
+        .iter()
+        .filter(|l| running(l))
+        .filter(|l| {
+            target.is_none_or(|(repo, pr)| {
+                l["pr"].as_u64() == Some(*pr)
+                    && l["repo"]
+                        .as_str()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            })
+        })
+        .collect();
+    match found.as_slice() {
+        [one] => one["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "The daemon listed a landing without an id.".to_owned()),
+        [] => Err(
+            "No landing is running for that pull request. `vapor land --list` shows them.".into(),
+        ),
+        many => Err(format!(
+            "{} landings are running. Name one by number or URL:\n{}",
+            many.len(),
+            many.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n")
+        )),
+    }
+}
+
+/// What a registration prints.
+fn registered(reply: &Value) -> String {
+    let landing = &reply["landing"];
+    let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
+    let first = if landing["merge"] == false {
+        format!("vapord is watching {url}. It queues no merge.")
+    } else {
+        format!("vapord is watching {url} and queues the merge when the required checks pass.")
+    };
+    format!(
+        "{first}\nEnd your turn. A line arrives in this session if a check fails and when the pull request merges."
+    )
+}
+
+/// Runs `vapor land ...` and returns the exit code.
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    match parse(args)? {
+        Plan::Help => println!("{HELP}"),
+        Plan::List => {
+            let client = VaporClient::from_env()?;
+            let list = exchange(&client, "GET", "/v1/landings", None).await?;
+            match list.as_array().map(Vec::as_slice) {
+                Some([]) | None => println!("No landings."),
+                Some(list) => list.iter().for_each(|l| println!("{}", line(l))),
+            }
+        }
+        Plan::Cancel { target, repo } => {
+            let target = match (&target, &repo) {
+                (None, None) => None,
+                _ => Some(resolve(target, repo).await?),
+            };
+            let client = VaporClient::from_env()?;
+            let list = exchange(&client, "GET", "/v1/landings", None).await?;
+            let id = pick(list.as_array().map_or(&[], Vec::as_slice), target.as_ref())?;
+            let left = exchange(&client, "DELETE", &format!("/v1/landings/{id}"), None).await?;
+            println!("Stopped watching: {}", line(&left));
+        }
+        Plan::Land {
+            target,
+            repo,
+            merge,
+        } => {
+            let (session, record) = identity(
+                std::env::var("VAPOR_SESSION_ID").ok(),
+                std::env::var("VAPOR_TASK_ID").ok(),
+            )?;
+            let failed = |reason: String| format!("{reason} {FALLBACK}");
+            let (repo, pr) = resolve(target, repo).await.map_err(failed)?;
+            let mut body = json!({
+                "repo": repo,
+                "pr": pr,
+                "url": format!("https://github.com/{repo}/pull/{pr}"),
+                "merge": merge,
+            });
+            if let Some(session) = session {
+                body["session_id"] = session.into();
+            }
+            if let Some(record) = record {
+                body["task_id"] = record.into();
+            }
+            let client = VaporClient::from_env().map_err(failed)?;
+            let reply = exchange(&client, "POST", "/v1/landings", Some(&body))
+                .await
+                .map_err(failed)?;
+            println!("{}", registered(&reply));
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(text: &str) -> Result<Plan, String> {
+        let args: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+        parse(&args)
+    }
+
+    fn land(target: Option<Target>, repo: Option<&str>, merge: bool) -> Plan {
+        Plan::Land {
+            target,
+            repo: repo.map(str::to_owned),
+            merge,
+        }
+    }
+
+    #[test]
+    fn arguments_name_one_pull_request_and_one_action() {
+        assert_eq!(plan("").unwrap(), land(None, None, true));
+        assert_eq!(
+            plan("84").unwrap(),
+            land(Some(Target::Number(84)), None, true)
+        );
+        assert_eq!(
+            plan("--no-merge 84 --repo vaportown/vapor").unwrap(),
+            land(Some(Target::Number(84)), Some("vaportown/vapor"), false)
+        );
+        let url = Target::Url {
+            repo: "vaportown/.github".into(),
+            pr: 7,
+        };
+        assert_eq!(
+            plan("https://github.com/vaportown/.github/pull/7").unwrap(),
+            land(Some(url.clone()), None, true)
+        );
+        assert_eq!(
+            plan("--cancel https://github.com/vaportown/.github/pull/7").unwrap(),
+            Plan::Cancel {
+                target: Some(url),
+                repo: None
+            }
+        );
+        assert_eq!(
+            plan("--cancel").unwrap(),
+            Plan::Cancel {
+                target: None,
+                repo: None
+            }
+        );
+        assert_eq!(plan("--list").unwrap(), Plan::List);
+        for help in ["--help", "-h", "84 --help"] {
+            assert_eq!(plan(help).unwrap(), Plan::Help);
+        }
+
+        for bad in [
+            "84 85",
+            "0",
+            "-1",
+            "84x",
+            "99999999999",
+            "--merge",
+            "--repo",
+            "--repo vapor",
+            "--repo -x/y",
+            "--repo o/n;id",
+            "feature-branch",
+            "--list 84",
+            "--list --no-merge",
+            "--list --cancel",
+            "--cancel --no-merge",
+            "https://github.com/a/b/pull/1 --repo c/d",
+        ] {
+            let err = plan(bad).unwrap_err();
+            assert!(err.ends_with(USE), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_url_gives_the_repository_and_number_without_asking_gh() {
+        let ok = |url: &str| parse_url(url).unwrap();
+        assert_eq!(
+            ok("https://github.com/vaportown/vapor/pull/84"),
+            ("vaportown/vapor".into(), 84)
+        );
+        for tail in [
+            "/",
+            "/files",
+            "/checks?check_run_id=1",
+            "#issuecomment-2",
+            "?w=1",
+        ] {
+            let url = format!("https://github.com/vaportown/vapor/pull/84{tail}");
+            assert_eq!(ok(&url), ("vaportown/vapor".into(), 84), "{url}");
+        }
+        for bad in [
+            "http://github.com/a/b/pull/1",
+            "https://github.example.com/a/b/pull/1",
+            "https://github.com.evil.example/a/b/pull/1",
+            "https://github.com/a/b/issues/1",
+            "https://github.com/a/b/pull/",
+            "https://github.com/a/b/pull/0",
+            "https://github.com/a/b/pull/1x",
+            "https://github.com/a/pull/1",
+            "https://github.com/-a/b/pull/1",
+            "https://github.com/a/../pull/1",
+            "https://github.com/a/b%20c/pull/1",
+            "github.com/a/b/pull/1",
+        ] {
+            assert_eq!(parse_url(bad), None, "{bad}");
+        }
+        // What `gh pr view --json number,url` prints.
+        let view = r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84"}"#;
+        assert_eq!(parse_view(view), Some(("vaportown/vapor".into(), 84)));
+        let other = r#"{"number":85,"url":"https://github.com/vaportown/vapor/pull/84"}"#;
+        assert_eq!(parse_view(other), None);
+        let host = r#"{"number":84,"url":"https://ghe.example.com/a/b/pull/84"}"#;
+        assert_eq!(parse_view(host), None);
+        assert_eq!(parse_view(""), None);
+    }
+
+    #[test]
+    fn outside_a_session_the_command_fails_with_one_sentence() {
+        let err = identity(None, None).unwrap_err();
+        assert_eq!(err, OUTSIDE);
+        assert!(err.contains("inside a Vapor session") && err.contains("gh pr checks --watch"));
+        assert_eq!(identity(Some(" ".into()), Some(String::new())), Err(err));
+        assert_eq!(
+            identity(Some("w1".into()), None),
+            Ok((Some("w1".into()), None))
+        );
+        assert_eq!(
+            identity(Some("w1".into()), Some("record-1".into())),
+            Ok((Some("w1".into()), Some("record-1".into())))
+        );
+    }
+
+    #[test]
+    fn answers_print_without_control_characters() {
+        let reply = json!({"created": true, "landing": {
+            "url": "https://github.com/a/b/pull/1\u{1b}[2J", "merge": true,
+        }});
+        let text = registered(&reply);
+        assert_eq!(
+            text,
+            "vapord is watching https://github.com/a/b/pull/1[2J and queues the merge when the required checks pass.\nEnd your turn. A line arrives in this session if a check fails and when the pull request merges."
+        );
+        let watch = json!({"landing": {"url": "u", "merge": false}});
+        assert!(registered(&watch).starts_with("vapord is watching u. It queues no merge.\n"));
+
+        let landing = json!({
+            "id": "l-1", "repo": "a/b", "pr": 1, "phase": "failed", "checks_passed": 2,
+            "checks_total": 3, "detail": "build\u{7} failed\nx", "merge": false,
+        });
+        assert_eq!(
+            line(&landing),
+            "a/b#1  failed  2/3 checks  watch only  build failed x"
+        );
+    }
+
+    #[test]
+    fn cancel_picks_the_one_running_landing_it_names() {
+        let landing = |id: &str, repo: &str, pr: u64, phase: &str| json!({"id": id, "repo": repo, "pr": pr, "phase": phase, "merge": true});
+        let list = [
+            landing("l-1", "a/b", 1, "merged"),
+            landing("l-2", "a/b", 2, "checking"),
+            landing("l-3", "c/d", 2, "failed"),
+        ];
+        assert_eq!(pick(&list[..2], None).unwrap(), "l-2");
+        assert!(pick(&list, None).unwrap_err().starts_with("2 landings"));
+        assert_eq!(pick(&list, Some(&("C/D".into(), 2))).unwrap(), "l-3");
+        assert!(pick(&list, Some(&("a/b".into(), 1))).is_err());
+        assert!(pick(&[], None).is_err());
+    }
+}
