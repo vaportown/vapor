@@ -12,10 +12,10 @@ use serde_json::{Map, Value};
 
 use crate::decisions::{Decision, DecisionState};
 use crate::effects::{EffectRow, EffectState, Outcome, PromptRef, Restart};
-use crate::grants::{GrantSet, Pattern, held};
+use crate::grants::{GrantSet, MAX_NESTING, Pattern, held};
 use crate::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId, OnceKey};
 use crate::mailbox::{
-    Accepted, Arrival, Entry, EntryState, Lane, MAX_CONTROL, MAX_NORMAL, Occurrence,
+    Accepted, Arrival, Entry, EntryState, Issuer, Lane, MAX_CONTROL, MAX_NORMAL, Occurrence,
 };
 use crate::{Config, Rule};
 
@@ -48,9 +48,15 @@ pub struct MissionRecord {
     pub parent: MissionId,
     pub kept: bool,
     pub status: Status,
+    /// Awake seconds when the end began.
     pub ending_since: Option<u64>,
     pub ending_outcome: Option<Outcome>,
     pub outcome: Option<Outcome>,
+    /// Why it ended `failed`, when the kernel ended it (an ephemeral mission whose
+    /// first start never ran).
+    pub outcome_reason: Option<String>,
+    /// Levels below root: root is 0, its children 1.
+    pub depth: usize,
     pub pause_reason: Option<PauseReason>,
     pub revision: u64,
     /// The number of the mission's current claim by a host; 1 until a mission can
@@ -76,6 +82,7 @@ impl MissionRecord {
         kept: bool,
         grants: GrantSet,
         parent_held: &GrantSet,
+        depth: usize,
     ) -> Self {
         let held = held(&grants, parent_held);
         Self {
@@ -87,6 +94,8 @@ impl MissionRecord {
             ending_since: None,
             ending_outcome: None,
             outcome: None,
+            outcome_reason: None,
+            depth,
             pause_reason: None,
             revision: 0,
             claim: 1,
@@ -138,18 +147,25 @@ impl ChildStatus {
 pub struct ChildRow {
     pub mission: MissionId,
     pub name: ChildName,
-    pub child: Option<ChildRef>,
+    /// Never empty: a start mints it when it is planned.
+    pub child: ChildRef,
     pub kind: ChildKind,
     pub restart: Restart,
     pub max_restarts: u32,
     pub window_secs: u64,
+    /// Automatic restarts within the open window.
     pub restarts: u32,
-    pub window_start: u64,
+    /// Awake seconds when the restart window opened, at the first restart after the
+    /// previous window closed.
+    pub window_start: Option<u64>,
     pub generation: u32,
     pub status: ChildStatus,
     pub exit_reason: Option<Outcome>,
     pub start_fx: Option<EffectKey>,
     pub prompt: PromptRef,
+    /// The start's harness and folder, which a restart carries over.
+    pub harness: Option<String>,
+    pub cwd: Option<String>,
 }
 
 /// A child's stay in a mission from a log sequence on, so an event is routed to the
@@ -218,6 +234,20 @@ pub struct StepRow {
     pub effects: Vec<EffectKey>,
 }
 
+/// Which clock a timer's due time is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Clock {
+    Awake,
+    Calendar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timer {
+    pub due: u64,
+    pub clock: Clock,
+}
+
 /// Every kernel table, in memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tables {
@@ -227,6 +257,10 @@ pub struct Tables {
     pub keys: BTreeMap<(MissionId, String), u64>,
     pub next_seq: u64,
     pub children: BTreeMap<(MissionId, ChildName), ChildRow>,
+    /// The highest generation each child name of a mission has had. It outlives the
+    /// row (a move or a hand-over removes the row), so a name used again continues
+    /// counting and its events never take an earlier generation's keys.
+    pub generations: BTreeMap<(MissionId, ChildName), u32>,
     pub stays: Vec<Stay>,
     /// Keyed by mission, claim, and step.
     pub steps: BTreeMap<(MissionId, u64, u64), StepRow>,
@@ -234,7 +268,7 @@ pub struct Tables {
     pub effects: BTreeMap<(MissionId, EffectKey), EffectRow>,
     pub once: BTreeMap<(MissionId, OnceKey), EffectKey>,
     pub decisions: BTreeMap<DecisionId, Decision>,
-    pub timers: BTreeMap<(MissionId, String), u64>,
+    pub timers: BTreeMap<(MissionId, String), Timer>,
     /// Fuel reserved for a session in a kept mission, one owner at a time.
     pub reservations: BTreeMap<(MissionId, ChildRef), u64>,
     /// The shared event log (the kernel appends moves and reads the rest).
@@ -258,6 +292,7 @@ impl Tables {
             true,
             root_grants.clone(),
             &root_grants,
+            0,
         );
         record.held = root_grants;
         tables.missions.insert(root, record);
@@ -265,29 +300,37 @@ impl Tables {
     }
 
     /// Adds a mission (as `mission.start` or the person would) with its
-    /// `mission.started` entry, in one transaction.
+    /// `mission.started` entry, in one transaction. Refused when the parent is
+    /// missing, the mission would sit more than [`MAX_NESTING`] levels below root,
+    /// or what it would hold has more grants than the bound.
     pub fn create_mission(
         &mut self,
         id: MissionId,
         parent: MissionId,
         kept: bool,
         grants: GrantSet,
-        at: u64,
+        calendar: u64,
         config: &Config,
     ) -> Option<()> {
         if self.missions.contains_key(&id) {
             return None;
         }
-        let parent_held = self.missions.get(&parent)?.held.clone();
-        let record = MissionRecord::new(id.clone(), parent, kept, grants, &parent_held);
+        let parent_record = self.missions.get(&parent)?;
+        let depth = parent_record.depth.saturating_add(1);
+        let record =
+            MissionRecord::new(id.clone(), parent, kept, grants, &parent_record.held, depth);
+        if depth > MAX_NESTING || !record.held.bounded() {
+            return None;
+        }
         self.missions.insert(id.clone(), record);
         self.accept(
             Arrival {
                 mission: id.clone(),
+                issuer: Issuer::kernel(),
                 occurrence: Occurrence::Started,
                 subject: id.address(),
                 body: Value::Null,
-                at,
+                at: calendar,
                 coalesce_state: false,
                 hold: None,
             },
@@ -296,17 +339,51 @@ impl Tables {
         Some(())
     }
 
+    /// Raises `mission`'s revision: every transaction that writes a row a step reads
+    /// does, so a step prepared before it does not commit.
+    pub fn touch(&mut self, mission: &MissionId) {
+        if let Some(r) = self.missions.get_mut(mission) {
+            r.revision = r.revision.saturating_add(1);
+        }
+    }
+
+    /// Writes a child row and raises its name's generation floor.
+    pub fn put_child(&mut self, row: ChildRow) {
+        let key = (row.mission.clone(), row.name.clone());
+        let floor = self.generations.entry(key.clone()).or_insert(0);
+        *floor = (*floor).max(row.generation);
+        self.children.insert(key, row);
+    }
+
+    /// The generation a new start of `name` in `mission` takes.
+    #[must_use]
+    pub fn next_generation(&self, mission: &MissionId, name: &ChildName, config: &Config) -> u32 {
+        let key = (mission.clone(), name.clone());
+        let row = self.children.get(&key).map_or(0, |r| r.generation);
+        let floor = if config.on(Rule::GenerationFloor) {
+            self.generations.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        row.max(floor).saturating_add(1)
+    }
+
+    /// The newest record of a Decision's request.
+    #[must_use]
+    pub fn decision_for(&self, request: &str) -> Option<&Decision> {
+        self.decisions
+            .values()
+            .filter(|d| d.request == request)
+            .max_by_key(|d| d.reopen)
+    }
+
     /// The mission that holds `child` now.
     #[must_use]
     pub fn parent_of(&self, child: &ChildRef) -> Option<&ChildRow> {
         self.children
             .values()
-            .find(|row| row.child.as_ref() == Some(child) && row.status != ChildStatus::Handed)
-            .or_else(|| {
-                self.children
-                    .values()
-                    .find(|row| row.child.as_ref() == Some(child))
-            })
+            .find(|row| &row.child == child && row.status != ChildStatus::Handed)
+            .or_else(|| self.children.values().find(|row| &row.child == child))
     }
 
     /// The child row and mission a session belonged to at log sequence `seq`.
@@ -478,6 +555,7 @@ impl Tables {
         held: Option<(String, ChildName)>,
     ) -> u64 {
         let seq = self.take_seq();
+        let issuer = arrival.issuer.clone();
         let log_seq = match &arrival.occurrence {
             Occurrence::Log { seq, .. } | Occurrence::Moved { seq, .. } => Some(*seq),
             Occurrence::Child {
@@ -498,6 +576,7 @@ impl Tables {
             seq,
             Entry {
                 seq,
+                issuer,
                 ready: seq,
                 mission: arrival.mission,
                 lane: arrival.occurrence.lane(),
@@ -534,13 +613,11 @@ impl Tables {
     }
 
     /// The entry the next step of `mission` consumes: the lowest `ready` on the control
-    /// lane, else (unless paused) the lowest `ready` on the normal lane.
+    /// lane, else (unless paused) the lowest `ready` on the normal lane. An ended
+    /// mission takes only its re-open.
     #[must_use]
     pub fn next_entry(&self, mission: &MissionId, config: &Config) -> Option<&Entry> {
         let record = self.missions.get(mission)?;
-        if record.status == Status::Ended {
-            return None;
-        }
         let pending = |lane: Option<Lane>| {
             self.mailbox
                 .values()
@@ -551,11 +628,33 @@ impl Tables {
                 })
                 .min_by_key(|e| e.ready)
         };
+        if record.status == Status::Ended {
+            return self
+                .mailbox
+                .values()
+                .filter(|e| {
+                    &e.mission == mission
+                        && e.state == EntryState::Pending
+                        && matches!(
+                            e.occurrence,
+                            Occurrence::Control {
+                                command: crate::mailbox::Control::Reopened,
+                                ..
+                            }
+                        )
+                })
+                .min_by_key(|e| e.ready);
+        }
+        let paused = record.status == Status::Paused;
         if !config.on(Rule::ControlFirst) {
-            return pending(None);
+            return if paused {
+                pending(Some(Lane::Control))
+            } else {
+                pending(None)
+            };
         }
         pending(Some(Lane::Control)).or_else(|| {
-            if record.status == Status::Paused {
+            if paused {
                 None
             } else {
                 pending(Some(Lane::Normal))

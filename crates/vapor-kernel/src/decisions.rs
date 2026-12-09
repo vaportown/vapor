@@ -98,7 +98,12 @@ pub struct Answer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
+    /// Its own id, which names it everywhere and never changes.
     pub id: DecisionId,
+    /// The asker's request id. (`request`, `reopen`) is unique, and a request id
+    /// resolves to its record with the highest `reopen`.
+    pub request: String,
+    pub reopen: u32,
     /// The mission whose handlers answer it (root for kernel supervision).
     pub mission: MissionId,
     /// The mission it concerns, which hears the answer and whose end withdraws it.
@@ -112,8 +117,11 @@ pub struct Decision {
     pub stage: Stage,
     pub state: DecisionState,
     pub answer: Option<Answer>,
+    /// Calendar seconds.
     pub deadline: Option<u64>,
     pub on_deadline: Option<String>,
+    /// Why it was withdrawn (`ended`, `moved`, `observed`).
+    pub reason: Option<String>,
 }
 
 /// What a Decision asks, before it is a record.
@@ -130,8 +138,14 @@ pub struct Ask {
 impl Ask {
     /// The `uncertain_outcome` Decision for an effect whose result is unknown. For a
     /// command that is not repeat-safe, `it_did_not` and `retry` are the person's.
+    /// `calendar` is the calendar time it is asked at.
     #[must_use]
-    pub fn uncertain_outcome(about: String, repeat_safe: bool, now: u64, config: &Config) -> Self {
+    pub fn uncertain_outcome(
+        about: String,
+        repeat_safe: bool,
+        calendar: u64,
+        config: &Config,
+    ) -> Self {
         let person = !repeat_safe && config.on(Rule::PersonSaysItDidNot);
         Self {
             kind: DecisionKind::UncertainOutcome,
@@ -143,14 +157,20 @@ impl Ask {
                 Choice::new("leave_unknown", true, false),
             ],
             stages: vec![Stage::Rules, Stage::Program, Stage::Manager, Stage::Person],
-            deadline: Some(now.saturating_add(7 * 24 * 3600)),
+            deadline: Some(calendar.saturating_add(7 * 24 * 3600)),
             on_deadline: Some("leave_unknown".to_owned()),
         }
     }
 
-    /// A `supervision` Decision, which only the person answers.
+    /// A `supervision` Decision, which only the person answers, with a deadline a
+    /// day after `calendar`.
     #[must_use]
-    pub fn supervision(about: String, choices: &[(&str, bool)], default: &str, now: u64) -> Self {
+    pub fn supervision(
+        about: String,
+        choices: &[(&str, bool)],
+        default: &str,
+        calendar: u64,
+    ) -> Self {
         Self {
             kind: DecisionKind::Supervision,
             about,
@@ -159,22 +179,27 @@ impl Ask {
                 .map(|(id, safe)| Choice::new(id, *safe, true))
                 .collect(),
             stages: vec![Stage::Person],
-            deadline: Some(now.saturating_add(24 * 3600)),
+            deadline: Some(calendar.saturating_add(24 * 3600)),
             on_deadline: Some(default.to_owned()),
         }
     }
 }
 
 impl Decision {
-    /// A new open Decision at its first stage that the answering mission may enter.
+    /// Record `reopen` of `request`, open at its first stage that the answering
+    /// mission may enter (its `decide` grant) and that is live: a mission that is not
+    /// active cannot answer, so its Decisions start at the person.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
-        id: DecisionId,
+        request: &str,
+        reopen: u32,
         mission: MissionId,
         concerns: MissionId,
         asked_by: Asker,
         ask: Ask,
         grants: &GrantSet,
+        answering_active: bool,
     ) -> Self {
         let stages: Vec<Stage> = if ask.kind.person_only() {
             vec![Stage::Person]
@@ -184,10 +209,12 @@ impl Decision {
         let stage = stages
             .iter()
             .copied()
-            .find(|s| *s == Stage::Person || grants.decides(ask.kind))
+            .find(|s| *s == Stage::Person || (answering_active && grants.decides(ask.kind)))
             .unwrap_or(Stage::Person);
         Self {
-            id,
+            id: DecisionId::mint(request, reopen),
+            request: request.to_owned(),
+            reopen,
             mission,
             concerns,
             asked_by,
@@ -200,6 +227,7 @@ impl Decision {
             answer: None,
             deadline: ask.deadline,
             on_deadline: ask.on_deadline,
+            reason: None,
         }
     }
 
@@ -228,12 +256,13 @@ pub enum AnswerRefused {
 
 /// The conditional answer: it applies only while the Decision is open and at the
 /// answering stage, with a choice that is offered and allowed for that stage.
-/// `answering` is the grant set of the answering mission for a non-person stage.
+/// `may_decide` is whether the answering mission holds the `decide` grant for the
+/// kind now, read inside the write.
 pub fn check_answer(
     decision: &Decision,
     stage: Stage,
     choice: &str,
-    answering: Option<&GrantSet>,
+    may_decide: bool,
     config: &Config,
 ) -> Result<Answer, AnswerRefused> {
     if config.on(Rule::ConditionalAnswer) {
@@ -260,8 +289,7 @@ pub fn check_answer(
             if offered.person || decision.kind.person_only() {
                 return Err(AnswerRefused::PersonOnly);
             }
-            if config.on(Rule::DecideGrant) && !answering.is_some_and(|g| g.decides(decision.kind))
-            {
+            if config.on(Rule::DecideGrant) && !may_decide {
                 return Err(AnswerRefused::NoDecideGrant);
             }
         }
@@ -272,7 +300,7 @@ pub fn check_answer(
     })
 }
 
-/// A stage passes (no answer, an error, a timeout, an invalid choice): the Decision
+/// A stage passes (no answer, an error, a timeout, a refused answer): the Decision
 /// moves to the next stage in its list, never backward.
 pub fn pass(decision: &mut Decision) {
     if decision.state != DecisionState::Open {
@@ -285,4 +313,17 @@ pub fn pass(decision: &mut Decision) {
         .find(|s| *s > decision.stage)
         .unwrap_or(Stage::Person);
     decision.stage = next;
+}
+
+/// Passes every stage before `stage`, which then holds the Decision: within one step
+/// the rules, the program, and the manager run in that order, so a later stage that
+/// answers means each earlier one did not.
+pub fn pass_to(decision: &mut Decision, stage: Stage) {
+    while decision.state == DecisionState::Open && decision.stage < stage {
+        let before = decision.stage;
+        pass(decision);
+        if decision.stage == before {
+            return;
+        }
+    }
 }

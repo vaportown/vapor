@@ -138,11 +138,18 @@ pub enum Restart {
 pub struct ChildSpec {
     pub name: ChildName,
     pub restart: Restart,
+    /// Automatic restarts allowed within one window.
     pub max_restarts: u32,
+    /// The window's length in awake seconds, opened at the first restart.
     pub window_secs: u64,
+    /// The harness it runs (`claude:home`), checked against the grant's `harness`.
+    pub harness: Option<String>,
+    /// The folder it works in, checked against the grant's `paths`.
+    pub cwd: Option<String>,
 }
 
 impl ChildSpec {
+    /// Restarts 3 in 3,600 seconds, no harness or folder named.
     #[must_use]
     pub fn new(name: ChildName, restart: Restart) -> Self {
         Self {
@@ -150,6 +157,8 @@ impl ChildSpec {
             restart,
             max_restarts: 3,
             window_secs: 3600,
+            harness: None,
+            cwd: None,
         }
     }
 }
@@ -306,6 +315,15 @@ impl Intent {
         }
     }
 
+    /// The harness and folder a grant's `harness` and `paths` restrict.
+    #[must_use]
+    pub fn harness_and_path(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Self::SessionStart { child, .. } => (child.harness.as_deref(), child.cwd.as_deref()),
+            _ => (None, None),
+        }
+    }
+
     /// SHA-256 of the command and its arguments in canonical form (sorted keys).
     #[must_use]
     pub fn digest(&self) -> String {
@@ -376,6 +394,8 @@ pub enum Reason {
     Paused,
     Moved,
     Duplicate,
+    /// A start under a name whose child is live.
+    NameTaken,
     EphemeralDone,
     /// The queued request was fenced: cancelled before anyone took it.
     Cancelled,
@@ -393,14 +413,37 @@ pub enum ResolvedBy {
     Decision(DecisionId),
 }
 
-/// Who produced an effect in the step.
+/// Whose authority an effect carries. The kernel stamps it: a handler's effects
+/// carry that handler's stage, and a `command` entry's effects carry its issuer. A
+/// handler never chooses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Origin {
     Kernel,
     Rule(String),
     Program,
     Manager,
+    /// A `command` the person issued.
     Person,
+    /// A `command` a session issued, which acts as that session.
+    Session(ChildRef),
+    /// A message a global rule of root's sent.
+    RootRule(String),
+}
+
+impl Origin {
+    /// The Decision stage an answer with this authority is written at; `None` for
+    /// authority that answers no Decision from a step.
+    #[must_use]
+    pub fn stage(&self) -> Option<crate::decisions::Stage> {
+        use crate::decisions::Stage;
+        match self {
+            Self::Rule(_) => Some(Stage::Rules),
+            Self::Program => Some(Stage::Program),
+            Self::Manager => Some(Stage::Manager),
+            Self::Person => Some(Stage::Person),
+            Self::Kernel | Self::Session(_) | Self::RootRule(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +457,9 @@ pub struct EffectRow {
     pub origin: Origin,
     pub once: Option<OnceKey>,
     pub subjects: Vec<Subject>,
+    /// For a start: the child id minted when it was planned, which the executor
+    /// creates the session under.
+    pub child: Option<ChildRef>,
     pub state: EffectState,
     pub reason: Option<Reason>,
     pub result: Option<Value>,

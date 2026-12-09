@@ -227,18 +227,33 @@ fn meet_patterns(
     out
 }
 
+/// The most grants a held set may have. A meet down a chain of missions keeps only
+/// grants that no other grant of the set covers, so the set does not grow as a
+/// product; a start or save whose held set would be larger is refused (`grant`).
+pub const MAX_GRANTS: usize = 32;
+
+/// How many levels below root a child mission may sit. A `mission.start` that would
+/// go deeper is refused (`grant`).
+pub const MAX_NESTING: usize = 4;
+
 /// A set of grants; it permits an act if one grant matches every field of the act.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantSet(pub Vec<Grant>);
 
-/// What an effect asks of a grant set.
+/// What an effect asks of a grant set. Every field a grant can restrict is here, so
+/// the check compares the whole grant, not its family and scope alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Act<'a> {
     /// `family.verb`, e.g. `session.start`.
     pub command: &'a str,
     /// The record it targets, e.g. `mission/self/child/fix`.
     pub target: &'a str,
+    /// The harness a start runs (`claude:home`), when the effect names one.
     pub harness: Option<&'a str>,
+    /// The folder a start works in, when the effect names one.
+    pub path: Option<&'a str>,
+    /// Calendar seconds now, for `until`.
+    pub at: u64,
 }
 
 impl GrantSet {
@@ -266,15 +281,31 @@ impl GrantSet {
             .all(|g| parent.0.iter().any(|h| g.within_parent(h)))
     }
 
-    /// The largest set within both.
+    /// The largest set within both, without grants another grant of it covers.
     #[must_use]
     pub fn meet(&self, other: &GrantSet) -> GrantSet {
-        GrantSet(
-            self.0
+        let all: Vec<Grant> = self
+            .0
+            .iter()
+            .flat_map(|g| other.0.iter().filter_map(|h| g.meet(h)))
+            .collect();
+        let mut kept: Vec<Grant> = Vec::new();
+        for (i, g) in all.iter().enumerate() {
+            let covered = all
                 .iter()
-                .flat_map(|g| other.0.iter().filter_map(|h| g.meet(h)))
-                .collect(),
-        )
+                .enumerate()
+                .any(|(j, h)| j != i && g.within(h) && (!h.within(g) || j < i));
+            if !covered {
+                kept.push(g.clone());
+            }
+        }
+        GrantSet(kept)
+    }
+
+    /// Whether the set is within [`MAX_GRANTS`].
+    #[must_use]
+    pub fn bounded(&self) -> bool {
+        self.0.len() <= MAX_GRANTS
     }
 
     #[must_use]
@@ -283,9 +314,17 @@ impl GrantSet {
             g.family.iter().any(|f| f.matches(act.command))
                 && scope_within(&Pattern::new(act.target), &g.scope)
                 && match (&g.harness, act.harness) {
+                    (None, _) => true,
                     (Some(allowed), Some(h)) => allowed.iter().any(|p| p.matches(h)),
-                    _ => true,
+                    (Some(_), None) => false,
                 }
+                && match (&g.paths, act.path) {
+                    (None, _) => true,
+                    (Some(allowed), Some(p)) => allowed.iter().any(|q| path_under(p, q)),
+                    (Some(_), None) => false,
+                }
+                && g.until.is_none_or(|until| act.at <= until)
+                && g.fuel != Some(0)
         })
     }
 

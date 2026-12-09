@@ -1,21 +1,23 @@
 //! The kernel's other transactions: routing the log into mailboxes, starting and
 //! settling effects, answering Decisions, firing timers, wrapper reports, the
 //! reconciliation of children at start-up, and moving a child between missions.
-//! Each checks first and writes after, so a refused one changed nothing.
+//! Each checks first and writes after, so a refused one changed nothing, and each
+//! that writes a row a step reads raises that mission's revision.
 
 use serde_json::{Value, json};
 
 use crate::decisions::{
     Answer, AnswerRefused, Ask, Asker, Decision, DecisionKind, DecisionState, Stage, check_answer,
+    pass,
 };
-use crate::effects::{Class, EffectState, Intent, Outcome, Reason, ResolvedBy, Settle};
-use crate::grants::GrantSet;
+use crate::effects::{Class, EffectState, Outcome, Reason, ResolvedBy, Settle};
 use crate::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
 use crate::mailbox::{
-    Accepted, Arrival, ChildChange, DecisionEvent, EffectResult, Occurrence, RESERVED_FAMILIES,
+    Accepted, Arrival, ChildChange, Control, DecisionEvent, EffectResult, EntryState, Issuer,
+    Occurrence, RESERVED_FAMILIES,
 };
-use crate::tables::{ChildKind, ChildStatus, LogKind, Status, Stay, Tables};
-use crate::{Config, Rule};
+use crate::tables::{ChildKind, ChildRow, ChildStatus, Clock, LogKind, Status, Stay, Tables};
+use crate::{Config, Now, Rule};
 
 /// How many log events one router transaction routes at most.
 pub const ROUTE_BATCH: usize = 16;
@@ -29,6 +31,7 @@ fn arrival(
 ) -> Arrival {
     Arrival {
         mission: mission.clone(),
+        issuer: Issuer::kernel(),
         occurrence,
         subject,
         body,
@@ -182,17 +185,16 @@ pub(crate) fn outcome_word(o: Outcome) -> &'static str {
     }
 }
 
-/// Why a start, a settle, or a move changed nothing.
+/// Why a start, a settle, or a report changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     NoRow,
     NotPlanned,
-    /// A result is already written.
+    /// A result is already written, or this result may not replace it.
     Settled,
     /// The report's generation is below the row's: the wrapper is fenced and exits.
     Fenced,
     NoChild,
-    Target,
 }
 
 /// The loop takes a `planned` outside row and writes it `started`, re-checking what
@@ -204,7 +206,7 @@ pub fn start(
     tables: &mut Tables,
     mission: &MissionId,
     key: EffectKey,
-    at: u64,
+    now: Now,
     config: &Config,
 ) -> Result<Option<Reason>, Refused> {
     let row = tables
@@ -222,13 +224,23 @@ pub fn start(
         .get(mission)
         .map_or(Status::Ended, |r| r.status);
     let mut refusal = None;
-    if config.on(Rule::StartChecksParent)
-        && let Some(child) = intent.target_child()
-        && tables
-            .parent_of(child)
-            .is_none_or(|r| &r.mission != mission)
-    {
-        refusal = Some(Reason::Moved);
+    if config.on(Rule::StartChecksParent) {
+        let still_ours = if command == crate::effects::Command::SessionStart {
+            // A start (or restart) acts on the row it planned, under its minted id.
+            tables
+                .children
+                .values()
+                .any(|r| &r.mission == mission && r.start_fx == Some(key))
+        } else {
+            intent.target_child().is_none_or(|child| {
+                tables
+                    .parent_of(child)
+                    .is_some_and(|r| &r.mission == mission)
+            })
+        };
+        if !still_ours {
+            refusal = Some(Reason::Moved);
+        }
     }
     if refusal.is_none() && command.start_bearing() && status != Status::Active {
         let ending_ok = status == Status::Ending && !config.on(Rule::NoStartWhileEnding);
@@ -252,13 +264,14 @@ pub fn start(
         refusal = Some(Reason::Duplicate);
         first = Some(*claimed);
     }
+    tables.touch(mission);
     if let Some(reason) = refusal {
         if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
             row.state = EffectState::Failed;
             row.reason = Some(reason.clone());
             row.result = first.map(|f| json!({ "first": f.to_string() }));
         }
-        result_entry(tables, mission, key, EffectResult::Failed, at, config);
+        result_entry(tables, mission, key, EffectResult::Failed, now, config);
         return Ok(Some(reason));
     }
     if let Some(once) = once {
@@ -270,21 +283,25 @@ pub fn start(
     Ok(None)
 }
 
-fn result_entry(
+pub(crate) fn result_entry(
     tables: &mut Tables,
     mission: &MissionId,
     key: EffectKey,
     result: EffectResult,
-    at: u64,
+    now: Now,
     config: &Config,
 ) {
     let Some(row) = tables.effects.get(&(mission.clone(), key)) else {
         return;
     };
+    let reason = row
+        .reason
+        .as_ref()
+        .and_then(|r| serde_json::to_value(r).ok());
     let body = json!({
         "key": key.to_string(),
         "command": row.command.name(),
-        "reason": row.reason.as_ref().map(|r| format!("{r:?}")),
+        "reason": reason,
         "result": row.result,
     });
     tables.accept(
@@ -293,7 +310,7 @@ fn result_entry(
             Occurrence::Effect { key, result },
             key.address(mission),
             body,
-            at,
+            now.calendar,
         ),
         config,
     );
@@ -301,14 +318,16 @@ fn result_entry(
 
 /// Writes an outside or model effect's result, with its entry, in one transaction:
 /// from `started` (the executor's answer or the observation at start-up), or from
-/// `unknown` by a later exact observation. A result once written never changes
-/// otherwise. An `unknown` result opens the `uncertain_outcome` Decision.
+/// `unknown` by a later exact observation: that it happened, or `failed` only after
+/// the fence cancelled the request. A result once written never changes otherwise.
+/// An `unknown` result opens the `uncertain_outcome` Decision; an observation that
+/// resolves one withdraws it.
 pub fn settle(
     tables: &mut Tables,
     mission: &MissionId,
     key: EffectKey,
     result: Settle,
-    at: u64,
+    now: Now,
     config: &Config,
 ) -> Result<(), Refused> {
     let row = tables
@@ -317,7 +336,8 @@ pub fn settle(
         .ok_or(Refused::NoRow)?;
     let from_unknown = row.state == EffectState::Unknown;
     match (row.state, &result) {
-        (EffectState::Started, _) | (EffectState::Unknown, Settle::Ok(_) | Settle::Failed(_)) => {}
+        (EffectState::Started, _)
+        | (EffectState::Unknown, Settle::Ok(_) | Settle::Failed(Reason::Cancelled)) => {}
         _ => return Err(Refused::Settled),
     }
     let command = row.command;
@@ -347,6 +367,7 @@ pub fn settle(
             Some(EffectResult::Unknown),
         ),
     };
+    tables.touch(mission);
     if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
         row.state = state;
         row.reason = reason;
@@ -362,40 +383,42 @@ pub fn settle(
         for d in tables.decisions.values_mut() {
             if d.about == about && d.state == DecisionState::Open {
                 d.state = DecisionState::Withdrawn;
+                d.reason = Some("observed".to_owned());
             }
         }
     }
-    if state == EffectState::Ok
-        && command == crate::effects::Command::SessionStart
-        && let Some(session) = value
+    if state == EffectState::Ok && command == crate::effects::Command::SessionStart {
+        let session = value
             .as_ref()
             .and_then(|v| v.get("session"))
             .and_then(Value::as_str)
             .and_then(|s| ChildRef::parse(s).ok())
-    {
+            .unwrap_or_else(|| ChildRef::minted_session(mission, key));
         dispatched(tables, mission, key, &session, 0, config);
     }
     if let Some(entry) = entry {
-        result_entry(tables, mission, key, entry, at, config);
+        result_entry(tables, mission, key, entry, now, config);
     }
     if state == EffectState::Unknown {
         let about = key.address(mission);
-        let ask = Ask::uncertain_outcome(about.clone(), command.repeat_safe(), at, config);
-        let id = DecisionId::from_request(&about);
-        let grants = tables
-            .missions
-            .get(mission)
-            .map(|r| r.held.clone())
-            .unwrap_or_default();
+        let ask =
+            Ask::uncertain_outcome(about.clone(), command.repeat_safe(), now.calendar, config);
+        let (grants, active) = tables.missions.get(mission).map_or_else(
+            || (crate::grants::GrantSet::default(), false),
+            |r| (r.held.clone(), r.status == Status::Active),
+        );
         let d = Decision::open(
-            id.clone(),
+            &about,
+            0,
             mission.clone(),
             mission.clone(),
             Asker::Kernel,
             ask,
             &grants,
+            active,
         );
         let asked = d.stage != Stage::Person;
+        let id = d.id.clone();
         tables.decisions.entry(id.clone()).or_insert(d);
         if asked {
             tables.accept(
@@ -407,7 +430,7 @@ pub fn settle(
                     },
                     about,
                     Value::Null,
-                    at,
+                    now.calendar,
                 ),
                 config,
             );
@@ -416,9 +439,11 @@ pub fn settle(
     Ok(())
 }
 
-/// The executor wrote a keyed session record for a start: the child row now names it,
-/// the router routes its events to this mission from here on, and a kept mission
-/// reserves fuel for it.
+/// The executor wrote a keyed session record for a start. It finds the child row by
+/// the child id the start minted, wherever the row is now (under root, if the end's
+/// hand-over took it while the start was in flight): the row names the record, the
+/// router routes its events to the row's mission from here on, and a kept mission
+/// reserves fuel for it. A record other than the minted one is a continuation's.
 pub fn dispatched(
     tables: &mut Tables,
     mission: &MissionId,
@@ -427,41 +452,50 @@ pub fn dispatched(
     reserve: u64,
     config: &Config,
 ) {
-    let name = tables
-        .children
-        .values()
-        .find(|r| &r.mission == mission && r.start_fx == Some(key))
-        .map(|r| r.name.clone());
-    let Some(name) = name else {
+    let minted = ChildRef::minted_session(mission, key);
+    let Some(row) = tables
+        .parent_of(&minted)
+        .filter(|r| r.start_fx == Some(key))
+        .cloned()
+    else {
         return;
     };
     if tables
         .stays
         .iter()
-        .any(|s| &s.child == session && &s.mission == mission)
+        .any(|s| &s.child == session && s.mission == row.mission)
     {
         return;
     }
-    if let Some(row) = tables.children.get_mut(&(mission.clone(), name.clone())) {
-        if row.child.as_ref().is_some_and(|old| old != session) && !config.on(Rule::LogicalChild) {
-            // A row keyed by the session record: a continuation is a new row, and its
-            // restarts start again from zero.
-            row.restarts = 0;
-        }
-        row.child = Some(session.clone());
+    // A record that is already another row's child is never a second parent's.
+    if tables
+        .children
+        .values()
+        .any(|r| &r.child == session && r.status.live() && r.mission != row.mission)
+    {
+        return;
     }
+    let mut after = row.clone();
+    if &row.child != session && !config.on(Rule::LogicalChild) {
+        // A row keyed by the session record: a continuation is a new row, and its
+        // restarts start again from zero.
+        after.restarts = 0;
+    }
+    after.child = session.clone();
     tables.stays.push(Stay {
         child: session.clone(),
-        mission: mission.clone(),
-        name,
+        mission: row.mission.clone(),
+        name: row.name.clone(),
         from_seq: tables.log.len() as u64 + 1,
     });
-    let kept = tables.missions.get(mission).is_some_and(|r| r.kept);
+    let kept = tables.missions.get(&row.mission).is_some_and(|r| r.kept);
     if kept && reserve > 0 {
         tables
             .reservations
-            .insert((mission.clone(), session.clone()), reserve);
+            .insert((row.mission.clone(), session.clone()), reserve);
     }
+    tables.touch(&row.mission);
+    tables.put_child(after);
 }
 
 /// What a wrapper reports about its session.
@@ -479,7 +513,7 @@ pub fn report(
     session: &ChildRef,
     generation: u32,
     report: Report,
-    at: u64,
+    now: Now,
     config: &Config,
 ) -> Result<u64, Refused> {
     let row = tables.parent_of(session).ok_or(Refused::NoChild)?;
@@ -492,7 +526,7 @@ pub fn report(
         Report::NeedsYou(on) => LogKind::NeedsYou { on, generation },
         Report::Ended(reason) => LogKind::SessionEnded { generation, reason },
     };
-    Ok(tables.append_log(kind, Some(session.clone()), Some(mission), at))
+    Ok(tables.append_log(kind, Some(session.clone()), Some(mission), now.calendar))
 }
 
 /// What start-up reconciliation found for a session child.
@@ -513,21 +547,19 @@ pub fn reconcile(
     mission: &MissionId,
     name: &ChildName,
     found: Reconciled,
-    at: u64,
+    now: Now,
     config: &Config,
 ) {
     let Some(row) = tables.children.get(&(mission.clone(), name.clone())) else {
         return;
     };
-    if row.kind != ChildKind::Session || !row.status.live() || row.child.is_none() {
+    // A child still starting has no session to observe: its start's own result
+    // settles it.
+    if row.kind != ChildKind::Session || !row.status.live() || row.status == ChildStatus::Starting {
         return;
     }
     let generation = row.generation;
-    let subject = row
-        .child
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    let subject = row.child.to_string();
     let was_lost = row.status == ChildStatus::Lost;
     let (change, body) = match found {
         Reconciled::Fine => return,
@@ -550,30 +582,67 @@ pub fn reconcile(
             },
             subject,
             body,
-            at,
+            now.calendar,
         ),
         config,
     );
 }
 
-/// Answers a Decision by the conditional write, and in the same transaction tells the
-/// mission it concerns and carries out the consequence the kernel owns.
-pub fn answer(
+/// The person's answer, from the person's own route: the conditional write at the
+/// person stage, and in the same transaction the consequence the kernel owns and the
+/// entry that tells the mission it concerns.
+pub fn answer_as_person(
+    tables: &mut Tables,
+    id: &DecisionId,
+    choice: &str,
+    now: Now,
+    config: &Config,
+) -> Result<(), AnswerRefused> {
+    answer_at(tables, id, Stage::Person, choice, now, config)
+}
+
+/// The conditional write at `stage`. For a handler stage, whether the answering
+/// mission may decide this kind is read here, at write time, from what it holds; a
+/// refused handler-stage answer passes the Decision on, so no rule keeps it from the
+/// person.
+pub(crate) fn answer_at(
     tables: &mut Tables,
     id: &DecisionId,
     stage: Stage,
     choice: &str,
-    answering: Option<&GrantSet>,
-    at: u64,
+    now: Now,
     config: &Config,
 ) -> Result<(), AnswerRefused> {
     let d = tables.decisions.get(id).ok_or(AnswerRefused::NotOffered)?;
-    let answer = check_answer(d, stage, choice, answering, config)?;
-    write_answer(tables, id, answer, at, config);
-    Ok(())
+    let may_decide = tables
+        .missions
+        .get(&d.mission)
+        .is_some_and(|r| r.held.decides(d.kind))
+        || (d.kind == DecisionKind::Question && d.asked_by == Asker::Mission(d.mission.clone()));
+    match check_answer(d, stage, choice, may_decide, config) {
+        Ok(answer) => {
+            write_answer(tables, id, answer, now, config);
+            Ok(())
+        }
+        Err(refused) => {
+            let handler_stage = matches!(stage, Stage::Rules | Stage::Program | Stage::Manager);
+            if handler_stage
+                && config.on(Rule::StagesPass)
+                && let Some(d) = tables.decisions.get_mut(id)
+                && d.state == DecisionState::Open
+                && d.stage == stage
+            {
+                pass(d);
+                let mission = d.mission.clone();
+                tables.touch(&mission);
+            }
+            Err(refused)
+        }
+    }
 }
 
-fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, at: u64, config: &Config) {
+#[allow(clippy::too_many_lines)]
+fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, now: Now, config: &Config) {
     let Some(d) = tables.decisions.get_mut(id) else {
         return;
     };
@@ -581,13 +650,23 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, at: u64, c
     d.answer = Some(answer.clone());
     let d = d.clone();
     let concerns = d.concerns.clone();
+    tables.touch(&d.mission);
+    tables.touch(&concerns);
     let child_name = d
         .about
         .split_once("#child=")
-        .and_then(|(_, n)| ChildName::parse(n).ok());
+        .and_then(|(_, n)| ChildName::parse(&n.replace("%2F", "/")).ok());
+    let issuer = if answer.stage == Stage::Person {
+        Issuer::person()
+    } else {
+        Issuer::kernel()
+    };
     match (d.kind, answer.choice.as_str()) {
         (DecisionKind::UncertainOutcome, choice) => {
-            let key = d.about.split_once("#fx=").and_then(|(_, k)| parse_key(k));
+            let key = d
+                .about
+                .split_once("#fx=")
+                .and_then(|(_, k)| k.parse::<EffectKey>().ok());
             if let Some(key) = key
                 && let Some(row) = tables.effects.get_mut(&(concerns.clone(), key))
                 && row.state == EffectState::Unknown
@@ -602,49 +681,83 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, at: u64, c
                 }
                 let did_not = matches!(choice, "it_did_not" | "retry");
                 if choice == "retry" {
-                    let mut intent = row.intent.clone();
-                    if let Intent::SessionStart {
-                        child, generation, ..
-                    } = &mut intent
-                    {
-                        // A retry is a new start of the same child: the step gives it
-                        // the next generation.
-                        let _ = child;
-                        *generation = 0;
-                    }
+                    // A retry is a new start under a new key, by whoever answered.
+                    let intent = row.intent.clone();
                     tables.accept(
-                        arrival(
-                            &concerns,
-                            Occurrence::Command {
-                                request: format!("{id}/retry"),
-                            },
-                            concerns.address(),
-                            json!({ "intent": intent }),
-                            at,
-                        ),
+                        Arrival {
+                            issuer: issuer.clone(),
+                            ..arrival(
+                                &concerns,
+                                Occurrence::Command {
+                                    request: format!("{id}/retry"),
+                                },
+                                concerns.address(),
+                                json!({ "intent": intent }),
+                                now.calendar,
+                            )
+                        },
                         config,
                     );
                 }
                 if did_not
-                    && let Some(child) = tables.children.values_mut().find(|r| {
-                        r.mission == concerns
-                            && r.start_fx == Some(key)
-                            && r.status == ChildStatus::Starting
-                    })
+                    && let Some(child) = tables
+                        .children
+                        .values()
+                        .find(|r| {
+                            r.mission == concerns
+                                && r.start_fx == Some(key)
+                                && r.status == ChildStatus::Starting
+                        })
+                        .cloned()
                 {
-                    // The person says the start did not happen: no process carries it.
-                    child.status = ChildStatus::Exited;
-                    child.exit_reason = Some(Outcome::Failed);
+                    // The start did not happen: no process carries it.
+                    tables.put_child(ChildRow {
+                        status: ChildStatus::Exited,
+                        exit_reason: Some(Outcome::Failed),
+                        ..child
+                    });
                 }
             }
         }
-        (DecisionKind::Supervision, "fence_and_restart") => {
-            if let Some(name) = &child_name
-                && let Some(row) = tables.children.get_mut(&(concerns.clone(), name.clone()))
-                && row.status == ChildStatus::Lost
+        (DecisionKind::Supervision, choice) if d.about.contains("#entry=") => {
+            // The abort's Decision: the step failed three times on one entry.
+            let seq = d
+                .about
+                .rsplit_once("#entry=")
+                .and_then(|(_, s)| s.parse::<u64>().ok());
+            if choice == "retry"
+                && let Some(seq) = seq
+                && let Some(e) = tables.mailbox.get_mut(&seq)
+                && e.state == EntryState::Dropped
             {
-                // The fence: reports from the old generation are refused from now on.
-                row.generation = row.generation.saturating_add(1);
+                e.state = EntryState::Pending;
+                e.attempts = 0;
+                e.reason = None;
+            }
+            if matches!(choice, "retry" | "skip_entry")
+                && let Some(r) = tables.missions.get_mut(&concerns)
+                && r.status == Status::Paused
+            {
+                r.status = Status::Active;
+                r.pause_reason = None;
+            }
+            if choice == "end" {
+                tables.accept(
+                    Arrival {
+                        issuer: issuer.clone(),
+                        ..arrival(
+                            &concerns,
+                            Occurrence::Control {
+                                request: format!("{id}/end"),
+                                command: Control::Ending,
+                            },
+                            concerns.address(),
+                            Value::Null,
+                            now.calendar,
+                        )
+                    },
+                    config,
+                );
             }
         }
         _ => {}
@@ -663,29 +776,20 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, at: u64, c
                 },
                 d.about,
                 body,
-                at,
+                now.calendar,
             ),
             config,
         );
     }
 }
 
-fn parse_key(text: &str) -> Option<EffectKey> {
-    let (claim, rest) = text.split_once(':')?;
-    let (step, index) = rest.split_once('.')?;
-    Some(EffectKey {
-        claim: claim.parse().ok()?,
-        step: step.parse().ok()?,
-        index: index.parse().ok()?,
-    })
-}
-
-/// Every open Decision whose deadline passed takes its safe default, or expires.
-pub fn deadlines(tables: &mut Tables, now: u64, config: &Config) {
+/// Every open Decision whose deadline (calendar time) passed takes its safe default,
+/// or expires.
+pub fn deadlines(tables: &mut Tables, now: Now, config: &Config) {
     let due: Vec<DecisionId> = tables
         .decisions
         .values()
-        .filter(|d| d.state == DecisionState::Open && d.deadline.is_some_and(|t| t <= now))
+        .filter(|d| d.state == DecisionState::Open && d.deadline.is_some_and(|t| t <= now.calendar))
         .map(|d| d.id.clone())
         .collect();
     for id in due {
@@ -694,11 +798,12 @@ pub fn deadlines(tables: &mut Tables, now: u64, config: &Config) {
             .get(&id)
             .and_then(|d| d.on_deadline.clone());
         let answered = default
-            .is_some_and(|c| answer(tables, &id, Stage::Deadline, &c, None, now, config).is_ok());
+            .is_some_and(|c| answer_at(tables, &id, Stage::Deadline, &c, now, config).is_ok());
         if !answered && let Some(d) = tables.decisions.get_mut(&id) {
             d.state = DecisionState::Expired;
             let concerns = d.concerns.clone();
             let about = d.about.clone();
+            tables.touch(&concerns);
             if !concerns.is_root() {
                 tables.accept(
                     arrival(
@@ -709,7 +814,7 @@ pub fn deadlines(tables: &mut Tables, now: u64, config: &Config) {
                         },
                         about,
                         Value::Null,
-                        now,
+                        now.calendar,
                     ),
                     config,
                 );
@@ -718,23 +823,28 @@ pub fn deadlines(tables: &mut Tables, now: u64, config: &Config) {
     }
 }
 
-/// Every due timer delivers one `timer.fired` entry and is removed.
-pub fn fire_timers(tables: &mut Tables, now: u64, config: &Config) {
+/// Every due timer delivers one `timer.fired` entry and is removed: a kernel timer
+/// when its awake time has come, a mission's own when its calendar time has.
+pub fn fire_timers(tables: &mut Tables, now: Now, config: &Config) {
     let due: Vec<((MissionId, String), u64)> = tables
         .timers
         .iter()
-        .filter(|(_, due)| **due <= now)
-        .map(|(k, d)| (k.clone(), *d))
+        .filter(|(_, t)| match t.clock {
+            Clock::Awake => t.due <= now.awake,
+            Clock::Calendar => t.due <= now.calendar,
+        })
+        .map(|(k, t)| (k.clone(), t.due))
         .collect();
     for ((mission, key), due) in due {
         tables.timers.remove(&(mission.clone(), key.clone()));
+        tables.touch(&mission);
         tables.accept(
             arrival(
                 &mission,
                 Occurrence::Timer { key, due },
                 mission.address(),
                 json!({ "due": due }),
-                now,
+                now.calendar,
             ),
             config,
         );
@@ -746,30 +856,45 @@ pub fn fire_timers(tables: &mut Tables, now: u64, config: &Config) {
 pub enum MoveRefused {
     NoChild,
     SameMission,
-    Target,
+    /// The child's parent is not the one the move names (`moved`).
+    Moved,
+    /// The target is not `active` or `paused` (`ending`).
+    Ending,
     NameTaken,
 }
 
-/// Moves a session from its mission to another, in one transaction: the parent
-/// changes, the `mission.moved` event is logged, the old parent's `planned` effects
-/// on the child fail with reason `moved`, and the old parent's fuel reservation for it
-/// is settled as the new parent's opens. `child.left` and `child.joined` follow from
-/// the router when its cursor reaches the event, after every earlier event.
+/// Moves a session from the mission the request names to another, in one
+/// transaction: the parent changes, the `mission.moved` event is logged, the old
+/// parent's `planned` effects on the child fail with reason `moved`, the old parent's
+/// fuel reservation for it is settled as the new parent's opens, and every open
+/// Decision about the session under the old parent (except an uncertain outcome,
+/// which stays with the effect it is about) is withdrawn and re-opened in the new
+/// parent from its first stage. `child.left` and `child.joined` follow from the
+/// router when its cursor reaches the event, after every earlier event.
+#[allow(clippy::too_many_lines)]
 pub fn move_child(
     tables: &mut Tables,
     child: &ChildRef,
+    from: &MissionId,
     to: &MissionId,
-    at: u64,
+    now: Now,
     config: &Config,
 ) -> Result<u64, MoveRefused> {
     let row = tables
         .children
         .values()
+        // A child whose start is still in flight has no session to move yet.
         .find(|r| {
-            r.child.as_ref() == Some(child) && r.status.live() && r.kind == ChildKind::Session
+            &r.child == child
+                && r.status.live()
+                && r.status != ChildStatus::Starting
+                && r.kind == ChildKind::Session
         })
         .cloned()
         .ok_or(MoveRefused::NoChild)?;
+    if config.on(Rule::MoveNamesParent) && &row.mission != from {
+        return Err(MoveRefused::Moved);
+    }
     let from = row.mission.clone();
     if &from == to {
         return Err(MoveRefused::SameMission);
@@ -777,13 +902,18 @@ pub fn move_child(
     if tables
         .missions
         .get(to)
-        .is_none_or(|r| r.status != Status::Active || r.id.is_root())
+        .is_none_or(|r| !matches!(r.status, Status::Active | Status::Paused) || r.id.is_root())
     {
-        return Err(MoveRefused::Target);
+        return Err(MoveRefused::Ending);
     }
+    let target = (to.clone(), row.name.clone());
+    let floor = tables.generations.get(&target).copied().unwrap_or(0);
+    let floor_taken = config.on(Rule::GenerationFloor) && floor >= row.generation;
     if tables
         .children
-        .contains_key(&(to.clone(), row.name.clone()))
+        .get(&target)
+        .is_some_and(|r| r.status.live())
+        || floor_taken
     {
         return Err(MoveRefused::NameTaken);
     }
@@ -795,23 +925,22 @@ pub fn move_child(
         },
         Some(child.clone()),
         Some(from.clone()),
-        at,
+        now.calendar,
     );
     tables.children.remove(&(from.clone(), row.name.clone()));
-    tables.children.insert(
-        (to.clone(), row.name.clone()),
-        crate::tables::ChildRow {
-            mission: to.clone(),
-            start_fx: None,
-            ..row.clone()
-        },
-    );
+    tables.put_child(ChildRow {
+        mission: to.clone(),
+        start_fx: None,
+        ..row.clone()
+    });
     tables.stays.push(Stay {
         child: child.clone(),
         mission: to.clone(),
         name: row.name.clone(),
         from_seq: seq,
     });
+    tables.touch(&from);
+    tables.touch(to);
     if config.on(Rule::MoveFailsPlanned) {
         let planned: Vec<EffectKey> = tables
             .effects
@@ -828,7 +957,7 @@ pub fn move_child(
                 fx.state = EffectState::Failed;
                 fx.reason = Some(Reason::Moved);
             }
-            result_entry(tables, &from, key, EffectResult::Failed, at, config);
+            result_entry(tables, &from, key, EffectResult::Failed, now, config);
         }
     }
     let reserved = if config.on(Rule::SettleReservationOnMove) {
@@ -846,10 +975,97 @@ pub fn move_child(
             .reservations
             .insert((to.clone(), child.clone()), amount);
     }
+    follow_decisions(tables, child, &row.name, &from, to, now, config);
     if !config.on(Rule::LeftByRouter) {
-        for a in move_entries(seq, child, &from, to, at) {
+        for a in move_entries(seq, child, &from, to, now.calendar) {
             let _: Accepted = tables.accept(a, config);
         }
     }
     Ok(seq)
+}
+
+/// The Decisions about a moved session follow it: withdrawn under the old parent,
+/// re-opened under the new one with the same request and the next re-open count.
+fn follow_decisions(
+    tables: &mut Tables,
+    child: &ChildRef,
+    name: &ChildName,
+    from: &MissionId,
+    to: &MissionId,
+    now: Now,
+    config: &Config,
+) {
+    let old_about = format!("{}#child={}", from.address(), name.fragment());
+    let moving: Vec<Decision> = tables
+        .decisions
+        .values()
+        .filter(|d| {
+            d.state == DecisionState::Open
+                && &d.concerns == from
+                && d.kind != DecisionKind::UncertainOutcome
+                && (d.about == child.to_string() || d.about == old_about)
+        })
+        .cloned()
+        .collect();
+    let (grants, active) = tables.missions.get(to).map_or_else(
+        || (crate::grants::GrantSet::default(), false),
+        |r| (r.held.clone(), r.status == Status::Active),
+    );
+    for old in moving {
+        if let Some(d) = tables.decisions.get_mut(&old.id) {
+            d.state = DecisionState::Withdrawn;
+            d.reason = Some("moved".to_owned());
+        }
+        let about = if old.about == old_about {
+            format!("{}#child={}", to.address(), name.fragment())
+        } else {
+            old.about.clone()
+        };
+        let asked_by = match &old.asked_by {
+            Asker::Mission(m) if m == from => Asker::Mission(to.clone()),
+            other => other.clone(),
+        };
+        // A Decision the mission's own stages answered moves to the new mission's; one
+        // that was the person's (asked of root) stays the person's.
+        let answering = if old.mission.is_root() {
+            MissionId::root()
+        } else {
+            to.clone()
+        };
+        let reopened = Decision::open(
+            &old.request,
+            old.reopen.saturating_add(1),
+            answering,
+            to.clone(),
+            asked_by,
+            Ask {
+                kind: old.kind,
+                about: about.clone(),
+                choices: old.choices.clone(),
+                stages: old.stages.clone(),
+                deadline: old.deadline,
+                on_deadline: old.on_deadline.clone(),
+            },
+            &grants,
+            active,
+        );
+        let asked = reopened.stage != Stage::Person;
+        let id = reopened.id.clone();
+        tables.decisions.insert(id.clone(), reopened);
+        if asked {
+            tables.accept(
+                arrival(
+                    to,
+                    Occurrence::Decision {
+                        id,
+                        event: DecisionEvent::Asked,
+                    },
+                    about,
+                    Value::Null,
+                    now.calendar,
+                ),
+                config,
+            );
+        }
+    }
 }

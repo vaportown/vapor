@@ -95,11 +95,6 @@ opt-level = 2
 [profile.dev.package.vapor-store]
 opt-level = 2
 
-# The mission actor's scenarios and its mutation check step small in-memory tables
-# thousands of times; every assertion and overflow check stays on.
-[profile.dev.package.vapor-kernel]
-opt-level = 2
-
 [profile.dev.package.vapor-sim]
 opt-level = 2
 

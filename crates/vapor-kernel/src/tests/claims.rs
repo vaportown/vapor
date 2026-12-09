@@ -4,11 +4,11 @@
 use super::scenarios::launch;
 use super::{NoScript, mid, name, run, writing};
 use crate::Config;
-use crate::effects::{Intent, Origin, Outcome, Restart};
+use crate::effects::{Intent, Outcome, Restart};
 use crate::grants::GrantSet;
 use crate::ids::EffectKey;
 use crate::mailbox::{EffectResult, Occurrence};
-use crate::step::{Proposed, child_mission_id};
+use crate::step::{Request, child_mission_id};
 use crate::txs;
 
 const KEY: EffectKey = EffectKey {
@@ -89,7 +89,7 @@ fn a_session_child_generation_is_never_reset() {
             &s,
             row.generation,
             txs::Report::Ended(Outcome::Finished),
-            1,
+            super::NOW,
             &config,
         )
         .unwrap();
@@ -117,14 +117,11 @@ fn a_mission_child_generation_is_never_reset() {
     let m = mid(1);
     run(&mut t, &m, &NoScript, &config);
     let start = || {
-        Proposed::new(
-            Intent::MissionStart {
-                name: name("sub"),
-                grants: GrantSet::default(),
-                kept: true,
-            },
-            Origin::Program,
-        )
+        Request::new(Intent::MissionStart {
+            name: name("sub"),
+            grants: GrantSet::default(),
+            kept: true,
+        })
     };
     super::scenarios_act(&mut t, &m, vec![start()], &config);
     let first = t.children[&(m.clone(), name("sub"))].generation;

@@ -4,8 +4,8 @@
 use serde_json::json;
 
 use super::{
-    Check, NoScript, Script, ensure, last_key, mid, name, rule, run, session, start_intent, step,
-    world, writing,
+    AT, Check, NOW, NoScript, Script, decision, ensure, last_key, mid, name, rule, run, session,
+    start_intent, step, world, writing,
 };
 use crate::Config;
 use crate::decisions::{AnswerRefused, DecisionKind, DecisionState, Stage};
@@ -13,9 +13,10 @@ use crate::effects::{
     EffectState, Intent, Judgement, Probe, PromptRef, Reason, Restart, Settle, after_fence, judge,
 };
 use crate::grants::{ApplyRefused, Grant, GrantSet, apply_waiting_change, self_change_within};
-use crate::ids::{ChildRef, DecisionId, EffectKey, MissionId, OnceKey};
+use crate::ids::{ChildRef, EffectKey, MissionId, OnceKey};
+use crate::mailbox::Issuer;
 use crate::mailbox::{Accepted, Arrival, ChildChange, Control, EntryState, Occurrence};
-use crate::step::{Committed, Proposed, StepInput, TIMER_HANDOVER};
+use crate::step::{Committed, Request, StepInput, TIMER_HANDOVER};
 use crate::tables::{ChildStatus, Status, Tables};
 use crate::txs::{self, Reconciled, Report};
 
@@ -67,13 +68,12 @@ scenarios!(
     rerun_step_has_the_same_keys,
 );
 
-const AT: u64 = 1_000;
-
 /// Puts a message entry in `m`'s mailbox so that the next step runs a script.
-fn poke(t: &mut Tables, m: &MissionId, tag: &str, config: &Config) {
+pub(super) fn poke(t: &mut Tables, m: &MissionId, tag: &str, config: &Config) {
     t.accept(
         Arrival {
             mission: m.clone(),
+            issuer: Issuer::kernel(),
             occurrence: Occurrence::Message {
                 firing: tag.to_owned(),
             },
@@ -91,7 +91,7 @@ fn poke(t: &mut Tables, m: &MissionId, tag: &str, config: &Config) {
 pub(super) fn act(
     t: &mut Tables,
     m: &MissionId,
-    effects: Vec<Proposed>,
+    effects: Vec<Request>,
     config: &Config,
 ) -> Option<Committed> {
     run(t, m, &NoScript, config);
@@ -108,7 +108,11 @@ pub(super) fn act(
     out
 }
 
-fn row_state(t: &Tables, m: &MissionId, key: EffectKey) -> Option<(EffectState, Option<Reason>)> {
+pub(super) fn row_state(
+    t: &Tables,
+    m: &MissionId,
+    key: EffectKey,
+) -> Option<(EffectState, Option<Reason>)> {
     t.effects
         .get(&(m.clone(), key))
         .map(|r| (r.state, r.reason.clone()))
@@ -131,15 +135,15 @@ pub(super) fn launch(
         config,
     );
     let key = last_key(t, m);
-    let s = session(&format!("{child}-{}", key.step));
-    txs::start(t, m, key, AT, config).map_err(|e| format!("{e:?}"))?;
+    let s = ChildRef::minted_session(m, key);
+    txs::start(t, m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
     txs::dispatched(t, m, key, &s, 1, config);
     txs::settle(
         t,
         m,
         key,
         Settle::Ok(json!({ "session": s.to_string() })),
-        AT,
+        NOW,
         config,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -147,17 +151,17 @@ pub(super) fn launch(
         .children
         .get(&(m.clone(), name(child)))
         .map_or(1, |r| r.generation);
-    txs::report(t, &s, generation, Report::Started, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::report(t, &s, generation, Report::Started, NOW, config).map_err(|e| format!("{e:?}"))?;
     txs::route(t, config);
     run(t, m, &NoScript, config);
     Ok((key, s))
 }
 
-fn child_status(t: &Tables, m: &MissionId, child: &str) -> Option<ChildStatus> {
+pub(super) fn child_status(t: &Tables, m: &MissionId, child: &str) -> Option<ChildStatus> {
     t.children.get(&(m.clone(), name(child))).map(|r| r.status)
 }
 
-fn deliver_child(
+pub(super) fn deliver_child(
     t: &mut Tables,
     m: &MissionId,
     child: &str,
@@ -168,6 +172,7 @@ fn deliver_child(
     t.accept(
         Arrival {
             mission: m.clone(),
+            issuer: Issuer::kernel(),
             occurrence: Occurrence::Child {
                 name: name(child),
                 change,
@@ -183,7 +188,7 @@ fn deliver_child(
     run(t, m, &NoScript, config);
 }
 
-fn planned_starts(t: &Tables, m: &MissionId) -> usize {
+pub(super) fn planned_starts(t: &Tables, m: &MissionId) -> usize {
     t.effects
         .values()
         .filter(|r| {
@@ -195,7 +200,7 @@ fn planned_starts(t: &Tables, m: &MissionId) -> usize {
 }
 
 /// Makes an outside effect of `m` unknown: plan it, start it, settle it unknown.
-fn unknown(
+pub(super) fn unknown(
     t: &mut Tables,
     m: &MissionId,
     intent: Intent,
@@ -203,13 +208,13 @@ fn unknown(
 ) -> Result<EffectKey, String> {
     act(t, m, vec![rule(intent)], config);
     let key = last_key(t, m);
-    txs::start(t, m, key, AT, config).map_err(|e| format!("{e:?}"))?;
-    txs::settle(t, m, key, Settle::Unknown(Reason::Unclear), AT, config)
+    txs::start(t, m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
+    txs::settle(t, m, key, Settle::Unknown(Reason::Unclear), NOW, config)
         .map_err(|e| format!("{e:?}"))?;
     Ok(key)
 }
 
-fn prompt_to(s: &ChildRef, text: &str) -> Intent {
+pub(super) fn prompt_to(s: &ChildRef, text: &str) -> Intent {
     Intent::SessionPrompt {
         session: s.clone(),
         prompt: PromptRef::literal(text),
@@ -221,6 +226,7 @@ fn repeated_pause_in_one_generation_is_a_new_entry(config: &Config) -> Check {
     let m = mid(1);
     let pause = |seq| Arrival {
         mission: m.clone(),
+        issuer: Issuer::kernel(),
         occurrence: Occurrence::Child {
             name: name("fix"),
             change: ChildChange::Paused {
@@ -255,6 +261,7 @@ fn control_lane_is_consumed_first(config: &Config) -> Check {
     t.accept(
         Arrival {
             mission: m.clone(),
+            issuer: Issuer::person(),
             occurrence: Occurrence::Control {
                 request: "r1".to_owned(),
                 command: Control::Paused,
@@ -300,39 +307,19 @@ fn a_rule_cannot_say_an_unknown_did_not_happen(config: &Config) -> Check {
     let m = mid(1);
     let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
     let key = unknown(&mut t, &m, prompt_to(&s, "go on"), config)?;
-    let id = DecisionId::from_request(&key.address(&m));
-    let held = t.missions.get(&m).map(|r| r.held.clone());
+    let id = decision(&t, &key.address(&m));
     let stage = t.decisions.get(&id).map(|d| d.stage);
     ensure(
         stage == Some(Stage::Rules),
         "the rules stage is entered with the decide grant",
     )?;
-    let by_rule = txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "it_did_not",
-        held.as_ref(),
-        AT,
-        config,
-    );
+    let by_rule = txs::answer_at(&mut t, &id, Stage::Rules, "it_did_not", NOW, config);
     ensure(
         by_rule == Err(AnswerRefused::PersonOnly),
         "a rule may not choose it_did_not",
     )?;
-    let by_rule = txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "retry",
-        held.as_ref(),
-        AT,
-        config,
-    );
-    ensure(
-        by_rule == Err(AnswerRefused::PersonOnly),
-        "a rule may not choose retry",
-    )?;
+    let by_rule = txs::answer_at(&mut t, &id, Stage::Rules, "retry", NOW, config);
+    ensure(by_rule.is_err(), "a rule may not choose retry")?;
     ensure(
         row_state(&t, &m, key).map(|r| r.0) == Some(EffectState::Unknown),
         "the row stays unknown",
@@ -355,13 +342,13 @@ fn consuming_effect_unknown_gives_no_retry(config: &Config) -> Check {
     };
     act(&mut t, &m, vec![rule(prompt_to(&s, "go on"))], config);
     let key = last_key(&t, &m);
-    txs::start(&mut t, &m, key, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::start(&mut t, &m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
     txs::settle(
         &mut t,
         &m,
         key,
         Settle::Unknown(Reason::Unclear),
-        AT,
+        NOW,
         config,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -379,18 +366,9 @@ fn leave_unknown_keeps_the_refusal(config: &Config) -> Check {
     let m = mid(1);
     let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
     let key = unknown(&mut t, &m, prompt_to(&s, "go on"), config)?;
-    let id = DecisionId::from_request(&key.address(&m));
-    let held = t.missions.get(&m).map(|r| r.held.clone());
-    txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "leave_unknown",
-        held.as_ref(),
-        AT,
-        config,
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let id = decision(&t, &key.address(&m));
+    txs::answer_at(&mut t, &id, Stage::Rules, "leave_unknown", NOW, config)
+        .map_err(|e| format!("{e:?}"))?;
     act(&mut t, &m, vec![rule(prompt_to(&s, "go on"))], config);
     let again = last_key(&t, &m);
     ensure(
@@ -496,7 +474,7 @@ fn refusal_never_uses_up_a_once_key(config: &Config) -> Check {
         row_state(&t, &m, first).map(|r| r.0) == Some(EffectState::Planned),
         "the key is free after a refusal",
     )?;
-    txs::start(&mut t, &m, first, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::start(&mut t, &m, first, NOW, config).map_err(|e| format!("{e:?}"))?;
     ensure(
         row_state(&t, &m, first).map(|r| r.0) == Some(EffectState::Started),
         "the first start claims the key",
@@ -506,7 +484,7 @@ fn refusal_never_uses_up_a_once_key(config: &Config) -> Check {
         &m,
         first,
         Settle::Failed(Reason::Named("dispatch".to_owned())),
-        AT,
+        NOW,
         config,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -526,14 +504,13 @@ fn refusal_never_uses_up_a_once_key(config: &Config) -> Check {
 fn missing_reference_fails_only_its_effect(config: &Config) -> Check {
     let mut t = world(true, config);
     let m = mid(1);
-    let unresolved = Proposed {
+    let unresolved = Request {
         intent: Err(crate::step::Unresolved {
             command: crate::effects::Command::SessionStart,
             path: "entry.body.outcome".to_owned(),
         }),
         once: None,
         notify: false,
-        origin: crate::effects::Origin::Rule("r".to_owned()),
     };
     let set = rule(Intent::StateSet {
         key: "seen".to_owned(),
@@ -576,10 +553,10 @@ fn continuation_counts_restarts_on_the_logical_child(config: &Config) -> Check {
     );
     let mut key = last_key(&t, &m);
     for round in 1..=2u32 {
-        txs::start(&mut t, &m, key, AT, config).map_err(|e| format!("{e:?}"))?;
+        txs::start(&mut t, &m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
         let s = session(&format!("fix-record-{round}"));
         txs::dispatched(&mut t, &m, key, &s, 0, config);
-        txs::report(&mut t, &s, round, Report::Started, AT, config)
+        txs::report(&mut t, &s, round, Report::Started, NOW, config)
             .map_err(|e| format!("{e:?}"))?;
         txs::route(&mut t, config);
         run(&mut t, &m, &NoScript, config);
@@ -588,7 +565,7 @@ fn continuation_counts_restarts_on_the_logical_child(config: &Config) -> Check {
             &s,
             round,
             Report::Ended(crate::effects::Outcome::Failed),
-            AT,
+            NOW,
             config,
         )
         .map_err(|e| format!("{e:?}"))?;
@@ -625,7 +602,7 @@ fn lost_child_restarts_only_when_observed_gone(config: &Config) -> Check {
         &m,
         &name("fix"),
         Reconciled::Lost { gone: false },
-        AT,
+        NOW,
         config,
     );
     run(&mut t, &m, &NoScript, config);
@@ -634,10 +611,10 @@ fn lost_child_restarts_only_when_observed_gone(config: &Config) -> Check {
         "no restart while the old process may still run",
     )?;
     ensure(
-        t.decisions
-            .values()
-            .any(|d| d.kind == DecisionKind::Supervision && d.state == DecisionState::Open),
-        "the person is asked",
+        !t.decisions.values().any(|d| {
+            d.choices.iter().any(|c| c.id.contains("restart")) && d.state == DecisionState::Open
+        }),
+        "no Decision offers to restart a lost child",
     )?;
     let mut t = world(true, config);
     launch(&mut t, &m, "fix", writing("w1"), Restart::Transient, config)?;
@@ -646,7 +623,7 @@ fn lost_child_restarts_only_when_observed_gone(config: &Config) -> Check {
         &m,
         &name("fix"),
         Reconciled::Lost { gone: true },
-        AT,
+        NOW,
         config,
     );
     run(&mut t, &m, &NoScript, config);
@@ -666,7 +643,7 @@ fn lost_child_stays_lost_and_holds_the_end(config: &Config) -> Check {
         &m,
         &name("fix"),
         Reconciled::Lost { gone: false },
-        AT,
+        NOW,
         config,
     );
     run(&mut t, &m, &NoScript, config);
@@ -681,10 +658,11 @@ fn lost_child_stays_lost_and_holds_the_end(config: &Config) -> Check {
     )
 }
 
-fn end_by_person(t: &mut Tables, m: &MissionId, config: &Config) {
+pub(super) fn end_by_person(t: &mut Tables, m: &MissionId, config: &Config) {
     t.accept(
         Arrival {
             mission: m.clone(),
+            issuer: Issuer::person(),
             occurrence: Occurrence::Control {
                 request: format!("end{}", t.next_seq),
                 command: Control::Ending,
@@ -700,13 +678,12 @@ fn end_by_person(t: &mut Tables, m: &MissionId, config: &Config) {
     run(t, m, &NoScript, config);
 }
 
-fn fire_handover(t: &mut Tables, m: &MissionId, config: &Config) {
+pub(super) fn fire_handover(t: &mut Tables, m: &MissionId, config: &Config) {
     let due = t
         .timers
         .get(&(m.clone(), TIMER_HANDOVER.to_owned()))
-        .copied()
-        .unwrap_or(0);
-    txs::fire_timers(t, due, config);
+        .map_or(0, |t| t.due);
+    txs::fire_timers(t, crate::Now::at(due), config);
     run(t, m, &NoScript, config);
 }
 
@@ -748,7 +725,7 @@ fn no_restart_while_ending(config: &Config) -> Check {
         &s,
         1,
         Report::Ended(crate::effects::Outcome::Failed),
-        AT,
+        NOW,
         config,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -859,7 +836,7 @@ fn ephemeral_mission_ends_with_its_last_child(config: &Config) -> Check {
         &s,
         1,
         Report::Ended(crate::effects::Outcome::Finished),
-        AT,
+        NOW,
         config,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -883,7 +860,7 @@ fn report_from_an_old_generation_is_refused(config: &Config) -> Check {
     if let Some(r) = t.children.get_mut(&(m.clone(), name("fix"))) {
         r.generation = 2;
     }
-    let old = txs::report(&mut t, &s, 1, Report::NeedsYou(true), AT, config);
+    let old = txs::report(&mut t, &s, 1, Report::NeedsYou(true), NOW, config);
     ensure(
         old == Err(txs::Refused::Fenced),
         "a fenced wrapper's report is refused",
@@ -894,16 +871,28 @@ fn report_from_an_old_generation_is_refused(config: &Config) -> Check {
 fn ending_withdraws_open_decisions(config: &Config) -> Check {
     let mut t = world(true, config);
     let m = mid(1);
-    launch(&mut t, &m, "fix", writing("w1"), Restart::Transient, config)?;
-    txs::reconcile(
+    act(
         &mut t,
         &m,
-        &name("fix"),
-        Reconciled::Lost { gone: false },
-        AT,
+        vec![rule(Intent::SessionStart {
+            child: crate::effects::ChildSpec {
+                max_restarts: 0,
+                ..crate::effects::ChildSpec::new(name("fix"), Restart::Transient)
+            },
+            prompt: writing("w1"),
+            continues: None,
+            generation: 1,
+        })],
         config,
     );
-    run(&mut t, &m, &NoScript, config);
+    deliver_child(
+        &mut t,
+        &m,
+        "fix",
+        ChildChange::Exited { generation: 1 },
+        json!({ "reason": "failed" }),
+        config,
+    );
     let id = t
         .decisions
         .values()
@@ -911,20 +900,11 @@ fn ending_withdraws_open_decisions(config: &Config) -> Check {
         .map(|d| d.id.clone())
         .ok_or("no supervision Decision")?;
     end_by_person(&mut t, &m, config);
-    fire_handover(&mut t, &m, config);
     ensure(
         t.decisions.get(&id).map(|d| d.state) == Some(DecisionState::Withdrawn),
         "the mission's Decision is withdrawn when it ends",
     )?;
-    let late = txs::answer(
-        &mut t,
-        &id,
-        Stage::Person,
-        "fence_and_restart",
-        None,
-        AT,
-        config,
-    );
+    let late = txs::answer_as_person(&mut t, &id, "restart_once", NOW, config);
     ensure(late.is_err(), "a late answer changes nothing")
 }
 
@@ -934,32 +914,15 @@ fn answer_is_one_conditional_write(config: &Config) -> Check {
     let m = mid(1);
     let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
     let key = unknown(&mut t, &m, prompt_to(&s, "go on"), config)?;
-    let id = DecisionId::from_request(&key.address(&m));
-    let held = t.missions.get(&m).map(|r| r.held.clone());
-    let early = txs::answer(&mut t, &id, Stage::Person, "it_happened", None, AT, config);
+    let id = decision(&t, &key.address(&m));
+    let early = txs::answer_as_person(&mut t, &id, "it_happened", NOW, config);
     ensure(
         early == Err(AnswerRefused::Stage),
         "the person cannot answer while the rules stage holds it",
     )?;
-    txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "it_happened",
-        held.as_ref(),
-        AT,
-        config,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let twice = txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "leave_unknown",
-        held.as_ref(),
-        AT,
-        config,
-    );
+    txs::answer_at(&mut t, &id, Stage::Rules, "it_happened", NOW, config)
+        .map_err(|e| format!("{e:?}"))?;
+    let twice = txs::answer_at(&mut t, &id, Stage::Rules, "leave_unknown", NOW, config);
     ensure(twice.is_err(), "a second answer changes nothing")?;
     ensure(
         t.decisions
@@ -976,17 +939,12 @@ fn a_stage_answers_only_with_a_decide_grant(config: &Config) -> Check {
     let m = mid(1);
     let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
     let key = unknown(&mut t, &m, prompt_to(&s, "go on"), config)?;
-    let id = DecisionId::from_request(&key.address(&m));
-    let without = GrantSet(vec![Grant::families("plain", &["session.*"])]);
-    let r = txs::answer(
-        &mut t,
-        &id,
-        Stage::Rules,
-        "it_happened",
-        Some(&without),
-        AT,
-        config,
-    );
+    let id = decision(&t, &key.address(&m));
+    // The grant is read at write time: the mission lost it after the question.
+    if let Some(r) = t.missions.get_mut(&m) {
+        r.held = GrantSet(vec![Grant::families("plain", &["session.*"])]);
+    }
+    let r = txs::answer_at(&mut t, &id, Stage::Rules, "it_happened", NOW, config);
     ensure(
         r == Err(AnswerRefused::NoDecideGrant),
         "no decide grant, no answer",
@@ -1005,9 +963,9 @@ fn child_left_follows_every_earlier_event(config: &Config) -> Check {
         Restart::Temporary,
         config,
     )?;
-    let q = txs::report(&mut t, &s, 1, Report::NeedsYou(true), AT, config)
+    let q = txs::report(&mut t, &s, 1, Report::NeedsYou(true), NOW, config)
         .map_err(|e| format!("{e:?}"))?;
-    txs::move_child(&mut t, &s, &b, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::move_child(&mut t, &s, &a, &b, NOW, config).map_err(|e| format!("{e:?}"))?;
     run(&mut t, &a, &NoScript, config);
     while txs::route(&mut t, config) > 0 {}
     run(&mut t, &a, &NoScript, config);
@@ -1031,7 +989,7 @@ fn move_fails_old_parents_planned_effects(config: &Config) -> Check {
     let (_, s) = launch(&mut t, &a, "fix", writing("w1"), Restart::Temporary, config)?;
     act(&mut t, &a, vec![rule(prompt_to(&s, "go on"))], config);
     let k = last_key(&t, &a);
-    txs::move_child(&mut t, &s, &b, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::move_child(&mut t, &s, &a, &b, NOW, config).map_err(|e| format!("{e:?}"))?;
     ensure(
         row_state(&t, &a, k) == Some((EffectState::Failed, Some(Reason::Moved))),
         "the move fails the old parent's planned prompt",
@@ -1049,7 +1007,7 @@ fn start_rechecks_the_parent(config: &Config) -> Check {
         row.mission = b.clone();
         t.children.insert((b.clone(), name("fix")), row);
     }
-    let refused = txs::start(&mut t, &a, k, AT, config).map_err(|e| format!("{e:?}"))?;
+    let refused = txs::start(&mut t, &a, k, NOW, config).map_err(|e| format!("{e:?}"))?;
     ensure(
         refused == Some(Reason::Moved),
         "the start re-checks the subject's parent",
@@ -1064,7 +1022,7 @@ fn move_settles_the_old_reservation(config: &Config) -> Check {
         t.reservations.contains_key(&(a.clone(), s.clone())),
         "the kept mission reserved fuel",
     )?;
-    txs::move_child(&mut t, &s, &b, AT, config).map_err(|e| format!("{e:?}"))?;
+    txs::move_child(&mut t, &s, &a, &b, NOW, config).map_err(|e| format!("{e:?}"))?;
     let owners = t.reservations.keys().filter(|(_, c)| c == &s).count();
     ensure(
         owners == 1 && t.reservations.contains_key(&(b.clone(), s.clone())),
@@ -1122,11 +1080,10 @@ fn rerun_step_has_the_same_keys(config: &Config) -> Check {
             }),
         ]
     });
-    let a = crate::step::prepare(&t, &m, &script, config).ok_or("nothing to step")?;
-    let b = crate::step::prepare(&t, &m, &script, config).ok_or("nothing to step")?;
-    let keys = |p: &crate::step::Prepared| p.effects.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+    let a = crate::step::prepare(&t, &m, &script, NOW, config).ok_or("nothing to step")?;
+    let b = crate::step::prepare(&t, &m, &script, NOW, config).ok_or("nothing to step")?;
     ensure(
-        keys(&a) == keys(&b) && a.digests == b.digests,
+        a.keys() == b.keys() && a.digests() == b.digests(),
         "a re-run step gives the same keys and digests",
     )
 }

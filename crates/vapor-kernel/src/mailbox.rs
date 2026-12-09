@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{ChildName, DecisionId, EffectKey, MissionId};
+use crate::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
 use crate::{Config, Rule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -95,6 +95,80 @@ pub enum Control {
     Reopened,
 }
 
+/// Who an entry is from, set when it is admitted from the path it arrived by and
+/// never from its content: the person's own token from outside a session, the
+/// terminal interface, or the signed-in apps give the person; a session's token
+/// gives that session; the router and the child, timer, effect, and Decision paths
+/// give the kernel; a global rule's message gives that rule of root's. It has no
+/// `Deserialize`, so no body or stored text becomes one, and only [`Admission`] (the
+/// admitting code's handle) and the kernel construct it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Issuer(IssuerKind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuerKind {
+    Person,
+    Session(ChildRef),
+    Kernel,
+    RootRule(String),
+}
+
+impl Issuer {
+    pub(crate) fn kernel() -> Self {
+        Self(IssuerKind::Kernel)
+    }
+
+    pub(crate) fn person() -> Self {
+        Self(IssuerKind::Person)
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &IssuerKind {
+        &self.0
+    }
+
+    /// The authority a `command` from this issuer carries.
+    #[must_use]
+    pub fn origin(&self) -> crate::effects::Origin {
+        use crate::effects::Origin;
+        match &self.0 {
+            IssuerKind::Person => Origin::Person,
+            IssuerKind::Session(s) => Origin::Session(s.clone()),
+            IssuerKind::Kernel => Origin::Kernel,
+            IssuerKind::RootRule(r) => Origin::RootRule(r.clone()),
+        }
+    }
+}
+
+/// The admitting code's handle: the daemon's routes hold one and make an [`Issuer`]
+/// from the path a request came by. A step's handlers never receive one.
+#[derive(Debug)]
+pub struct Admission(());
+
+impl Admission {
+    /// For the code that admits arrivals, once, at start-up.
+    #[must_use]
+    pub fn for_admitting_code() -> Self {
+        Self(())
+    }
+
+    #[must_use]
+    pub fn person(&self) -> Issuer {
+        Issuer(IssuerKind::Person)
+    }
+
+    #[must_use]
+    pub fn session(&self, session: ChildRef) -> Issuer {
+        Issuer(IssuerKind::Session(session))
+    }
+
+    #[must_use]
+    pub fn root_rule(&self, rule: &str) -> Issuer {
+        Issuer(IssuerKind::RootRule(rule.to_owned()))
+    }
+}
+
 /// One occurrence, which fixes an entry's key, kind, lane, and source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Occurrence {
@@ -128,7 +202,8 @@ pub enum Occurrence {
         request: String,
         command: Control,
     },
-    /// Any effect command sent to the mission by the person or an agent.
+    /// Any effect command sent to the mission; it carries its entry's issuer's
+    /// authority.
     Command {
         request: String,
     },
@@ -282,9 +357,10 @@ pub const MAX_NORMAL: usize = 256;
 /// Pending `control` entries per mission; past it, the person's command is refused.
 pub const MAX_CONTROL: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
     pub seq: u64,
+    pub issuer: Issuer,
     pub ready: u64,
     pub mission: MissionId,
     pub lane: Lane,
@@ -312,6 +388,7 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arrival {
     pub mission: MissionId,
+    pub issuer: Issuer,
     pub occurrence: Occurrence,
     pub subject: String,
     pub body: Value,

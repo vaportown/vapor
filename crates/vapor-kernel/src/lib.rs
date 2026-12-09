@@ -12,7 +12,8 @@
 //! interpreter, definitions, and the self-change checks arrive in later slices, at
 //! the seams named in [`step::Handlers`], [`step::LocalSink`], and
 //! [`grants::self_change_within`]. No function here reads a clock, randomness, the
-//! environment, or a file, and none panics on any input.
+//! environment, or a file, and none panics on any input: every transaction takes
+//! [`Now`] from its caller.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -41,6 +42,27 @@ pub mod txs;
     clippy::indexing_slicing
 )]
 mod tests;
+
+/// The time a caller passes in. `awake` counts only while the machine is awake and
+/// never jumps; the kernel's own timers (the end, a lost child's hand-off, restart
+/// windows) run on it from when they were set. `calendar` is wall-clock seconds; a
+/// deadline a person reads (a Decision's days) and a mission's own timers use it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Now {
+    pub awake: u64,
+    pub calendar: u64,
+}
+
+impl Now {
+    /// Both clocks at the same reading, for tests.
+    #[must_use]
+    pub fn at(seconds: u64) -> Self {
+        Self {
+            awake: seconds,
+            calendar: seconds,
+        }
+    }
+}
 
 /// A rule of the kernel that the simulation and the mutation check can turn off, one
 /// at a time, to show that some test fails without it. The daemon always runs with
@@ -75,6 +97,21 @@ pub enum Rule {
     LogicalChild,
     /// A lost child is restarted only when its process is observed gone.
     LostNeedsObservation,
+    /// A mission that is not kept never restarts a child.
+    NoRestartUnlessKept,
+    /// A step commits only if the mission's revision is the one it was prepared
+    /// against, and writes only the child rows it changed.
+    ConditionalCommit,
+    /// A child name's generation continues after its row is gone (moved or handed).
+    GenerationFloor,
+    /// Beginning the end fails the mission's planned starts.
+    EndFailsPlanned,
+    /// A handler stage that refuses or does not answer passes the Decision on.
+    StagesPass,
+    /// A move names the parent it expects and is refused when the child's differs.
+    MoveNamesParent,
+    /// Restarts count within the child's window, which restarts after it passes.
+    RestartWindow,
     /// A lost child stays `lost`, never `exited`, until observed gone.
     LostStaysLost,
     /// At the end timeout, children not observed gone are handed to root.
@@ -111,7 +148,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 28] = [
+    pub const ALL: [Rule; 35] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -124,6 +161,13 @@ impl Rule {
         Rule::ReferenceFailsOneEffect,
         Rule::LogicalChild,
         Rule::LostNeedsObservation,
+        Rule::NoRestartUnlessKept,
+        Rule::ConditionalCommit,
+        Rule::GenerationFloor,
+        Rule::EndFailsPlanned,
+        Rule::StagesPass,
+        Rule::MoveNamesParent,
+        Rule::RestartWindow,
         Rule::LostStaysLost,
         Rule::HandToRootAtTimeout,
         Rule::NoStartWhileEnding,
