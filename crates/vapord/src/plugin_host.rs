@@ -402,27 +402,47 @@ pub fn set_protected_folders(folders: Vec<std::path::PathBuf>) {
     let _ = PROTECTED.set(folders);
 }
 
-/// The daemon's own folders for `home`, with the state file and plugins folder it was
-/// started with: what `--native-helper` is told to protect.
+/// The daemon's own folders for `home`, with the state file, socket, plugins folder and
+/// database it was started with: what `--native-helper` is told to protect. A relative
+/// state, socket, plugins or database path is resolved against `working`, the daemon's
+/// working folder at startup, so the folder it names is protected rather than dropped;
+/// with no working folder it is left out. A home that is not absolute names nothing.
 pub fn daemon_folders(
     home: &std::path::Path,
+    working: Option<&std::path::Path>,
     state: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
     plugins: &std::path::Path,
+    database: Option<&std::path::Path>,
 ) -> Vec<std::path::PathBuf> {
-    let mut folders = vec![
-        home.to_path_buf(),
-        home.join(".config/vapor"),
-        home.join(".local/share/vapor"),
-        home.join(".local/state/vapor"),
-        plugins.to_path_buf(),
-    ];
-    folders.extend(
-        state
-            .and_then(|s| s.parent())
-            .map(std::path::Path::to_path_buf),
-    );
-    folders.retain(|f| f.is_absolute());
-    folders.dedup();
+    let resolve = |path: &std::path::Path| {
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            working.map(|w| w.join(path))
+        }
+    };
+    let parent = |file: Option<&std::path::Path>| {
+        file.and_then(resolve)
+            .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+    };
+    let mut folders = Vec::new();
+    if home.is_absolute() {
+        folders.extend([
+            home.to_path_buf(),
+            home.join(".config/vapor"),
+            home.join(".local/share/vapor"),
+            home.join(".local/state/vapor"),
+            home.join(".cache/vapor"),
+        ]);
+    }
+    folders.extend(resolve(plugins));
+    folders.extend(parent(state));
+    folders.extend(parent(socket));
+    folders.extend(parent(database));
+    folders.retain(|f| f.is_absolute() && f.parent().is_some());
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|f| seen.insert(f.clone()));
     folders
 }
 
@@ -438,7 +458,14 @@ pub(crate) fn native_helper_command() -> Result<tokio::process::Command, String>
         Some(folders) => folders,
         None => {
             let home = crate::state::default_home_dir();
-            fallback = daemon_folders(&home, None, &crate::plugins::default_plugins_dir(&home));
+            fallback = daemon_folders(
+                &home,
+                None,
+                None,
+                None,
+                &crate::plugins::default_plugins_dir(&home),
+                None,
+            );
             &fallback
         }
     };
@@ -644,20 +671,80 @@ mod protected_folder_tests {
     fn the_daemon_protects_its_home_its_folders_and_a_state_file_elsewhere() {
         let folders = daemon_folders(
             Path::new("/home/user"),
+            Some(Path::new("/work")),
             Some(Path::new("/srv/vapor-state/pool.json")),
+            Some(Path::new("/run/vapor/vapord.sock")),
             Path::new("/home/user/.config/vapor/plugins"),
+            Some(Path::new("/srv/vapor-state/vapor.db")),
         );
         let expect = [
             "/home/user",
             "/home/user/.config/vapor",
             "/home/user/.local/share/vapor",
             "/home/user/.local/state/vapor",
+            "/home/user/.cache/vapor",
             "/home/user/.config/vapor/plugins",
             "/srv/vapor-state",
+            "/run/vapor",
         ];
         assert_eq!(folders, expect.map(PathBuf::from));
         // A home that is not absolute (no HOME at all) names nothing relative.
-        let folders = daemon_folders(Path::new("."), None, Path::new("./plugins"));
+        let folders = daemon_folders(
+            Path::new("."),
+            None,
+            Some(Path::new("pool.json")),
+            None,
+            Path::new("./plugins"),
+            None,
+        );
         assert!(folders.is_empty(), "{folders:?}");
+    }
+
+    /// `vapord --state pool.json`: the state file's folder is the working folder, and
+    /// it is protected, not passed as an empty argument that would refuse every helper.
+    #[test]
+    fn a_relative_state_file_protects_the_working_folder_and_plugins_still_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let working = base.join("work");
+        let package = base.join("package");
+        std::fs::create_dir_all(working.join("run")).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let folders = daemon_folders(
+            &base.join("home"),
+            Some(&working),
+            Some(Path::new("pool.json")),
+            Some(Path::new("run/vapord.sock")),
+            Path::new("plugins"),
+            Some(Path::new("pool.db")),
+        );
+        assert!(
+            folders
+                .iter()
+                .all(|f| f.is_absolute() && !f.as_os_str().is_empty()),
+            "{folders:?}"
+        );
+        assert!(folders.contains(&working), "{folders:?}");
+        assert!(folders.contains(&working.join("run")), "{folders:?}");
+        assert!(folders.contains(&working.join("plugins")), "{folders:?}");
+        use vapor_os::sandbox::{Confinement, Profile};
+        // The helper accepts the list: a plugin's own folder runs.
+        Confinement::new(Profile::NoNetwork, &package, None, &folders).unwrap();
+        // And the working folder holding the state file cannot be a root.
+        let refused = Confinement::new(Profile::NoNetwork, &working, None, &folders).unwrap_err();
+        assert!(
+            refused.contains("holds the home or Vapor state folder"),
+            "{refused}"
+        );
+        // With no working folder a relative path is left out, never passed relative.
+        let folders = daemon_folders(
+            &base.join("home"),
+            None,
+            Some(Path::new("pool.json")),
+            None,
+            Path::new("plugins"),
+            None,
+        );
+        assert!(folders.iter().all(|f| f.is_absolute()), "{folders:?}");
     }
 }

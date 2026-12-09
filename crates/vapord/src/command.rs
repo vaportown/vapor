@@ -292,14 +292,15 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         .plugins_dir
         .clone()
         .unwrap_or_else(|| crate::plugins::default_plugins_dir(&home));
-    let mut protected =
-        crate::plugin_host::daemon_folders(&home, state_file.as_deref(), &plugins_dir);
-    protected.extend(
-        state
-            .database_path()
-            .and_then(|db| db.parent().map(PathBuf::from)),
-    );
-    crate::plugin_host::set_protected_folders(protected);
+    let working = std::env::current_dir().ok();
+    crate::plugin_host::set_protected_folders(crate::plugin_host::daemon_folders(
+        &home,
+        working.as_deref(),
+        state_file.as_deref(),
+        cfg.socket.as_deref(),
+        &plugins_dir,
+        state.database_path().as_deref(),
+    ));
     crate::plugin_host::set_local_directory(plugins_dir);
     if let Some(plugins_dir) = cfg.plugins_dir {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
