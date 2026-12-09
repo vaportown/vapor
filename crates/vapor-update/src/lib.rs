@@ -1,0 +1,864 @@
+//! Checking for, verifying, installing, and rolling back Vapor releases.
+//!
+//! A release is installed only from a `vapor-release.json` signed by a key in
+//! [`keys::RELEASE_KEYS`], only when it is newer than the installed one, and only from
+//! an archive whose size and SHA-256 that manifest lists. A blocked release is never
+//! installed, and an install running a blocked release goes back to the newest older one
+//! it kept. Copies installed by a package manager are never changed: they are told the
+//! command that updates them.
+
+pub mod check;
+pub mod fetch;
+pub mod install;
+pub mod keys;
+pub mod layout;
+pub mod manifest;
+pub mod settings;
+pub mod state;
+pub mod version;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use check::{CheckResponse, Decision, Query};
+use fetch::Fetch;
+use install::{InstallMethod, Receipt};
+use layout::Layout;
+use manifest::{MANIFEST_LIMIT, Manifest};
+use settings::{Channel, Settings};
+use state::UpdateState;
+use version::Version;
+
+/// The largest release archive this client downloads.
+pub const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;
+const CHECK_LIMIT: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    /// This build carries no release signing key.
+    NotProvisioned,
+    /// The release publishes no signature beside its manifest.
+    NoSignedManifest,
+    BadSignature,
+    Malformed(String),
+    ChecksumMismatch {
+        name: String,
+    },
+    NoArtifact {
+        target: String,
+    },
+    Downgrade {
+        installed: String,
+        offered: String,
+    },
+    Blocked(String),
+    NotFound(String),
+    Network(String),
+    Io(String),
+    NotAllowed(String),
+    /// Another update is running.
+    Busy,
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotProvisioned => write!(
+                f,
+                "updates are not yet provisioned: this build carries no release signing key, so it installs no release"
+            ),
+            Self::NoSignedManifest => write!(
+                f,
+                "no signed manifest: the release publishes no vapor-release.json signature"
+            ),
+            Self::BadSignature => write!(
+                f,
+                "the release manifest's signature does not match any release key in this build"
+            ),
+            Self::Malformed(what) => write!(f, "unexpected release contents: {what}"),
+            Self::ChecksumMismatch { name } => write!(
+                f,
+                "{name} does not match the size and SHA-256 in the signed manifest"
+            ),
+            Self::NoArtifact { target } => write!(f, "the release has no archive for {target}"),
+            Self::Downgrade { installed, offered } => write!(
+                f,
+                "{offered} is not newer than the installed {installed}; use `vapor update --rollback` to go back to a kept release"
+            ),
+            Self::Blocked(v) => write!(f, "release {v} is blocked and is never installed"),
+            Self::NotFound(url) => write!(f, "not found: {url}"),
+            Self::Network(why) | Self::Io(why) => write!(f, "{why}"),
+            Self::NotAllowed(url) => write!(f, "refusing to download from {url}"),
+            Self::Busy => write!(f, "another update is running"),
+        }
+    }
+}
+
+/// Everything an update needs to know about this machine and install.
+#[derive(Clone, Debug)]
+pub struct Context {
+    pub layout: Layout,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    /// The release archive target to install.
+    pub target: String,
+    /// The version of the running program.
+    pub running: Version,
+    pub method: InstallMethod,
+    pub settings: Settings,
+}
+
+impl Context {
+    /// This process's install, from its environment and folders.
+    pub fn discover(running: &str) -> Result<Self, String> {
+        let running = Version::parse(running).ok_or("this build has no release version")?;
+        let folders = vapor_os::paths::Folders::current().ok_or("HOME is not set")?;
+        let env = |name: &str| std::env::var(name).ok();
+        let receipt = Receipt::load(&folders.config);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let bin_dir = env("VAPOR_INSTALL_DIR")
+            .filter(|d| !d.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| receipt.as_ref().map(|r| r.install_dir.clone()))
+            .unwrap_or_else(|| home.join(".local").join("bin"));
+        let layout = Layout {
+            data_dir: folders.data.clone(),
+            bin_dir,
+        };
+        let exe = std::env::current_exe().unwrap_or_default();
+        let canonical = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        let managed_by = env("VAPOR_MANAGED_BY");
+        let method = install::detect(&install::Evidence {
+            managed_by: managed_by.as_deref(),
+            receipt: receipt.as_ref(),
+            exe: &exe,
+            canonical_exe: &canonical,
+            install_dir: &layout.bin_dir,
+            versions_dir: &layout.versions_dir(),
+        });
+        const TARGETS: &[&str] = &[
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        ];
+        let target = receipt
+            .as_ref()
+            .and_then(|r| TARGETS.iter().find(|t| **t == r.target).copied())
+            .or_else(vapor_os::update::release_target)
+            .unwrap_or("unknown")
+            .to_string();
+        let config = std::fs::read_to_string(folders.config.join("config.toml")).ok();
+        let settings = Settings::resolve(env, config.as_deref(), method);
+        Ok(Self {
+            layout,
+            config_dir: folders.config,
+            state_dir: folders.state,
+            target,
+            running,
+            method,
+            settings,
+        })
+    }
+
+    /// The installed release: the one `current` names, or the running program's.
+    pub fn installed(&self) -> Version {
+        self.layout
+            .current_version()
+            .unwrap_or_else(|| self.running.clone())
+    }
+
+    /// This install's rollout bucket, from a random `rollout_seed` kept in the update
+    /// state. The seed never leaves the machine and is separate from telemetry.
+    pub fn rollout_bucket(&self) -> u8 {
+        let mut state = UpdateState::load(&self.state_dir);
+        let seed = match state.rollout_seed.as_deref().and_then(unhex) {
+            Some(seed) => seed,
+            None => {
+                let mut bytes = [0u8; 32];
+                let _ =
+                    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+                state.rollout_seed = Some(manifest::hex(&bytes));
+                let _ = state.save(&self.state_dir);
+                bytes.to_vec()
+            }
+        };
+        check::rollout_bucket(&seed)
+    }
+}
+
+/// What a check found and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub decision: Decision,
+    /// False when vapor.town could not be reached and GitHub's latest release was read.
+    pub from_endpoint: bool,
+}
+
+pub struct Updater<'a> {
+    pub ctx: &'a Context,
+    pub fetch: &'a dyn Fetch,
+    pub keys: &'a [&'a str],
+}
+
+impl Updater<'_> {
+    /// Asks the check endpoint what this install should do; when it cannot be reached,
+    /// reads the newest stable release's signed manifest from GitHub instead.
+    pub fn check(&self, channel: Channel) -> Result<Checked, UpdateError> {
+        let installed = self.ctx.installed();
+        let (os, arch) = check::platform();
+        let url = check::check_url(
+            &self.ctx.settings.base_url,
+            &Query {
+                version: &installed,
+                channel,
+                os,
+                arch,
+                install: self.ctx.method.as_str(),
+            },
+        );
+        let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {
+            serde_json::from_slice::<CheckResponse>(&body)
+                .map_err(|e| UpdateError::Malformed(format!("update check answer: {e}")))
+        });
+        match answer {
+            Ok(answer) => Ok(Checked {
+                decision: check::decide(&installed, &answer, self.ctx.rollout_bucket()),
+                from_endpoint: true,
+            }),
+            Err(endpoint_error) => {
+                let manifest = match self.manifest(check::GITHUB_LATEST_MANIFEST) {
+                    Ok(manifest) => manifest,
+                    Err(UpdateError::NotProvisioned) => return Err(endpoint_error),
+                    Err(e) => return Err(e),
+                };
+                let version = manifest.parsed_version()?;
+                let decision = if version > installed {
+                    Decision::Available {
+                        version,
+                        manifest_url: check::GITHUB_LATEST_MANIFEST.to_string(),
+                        critical: false,
+                    }
+                } else {
+                    Decision::Current
+                };
+                Ok(Checked {
+                    decision,
+                    from_endpoint: false,
+                })
+            }
+        }
+    }
+
+    /// Downloads the manifest at `url` and its `.sig`, and checks the signature.
+    pub fn manifest(&self, url: &str) -> Result<Manifest, UpdateError> {
+        if self.keys.is_empty() {
+            return Err(UpdateError::NotProvisioned);
+        }
+        if !fetch::allowed(url, &self.ctx.settings.base_url) {
+            return Err(UpdateError::NotAllowed(url.to_string()));
+        }
+        let bytes = self.fetch.get(url, MANIFEST_LIMIT)?;
+        let signature = match self.fetch.get(&format!("{url}.sig"), MANIFEST_LIMIT) {
+            Err(UpdateError::NotFound(_)) => return Err(UpdateError::NoSignedManifest),
+            other => other?,
+        };
+        manifest::verify_signed(&bytes, &signature, self.keys)
+    }
+
+    /// Installs the release `manifest` describes and makes it current. Refuses one that
+    /// is not newer than the installed release, and one in `blocked`.
+    pub fn install(
+        &self,
+        manifest: &Manifest,
+        blocked: &[Version],
+    ) -> Result<Version, UpdateError> {
+        let version = manifest.parsed_version()?;
+        let installed = self.ctx.installed();
+        if blocked.contains(&version) {
+            return Err(UpdateError::Blocked(version.to_string()));
+        }
+        if version <= installed {
+            return Err(UpdateError::Downgrade {
+                installed: installed.to_string(),
+                offered: version.to_string(),
+            });
+        }
+        let artifact =
+            manifest
+                .artifact_for(&self.ctx.target)
+                .ok_or_else(|| UpdateError::NoArtifact {
+                    target: self.ctx.target.clone(),
+                })?;
+        if !fetch::allowed(&artifact.url, &self.ctx.settings.base_url) {
+            return Err(UpdateError::NotAllowed(artifact.url.clone()));
+        }
+        let layout = &self.ctx.layout;
+        std::fs::create_dir_all(&layout.data_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let _lock = Lock::take(&layout.data_dir)?;
+        let download = layout
+            .data_dir
+            .join(format!(".download-{}.tar.gz", std::process::id()));
+        let result = (|| {
+            self.fetch
+                .download(&artifact.url, &download, artifact.size.min(ARCHIVE_LIMIT))?;
+            manifest::verify_artifact(&download, artifact)?;
+            layout.stage(&version, &download)?;
+            layout.activate(&version)?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&download);
+        result?;
+        self.after_switch(&version);
+        Ok(version)
+    }
+
+    /// Makes the newest kept release older than the installed one current.
+    pub fn rollback(&self) -> Result<(Version, Version), UpdateError> {
+        let layout = &self.ctx.layout;
+        let from = self.ctx.installed();
+        let _lock = Lock::take(&layout.data_dir)?;
+        layout.adopt_plain_install()?;
+        let to = layout.rollback_target(&from).ok_or_else(|| {
+            UpdateError::Io(format!(
+                "no release older than {from} is kept to roll back to"
+            ))
+        })?;
+        layout.activate(&to)?;
+        self.after_switch(&to);
+        Ok((from, to))
+    }
+
+    /// Records the switch in the receipt and removes releases no longer kept.
+    fn after_switch(&self, version: &Version) {
+        let receipt = Receipt {
+            install_method: InstallMethod::Script.as_str().to_string(),
+            install_dir: self.ctx.layout.bin_dir.clone(),
+            version: version.to_string(),
+            target: self.ctx.target.clone(),
+            installed_at: rfc3339(now_secs()),
+        };
+        let _ = receipt.save(&self.ctx.config_dir);
+        self.ctx
+            .layout
+            .prune(std::slice::from_ref(&self.ctx.running));
+    }
+}
+
+/// One background check, as `vapord` runs it: records what it found for the command
+/// line, and in `auto` mode installs a newer release (or rolls back from a blocked one)
+/// for an installer copy. Returns a line for the daemon's log when something happened.
+pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Option<String> {
+    if !ctx.settings.background_checks() {
+        return None;
+    }
+    let updater = Updater { ctx, fetch, keys };
+    let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;
+    let mut state = UpdateState::load(&ctx.state_dir);
+    let line = match updater.check(ctx.settings.channel) {
+        Err(e) => {
+            state.last_result = Some(format!("check failed: {e}"));
+            None
+        }
+        Ok(checked) => match checked.decision {
+            Decision::Available {
+                version,
+                manifest_url,
+                ..
+            } => {
+                let installed = auto.then(|| {
+                    updater
+                        .manifest(&manifest_url)
+                        .and_then(|m| updater.install(&m, &[]))
+                });
+                match installed {
+                    Some(Ok(v)) => {
+                        state.available = None;
+                        state.installed = Some(v.to_string());
+                        state.last_result = Some(format!("installed {v}"));
+                        Some(format!("installed Vapor {v}"))
+                    }
+                    Some(Err(e)) => {
+                        state.available = Some(version.to_string());
+                        state.last_result =
+                            Some(format!("{version} available; not installed: {e}"));
+                        Some(format!(
+                            "Vapor {version} is available but was not installed: {e}"
+                        ))
+                    }
+                    None => {
+                        state.available = Some(version.to_string());
+                        state.last_result = Some(format!("{version} available"));
+                        None
+                    }
+                }
+            }
+            Decision::RollBack if auto => match updater.rollback() {
+                Ok((from, to)) => {
+                    state.installed = Some(to.to_string());
+                    state.last_result = Some(format!("rolled back from withdrawn {from} to {to}"));
+                    Some(format!("Vapor {from} was withdrawn; rolled back to {to}"))
+                }
+                Err(e) => {
+                    state.last_result = Some(format!("withdrawn release; rollback failed: {e}"));
+                    Some(format!(
+                        "this release was withdrawn and rollback failed: {e}"
+                    ))
+                }
+            },
+            Decision::RollBack => {
+                state.last_result = Some("this release was withdrawn".into());
+                None
+            }
+            Decision::Current | Decision::Waiting { .. } | Decision::LatestBlocked { .. } => {
+                state.available = None;
+                state.last_result = Some("current".into());
+                None
+            }
+        },
+    };
+    state.last_check_secs = now_secs();
+    let _ = state.save(&ctx.state_dir);
+    line
+}
+
+/// Only one update changes the folders at a time. The lock file names the process that
+/// holds it, and a lock whose process has ended is taken over.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(data_dir: &Path) -> Result<Self, UpdateError> {
+        let path = data_dir.join(".update.lock");
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = std::io::Write::write_all(
+                        &mut file,
+                        std::process::id().to_string().as_bytes(),
+                    );
+                    return Ok(Self(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|p| p.trim().parse::<u32>().ok());
+                    if holder.is_some_and(|pid| vapor_os::process::is_alive(pid) != Some(false)) {
+                        return Err(UpdateError::Busy);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => return Err(UpdateError::Io(e.to_string())),
+            }
+        }
+        Err(UpdateError::Busy)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary file renamed over it.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) || text.is_empty() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `secs` since the Unix epoch as an RFC 3339 UTC time.
+pub fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetch::tests::Fake;
+    use crate::layout::tests::{fake_archive, layout, v};
+    use crate::manifest::tests::{key, sign};
+    use sha2::Digest;
+
+    pub(crate) fn temp(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-update-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn context(root: &Path, running: &str) -> Context {
+        Context {
+            layout: layout(root),
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            target: "test".into(),
+            running: v(running),
+            method: InstallMethod::Script,
+            settings: Settings::resolve(|_| None, None, InstallMethod::Script),
+        }
+    }
+
+    const MANIFEST_URL: &str =
+        "https://github.com/vaportown/vapor/releases/download/v0.8.0/vapor-release.json";
+
+    /// A signed 0.8.0 release with one archive for target `test`.
+    fn release(
+        root: &Path,
+        fake: &mut Fake,
+        pair: &ring::signature::Ed25519KeyPair,
+        version: &str,
+    ) -> Manifest {
+        let archive = fake_archive(root, version, "vapor-trail-0.3.1");
+        let bytes = std::fs::read(&archive).unwrap();
+        let name = archive.file_name().unwrap().to_str().unwrap().to_string();
+        let url = format!("https://github.com/vaportown/vapor/releases/download/v{version}/{name}");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "product": "vapor", "version": version, "tag": format!("v{version}"),
+            "channel": "stable", "publishedAt": "2026-12-09T00:00:00Z",
+            "daemonProtocol": {"min": 1, "max": 1},
+            "artifacts": [{"target": "test", "name": name, "url": url,
+                "sha256": manifest::hex(&sha2::Sha256::digest(&bytes)), "size": bytes.len()}],
+        }))
+        .unwrap();
+        let murl = format!(
+            "https://github.com/vaportown/vapor/releases/download/v{version}/vapor-release.json"
+        );
+        fake.bodies
+            .insert(format!("{murl}.sig"), sign(pair, &manifest));
+        fake.bodies.insert(murl, manifest.clone());
+        fake.bodies.insert(url, bytes);
+        serde_json::from_slice(&manifest).unwrap()
+    }
+
+    #[test]
+    fn checks_installs_and_rolls_back_a_signed_release_end_to_end() {
+        let root = temp("e2e");
+        let ctx = context(&root, "0.7.9");
+        let (pair, public) = key(3);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        fake.bodies.insert(
+            "https://vapor.town/api/update/check?product=vapor&version=0.7.9&channel=stable&os="
+                .to_string()
+                + check::platform().0
+                + "&arch="
+                + check::platform().1
+                + "&install=script",
+            format!(
+                r#"{{"latest":{{"version":"0.8.0","manifestUrl":"{MANIFEST_URL}"}},"blocked":[]}}"#
+            )
+            .into_bytes(),
+        );
+        // A plain-file 0.7.9 install is in place.
+        std::fs::create_dir_all(&ctx.layout.bin_dir).unwrap();
+        let old = fake_archive(&root, "0.7.9", "vapor-trail-0.3.1");
+        let staged = ctx.layout.stage(&v("0.7.9"), &old).unwrap();
+        for name in ["vapor", "vapor-plugin-host", "vapor-trail-0.3.1"] {
+            vapor_test_support::copy_executable(staged.join(name), ctx.layout.bin_dir.join(name));
+        }
+        std::fs::hard_link(
+            ctx.layout.bin_dir.join("vapor"),
+            ctx.layout.bin_dir.join("vapord"),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&staged).unwrap();
+
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        let checked = updater.check(Channel::Stable).unwrap();
+        assert!(checked.from_endpoint);
+        let Decision::Available {
+            version,
+            manifest_url,
+            ..
+        } = checked.decision
+        else {
+            panic!("{checked:?}")
+        };
+        assert_eq!(version, v("0.8.0"));
+        let manifest = updater.manifest(&manifest_url).unwrap();
+        assert_eq!(updater.install(&manifest, &[]).unwrap(), v("0.8.0"));
+        assert_eq!(ctx.installed(), v("0.8.0"));
+        assert_eq!(
+            layout::reported_version(&ctx.layout.bin_dir.join("vapord")),
+            Some(v("0.8.0"))
+        );
+        let receipt = Receipt::load(&ctx.config_dir).unwrap();
+        assert_eq!(
+            (receipt.version.as_str(), receipt.install_method.as_str()),
+            ("0.8.0", "script")
+        );
+
+        // The same release again is a downgrade-or-equal and is refused.
+        assert!(matches!(
+            updater.install(&manifest, &[]),
+            Err(UpdateError::Downgrade { .. })
+        ));
+
+        let (from, to) = updater.rollback().unwrap();
+        assert_eq!((from, to), (v("0.8.0"), v("0.7.9")));
+        assert_eq!(
+            layout::reported_version(&ctx.layout.bin_dir.join("vapor")),
+            Some(v("0.7.9"))
+        );
+    }
+
+    #[test]
+    fn an_older_manifest_and_a_blocked_release_are_never_installed() {
+        let root = temp("refuse");
+        let ctx = context(&root, "0.9.0");
+        let (pair, public) = key(4);
+        let mut fake = Fake::default();
+        let manifest = release(&root, &mut fake, &pair, "0.8.0");
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert!(matches!(
+            updater.install(&manifest, &[]),
+            Err(UpdateError::Downgrade { .. })
+        ));
+        let ctx = context(&root, "0.7.0");
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert_eq!(
+            updater.install(&manifest, &[v("0.8.0")]),
+            Err(UpdateError::Blocked("0.8.0".into()))
+        );
+        assert!(ctx.layout.kept().is_empty());
+    }
+
+    #[test]
+    fn a_tampered_archive_is_never_staged() {
+        let root = temp("tampered");
+        let ctx = context(&root, "0.7.0");
+        let (pair, public) = key(5);
+        let mut fake = Fake::default();
+        let manifest = release(&root, &mut fake, &pair, "0.8.0");
+        let url = manifest.artifacts[0].url.clone();
+        let body = fake.bodies.get_mut(&url).unwrap();
+        let last = body.len() - 1;
+        body[last] ^= 0xff;
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert!(matches!(
+            updater.install(&manifest, &[]),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        assert!(ctx.layout.kept().is_empty());
+        assert!(ctx.layout.current_version().is_none());
+    }
+
+    #[test]
+    fn a_missing_signature_or_key_ring_installs_nothing() {
+        let root = temp("unsigned");
+        let ctx = context(&root, "0.7.0");
+        let (pair, public) = key(6);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        fake.bodies.remove(&format!("{MANIFEST_URL}.sig"));
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert_eq!(
+            updater.manifest(MANIFEST_URL),
+            Err(UpdateError::NoSignedManifest)
+        );
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &[],
+        };
+        assert_eq!(
+            updater.manifest(MANIFEST_URL),
+            Err(UpdateError::NotProvisioned)
+        );
+        assert!(matches!(
+            updater.manifest("https://example.com/vapor-release.json"),
+            Err(UpdateError::NotProvisioned)
+        ));
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert!(matches!(
+            updater.manifest("https://example.com/vapor-release.json"),
+            Err(UpdateError::NotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn an_unreachable_endpoint_falls_back_to_the_latest_github_manifest() {
+        let root = temp("fallback");
+        let ctx = context(&root, "0.7.0");
+        let (pair, public) = key(7);
+        let mut fake = Fake {
+            offline_prefix: Some("https://vapor.town/".into()),
+            ..Fake::default()
+        };
+        release(&root, &mut fake, &pair, "0.8.0");
+        let latest = fake.bodies[MANIFEST_URL].clone();
+        fake.bodies.insert(
+            format!("{}.sig", check::GITHUB_LATEST_MANIFEST),
+            sign(&pair, &latest),
+        );
+        fake.bodies
+            .insert(check::GITHUB_LATEST_MANIFEST.into(), latest);
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        let checked = updater.check(Channel::Stable).unwrap();
+        assert!(!checked.from_endpoint);
+        assert!(
+            matches!(checked.decision, Decision::Available { ref version, .. } if version == &v("0.8.0"))
+        );
+        // With no key ring the fallback cannot be trusted, so the endpoint's error stands.
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &[],
+        };
+        assert!(matches!(
+            updater.check(Channel::Stable),
+            Err(UpdateError::Network(_))
+        ));
+    }
+
+    #[test]
+    fn the_background_check_installs_in_auto_mode_and_only_records_in_notify_mode() {
+        let root = temp("background");
+        let (pair, public) = key(8);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        let (os, arch) = check::platform();
+        fake.bodies.insert(
+            format!("https://vapor.town/api/update/check?product=vapor&version=0.7.0&channel=stable&os={os}&arch={arch}&install=script"),
+            format!(r#"{{"latest":{{"version":"0.8.0","manifestUrl":"{MANIFEST_URL}"}}}}"#).into_bytes(),
+        );
+        let keys = [public.as_str()];
+        let mut ctx = context(&root, "0.7.0");
+        ctx.settings.mode = settings::Mode::Notify;
+        assert_eq!(background_check(&ctx, &fake, &keys), None);
+        assert_eq!(
+            UpdateState::load(&ctx.state_dir).available.as_deref(),
+            Some("0.8.0")
+        );
+        assert!(ctx.layout.kept().is_empty());
+        // With no key ring, auto mode records the release and installs nothing.
+        ctx.settings.mode = settings::Mode::Auto;
+        assert!(
+            background_check(&ctx, &fake, &[])
+                .unwrap()
+                .contains("not yet provisioned")
+        );
+        assert!(ctx.layout.kept().is_empty());
+        assert_eq!(
+            background_check(&ctx, &fake, &keys).as_deref(),
+            Some("installed Vapor 0.8.0")
+        );
+        let state = UpdateState::load(&ctx.state_dir);
+        assert_eq!(
+            (state.available, state.installed.as_deref()),
+            (None, Some("0.8.0"))
+        );
+        ctx.settings.background_disabled = true;
+        let requests = fake.requests.lock().unwrap().len();
+        assert_eq!(background_check(&ctx, &fake, &keys), None);
+        assert_eq!(fake.requests.lock().unwrap().len(), requests);
+    }
+
+    #[test]
+    fn a_held_lock_refuses_a_second_update_and_a_dead_holder_is_taken_over() {
+        let root = temp("lock");
+        let first = Lock::take(&root).unwrap();
+        assert!(matches!(Lock::take(&root), Err(UpdateError::Busy)));
+        drop(first);
+        std::fs::write(root.join(".update.lock"), "4000000000").unwrap();
+        let _again = Lock::take(&root).unwrap();
+    }
+
+    #[test]
+    fn formats_rfc3339_times_and_reads_hex() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_796_774_400), "2026-12-09T00:00:00Z");
+        assert_eq!(unhex("0aff"), Some(vec![10, 255]));
+        assert_eq!(unhex("0g"), None);
+    }
+}

@@ -59,6 +59,28 @@ Since Vapor 0.7.3, the x86_64 GNU archive has supported Ubuntu 24.04 LTS and 26.
 
 The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). Each release goes in its own folder under `~/.local/share/vapor/versions`, `current` names the one in use, and the commands in the install folder are links through `current`, so an upgrade switches every program at once. When the install folder is outside your home folder, or the installer runs as root, the commands stay plain files instead. The installer writes a receipt to `~/.config/vapor/install.json`. Each release also publishes `vapor-release.json`, an Ed25519-signed list of its archives with their digests and sizes, and GitHub build provenance attestations for the archives (`gh attestation verify <archive> --repo vaportown/vapor`). The signing key lives in the `release` environment, whose deployments should be limited to protected `v*` tags. From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 
+### Update
+
+```bash
+vapor update            # install the newest release, after a prompt
+vapor update --check    # say whether one is available; install nothing
+vapor update --rollback # go back to the newest kept older release
+```
+
+`vapor update` (also `vapor self-update`) installs a release only from a `vapor-release.json` signed with the Vapor release key, checks each archive's size and SHA-256 against it, unpacks the release beside the current one, and switches the `current` link in one rename. It keeps the current release, any release still running, and the two before them. `--channel beta` follows prereleases and `--version 0.8.0` installs one release. A copy installed with Homebrew, npm, pip, or Cargo prints the command that updates it instead (set `VAPOR_MANAGED_BY` to name the tool).
+
+`vapord` checks `vapor.town/api/update/check` every 12 to 24 hours, falling back to the latest GitHub release. With `mode = "auto"` (the default for the installer) it installs a newer release in the background; with `mode = "notify"` (the default for package managers) it records it, and interactive `vapor` commands mention it at most once a day. A running `vapord` restarts into an installed release after no session has run for a minute, and never while one runs; `vapor daemon restart` restarts it sooner and asks for `--force` while sessions run.
+
+```bash
+cat >> ~/.config/vapor/config.toml <<'EOF'
+[update]
+mode = "notify"    # auto, notify, or off
+channel = "stable" # or beta
+EOF
+```
+
+`VAPOR_DISABLE_AUTOUPDATE=1` stops background checks, `VAPOR_DISABLE_UPDATES=1` turns updates off entirely, and a set `CI` variable stops background checks. The check sends the product, version, channel, operating system, architecture, and install method, and nothing that identifies you.
+
 ## Quickstart
 
 Start Vapor on the machine where you run your coding agents. On **macOS**, install the background service once.
@@ -154,7 +176,8 @@ This table describes the main branch. Every command in it is in Vapor 0.7.10, th
 | `vapor plugin new <name>` · `vapor plugin eject <session-namer\|bonsai-namer\|forum>` | Scaffold a new plugin, or eject a built-in plugin as an editable script or TypeScript lens. |
 | `vapor plugin inspect <file.vpkg> <key>` · `install <file.vpkg> <key> --approve` | Inspect permissions and Ed25519 signature of a `.vpkg` bundle, or install it after approval. |
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
-| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS. The service runs at interactive priority, so requests are answered while a build has every core busy; `vapor daemon restart` adds that setting to a LaunchAgent installed by an earlier release. On Linux, run `vapord --state ~/.config/vapor/pool.json` (add `--sync` for Vapor Pro workspace replication). |
+| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS or the `vapord.service` systemd user service on Linux. The macOS service runs at interactive priority, so requests are answered while a build has every core busy; `vapor daemon restart` adds that setting to a LaunchAgent installed by an earlier release. `vapor daemon restart` lists running sessions and needs `--force` while any run. |
+| `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |

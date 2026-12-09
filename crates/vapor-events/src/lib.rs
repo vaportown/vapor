@@ -420,6 +420,48 @@ pub struct Meta {
     pub reserved_prefixes: Vec<String>,
     #[serde(default)]
     pub v1_aliases: BTreeMap<String, Vec<String>>,
+    /// The daemon's release version. Clients gate on `features`, never on this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The daemon protocol versions this release speaks.
+    #[serde(
+        default,
+        rename = "daemonProtocol",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub daemon_protocol: Option<ProtocolRange>,
+    /// A release the daemon has installed and restarts into once no session is running,
+    /// or `null`. Absent from a daemon older than self-update.
+    #[serde(
+        default,
+        rename = "updatePending",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub update_pending: Option<Option<PendingUpdate>>,
+    /// Sessions the daemon knows are running; it never restarts for an update while
+    /// this is above zero.
+    #[serde(
+        default,
+        rename = "liveSessions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub live_sessions: Option<u32>,
+}
+
+/// The range of daemon protocol versions a release speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+/// The daemon protocol range of this build.
+pub const DAEMON_PROTOCOL: ProtocolRange = ProtocolRange { min: 1, max: 1 };
+
+/// A release waiting for the daemon to restart into it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdate {
+    pub version: String,
 }
 
 impl Meta {
@@ -468,6 +510,10 @@ impl Meta {
                     )
                 })
                 .collect(),
+            version: None,
+            daemon_protocol: None,
+            update_pending: None,
+            live_sessions: None,
         }
     }
 

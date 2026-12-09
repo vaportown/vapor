@@ -23,9 +23,11 @@ pub mod rex;
 pub mod surface_session;
 pub mod swap;
 mod telemetry;
+pub mod systemd;
 pub mod title;
 pub mod trail;
 pub mod trigger_cli;
+pub mod update_cli;
 
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};

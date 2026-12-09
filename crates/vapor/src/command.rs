@@ -86,7 +86,9 @@ enum Command {
     },
     DaemonInstall(InstallOptions),
     DaemonStart,
-    DaemonRestart,
+    DaemonRestart {
+        force: bool,
+    },
     DaemonStop,
     DaemonUninstall,
     DaemonStatus,
@@ -140,6 +142,7 @@ enum Command {
         json: bool,
     },
     Telemetry(Vec<String>),
+    Update(Vec<String>),
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -216,6 +219,7 @@ where
             }
         }
         "doctor" => parse_doctor_args(iter),
+        "update" | "self-update" => Ok(Command::Update(iter.collect())),
         "login" => parse_login_args(iter),
         "logout" => {
             if let Some(flag) = iter.next() {
@@ -514,7 +518,12 @@ where
             Ok(Command::DaemonInstall(opts))
         }
         "start" => Ok(Command::DaemonStart),
-        "restart" => Ok(Command::DaemonRestart),
+        "restart" => match iter.next().as_deref() {
+            None => Ok(Command::DaemonRestart { force: false }),
+            Some("--force") => Ok(Command::DaemonRestart { force: true }),
+            Some("-h" | "--help") => Ok(Command::Help),
+            Some(other) => Err(format!("unknown flag `{other}` for `vapor daemon restart`")),
+        },
         "stop" => Ok(Command::DaemonStop),
         "uninstall" => Ok(Command::DaemonUninstall),
         "status" => Ok(Command::DaemonStatus),
@@ -1007,7 +1016,11 @@ USAGE:
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-  vapor daemon start | restart | stop | uninstall | status
+  vapor daemon start | restart [--force] | stop | uninstall | status
+      macOS LaunchAgent, or a systemd user service on Linux. restart refuses while
+      sessions are running unless --force is given.
+  vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
+      Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]
   vapor logout
   vapor cloud status
@@ -1065,6 +1078,9 @@ pub async fn run_from_env() -> ExitCode {
         }
     };
 
+    if !matches!(cmd, Command::Update(_) | Command::Version | Command::Help) {
+        crate::update_cli::daily_notice();
+    }
     match run_command(cmd).await {
         Ok(code) => {
             telemetry.finish(crate::telemetry::Outcome::Exit(code));
@@ -1507,10 +1523,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             start_daemon()?;
             Ok(0)
         }
-        Command::DaemonRestart => {
+        Command::DaemonRestart { force } => {
+            crate::daemon::check_restart_allowed(force).await?;
             restart_daemon()?;
             Ok(0)
         }
+        Command::Update(args) => crate::update_cli::run(&args).await,
         Command::DaemonStop => {
             stop_daemon()?;
             Ok(0)
@@ -2979,7 +2997,15 @@ mod tests {
         );
         assert_eq!(
             parse_args(vec_s(&["daemon", "restart"])).unwrap(),
-            Command::DaemonRestart
+            Command::DaemonRestart { force: false }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "restart", "--force"])).unwrap(),
+            Command::DaemonRestart { force: true }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["self-update", "--check"])).unwrap(),
+            Command::Update(vec_s(&["--check"]))
         );
         assert!(parse_args(vec_s(&["cloud"])).is_err());
         assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());
