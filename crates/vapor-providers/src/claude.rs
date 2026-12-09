@@ -85,36 +85,106 @@ pub use vapor_proto::is_conversation_id;
 
 /// The conversation a Claude command line continues or names, if any: the value of
 /// `--resume`/`-r` or `--session-id` before `--`. `--fork-session` starts a new one,
-/// so it names none.
+/// which only `--session-id` names.
 pub fn named_conversation(args: &[String]) -> Option<String> {
     let options: Vec<&str> = args
         .iter()
         .map(String::as_str)
         .take_while(|a| *a != "--")
         .collect();
-    if options.contains(&"--fork-session") {
-        return None;
-    }
+    let fork = options.contains(&"--fork-session");
     options.iter().enumerate().find_map(|(i, arg)| {
         let value = match *arg {
-            "--resume" | "-r" | "--session-id" => options.get(i + 1).copied(),
+            "--resume" | "-r" if !fork => options.get(i + 1).copied(),
+            "--session-id" => options.get(i + 1).copied(),
             _ => arg
                 .strip_prefix("--resume=")
+                .filter(|_| !fork)
                 .or_else(|| arg.strip_prefix("--session-id=")),
         }?;
         is_conversation_id(value).then(|| value.to_string())
     })
 }
 
+/// The options of a command line: what comes before `--`.
+fn options(args: &[String]) -> &[String] {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    &args[..end]
+}
+
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
 /// `--resume=<id>` before `--`), with the index of the argument that holds the id. `None`
 /// for `--fork-session`, which continues under a new id, and for a resume without an id.
 pub fn resumed_conversation(args: &[String]) -> Option<(usize, String)> {
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let options = &args[..end];
-    if options.iter().any(|a| a == "--fork-session") {
+    if options(args).iter().any(|a| a == "--fork-session") {
         return None;
     }
+    resume_source(args)
+}
+
+/// The conversation a Claude command line forks (`--resume <id> --fork-session`), with the
+/// index of the argument that holds the id. The client reads it and writes the fork under
+/// a new id.
+pub fn forked_conversation(args: &[String]) -> Option<(usize, String)> {
+    if !options(args).iter().any(|a| a == "--fork-session") {
+        return None;
+    }
+    resume_source(args)
+}
+
+/// The value of the command line's `--session-id`, if it has one.
+fn pinned_id(args: &[String]) -> Option<(usize, String)> {
+    let options = options(args);
+    options
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| match arg.as_str() {
+            "--session-id" => Some((i + 1, options.get(i + 1)?.clone())),
+            _ => Some((i, arg.strip_prefix("--session-id=")?.to_string())),
+        })
+}
+
+/// Names the fork a `--fork-session` command line makes: `id`, through `--session-id`,
+/// unless the command line names it already. Returns the fork's id.
+pub fn pin_fork(args: &mut Vec<String>, id: &str) -> Option<String> {
+    forked_conversation(args)?;
+    if let Some((_, pinned)) = pinned_id(args) {
+        return is_conversation_id(&pinned).then_some(pinned);
+    }
+    let end = options(args).len();
+    args.splice(end..end, ["--session-id".to_string(), id.to_string()]);
+    Some(id.to_string())
+}
+
+/// Turns a `--fork-session` command line into one that resumes `id`, the fork it made:
+/// the resumed id becomes `id`, and `--fork-session` and `--session-id` go. Returns
+/// whether it was a fork.
+pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
+    let Some((at, _)) = forked_conversation(args) else {
+        return false;
+    };
+    args[at] = if args[at].starts_with("--resume=") {
+        format!("--resume={id}")
+    } else {
+        id.to_string()
+    };
+    if let Some((at, _)) = pinned_id(args) {
+        if args[at].starts_with("--session-id=") {
+            args.remove(at);
+        } else {
+            args.drain(at - 1..=at);
+        }
+    }
+    let end = options(args).len();
+    if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
+        args.remove(at);
+    }
+    true
+}
+
+/// The conversation a `--resume <id>` names, whether or not it is forked.
+fn resume_source(args: &[String]) -> Option<(usize, String)> {
+    let options = options(args);
     options.iter().enumerate().find_map(|(i, arg)| {
         let (at, value) = match arg.as_str() {
             "--resume" | "-r" => (i + 1, options.get(i + 1)?.as_str()),
@@ -256,6 +326,99 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join(format!("{id}.jsonl"))
 }
 
+/// What [`place_conversation`] did, so a placement nobody used can be taken back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Where the conversation is resumable now.
+    pub path: PathBuf,
+    /// The file this placement wrote at `path`, when it wrote one: its length,
+    /// modification time, and a digest of its bytes. `None` when the copy already there
+    /// was kept as it was.
+    pub wrote: Option<FileStamp>,
+    /// Where the older copy that stood at `path` was moved aside, if one was.
+    pub moved_aside: Option<PathBuf>,
+}
+
+/// A file's length, modification time, and a digest of its bytes, to tell whether it
+/// changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: SystemTime,
+    pub digest: [u8; 32],
+}
+
+impl FileStamp {
+    /// The stamp of the regular file at `path`; `None` for anything else.
+    pub fn of(path: &Path) -> Option<Self> {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut file = fs::File::open(path).ok()?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            digest: hasher.finalize().into(),
+        })
+    }
+}
+
+/// What [`undo_placement`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undone {
+    /// The placement wrote nothing, so there was nothing to take back.
+    Nothing,
+    /// The placed file was removed, and the older copy, if one was moved aside, put back.
+    Removed,
+    /// The placed file changed since, or is gone, or the older copy could not be put
+    /// back: everything stays where it is.
+    Kept(String),
+}
+
+/// Takes back a placement nobody used: removes the file it wrote, only while that file is
+/// the same bytes with the same length and time, and puts back the copy it moved aside.
+/// Never removes anything else.
+pub fn undo_placement(placement: &Placement) -> Undone {
+    let Some(wrote) = &placement.wrote else {
+        return Undone::Nothing;
+    };
+    if FileStamp::of(&placement.path).as_ref() != Some(wrote) {
+        return Undone::Kept(format!(
+            "{} changed since it was placed",
+            placement.path.display()
+        ));
+    }
+    if let Some(aside) = &placement.moved_aside
+        && !fs::symlink_metadata(aside).is_ok_and(|m| m.file_type().is_file())
+    {
+        return Undone::Kept(format!("{} is gone", aside.display()));
+    }
+    if let Err(err) = fs::remove_file(&placement.path) {
+        return Undone::Kept(format!(
+            "could not remove {}: {err}",
+            placement.path.display()
+        ));
+    }
+    if let Some(aside) = &placement.moved_aside
+        && let Err(err) = fs::rename(aside, &placement.path)
+    {
+        return Undone::Kept(format!("could not put back {}: {err}", aside.display()));
+    }
+    Undone::Removed
+}
+
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
@@ -267,7 +430,7 @@ pub fn place_conversation(
     cwd: &str,
     id: &str,
     now_secs: u64,
-) -> Result<PathBuf, String> {
+) -> Result<Placement, String> {
     if !is_conversation_id(id) {
         return Err(format!("`{id}` is not a Claude conversation id"));
     }
@@ -280,20 +443,31 @@ pub fn place_conversation(
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
     let (have, want) = (modified(&to), modified(&from));
+    let untouched = |path: PathBuf| Placement {
+        path,
+        wrote: None,
+        moved_aside: None,
+    };
     if from == to || want.is_none() {
         return have
-            .map(|_| to)
+            .map(|_| untouched(to))
             .ok_or_else(|| format!("conversation {id} was not found under {}", source.display()));
     }
+    let mut moved_aside = None;
     if let (Some(have), Some(want)) = (have, want) {
         if have >= want {
-            return Ok(to);
+            return Ok(untouched(to));
         }
         let kept = to.with_file_name(format!("{id}.jsonl.before-resume-{now_secs}"));
         fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
+        moved_aside = Some(kept);
     }
     stage_file_atomic(&from, &to).map_err(|e| format!("could not copy conversation {id}: {e}"))?;
-    Ok(to)
+    Ok(Placement {
+        wrote: FileStamp::of(&to),
+        path: to,
+        moved_aside,
+    })
 }
 
 /// Extracts recent public user/assistant text turns from a Claude JSONL transcript.
@@ -630,6 +804,18 @@ mod tests {
         ] {
             assert_eq!(named_conversation(&args(line)), Some(id.into()), "{line:?}");
         }
+        // A fork is named by the id it is given, never by the conversation it forks.
+        let fork = "0f8e6c1a-9999-4222-8333-444455556666";
+        assert_eq!(
+            named_conversation(&args(&[
+                "--resume",
+                id,
+                "--fork-session",
+                "--session-id",
+                fork
+            ])),
+            Some(fork.into())
+        );
         for line in [
             &[][..],
             &["--resume"],
@@ -642,6 +828,64 @@ mod tests {
         ] {
             assert_eq!(named_conversation(&args(line)), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_fork_is_named_once_and_then_resumed_by_that_name() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let fork = "0f8e6c1a-9999-4222-8333-444455556666";
+        let mut line = args(&[
+            "--model",
+            "opus",
+            "--resume",
+            id,
+            "--fork-session",
+            "--",
+            "hi",
+        ]);
+        assert_eq!(forked_conversation(&line), Some((3, id.into())));
+        assert_eq!(resumed_conversation(&line), None);
+        assert_eq!(pin_fork(&mut line, fork), Some(fork.into()));
+        assert_eq!(
+            line,
+            args(&[
+                "--model",
+                "opus",
+                "--resume",
+                id,
+                "--fork-session",
+                "--session-id",
+                fork,
+                "--",
+                "hi"
+            ])
+        );
+        assert_eq!(named_conversation(&line), Some(fork.into()));
+        // A second pin keeps the first name.
+        assert_eq!(
+            pin_fork(&mut line, "0f8e6c1a-7777-4222-8333-444455556666"),
+            Some(fork.into())
+        );
+        assert!(continue_fork(&mut line, fork));
+        assert_eq!(
+            line,
+            args(&["--model", "opus", "--resume", fork, "--", "hi"])
+        );
+        assert_eq!(resumed_conversation(&line), Some((3, fork.into())));
+        assert!(!continue_fork(&mut line, fork), "no longer a fork");
+
+        let mut spelled = args(&[
+            &format!("--resume={id}"),
+            "--fork-session",
+            &format!("--session-id={fork}"),
+        ]);
+        assert!(continue_fork(&mut spelled, fork));
+        assert_eq!(spelled, args(&[&format!("--resume={fork}")]));
+        // Nothing to name or continue without a fork.
+        let mut plain = args(&["--resume", id]);
+        assert_eq!(pin_fork(&mut plain, fork), None);
+        assert!(!continue_fork(&mut plain, fork));
+        assert_eq!(plain, args(&["--resume", id]));
     }
 
     #[test]
@@ -811,13 +1055,71 @@ mod tests {
         );
         write_at(&conversation_path(&src, cwd, id), "a\n", 2_000);
         let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap();
-        assert_eq!(placed, conversation_path(&dst, cwd, id));
-        assert_eq!(fs::read_to_string(placed).unwrap(), "a\n");
+        assert_eq!(placed.path, conversation_path(&dst, cwd, id));
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "a\n");
+        assert!(placed.wrote.is_some());
+        assert_eq!(placed.moved_aside, None);
         // The same account needs no copy.
-        assert_eq!(
-            place_conversation(&src, &src, cwd, id, 9).unwrap(),
-            conversation_path(&src, cwd, id)
+        let same = place_conversation(&src, &src, cwd, id, 9).unwrap();
+        assert_eq!(same.path, conversation_path(&src, cwd, id));
+        assert_eq!(same.wrote, None);
+        assert_eq!(undo_placement(&same), Undone::Nothing);
+        // Taken back unused, the placed copy goes; the source stays.
+        assert_eq!(undo_placement(&placed), Undone::Removed);
+        assert!(!placed.path.exists());
+        assert!(conversation_path(&src, cwd, id).is_file());
+    }
+
+    #[test]
+    fn a_placement_is_taken_back_only_while_nobody_changed_it() {
+        let root = unique_temp_dir("place-undo");
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
         );
+        write_at(&conversation_path(&src, cwd, id), "newest\n", 3_000);
+        write_at(&conversation_path(&dst, cwd, id), "older\n", 1_000);
+        // The older copy is moved aside, and put back when the placement is taken back.
+        let placed = place_conversation(&src, &dst, cwd, id, 77).unwrap();
+        let aside = placed.moved_aside.clone().unwrap();
+        assert_eq!(undo_placement(&placed), Undone::Removed);
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "older\n");
+        assert!(!aside.exists());
+
+        // The client wrote to the placed copy: it stays, and so does the older one.
+        let placed = place_conversation(&src, &dst, cwd, id, 78).unwrap();
+        fs::write(&placed.path, "newest\nmore\n").unwrap();
+        assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "newest\nmore\n");
+        assert!(placed.moved_aside.as_ref().unwrap().is_file());
+
+        // Same length, other bytes, same time: still a change.
+        let root = unique_temp_dir("place-undo-bytes");
+        let (src, dst) = (root.join("a"), root.join("b"));
+        write_at(&conversation_path(&src, cwd, id), "aaaa\n", 3_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 1).unwrap();
+        let modified = fs::metadata(&placed.path).unwrap().modified().unwrap();
+        fs::write(&placed.path, "bbbb\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&placed.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
+        assert!(placed.path.is_file());
+
+        // The moved-aside copy went missing: nothing is removed.
+        let root = unique_temp_dir("place-undo-aside");
+        let (src, dst) = (root.join("a"), root.join("b"));
+        write_at(&conversation_path(&src, cwd, id), "new\n", 3_000);
+        write_at(&conversation_path(&dst, cwd, id), "old\n", 1_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 5).unwrap();
+        fs::remove_file(placed.moved_aside.as_ref().unwrap()).unwrap();
+        assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "new\n");
     }
 
     #[test]
@@ -832,11 +1134,11 @@ mod tests {
         // A newer copy on the target stays as it is.
         write_at(&conversation_path(&src, cwd, id), "old\n", 1_000);
         write_at(&conversation_path(&dst, cwd, id), "newer\n", 2_000);
-        let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap();
+        let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap().path;
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newer\n");
         // An older copy is kept beside the newer one that replaces it.
         write_at(&conversation_path(&src, cwd, id), "newest\n", 3_000);
-        let placed = place_conversation(&src, &dst, cwd, id, 77).unwrap();
+        let placed = place_conversation(&src, &dst, cwd, id, 77).unwrap().path;
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
         let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
         assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");

@@ -63,17 +63,22 @@ pub fn new_claude_id(args: &[String]) -> Option<String> {
     {
         return None;
     }
+    Some(random_conversation_id())
+}
+
+/// A new random Claude conversation id (a version 4 UUID).
+pub fn random_conversation_id() -> String {
     let value = (rand::random::<u128>() & !(0xf000_u128 << 64 | 0xc000_u128 << 48))
         | (0x4000_u128 << 64 | 0x8000_u128 << 48);
     let raw = format!("{value:032x}");
-    Some(format!(
+    format!(
         "{}-{}-{}-{}-{}",
         &raw[..8],
         &raw[8..12],
         &raw[12..16],
         &raw[16..20],
         &raw[20..]
-    ))
+    )
 }
 
 /// Bind to the directory originally opened by this child, including replacements at the same path.
