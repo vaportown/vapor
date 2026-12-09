@@ -301,10 +301,10 @@ impl VtScreen {
             ParserState::StringIgnoreEsc => {
                 if byte == b'\\' {
                     self.state = ParserState::Ground;
-                } else if byte == 0x1B {
-                    self.state = ParserState::StringIgnoreEsc;
                 } else {
-                    self.state = ParserState::Ground;
+                    // An escape that is not the string's end cancels the string and
+                    // starts a sequence of its own, as tmux's passthrough relies on.
+                    self.handle_escape(byte);
                 }
             }
         }
@@ -941,6 +941,19 @@ mod tests {
             s.feed(partial);
             assert!(!s.frame_complete(), "{partial:?}");
         }
+    }
+
+    // Regression: inside tmux, Claude Code wraps its background-colour query in tmux's
+    // passthrough, `ESC P tmux; ESC ESC ] 11;? BEL ESC \`. The escape inside the string
+    // ended it and the rest, `11;?`, was drawn as text, over a permission dialog's choices.
+    #[test]
+    fn an_escape_inside_a_device_control_string_starts_a_new_sequence() {
+        let mut s = VtScreen::new(2, 20, 0);
+        s.feed(b"ab\x1bPtmux;\x1b\x1b]11;?\x07\x1b\\cd");
+        assert_eq!(s.visible_lines()[0], "abcd");
+        // The usual ending still ends it, and so does a new CSI.
+        s.feed(b"\x1bPq#0\x1b\\e\x1bPq\x1b[2K\rf");
+        assert_eq!(s.visible_lines()[0], "f");
     }
 
     #[test]

@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 [dev-dependencies]
 vapor-events = { workspace = true }
 vapor-store = { workspace = true }
+vapor-search = { workspace = true }
 vapor-triggers = { workspace = true }
 vapor-tui = { workspace = true }
 ratatui = { workspace = true }

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use vapor_sim::{FaultConfig, run_seed, write_trace_jsonl};
+use vapor_core::landing::NotifyKind;
+use vapor_proto::LandingPhase;
+use vapor_sim::{FaultConfig, LandingFaults, run_landing_seed, run_seed, write_trace_jsonl};
 
 #[test]
 fn dst_100_seeds_fast() {
@@ -136,7 +138,7 @@ fn dst_traces_pass_tla_validator() {
     let mut validated_files = 0usize;
     let mut validated_events = 0usize;
 
-    let mut trace_jobs = Vec::new();
+    let mut trace_files = Vec::new();
     for (label, seed, ticks, config) in scenarios {
         let report = run_seed(seed, ticks, config);
         for (sess_id, trace) in &report.session_traces {
@@ -145,43 +147,131 @@ fn dst_traces_pass_tla_validator() {
                 "expected non-empty trace for {label}/{}",
                 sess_id.0
             );
-            let trace_file = tmp.join(format!("vapor_dst_tla_{label}_{seed}_{}.jsonl", sess_id.0));
+            let trace_file = tmp.join(format!(
+                "vapor_dst_tla_{label}_{seed}_{}_{}.jsonl",
+                sess_id.0,
+                std::process::id()
+            ));
             write_trace_jsonl(&trace_file, trace).expect("write JSONL trace");
             validated_files += 1;
             validated_events += trace.len();
-            trace_jobs.push((label, sess_id.0.clone(), trace_file));
+            trace_files.push(trace_file);
         }
     }
+    // A broken trace goes last, so the run also shows that one bad file fails the
+    // validator and is named while every good file before it is still checked.
+    let broken = tmp.join(format!("vapor_dst_tla_broken_{}.jsonl", std::process::id()));
+    std::fs::write(&broken, "not json\n").expect("write broken trace");
 
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(trace_jobs.len());
-        for (label, sess_id, trace_file) in trace_jobs {
-            let validator = &validator_path;
-            handles.push(s.spawn(move || {
-                let output = Command::new("python3")
-                    .arg(validator)
-                    .arg(&trace_file)
-                    .output()
-                    .expect("failed to invoke python3 validate_trace.py");
-                let _ = std::fs::remove_file(&trace_file);
-                (label, sess_id, output)
-            }));
-        }
-        for h in handles {
-            let (label, sess_id, output) = h.join().expect("validator thread panicked");
-            assert!(
-                output.status.success(),
-                "validate_trace.py failed for {label}/{sess_id} (status={}):\nstdout: {}\nstderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
-    });
+    // One interpreter validates every trace: a Python start per file cost more than
+    // the validation itself on a four-CPU runner.
+    let output = Command::new("python3")
+        .arg(&validator_path)
+        .args(&trace_files)
+        .arg(&broken)
+        .output()
+        .expect("failed to invoke python3 validate_trace.py");
+    for file in trace_files.iter().chain([&broken]) {
+        let _ = std::fs::remove_file(file);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "only the broken trace may fail:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for file in &trace_files {
+        let ok = format!("OK: {} (", file.display());
+        assert!(
+            stdout.lines().any(|line| line.starts_with(&ok)),
+            "validate_trace.py did not pass {}:\nstdout: {stdout}\nstderr: {stderr}",
+            file.display()
+        );
+    }
+    assert_eq!(
+        stderr.trim(),
+        format!(
+            "TRACE VALIDATION FAILED: {}: step line 1: invariant TypeOK violated: invalid JSON: Expecting value: line 1 column 1 (char 0)",
+            broken.display()
+        ),
+        "stdout: {stdout}"
+    );
 
     assert_eq!(
         validated_files, 9,
         "expected 3 scenarios x 3 sessions = 9 validated traces"
     );
     assert!(validated_events > 100, "expected >100 validated events");
+}
+
+/// Landings under every fault: each run checks the reducer's invariants on every
+/// step, with the state stored and reloaded between steps and a daemon that
+/// crashes after carrying out a step's effects. The totals prove the runs reached
+/// the paths the invariants guard.
+#[test]
+fn dst_landing_seeds_keep_invariants_under_faults() {
+    let mut merged = 0;
+    let mut abandoned = 0;
+    let mut advisory = 0;
+    let mut queued = 0;
+    let mut refused = 0;
+    let mut crashes = 0;
+    let mut forge_errors = 0;
+    let mut pushes = 0;
+    let mut kinds = std::collections::BTreeMap::new();
+    for seed in 0..400u64 {
+        let faults = if seed % 4 == 0 {
+            LandingFaults::none()
+        } else {
+            LandingFaults::aggressive()
+        };
+        let report = run_landing_seed(seed, faults);
+        match report.final_phase {
+            LandingPhase::Merged => {
+                merged += 1;
+                assert!(report.forge_merged, "seed {seed}");
+            }
+            LandingPhase::Abandoned => abandoned += 1,
+            other => panic!("seed {seed} ended in {other:?}"),
+        }
+        advisory += usize::from(report.was_advisory);
+        queued += report.merges_queued;
+        refused += report.merges_refused;
+        crashes += report.crashes;
+        forge_errors += report.forge_errors;
+        pushes += report.pushes;
+        for kind in report.inbox.values() {
+            *kinds.entry(*kind).or_insert(0usize) += 1;
+        }
+    }
+    assert!(
+        merged > 50 && abandoned > 20,
+        "{merged} merged, {abandoned} abandoned"
+    );
+    assert!(
+        advisory > 0 && queued > 50 && refused > 0,
+        "{advisory} {queued} {refused}"
+    );
+    assert!(crashes > 0 && forge_errors > 0 && pushes > 0);
+    for kind in [
+        NotifyKind::Failed,
+        NotifyKind::Merged,
+        NotifyKind::AdvisoryFailed,
+        NotifyKind::NoChecks,
+        NotifyKind::MergeFailed,
+    ] {
+        assert!(
+            kinds.get(&kind).copied().unwrap_or(0) > 0,
+            "no {kind:?} message in any run"
+        );
+    }
+}
+
+#[test]
+fn dst_landing_same_seed_identical_trace() {
+    let a = run_landing_seed(0x1A2D, LandingFaults::aggressive());
+    let b = run_landing_seed(0x1A2D, LandingFaults::aggressive());
+    assert!(a.steps > 1);
+    assert_eq!(a, b);
 }

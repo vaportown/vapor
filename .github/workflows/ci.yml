@@ -56,7 +56,7 @@ jobs:
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-app-core|vapor-runtime)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-search|vapor-app-core|vapor-runtime)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)

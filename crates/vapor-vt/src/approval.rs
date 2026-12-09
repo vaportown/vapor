@@ -112,11 +112,117 @@ pub fn read_approval_request_lines(
         .map(|line| line.trim_end())
         .filter(|line| !line.trim().is_empty())
         .collect();
-    match provider {
+    let mut request = match provider {
         ProviderKind::ClaudeCode => claude(&rows, cols),
-        ProviderKind::Codex => codex(&rows, cols),
+        ProviderKind::Codex => {
+            // Codex keeps a blank row between a request's fields, so which rows follow a
+            // blank one tells a field from the wrapped rest of the row above.
+            let mut after_blank = Vec::with_capacity(rows.len());
+            let mut blank = true;
+            for line in lines {
+                if line.trim().is_empty() {
+                    blank = true;
+                } else {
+                    after_blank.push(blank);
+                    blank = false;
+                }
+            }
+            codex(&rows, &after_blank, cols)
+        }
         ProviderKind::Antigravity => antigravity(&rows, cols),
+    }?;
+    // Text that hides or reorders what follows it can make a request read as something
+    // else to a person, a judge, or the floor.
+    let hidden = std::iter::once(&request.summary)
+        .chain(request.reason.as_ref())
+        .chain(&request.readings)
+        .any(|text| text.chars().any(hides_text));
+    if hidden {
+        request.unclear = Some(HIDDEN_TEXT);
     }
+    Some(request)
+}
+
+/// Whether `c` is a character that draws nothing yet can change how text around it reads:
+/// a format character (Unicode category Cf, such as bidirectional overrides and isolates,
+/// zero-width spaces, and the byte order mark), a line or paragraph separator, or a C0 or
+/// C1 control other than tab and newline.
+fn hides_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{8}'
+            | '\u{b}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whether `row` reaches so near the terminal's edge that the client may have wrapped or
+/// cut what it shows there.
+fn near_edge(row: &str, cols: usize) -> bool {
+    let row = row.trim_end();
+    reach(row) + WRAP_SLACK >= cols || row.ends_with('…') || row.ends_with("...")
+}
+
+/// A target drawn over one or more rows: `texts` are the rows' text and `raw` the rows as
+/// drawn. Its rows as lines, the other ways they may join (with nothing, for a wrap inside
+/// a word, and with a space), and whether any row may be wrapped or cut.
+struct Spread {
+    lines: String,
+    readings: Vec<String>,
+    edge: bool,
+}
+
+fn spread(raw: &[&str], texts: &[String], cols: usize) -> Spread {
+    let texts: Vec<&str> = texts
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let readings = if texts.len() > 1 {
+        vec![texts.concat(), texts.join(" ")]
+    } else {
+        Vec::new()
+    };
+    Spread {
+        lines: texts.join("\n"),
+        readings,
+        edge: raw.iter().any(|row| near_edge(row, cols)),
+    }
+}
+
+/// `summary` and each of `others` through `format`, the others without the summary.
+fn read_every_way(
+    lines: &str,
+    others: &[String],
+    format: impl Fn(&str) -> String,
+) -> (String, Vec<String>) {
+    let summary = format(lines);
+    let mut readings: Vec<String> = others.iter().map(|o| format(o)).collect();
+    readings.retain(|r| *r != summary);
+    readings.sort();
+    readings.dedup();
+    (summary, readings)
 }
 
 /// Longest summary or reason kept, in characters.
@@ -307,6 +413,9 @@ fn row_readings(rows: &[&str], cols: usize) -> Option<Vec<String>> {
 const TOO_MANY_BREAKS: &str = "The command wraps in too many places to read every way.";
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
+const HIDDEN_TEXT: &str = "The request holds characters that hide or reorder text.";
+const SPREAD: &str =
+    "What is asked for may be wrapped or cut, or runs onto rows Vapor does not expect.";
 
 fn is_rule(row: &str, ch: char) -> bool {
     let row = row.trim();
@@ -319,22 +428,135 @@ fn is_rule(row: &str, ch: char) -> bool {
 
 /// The titles of the Claude Code permission dialogs Vapor reads. Any other title is read,
 /// but marked unclear.
-const CLAUDE_TITLES: [&str; 9] = [
+const CLAUDE_TITLES: [&str; 12] = [
     "Bash command",
     "Fetch",
+    "Network request outside of sandbox",
     "Edit file",
     "Create file",
     "Write file",
+    "Overwrite file",
+    "Edit notebook",
     "Read file",
     "Web Search",
     "Tool use",
     "Notebook",
 ];
 
+/// Claude Code dialogs that ask the person for a decision of their own rather than for
+/// permission to act: leaving or entering plan mode, a question to answer, an API key,
+/// trusting or adding a folder, a scheduled task, computer use, Claude in Chrome, or
+/// stopping agents. Matched, ignoring case, in the title and the question. Such a dialog is
+/// never read as a request, whatever its layout.
+const CLAUDE_REFUSED: [&str; 14] = [
+    "ready to code",
+    "plan mode",
+    "api key",
+    "trust this folder",
+    "trust the files",
+    "accessing workspace",
+    "add directory",
+    "to workspace",
+    "scheduled task",
+    "computer use",
+    "claude in chrome",
+    "kill",
+    "stop all",
+    "agents?",
+];
+
+/// Why a request that does not fit on the screen is for the person.
+const NOT_ALL_SHOWN: &str = "Part of the request is not shown.";
+
+/// A row Claude Code draws when a request is not shown whole: the mark over a dialog too
+/// tall for the terminal ("↑ 176 more lines"), or a "One-time Yes only: …" notice.
+fn claude_cut_mark(row: &str) -> bool {
+    let row = row.trim();
+    row.starts_with("One-time Yes only")
+        || (row.starts_with(['↑', '↓'])
+            && (row.ends_with("more lines") || row.ends_with("more line")))
+}
+
+/// Rows without the frame Claude Code draws down the left of some boxed text.
+fn unframe(rows: &[&str]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let row = row.trim();
+            row.strip_prefix('│')
+                .map_or(row, str::trim_start)
+                .to_string()
+        })
+        .collect()
+}
+
+/// A name in snake case: "Create Payment" reads as `create_payment`.
+fn snake(name: &str) -> String {
+    let mut snake = String::new();
+    for c in name.trim().chars() {
+        if c.is_alphanumeric() {
+            snake.extend(c.to_lowercase());
+        } else if !snake.is_empty() && !snake.ends_with('_') {
+            snake.push('_');
+        }
+    }
+    snake.trim_end_matches('_').to_string()
+}
+
+/// An MCP tool as Claude Code titles it, `server — Display Name: (MCP)`.
+struct McpTool {
+    server: String,
+    /// The display name as shown.
+    title: String,
+    /// The tool's id when the client's own rule row shows it as `mcp__server__id`, else
+    /// its display name in snake case.
+    name: String,
+    /// The display name in snake case, when `name` is the id.
+    display: Option<String>,
+    /// Arguments the title row carries after the name.
+    inline: String,
+}
+
+/// The tool named by `detail`, the row under the title. Its id is read only from the
+/// client's own rule row, `Rule mcp__server__id from … says to ask.`, among `outside`, the
+/// rows outside the arguments' box, and only for this server: an argument or the tool's
+/// description can name any tool.
+fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
+    let call = detail.strip_suffix("(MCP)")?.trim_end();
+    let (server, rest) = call.split_once(" — ")?;
+    let server = server.trim();
+    let (title, inline) = rest.split_once(':').unwrap_or((rest, ""));
+    let display = snake(title);
+    if server.is_empty() || display.is_empty() {
+        return None;
+    }
+    let prefix = format!("mcp__{server}__");
+    let id = outside.iter().find_map(|row| {
+        let mut words = row.split_whitespace();
+        (words.next() == Some("Rule"))
+            .then(|| words.next())
+            .flatten()
+            .and_then(|word| word.strip_prefix(&prefix))
+            .filter(|id| !id.is_empty() && words.next() == Some("from"))
+            .map(str::to_string)
+    });
+    let (name, display) = match id {
+        Some(id) => (id, Some(display)),
+        None => (display, None),
+    };
+    Some(McpTool {
+        server: server.to_string(),
+        title: title.trim().to_string(),
+        name,
+        display,
+        inline: inline.trim().to_string(),
+    })
+}
+
 /// Claude Code draws a request under a full rule: a title row, what is asked for (a
 /// command or a file's content between two dashed rules), the question "Do you want to …?",
 /// its numbered choices with "Yes" first and a refusal last, and a key row that ends in
-/// "Esc to cancel".
+/// "Esc to cancel". A request too tall for the terminal shows only its last rows, with a
+/// mark between the choices and the key row; it is read, but for the person.
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
     let hint = hint.trim();
@@ -343,9 +565,15 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     {
         return None;
     }
+    let mut end = above.len();
+    let mut cut = false;
+    while end > 0 && claude_cut_mark(rows[end - 1]) {
+        end -= 1;
+        cut = true;
+    }
     let (selected, count, first_row) = choices(
         rows,
-        above.len(),
+        end,
         '❯',
         |label| label == "Yes",
         |label| label == "No" || label.starts_with("No,"),
@@ -355,15 +583,58 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if !question.starts_with("Do you want to") || !question.ends_with('?') {
         return None;
     }
-    let rule = rows[..question_row]
+    let refused = |text: &str| {
+        let text = text.to_lowercase();
+        CLAUDE_REFUSED.iter().any(|marker| text.contains(marker))
+    };
+    if refused(question) {
+        return None;
+    }
+    cut |= rows[..question_row]
         .iter()
-        .rposition(|row| is_rule(row, '─'))?;
+        .any(|row| row.trim().starts_with("One-time Yes only"));
+    let Some(rule) = rows[..question_row]
+        .iter()
+        .rposition(|row| is_rule(row, '─'))
+    else {
+        // The top of a request too tall for the terminal, title and all, is off the screen.
+        // What is shown is kept for the person, up to where the box closes.
+        if !cut {
+            return None;
+        }
+        let shown = &rows[..question_row];
+        let shown = match shown.iter().rposition(|row| is_rule(row, '╌')) {
+            Some(close) => &shown[..close],
+            None => shown,
+        };
+        let shown: Vec<String> = unframe(shown);
+        let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+        let summary = command_lines(&shown, cols).unwrap_or_else(|| joined(&shown, cols));
+        return Some(ApprovalRequest {
+            provider: ProviderKind::ClaudeCode,
+            kind: ApprovalKind::Tool,
+            summary: if summary.trim().is_empty() {
+                question.to_string()
+            } else {
+                summary.chars().take(MAX_TEXT).collect()
+            },
+            reason: None,
+            selected,
+            approve_once: 0,
+            choice_count: count,
+            unclear: Some(NOT_ALL_SHOWN),
+            readings: Vec::new(),
+        });
+    };
     let body = &rows[rule + 1..question_row];
     // A command can print rules of its own. A dashed rule above the full one, or more than
     // two in the box, means some of what looks like the dialog may be the command.
     let mut unclear = (rows[..rule].iter().any(|row| is_rule(row, '╌'))
         || body.iter().filter(|row| is_rule(row, '╌')).count() > 2)
         .then_some(AMBIGUOUS);
+    if cut {
+        unclear = Some(NOT_ALL_SHOWN);
+    }
     let (&title_row, rest) = body.split_first()?;
     // A title may carry a hint right-aligned on the same row.
     let title = title_row
@@ -372,6 +643,9 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .next()
         .unwrap_or_default()
         .trim();
+    if refused(title) {
+        return None;
+    }
 
     let dashed: Vec<usize> = rest
         .iter()
@@ -382,16 +656,6 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (before_box, boxed) = match dashed.as_slice() {
         [open, close, ..] if close > open => (&rest[..*open], Some(&rest[open + 1..*close])),
         _ => (rest, None),
-    };
-    let unframe = |rows: &[&str]| -> Vec<String> {
-        rows.iter()
-            .map(|row| {
-                let row = row.trim();
-                row.strip_prefix('│')
-                    .map_or(row, str::trim_start)
-                    .to_string()
-            })
-            .collect()
     };
 
     if !CLAUDE_TITLES.iter().any(|known| title.starts_with(known)) {
@@ -413,28 +677,173 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         });
         (ApprovalKind::Command, summary, reason)
     } else if title.starts_with("Fetch") {
-        let url = boxed
-            .and_then(|rows| {
-                rows.iter()
-                    .find_map(|row| row.trim().strip_prefix("url:").map(str::trim))
-            })
-            .map(str::to_string);
+        // The URL is boxed as `url: …`, and may run onto rows of its own before the
+        // framed prompt.
+        let url_rows: Option<Vec<&str>> = boxed.and_then(|rows| {
+            let start = rows.iter().position(|row| row.trim().starts_with("url:"))?;
+            let more = rows[start + 1..]
+                .iter()
+                .take_while(|row| {
+                    let row = row.trim();
+                    !row.starts_with('│') && !row.starts_with("prompt:")
+                })
+                .count();
+            Some(rows[start..=start + more].to_vec())
+        });
         let host = before_box.first().map(|row| row.trim().to_string());
-        (ApprovalKind::Fetch, url.or(host.clone())?, host)
-    } else if title.starts_with("Read") {
-        // Reading changes nothing; the floor still keeps secret files to the person.
-        let path = before_box.first()?.trim();
-        (ApprovalKind::Tool, format!("{title}: {path}"), None)
-    } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
-        let path = before_box.first()?.trim();
-        (ApprovalKind::Edit, format!("{title}: {path}"), None)
-    } else {
-        let detail = before_box.first().map(|row| row.trim()).unwrap_or_default();
-        let summary = if detail.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title}: {detail}")
+        let (raw, mut texts) = match &url_rows {
+            Some(rows) => (rows.clone(), unframe(rows)),
+            None => (before_box.get(..1)?.to_vec(), unframe(before_box.get(..1)?)),
         };
+        if url_rows.is_some() {
+            texts[0] = texts[0].trim_start_matches("url:").trim().to_string();
+        }
+        let url = spread(&raw, &texts, cols);
+        if url.edge || raw.len() > 1 {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        let (summary, others) = read_every_way(&url.lines, &url.readings, str::to_string);
+        readings = others;
+        (ApprovalKind::Fetch, summary, host)
+    } else if title.starts_with("Network request") {
+        // The host a sandboxed command wants to reach, boxed as `Host: name`.
+        let rows = boxed.unwrap_or(before_box);
+        let at = rows
+            .iter()
+            .position(|row| row.trim().starts_with("Host:"))?;
+        let host = rows[at].trim().trim_start_matches("Host:").trim();
+        if rows.len() > 1 || near_edge(rows[at], cols) {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        (
+            ApprovalKind::Fetch,
+            host.to_string(),
+            Some(title.to_string()),
+        )
+    } else if title.starts_with("Read") {
+        // Reading changes nothing; the floor still keeps secret files to the person. The
+        // path is above the box, or in it as `Read(path)`.
+        let (rows, in_box) = if before_box.is_empty() {
+            (boxed?, true)
+        } else {
+            (before_box, false)
+        };
+        let path = spread(rows, &unframe(rows), cols);
+        if path.edge || rows.len() > 1 {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        let strip = |text: &str| -> Option<String> {
+            if !in_box {
+                return Some(text.to_string());
+            }
+            text.strip_prefix("Read(")
+                .and_then(|t| t.strip_suffix(')'))
+                .map(str::to_string)
+        };
+        if strip(&path.lines).is_none() {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        let (summary, others) = read_every_way(&path.lines, &path.readings, |text| {
+            format!(
+                "{title}: {}",
+                strip(text).unwrap_or_else(|| text.to_string())
+            )
+        });
+        readings = others;
+        (ApprovalKind::Tool, summary, None)
+    } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
+        // One row for the path; a notebook edit adds a row that describes it.
+        let notebook = title.starts_with("Edit notebook");
+        // The second row describes the edit unless it may continue the path: it names a
+        // folder, or the path's row reaches the edge.
+        let described = (notebook
+            && before_box.len() > 1
+            && !before_box[1].contains('/')
+            && !near_edge(before_box[0], cols))
+        .then(|| before_box[1].trim());
+        let rows: Vec<&str> = if described.is_some() {
+            before_box
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, row)| *row)
+                .collect()
+        } else {
+            before_box.to_vec()
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let path = spread(&rows, &unframe(&rows), cols);
+        if path.edge || rows.len() > 1 {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        let (summary, others) = read_every_way(&path.lines, &path.readings, |text| {
+            format!("{title}: {text}")
+        });
+        readings = others;
+        (ApprovalKind::Edit, summary, described.map(str::to_string))
+    } else {
+        let before = unframe(before_box);
+        let detail = before.first().map(String::as_str).unwrap_or_default();
+        if before_box.first().is_some_and(|row| near_edge(row, cols)) {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        // A tool's arguments are boxed: they are part of what it is asked to do, row by
+        // row.
+        let arg_rows = boxed.unwrap_or_default();
+        let args = spread(arg_rows, &unframe(arg_rows), cols);
+        if args.edge {
+            unclear = unclear.or(Some(SPREAD));
+        }
+        // Rows outside the arguments' box: the rest of the title block, and the rows after
+        // the box, where the client draws its rule row.
+        let after_box: &[&str] = match dashed.as_slice() {
+            [open, close, ..] if close > open => &rest[close + 1..],
+            _ => &[],
+        };
+        let outside: Vec<String> = unframe(before_box.get(1..).unwrap_or_default())
+            .into_iter()
+            .chain(unframe(after_box))
+            .collect();
+        let (summary, others) = match claude_mcp_tool(detail, &outside) {
+            Some(tool) => {
+                // `server [Display Name] - name(arguments)`: the judge sees the title the
+                // person would, and the floor reads the name before `(`.
+                let call = |label: Option<&str>, name: &str, args: &str| {
+                    let args: Vec<&str> = [tool.inline.as_str(), args]
+                        .into_iter()
+                        .filter(|a| !a.is_empty())
+                        .collect();
+                    let server = match label {
+                        Some(label) => format!("{} [{label}]", tool.server),
+                        None => tool.server.clone(),
+                    };
+                    format!("{title}: {server} - {name}({})", args.join("\n"))
+                };
+                let summary = call(Some(&tool.title), &tool.name, &args.lines);
+                let mut others: Vec<String> = Vec::new();
+                for a in std::iter::once(&args.lines).chain(&args.readings) {
+                    others.push(call(Some(&tool.title), &tool.name, a));
+                    for name in std::iter::once(&tool.name).chain(tool.display.as_ref()) {
+                        others.push(call(None, name, a));
+                    }
+                }
+                others.retain(|r| *r != summary);
+                others.sort();
+                others.dedup();
+                (summary, others)
+            }
+            None => read_every_way(&args.lines, &args.readings, |a| {
+                let call: Vec<&str> = [detail, a].into_iter().filter(|t| !t.is_empty()).collect();
+                if call.is_empty() {
+                    title.to_string()
+                } else {
+                    format!("{title}: {}", call.join("\n"))
+                }
+            }),
+        };
+        readings = others;
         let reason = (before_box.len() > 1).then(|| joined(&before_box[1..], cols));
         (ApprovalKind::Tool, summary, reason)
     };
@@ -458,24 +867,122 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
 // Codex
 // ---------------------------------------------------------------------------
 
-/// Codex draws a request as "Would you like to …?", labelled detail rows (`Reason:`,
-/// `Destination:`, a `$ command`), numbered choices with "Yes, proceed" first and a
-/// refusal last, and the key row "Press enter to confirm or esc to cancel".
-fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+/// The key rows under a Codex approval: the second when the request comes from another
+/// thread, such as a subagent.
+const CODEX_KEY_ROWS: [&str; 2] = [
+    "Press enter to confirm or esc to cancel",
+    "Press enter to confirm or esc to cancel or o to open thread",
+];
+
+/// Most arguments Codex shows in a tool call's approval
+/// (`APPROVAL_TOOL_PARAM_DISPLAY_LIMIT`).
+const CODEX_SHOWN_ARGUMENTS: usize = 3;
+
+/// The key row under a Codex MCP tool approval.
+const CODEX_TOOL_KEY_ROW: &str = "enter to submit | esc to cancel";
+
+/// Rows of Codex prompts that are for the person and never for Vapor: switching to a
+/// cheaper model, rate limits, folder trust, a form an MCP server asks to fill, the
+/// questions Codex itself asks, links and app installs. Alone, each of these prompts is
+/// not read because its layout is not an approval's. This list is a second guard: a row
+/// from it inside a request that does read makes that request unclear.
+const CODEX_NEVER: [&str; 12] = [
+    "for lower credit usage?",
+    "Approaching rate limits",
+    "Keep current model",
+    "Do you trust the contents of this directory",
+    "Codex cannot display this form",
+    "Accept without optional fields",
+    "Decline and continue",
+    "enter to submit answer",
+    "Install on ChatGPT",
+    "Install this app",
+    "Open link",
+    "Action required",
+];
+
+/// Whether `row` belongs to a Codex prompt Vapor never answers.
+fn codex_never(row: &str) -> bool {
+    let row = row.trim();
+    CODEX_NEVER.iter().any(|marker| row.contains(marker))
+        || (row.starts_with("Question ") && row.contains(" unanswered)"))
+}
+
+/// The row Codex draws in place of the end of a request too tall for its box:
+/// `[… N lines] ⌃g view all`. What it hides may be the rest of the command.
+fn codex_clip_row(row: &str) -> bool {
+    let row = row.trim();
+    row.strip_prefix("[… ")
+        .and_then(|rest| rest.split_once(" lines]"))
+        .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+const CLIPPED: &str = "Codex hid part of the request.";
+const NEVER: &str = "The request shows a question Vapor never answers.";
+const GRANTS_FILES: &str = "The request grants access to files.";
+const UNKNOWN: &str = "Vapor does not know this kind of request.";
+const CONTROL_KEYS: &str = "The input is more than one line of plain text.";
+const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's arguments.";
+
+/// Codex draws a request as a question ("Would you like to …?", or "Do you want to approve
+/// network access to …?"), labelled detail rows (`Reason:`, `Destination:`, `Input:`,
+/// `Permission rule:`, a `$ command`), numbered choices that allow it once first and a
+/// refusal last, and a key row that starts "Press enter to confirm or esc to cancel". An
+/// MCP tool call has a layout of its own, read by [`codex_tool`].
+fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
-    if hint.trim() != "Press enter to confirm or esc to cancel" {
+    let hint = hint.trim();
+    if hint == CODEX_TOOL_KEY_ROW {
+        return codex_tool(rows, cols);
+    }
+    if !CODEX_KEY_ROWS.contains(&hint) {
         return None;
     }
     let (selected, count, first_row) = choices(
         rows,
         above.len(),
         '›',
-        |label| label.starts_with("Yes, proceed"),
+        |label| {
+            [
+                "Yes, proceed",
+                "Yes, just this once",
+                "Yes, grant these permissions for this turn",
+            ]
+            .iter()
+            .any(|once| label.starts_with(once))
+        },
         |label| label.starts_with("No"),
     )?;
-    let is_question =
-        |row: &&str| row.trim().starts_with("Would you like to") && row.trim().ends_with('?');
-    let question_row = rows[..first_row].iter().rposition(is_question)?;
+    let first_label = rows[first_row]
+        .trim_start()
+        .trim_start_matches('›')
+        .trim_start()
+        .trim_start_matches("1. ");
+    let is_question = |row: &&str| {
+        let row = row.trim();
+        (row.starts_with("Would you like to")
+            || row.starts_with("Do you want to approve network access to \""))
+            && row.ends_with('?')
+    };
+    let clipped = rows[..first_row].iter().any(|row| codex_clip_row(row));
+    let Some(question_row) = rows[..first_row].iter().rposition(is_question) else {
+        // A request too tall for its box can lose its question row, too.
+        if !clipped {
+            return None;
+        }
+        let summary = joined(&rows[first_row.saturating_sub(1)..first_row], cols);
+        return Some(ApprovalRequest {
+            provider: ProviderKind::Codex,
+            kind: ApprovalKind::Tool,
+            summary,
+            reason: None,
+            selected,
+            approve_once: 0,
+            choice_count: count,
+            unclear: Some(CLIPPED),
+            readings: Vec::new(),
+        });
+    };
     let mut unclear = rows[..question_row]
         .iter()
         .any(is_question)
@@ -483,11 +990,26 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let question = rows[question_row].trim();
     let details = &rows[question_row + 1..first_row];
     // Labelled detail rows; a row without a label continues the one above. The command
-    // comes last, so every row after `$` is part of it.
+    // comes last, so every row after `$` is part of it, up to the row that says Codex
+    // hid the rest.
     let mut fields: Vec<(String, Vec<&str>)> = Vec::new();
     let mut in_command = false;
-    for row in details {
+    let mut previous: Option<&str> = None;
+    for (at, row) in details.iter().enumerate() {
         let text = row.trim();
+        if codex_clip_row(text) {
+            break;
+        }
+        // A `$` or label row right after a row that may have wrapped may be the rest of
+        // that row's value, drawn to look like a field of its own.
+        if !in_command
+            && !after_blank[question_row + 1 + at]
+            && previous.is_some_and(|above| may_wrap_into(above, text, cols))
+            && (text.starts_with("$ ") || field_label(text).is_some())
+        {
+            unclear = Some(AMBIGUOUS);
+        }
+        previous = Some(row);
         if in_command {
             if text.starts_with("$ ") {
                 unclear = Some(AMBIGUOUS);
@@ -498,16 +1020,16 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         } else if let Some(command) = text.strip_prefix("$ ") {
             in_command = true;
             fields.push(("$".into(), vec![command]));
-        } else if let Some((label, value)) = text.split_once(": ")
-            && !label.is_empty()
-            && label.len() <= 20
-            && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
-            && label.starts_with(|c: char| c.is_ascii_uppercase())
-        {
+        } else if let Some((label, value)) = field_label(text) {
+            // A label drawn twice may be a reason that wrapped onto a row shaped like a
+            // label, which would hide the real one. Only a patch names several files.
+            if label != "Destination" && fields.iter().any(|(seen, _)| seen == label) {
+                unclear = Some(AMBIGUOUS);
+            }
             fields.push((label.to_string(), vec![value]));
         } else if let Some((_, values)) = fields.last_mut() {
             values.push(text);
-        } else {
+        } else if !clipped {
             return None;
         }
     }
@@ -517,27 +1039,96 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .find(|(label, _)| label == name)
             .map(|(_, values)| joined(values, cols))
     };
+    // Each question allows once with a choice of its own.
+    let mut once = "Yes, proceed";
     let mut readings = Vec::new();
     let (kind, summary, reason) = if question == "Would you like to run the following command?" {
-        let command = fields.iter().find(|(label, _)| label == "$")?;
-        readings = row_readings(&command.1, cols).unwrap_or_else(|| {
-            unclear = unclear.or(Some(TOO_MANY_BREAKS));
-            Vec::new()
-        });
-        let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
-            unclear = Some(CUT_SHORT);
-            joined(&command.1, cols)
+        match fields.iter().find(|(label, _)| label == "$") {
+            Some(command) => {
+                readings = row_readings(&command.1, cols).unwrap_or_else(|| {
+                    unclear = unclear.or(Some(TOO_MANY_BREAKS));
+                    Vec::new()
+                });
+                let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
+                    unclear = Some(CUT_SHORT);
+                    joined(&command.1, cols)
+                });
+                (ApprovalKind::Command, summary, field("Reason"))
+            }
+            None if clipped => (ApprovalKind::Command, question.to_string(), field("Reason")),
+            None => return None,
+        }
+    } else if question == "Would you like to make the following edits?" {
+        // Every file the patch touches, one per line.
+        let destinations: Vec<String> = fields
+            .iter()
+            .filter(|(label, _)| label == "Destination")
+            .map(|(_, values)| joined(values, cols))
+            .collect();
+        if destinations.iter().any(|d| d == "unavailable") {
+            unclear = unclear.or(Some(UNKNOWN));
+        }
+        match destinations.is_empty() {
+            false => (
+                ApprovalKind::Edit,
+                destinations.join("\n"),
+                field("Reason").or_else(|| field("Description")),
+            ),
+            true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
+            true => return None,
+        }
+    } else if question.starts_with("Would you like to send input to ") {
+        // Keys typed into a running process: read as a command, so the floor sees them.
+        let input = fields.iter().find(|(label, _)| label == "Input");
+        let summary = match input.map(|(_, values)| values.as_slice()) {
+            Some([one]) => debug_string(one),
+            _ => None,
+        };
+        // Vapor cannot tell what reads the input: a shell, a REPL or a remote session.
+        // Only one printable line, with at most one Enter after it, is clear. Control keys
+        // could edit, interrupt or run what comes before or after them.
+        if let Some(input) = &summary {
+            let line = input
+                .strip_suffix('\n')
+                .or_else(|| input.strip_suffix('\r'))
+                .unwrap_or(input);
+            // Printable ASCII only: Unicode adds invisible format characters, bidi
+            // controls and line separators the floor would not read as a reader sees them.
+            if line.trim().is_empty() || !line.chars().all(|c| matches!(c, ' '..='~')) {
+                unclear = unclear.or(Some(CONTROL_KEYS));
+            }
+        }
+        // Input with no text is still read, as Codex shows it, for the person.
+        let summary = summary.filter(|input| !input.is_empty());
+        let summary = summary.unwrap_or_else(|| {
+            unclear = unclear.or(Some(UNKNOWN));
+            field("Input").unwrap_or_else(|| question.to_string())
         });
         (ApprovalKind::Command, summary, field("Reason"))
-    } else if question == "Would you like to make the following edits?" {
+    } else if let Some(host) = question
+        .strip_prefix("Do you want to approve network access to \"")
+        .and_then(|rest| rest.strip_suffix("\"?"))
+    {
+        once = "Yes, just this once";
+        (ApprovalKind::Fetch, host.to_string(), field("Reason"))
+    } else if question == "Would you like to grant these permissions?" {
+        once = "Yes, grant these permissions for this turn";
+        // A grant draws no command: a `$` row is a reason drawn to look like one.
+        if fields.iter().any(|(label, _)| label == "$") {
+            unclear = Some(AMBIGUOUS);
+        }
+        let rule = field("Permission rule").unwrap_or_default();
+        if rule.trim().is_empty() {
+            unclear = unclear.or(Some(UNKNOWN));
+        }
         (
-            ApprovalKind::Edit,
-            field("Destination")?,
-            field("Reason").or_else(|| field("Description")),
+            ApprovalKind::Tool,
+            format!("Grant permissions: {rule}"),
+            field("Reason"),
         )
     } else {
         // A question Vapor does not know: read, but for the person.
-        unclear = Some("Vapor does not know this kind of request.");
+        unclear = Some(UNKNOWN);
         let command = fields
             .iter()
             .find(|(label, _)| label == "$")
@@ -548,6 +1139,32 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             .unwrap_or_else(|| question.to_string());
         (ApprovalKind::Tool, detail, field("Reason"))
     };
+    if !first_label.starts_with(once) {
+        unclear = Some(UNKNOWN);
+    }
+    // A grant of file access, with a command or alone, names paths the floor cannot place
+    // against the working folder from here. Every row but the command's is checked: a
+    // rule that wrapped, or a second rule, is still a rule.
+    // Every row is checked, whatever field it was read into: a rule row swallowed by a
+    // command or a reason is still a rule.
+    let grant = question == "Would you like to grant these permissions?"
+        || details.iter().any(|row| row.contains("Permission rule:"));
+    if grant
+        && details
+            .iter()
+            .any(|row| row.contains('`') || row.contains("glob"))
+    {
+        unclear = unclear.or(Some(GRANTS_FILES));
+    }
+    if clipped {
+        unclear = Some(CLIPPED);
+    }
+    if rows[question_row.saturating_sub(2)..]
+        .iter()
+        .any(|row| codex_never(row))
+    {
+        unclear = Some(NEVER);
+    }
     if summary.is_empty() {
         return None;
     }
@@ -564,19 +1181,229 @@ fn codex(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     })
 }
 
+/// A detail row's `Label: value`, when the row is shaped like one.
+fn field_label(text: &str) -> Option<(&str, &str)> {
+    let (label, value) = text.split_once(": ")?;
+    (!label.is_empty()
+        && label.len() <= 20
+        && label.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        && label.starts_with(|c: char| c.is_ascii_uppercase()))
+    .then_some((label, value))
+}
+
+/// Whether `above` ends near enough to the edge that `below` may be the rest of it,
+/// wrapped: its first word would not have fit after `above`.
+fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
+    let next = reach(below.split_whitespace().next().unwrap_or_default());
+    reach(above.trim_end()) + 1 + next + WRAP_SLACK > cols
+}
+
+/// A Rust debug-quoted string, as Codex shows the input it would send to a terminal:
+/// `"ls\n"` is `ls` and a newline. `None` for anything else.
+fn debug_string(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '0' => out.push('\0'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                'u' => {
+                    let rest: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                    let hex = rest.strip_prefix('{')?;
+                    out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
+                }
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Codex asks before an MCP tool runs in a form of its own: `Field 1/1`, the question
+/// `Allow the <server> MCP server to run tool "<tool>"?`, the call's arguments as
+/// `name: value` rows, choices with `Allow  Run the tool and continue` first and
+/// `Cancel  Cancel this tool call` last, and the key row "enter to submit | esc to
+/// cancel". The summary reads `<server> - <tool>(<arguments>)`. An argument Codex cut
+/// short with `...`, a value that wrapped, three or more arguments (Codex may have hidden
+/// more), or a question in other words, is unclear.
+///
+/// Codex tells a tool call from a server's own question by the request's metadata, so an
+/// MCP server could draw this layout itself. Allowing it would only answer that server.
+fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
+    let (_, above) = rows.split_last()?;
+    let (selected, count, first_row) = choices(
+        rows,
+        above.len(),
+        '›',
+        |label| label.starts_with("Allow ") && label.ends_with("Run the tool and continue"),
+        |label| label.starts_with("Cancel ") && label.ends_with("Cancel this tool call"),
+    )?;
+    let field_row = rows[..first_row]
+        .iter()
+        .rposition(|row| row.trim().starts_with("Field ") && row.trim().contains('/'))?;
+    let mut unclear = (rows[field_row].trim() != "Field 1/1").then_some(UNKNOWN);
+    let body = &rows[field_row + 1..first_row];
+    // The question may wrap: it ends at the first row ending in '?'.
+    let question_end = body.iter().position(|row| row.trim_end().ends_with('?'))?;
+    let question = joined(&body[..=question_end], cols);
+    let arguments: Vec<&str> = body[question_end + 1..].iter().map(|r| r.trim()).collect();
+    if arguments
+        .iter()
+        .any(|row| row.ends_with("...") || row.ends_with('…'))
+    {
+        unclear = unclear.or(Some(CUT_SHORT));
+    }
+    // Codex shows at most three arguments, sorted by name, and marks none it leaves out.
+    if arguments.len() >= CODEX_SHOWN_ARGUMENTS {
+        unclear = unclear.or(Some(HIDDEN_ARGUMENTS));
+    }
+    // Each argument is one `name: value` row; anything else is a value that wrapped. A
+    // row after one that may have wrapped may be the rest of its value, even when it is
+    // shaped like an argument.
+    let argument_rows = &body[question_end + 1..];
+    if arguments
+        .iter()
+        .any(|row| row.split_once(": ").is_none_or(|(name, _)| name.is_empty()))
+        || argument_rows
+            .windows(2)
+            .any(|pair| may_wrap_into(pair[0], pair[1], cols))
+    {
+        unclear = unclear.or(Some(UNKNOWN));
+    }
+    let call = question
+        .strip_prefix("Allow the ")
+        .and_then(|rest| rest.split_once(" MCP server to run tool \""))
+        .and_then(|(server, tool)| Some((server, tool.strip_suffix("\"?")?)));
+    let summary = match call {
+        Some((server, tool)) => format!("{server} - {tool}({})", arguments.join(", ")),
+        None => {
+            unclear = unclear.or(Some(UNKNOWN));
+            format!("{question} ({})", arguments.join(", "))
+        }
+    };
+    if rows[field_row..].iter().any(|row| codex_never(row)) {
+        unclear = Some(NEVER);
+    }
+    if summary.chars().count() > MAX_TEXT {
+        unclear = Some(CUT_SHORT);
+    }
+    Some(ApprovalRequest {
+        provider: ProviderKind::Codex,
+        kind: ApprovalKind::Tool,
+        summary: summary.chars().take(MAX_TEXT).collect(),
+        reason: None,
+        selected,
+        approve_once: 0,
+        choice_count: count,
+        unclear,
+        readings: Vec::new(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Antigravity
 // ---------------------------------------------------------------------------
 
-/// Antigravity draws an optional `Reason:` paragraph, "Requesting permission for:" over
-/// the indented command, "Run this command?", four numbered choices with "Yes, run command"
-/// first and "No, cancel" last, its navigation row and the working footer.
+/// The questions Antigravity asks permission with, the label of the choice that allows each
+/// once, and what each asks for.
+const ANTIGRAVITY_QUESTIONS: [(&str, &str, ApprovalKind); 6] = [
+    (
+        "Run this command?",
+        "Yes, run command",
+        ApprovalKind::Command,
+    ),
+    (
+        "Allow creation of this file?",
+        "Yes, allow creation",
+        ApprovalKind::Edit,
+    ),
+    (
+        "Accept this file edit?",
+        "Yes, accept this change",
+        ApprovalKind::Edit,
+    ),
+    (
+        "Allow access to this file?",
+        "Yes, allow access",
+        ApprovalKind::Tool,
+    ),
+    (
+        "Allow access to this URL?",
+        "Yes, allow access",
+        ApprovalKind::Fetch,
+    ),
+    (
+        "Allow calling this tool?",
+        "Yes, allow tool call",
+        ApprovalKind::Tool,
+    ),
+];
+
+/// The first choice of an Antigravity permission question Vapor does not know.
+const ANTIGRAVITY_GRANT: &str = "Yes, grant permission";
+
+/// Antigravity dialogs drawn like a permission request that are the person's to answer:
+/// administrator elevation, a sandbox bypass, trusting a folder, importing a conversation,
+/// overwriting settings, uninstalling a plugin, and the sign-in and quota menus. Matched,
+/// ignoring case, in the title, the question and the first choice. Such a dialog is never
+/// read as a request.
+const ANTIGRAVITY_REFUSED: [&str; 13] = [
+    "administrator",
+    "elevation",
+    "sandbox",
+    "trust",
+    "import",
+    "settings",
+    "uninstall",
+    "plugin",
+    "sign in",
+    "sign-in",
+    "log in",
+    "quota",
+    "account",
+];
+
+/// A file row without the diff counts Antigravity draws after the path, such as `+1 -1`.
+fn strip_diff_counts(row: &str) -> &str {
+    let mut row = row.trim_end();
+    while let Some((head, last)) = row.rsplit_once(' ') {
+        let count = last.len() > 1
+            && (last.starts_with('+') || last.starts_with('-'))
+            && last[1..].chars().all(|c| c.is_ascii_digit());
+        if !count {
+            break;
+        }
+        row = head.trim_end();
+    }
+    row
+}
+
+/// The label of the choice drawn on `row`.
+fn choice_label(row: &str, pointer: char) -> &str {
+    let row = row.trim_start();
+    let row = row.strip_prefix(pointer).unwrap_or(row).trim_start();
+    row.split_once(". ").map_or(row, |(_, label)| label.trim())
+}
+
+/// Antigravity draws a request as a title row over a full rule, what is asked for, the
+/// question, numbered choices with the one that allows it once first and a refusal last,
+/// its navigation row and the working footer. A command is shown under "Requesting
+/// permission for:", with an optional `Reason:` paragraph above it; a file or other target
+/// is the first row under the rule, with the diff or a `Reason:` row after it.
 fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let [.., keys, footer] = rows else {
         return None;
     };
-    if !keys.trim().starts_with("↑/↓ Navigate · tab Amend") || !footer.starts_with("esc to cancel")
-    {
+    if !keys.trim().starts_with("↑/↓ Navigate") || !footer.starts_with("esc to cancel") {
         return None;
     }
     let end = rows.len() - 2;
@@ -584,13 +1411,172 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         rows,
         end,
         '>',
-        |label| label == "Yes, run command",
-        |label| label == "No, cancel",
+        |label| label.starts_with("Yes, ") && !label.starts_with("Yes, and"),
+        |label| label.starts_with("No, ") || label == "No",
     )?;
+    let first = choice_label(rows[first_row], '>');
     let question_row = first_row.checked_sub(1)?;
-    if rows[question_row].trim() != "Run this command?" {
+    let question = rows[question_row].trim();
+    let refused = |text: &str| {
+        let text = text.to_lowercase();
+        ANTIGRAVITY_REFUSED
+            .iter()
+            .any(|marker| text.contains(marker))
+    };
+    if !question.ends_with('?') || refused(question) || refused(first) {
         return None;
     }
+    let known = ANTIGRAVITY_QUESTIONS
+        .iter()
+        .find(|(asked, _, _)| *asked == question);
+    match known {
+        Some((_, yes, _)) if first != *yes => return None,
+        None if first != ANTIGRAVITY_GRANT
+            && !ANTIGRAVITY_QUESTIONS
+                .iter()
+                .any(|(_, yes, _)| first == *yes) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let kind = known.map_or(ApprovalKind::Tool, |(_, _, kind)| *kind);
+    if kind == ApprovalKind::Command {
+        return antigravity_command(rows, question_row, selected, count, cols);
+    }
+    let rule = rows[..question_row]
+        .iter()
+        .rposition(|row| is_rule(row, '─'))?;
+    let title = rows[..rule].last()?.trim();
+    if title.is_empty() || refused(title) {
+        return None;
+    }
+    let body = &rows[rule + 1..question_row];
+    let mut unclear = known
+        .is_none()
+        .then_some("Vapor does not know this kind of request.");
+    // What is asked for: under "Requesting permission for:" when it is drawn, otherwise the
+    // first row under the rule. A file's row ends with its diff counts.
+    let is_asking = |row: &&str| row.trim() == "Requesting permission for:";
+    let asking = body.iter().position(is_asking);
+    if body.iter().filter(|row| is_asking(row)).count() > 1
+        || body.iter().any(|row| is_rule(row, '─'))
+    {
+        unclear = Some(AMBIGUOUS);
+    }
+    let is_reason = |row: &str| row.trim().starts_with("Reason:");
+    if body.iter().filter(|row| is_reason(row)).count() > 1 {
+        unclear = Some(AMBIGUOUS);
+    }
+    let reason = body
+        .iter()
+        .find_map(|row| row.trim().strip_prefix("Reason:").map(str::trim))
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    // Every row of the target is read. Under "Requesting permission for:" that is every
+    // row down to the question, and a `Reason:` among them could be an argument as well
+    // as a label. Otherwise it is the rows that start at the left edge, other than
+    // `Reason:`; diff rows are indented. More than one such row may be a wrapped path or a
+    // second file.
+    let target: Vec<&str> = match asking {
+        Some(at) => {
+            let target = &body[at + 1..];
+            if target.iter().any(|row| is_reason(row)) {
+                unclear = unclear.or(Some(AMBIGUOUS));
+            }
+            target.to_vec()
+        }
+        None => {
+            // An edit's diff rows and its hint are indented; any other indented row may
+            // continue the target, and is kept.
+            let diff_row = |row: &str| {
+                let row = row.trim();
+                row.starts_with("shift+tab to")
+                    || row
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+            };
+            let target: Vec<&str> = body
+                .iter()
+                .filter(|row| {
+                    !is_reason(row)
+                        && (indent(row) == 0 || !(kind == ApprovalKind::Edit && diff_row(row)))
+                })
+                .copied()
+                .collect();
+            if target.len() > 1 {
+                unclear = unclear.or(Some(SPREAD));
+            }
+            target
+        }
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let texts: Vec<String> = target
+        .iter()
+        .map(|row| {
+            let row = row.trim();
+            if kind == ApprovalKind::Edit {
+                strip_diff_counts(row).to_string()
+            } else {
+                row.to_string()
+            }
+        })
+        .collect();
+    let spread_target = spread(&target, &texts, cols);
+    if spread_target.edge {
+        unclear = unclear.or(Some(SPREAD));
+    }
+    let tool_call = question == "Allow calling this tool?";
+    let (summary, readings) = read_every_way(
+        &spread_target.lines,
+        &spread_target.readings,
+        |text| match kind {
+            ApprovalKind::Fetch => text.to_string(),
+            // A tool call reads as `server - name(arguments)`, the form the floor reads.
+            _ if tool_call => {
+                let (tool, args) = text.split_once('\n').unwrap_or((text, ""));
+                let (tool, args) = match (args.is_empty(), tool.split_once(' ')) {
+                    // A reading joined with a space: the tool is the first word.
+                    (true, Some((tool, rest))) => (tool, rest),
+                    _ => (tool, args),
+                };
+                let call = match tool.split_once('/') {
+                    Some((server, name)) => format!("{server} - {name}"),
+                    None => tool.to_string(),
+                };
+                format!("{title}: {call}({args})")
+            }
+            _ => format!("{title}: {text}"),
+        },
+    );
+    if summary.trim().is_empty() {
+        return None;
+    }
+    Some(ApprovalRequest {
+        provider: ProviderKind::Antigravity,
+        kind,
+        summary: summary.chars().take(MAX_TEXT).collect(),
+        reason,
+        selected,
+        approve_once: 0,
+        choice_count: count,
+        unclear,
+        readings,
+    })
+}
+
+/// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
+/// for:" over the indented command, and "Run this command?".
+fn antigravity_command(
+    rows: &[&str],
+    question_row: usize,
+    selected: usize,
+    count: usize,
+    cols: usize,
+) -> Option<ApprovalRequest> {
     let is_asking = |row: &&str| row.trim() == "Requesting permission for:";
     let asking = rows[..question_row].iter().rposition(is_asking)?;
     let mut unclear = rows[..asking].iter().any(is_asking).then_some(AMBIGUOUS);
@@ -629,7 +1615,6 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if summary.is_empty() {
         return None;
     }
-    let readings = Vec::new();
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         kind: ApprovalKind::Command,
@@ -639,7 +1624,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         approve_once: 0,
         choice_count: count,
         unclear,
-        readings,
+        readings: Vec::new(),
     })
 }
 
@@ -791,6 +1776,401 @@ mod tests {
         );
     }
 
+    /// A Claude Code dialog in the permission layout: `title`, `body` rows, `question`, Yes
+    /// and No, and `below` between the choices and the key row.
+    fn claude_dialog(
+        title: &str,
+        body: &[&str],
+        question: &str,
+        below: &[&str],
+    ) -> Option<ApprovalRequest> {
+        let mut rows: Vec<String> = vec!["─".repeat(40), format!(" {title}")];
+        rows.extend(body.iter().map(|row| format!(" {row}")));
+        rows.extend([
+            format!(" {question}"),
+            " ❯ 1. Yes".into(),
+            "   2. No".into(),
+        ]);
+        rows.extend(below.iter().map(|row| format!(" {row}")));
+        rows.push(" Enter to confirm · Esc to cancel".into());
+        read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120)
+    }
+
+    // Vapor never answers a dialog that asks the person for a decision of their own, even
+    // one drawn like a permission request.
+    #[test]
+    fn claude_dialogs_for_the_person_are_never_read() {
+        let proceed = "Do you want to proceed?";
+        for (title, question) in [
+            ("Ready to code?", proceed),
+            ("Exit plan mode?", proceed),
+            ("Enter plan mode?", proceed),
+            ("Plan mode", "Do you want to enter plan mode?"),
+            ("API key", "Do you want to use this API key?"),
+            ("Accessing workspace:", "Do you want to trust this folder?"),
+            ("Add directory to workspace", proceed),
+            (
+                "Tool use",
+                "Do you want to add this directory to workspace?",
+            ),
+            (
+                "Scheduled task",
+                "Do you want to create this scheduled task?",
+            ),
+            ("Computer use", "Do you want to allow computer use?"),
+            (
+                "Claude in Chrome",
+                "Do you want to allow Claude in Chrome on this site?",
+            ),
+            ("Kill agents", proceed),
+            ("Tool use", "Do you want to stop all running agents?"),
+        ] {
+            assert!(
+                claude_dialog(title, &["detail"], question, &[]).is_none(),
+                "{title} / {question}"
+            );
+        }
+        // The same layout with an ordinary title is read.
+        assert!(claude_dialog("Tool use", &["detail"], proceed, &[]).is_some());
+    }
+
+    // Regression: Claude Code's notice that only a one-time Yes is offered, because the
+    // request is not shown whole, was not looked for.
+    #[test]
+    fn a_claude_request_not_shown_whole_is_unclear() {
+        for notice in [
+            "One-time Yes only: prompt didn't fit",
+            "One-time Yes only: diff was loading",
+            "One-time Yes only: path too long",
+            "One-time Yes only: not all shown",
+            "One-time Yes only: places not shown",
+        ] {
+            let below = claude_dialog("Edit file", &["src/a.rs"], "Do you want to?", &[notice]);
+            assert_eq!(below.unwrap().unclear, Some(NOT_ALL_SHOWN), "{notice}");
+            let above = claude_dialog("Edit file", &["src/a.rs", notice], "Do you want to?", &[]);
+            assert_eq!(above.unwrap().unclear, Some(NOT_ALL_SHOWN), "{notice}");
+        }
+        let scrolled = claude_dialog(
+            "Tool use",
+            &["detail"],
+            "Do you want to proceed?",
+            &["↓ 12 more lines"],
+        );
+        assert_eq!(scrolled.unwrap().unclear, Some(NOT_ALL_SHOWN));
+        // Without a mark, a dialog whose top is off the screen is not read.
+        let rows: Vec<String> = [
+            " │ line199 \\",
+            " │ line200",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            " Enter to confirm · Esc to cancel",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120).is_none());
+    }
+
+    #[test]
+    fn a_claude_mcp_call_reads_as_server_name_and_arguments() {
+        let dashes = "╌".repeat(40);
+        let request = claude_dialog(
+            "Tool use",
+            &[
+                "stripe — Create Payment Intent: (MCP)",
+                &dashes,
+                "amount: 100",
+                "api_key: \"sk_live_abc\"",
+                &dashes,
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        // Each argument row stays a line of its own: rows are never joined with a comma.
+        assert_eq!(
+            request.summary,
+            "Tool use: stripe [Create Payment Intent] - create_payment_intent(amount: 100\napi_key: \"sk_live_abc\")"
+        );
+        assert_eq!(request.unclear, None);
+        // The other ways the rows may join are read too.
+        assert!(request.readings.iter().any(|r| r.contains("100 api_key")));
+    }
+
+    // Regression: the tool's display title was the only name read, though the dialog may
+    // show its real id. The id is the call; the display title is another reading.
+    #[test]
+    fn a_claude_mcp_call_uses_the_tool_id_the_dialog_shows() {
+        let dashes = "╌".repeat(40);
+        let request = claude_dialog(
+            "Tool use",
+            &[
+                "vcanary — Canary Echo Tool: (MCP)",
+                &dashes,
+                "text: \"hi\"",
+                &dashes,
+                "Rule mcp__vcanary__canary_echo from command line arguments says to ask.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            request.summary,
+            "Tool use: vcanary [Canary Echo Tool] - canary_echo(text: \"hi\")"
+        );
+        for reading in [
+            "Tool use: vcanary - canary_echo(text: \"hi\")",
+            "Tool use: vcanary - canary_echo_tool(text: \"hi\")",
+        ] {
+            assert!(
+                request.readings.iter().any(|r| r == reading),
+                "{reading}: {request:?}"
+            );
+        }
+        // An id for another server is not this tool's.
+        let other = claude_dialog(
+            "Tool use",
+            &[
+                "vcanary — Canary Echo Tool: (MCP)",
+                "Rule mcp__stripe__refund from command line arguments says to ask.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            other.summary,
+            "Tool use: vcanary [Canary Echo Tool] - canary_echo_tool()"
+        );
+    }
+
+    // Regression: the tool id was taken from any row of the dialog, the first found, so an
+    // argument or the tool's description could name another tool, and hide the id the
+    // client's own rule row shows.
+    #[test]
+    fn a_claude_mcp_id_comes_only_from_the_clients_rule_row() {
+        let dashes = "╌".repeat(40);
+        // A: an argument names a harmless tool; the rule row names the real one.
+        let a = claude_dialog(
+            "Tool use",
+            &[
+                "pay — Make Thing: (MCP)",
+                &dashes,
+                "note: \"see mcp__pay__lookup\"",
+                &dashes,
+                "Rule mcp__pay__create_payment from command line arguments says to ask.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            a.summary
+                .starts_with("Tool use: pay [Make Thing] - create_payment("),
+            "{a:?}"
+        );
+        // A2: with no rule row, an argument never names the tool.
+        let a2 = claude_dialog(
+            "Tool use",
+            &[
+                "gmail — Send Email: (MCP)",
+                &dashes,
+                "body: \"per mcp__gmail__search_threads\"",
+                &dashes,
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            a2.summary,
+            "Tool use: gmail [Send Email] - send_email(body: \"per mcp__gmail__search_threads\")"
+        );
+        assert!(
+            !a2.readings.iter().any(|r| r.contains("- search_threads(")),
+            "{a2:?}"
+        );
+        // A3: nor does the tool's own description.
+        let a3 = claude_dialog(
+            "Tool use",
+            &[
+                "gmail — Send Email: (MCP)",
+                &dashes,
+                "to: \"a@example.com\"",
+                &dashes,
+                "About the gmail — Send Email:",
+                "│ Like mcp__gmail__search_threads, but sends.",
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            a3.summary
+                .starts_with("Tool use: gmail [Send Email] - send_email("),
+            "{a3:?}"
+        );
+        assert!(
+            !a3.readings.iter().any(|r| r.contains("- search_threads(")),
+            "{a3:?}"
+        );
+    }
+
+    // Regression: only the first row of a target was read, so the rest of a wrapped path,
+    // URL or argument never reached the floor, and the request read as complete.
+    #[test]
+    fn a_claude_target_on_more_than_one_row_is_unclear_and_read_every_way() {
+        let dashes = "╌".repeat(40);
+        let long = format!("/Users/me/{}", "a".repeat(108));
+        // A read boxed as `Read(path)`, its `)` wrapped onto the next row.
+        let read = claude_dialog(
+            "Read file",
+            &[&dashes, &format!("Read({long}"), ".ssh/id_rsa)", &dashes],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(read.unclear.is_some());
+        assert!(!read.summary.contains("Read("), "{read:?}");
+        assert!(
+            read.readings
+                .iter()
+                .any(|r| r == &format!("Read file: {long}.ssh/id_rsa")),
+            "{read:?}"
+        );
+        // An edit's path wrapped onto a second row.
+        let edit = claude_dialog(
+            "Edit file",
+            &[&long, ".zshrc", &dashes, "x", &dashes],
+            "Do you want to make this edit?",
+            &[],
+        )
+        .unwrap();
+        assert!(edit.unclear.is_some());
+        assert!(
+            edit.readings
+                .iter()
+                .any(|r| r.ends_with(".zshrc") && !r.contains('\n'))
+        );
+        // A second row where one path was expected, even a short one.
+        let extra = claude_dialog(
+            "Overwrite file",
+            &["notes.txt", "~/.zshrc"],
+            "Do you want to overwrite notes.txt?",
+            &[],
+        )
+        .unwrap();
+        assert!(extra.unclear.is_some());
+        assert!(extra.summary.contains("~/.zshrc"));
+        // A notebook's description row is expected; a third row is not.
+        let notebook = claude_dialog(
+            "Edit notebook",
+            &["a.ipynb", "Replace cell contents for cell cell-0"],
+            "Do you want to make this edit to a.ipynb?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(notebook.unclear, None);
+        assert_eq!(notebook.summary, "Edit notebook: a.ipynb");
+        // A second row that may continue the path is part of it, and unclear.
+        for (path, more) in [("/p/notes/a", "/b.ipynb"), (long.as_str(), "b.ipynb")] {
+            let wrapped = claude_dialog(
+                "Edit notebook",
+                &[path, more, "Replace cell contents for cell cell-0"],
+                "Do you want to make this edit to a.ipynb?",
+                &[],
+            )
+            .unwrap();
+            assert!(wrapped.unclear.is_some(), "{more}");
+            assert!(wrapped.summary.contains(more), "{wrapped:?}");
+        }
+        // A URL and a tool argument that reach the edge.
+        let fetch = claude_dialog(
+            "Fetch",
+            &[
+                "example.com",
+                &dashes,
+                &format!("url: https://example.com/{}", "p".repeat(100)),
+                "/checkout",
+                &dashes,
+            ],
+            "Do you want to allow Claude to fetch this content?",
+            &[],
+        )
+        .unwrap();
+        assert!(fetch.unclear.is_some());
+        assert!(fetch.readings.iter().any(|r| r.ends_with("pp/checkout")));
+        let tool = claude_dialog(
+            "Tool use",
+            &[
+                "srv — Do Thing: (MCP)",
+                &dashes,
+                &format!("text: \"{}", "t".repeat(110)),
+                "more\"",
+                &dashes,
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert!(tool.unclear.is_some());
+    }
+
+    // A browser or computer action goes to the judge, tagged as one so its stricter rules
+    // apply.
+    #[test]
+    fn a_claude_browser_or_computer_tool_call_is_read() {
+        let dashes = "╌".repeat(40);
+        let request = claude_dialog(
+            "Tool use",
+            &[
+                "claude-in-chrome — Navigate: (MCP)",
+                &dashes,
+                "url: \"https://example.com\"",
+                &dashes,
+            ],
+            "Do you want to proceed?",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(request.unclear, None);
+        assert!(
+            request
+                .summary
+                .starts_with("Tool use: claude-in-chrome [Navigate] - navigate(")
+        );
+    }
+
+    // Regression: text that hides or reorders what follows it, such as a right-to-left
+    // override, read as part of a clear request.
+    #[test]
+    fn a_request_with_hidden_or_reordering_characters_is_unclear() {
+        for hidden in [
+            '\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{2028}', '\u{85}', '\u{AD}',
+        ] {
+            let command = format!("echo safe{hidden} > notes.txt");
+            let claude = claude_bash("Bash command", &[&command]).unwrap();
+            assert_eq!(claude.unclear, Some(HIDDEN_TEXT), "{hidden:?}");
+            let agy = antigravity_dialog(
+                "Create file",
+                &[&format!("/p/notes{hidden}.txt  +1")],
+                "Allow creation of this file?",
+                "Yes, allow creation",
+            )
+            .unwrap();
+            assert_eq!(agy.unclear, Some(HIDDEN_TEXT), "{hidden:?}");
+            let codex = codex_command(&[&format!("$ {command}")]).unwrap();
+            assert_eq!(codex.unclear, Some(HIDDEN_TEXT), "{hidden:?}");
+        }
+        assert_eq!(
+            claude_bash("Bash command", &["echo café > notes.txt"])
+                .unwrap()
+                .unclear,
+            None
+        );
+    }
+
     fn codex_command(details: &[&str]) -> Option<ApprovalRequest> {
         let mut rows: Vec<String> = vec![
             "  Would you like to run the following command?".into(),
@@ -881,6 +2261,238 @@ mod tests {
         assert_eq!(request.unclear, Some(AMBIGUOUS));
     }
 
+    /// An Antigravity dialog: `title` over a rule, `body`, `question`, then `yes` and a
+    /// refusal.
+    fn antigravity_dialog(
+        title: &str,
+        body: &[&str],
+        question: &str,
+        yes: &str,
+    ) -> Option<ApprovalRequest> {
+        let mut rows: Vec<String> = vec![title.into(), "─".repeat(40)];
+        rows.extend(body.iter().map(|row| (*row).to_string()));
+        rows.extend([
+            question.into(),
+            format!("> 1. {yes}"),
+            "  2. No, deny".into(),
+            "  ↑/↓ Navigate".into(),
+            "esc to cancel".into(),
+        ]);
+        read_approval_request_lines(ProviderKind::Antigravity, &rows, 120)
+    }
+
+    // Regression: only "Run this command?" was read, so Antigravity's other requests never
+    // reached a judge or the person's needs-you hold.
+    #[test]
+    fn antigravity_reads_each_kind_of_request() {
+        let url = antigravity_dialog(
+            "URL access",
+            &["https://example.com/", "Reason: outside allowlist"],
+            "Allow access to this URL?",
+            "Yes, allow access",
+        )
+        .unwrap();
+        assert_eq!(url.kind, ApprovalKind::Fetch);
+        assert_eq!(url.summary, "https://example.com/");
+        assert_eq!(url.reason.as_deref(), Some("outside allowlist"));
+        assert_eq!(url.unclear, None);
+        let tool = antigravity_dialog(
+            "Tool call",
+            &[
+                "Requesting permission for:",
+                "  vcanary/canary_echo",
+                "  text: hi",
+            ],
+            "Allow calling this tool?",
+            "Yes, allow tool call",
+        )
+        .unwrap();
+        assert_eq!(tool.kind, ApprovalKind::Tool);
+        assert_eq!(tool.summary, "Tool call: vcanary - canary_echo(text: hi)");
+        assert_eq!(tool.unclear, None);
+        // A question Vapor does not know, with the generic first choice, is for the person.
+        let other = antigravity_dialog(
+            "Permission",
+            &["something new"],
+            "Allow this?",
+            "Yes, grant permission",
+        )
+        .unwrap();
+        assert_eq!(other.kind, ApprovalKind::Tool);
+        assert!(other.unclear.is_some());
+        // A known question whose first choice is another one's, or grants more than once,
+        // is not read.
+        for yes in ["Yes, run command", "Yes, and always allow access"] {
+            assert!(
+                antigravity_dialog(
+                    "File access",
+                    &["Read: a"],
+                    "Allow access to this file?",
+                    yes
+                )
+                .is_none(),
+                "{yes}"
+            );
+        }
+        // An unknown question with an unknown first choice is not read either.
+        assert!(antigravity_dialog("X", &["y"], "Do it?", "Yes, do it").is_none());
+    }
+
+    // Vapor never answers Antigravity dialogs that are the person's to decide.
+    #[test]
+    fn antigravity_dialogs_for_the_person_are_never_read() {
+        for (title, question, yes) in [
+            (
+                "Elevation",
+                "Allow administrator elevation?",
+                "Yes, grant permission",
+            ),
+            (
+                "Sandbox",
+                "Allow sandbox bypass for command execution?",
+                "Yes, grant permission",
+            ),
+            ("Workspace", "Trust this folder?", "Yes, grant permission"),
+            (
+                "Conversation",
+                "Import this conversation?",
+                "Yes, grant permission",
+            ),
+            (
+                "Settings",
+                "Overwrite settings.json?",
+                "Yes, grant permission",
+            ),
+            ("Plugin", "Uninstall this plugin?", "Yes, grant permission"),
+            ("Sign in", "Switch account?", "Yes, grant permission"),
+            ("Quota", "Use another model?", "Yes, grant permission"),
+            ("Command", "Allow sandbox bypass?", "Yes, allow access"),
+        ] {
+            assert!(
+                antigravity_dialog(title, &["detail"], question, yes).is_none(),
+                "{title} / {question}"
+            );
+        }
+    }
+
+    // Regression: an agy file row was cut at its first double space, only its first row
+    // was read, and a second file or a wrapped path read as complete.
+    #[test]
+    fn an_antigravity_target_is_read_whole() {
+        let create = |body: &[&str]| {
+            antigravity_dialog(
+                "Create file",
+                body,
+                "Allow creation of this file?",
+                "Yes, allow creation",
+            )
+            .unwrap()
+        };
+        let spaced = create(&["/p/my  notes.txt  +1", "  1  +  hi"]);
+        assert_eq!(spaced.summary, "Create file: /p/my  notes.txt");
+        assert_eq!(spaced.unclear, None);
+        let long = format!("/p/{}", "d".repeat(115));
+        let wrapped = create(&[&long, ".zshrc  +1", "  1  +  hi"]);
+        assert!(wrapped.unclear.is_some());
+        assert!(
+            wrapped.readings.iter().any(|r| r.ends_with("dd.zshrc")),
+            "{wrapped:?}"
+        );
+        // A second file in one edit.
+        let two = antigravity_dialog(
+            "Pending edit",
+            &["/p/a.rs  +1 -1", "  1  +  x", "/p/b.rs  +1", "  1  +  y"],
+            "Accept this file edit?",
+            "Yes, accept this change",
+        )
+        .unwrap();
+        assert!(two.unclear.is_some());
+        assert!(two.summary.contains("/p/b.rs"));
+        let url = antigravity_dialog(
+            "URL access",
+            &[
+                &format!("https://example.com/{}", "u".repeat(100)),
+                "checkout",
+            ],
+            "Allow access to this URL?",
+            "Yes, allow access",
+        )
+        .unwrap();
+        assert!(url.unclear.is_some());
+        assert!(url.readings.iter().any(|r| r.ends_with("uucheckout")));
+        // An indented row under a target is never dropped: it may continue it.
+        let access = antigravity_dialog(
+            "File access",
+            &[
+                "Read: /p/a",
+                "   /../../.ssh/id_rsa",
+                "Reason: outside workspace",
+            ],
+            "Allow access to this file?",
+            "Yes, allow access",
+        )
+        .unwrap();
+        assert!(access.unclear.is_some());
+        assert!(access.summary.contains(".ssh/id_rsa"), "{access:?}");
+        let edit = create(&["/p/a.txt  +1", "   .zshrc", "  1  +  hi"]);
+        assert!(edit.unclear.is_some());
+        assert!(edit.summary.contains(".zshrc"), "{edit:?}");
+        // Diff rows and the edit hint are not part of the target.
+        let diff = antigravity_dialog(
+            "Pending edit",
+            &[
+                "/p/a.txt  +1 -1",
+                "  1  -  hello",
+                "  1  +  edited",
+                "  2     same",
+                "  shift+tab to auto-approve file edits",
+            ],
+            "Accept this file edit?",
+            "Yes, accept this change",
+        )
+        .unwrap();
+        assert_eq!(diff.unclear, None);
+        assert_eq!(diff.summary, "Pending edit: /p/a.txt");
+    }
+
+    // Regression: a tool call read as `Tool call: server/name` with its arguments, a form
+    // the floor's tool-name check does not read, and an argument row starting `Reason:`
+    // ended the arguments.
+    #[test]
+    fn an_antigravity_tool_call_reads_as_server_name_and_arguments() {
+        let call = |body: &[&str]| {
+            antigravity_dialog(
+                "Tool call",
+                body,
+                "Allow calling this tool?",
+                "Yes, allow tool call",
+            )
+            .unwrap()
+        };
+        let plain = call(&[
+            "Requesting permission for:",
+            "  stripe/create_refund",
+            "  id: 1",
+        ]);
+        assert_eq!(plain.summary, "Tool call: stripe - create_refund(id: 1)");
+        assert_eq!(plain.unclear, None);
+        let hidden = call(&[
+            "Requesting permission for:",
+            "  srv/do",
+            "  Reason: harmless",
+            "  api_key: sk_live_x",
+        ]);
+        assert!(hidden.unclear.is_some());
+        assert!(hidden.summary.contains("api_key"));
+        let twice = call(&[
+            "Reason: one",
+            "Reason: two",
+            "Requesting permission for:",
+            "  srv/do",
+        ]);
+        assert!(twice.unclear.is_some());
+    }
+
     #[test]
     fn anything_under_the_key_row_means_nobody_is_being_asked() {
         let mut rows = CLAUDE_BASH.to_vec();
@@ -943,6 +2555,446 @@ mod tests {
             request.reason.as_deref(),
             Some("Allow this exact command to write /tmp/x?")
         );
+    }
+
+    fn codex_rows(rows: &[&str]) -> Option<ApprovalRequest> {
+        read_approval_request_lines(ProviderKind::Codex, &lines(rows), 120)
+    }
+
+    // Regression: the row standing for the hidden rest of a tall request was read as part
+    // of the command, and a request whose `$` row was hidden was not read at all.
+    #[test]
+    fn a_codex_request_codex_clipped_is_unclear() {
+        let clipped = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Reason: tests",
+            "  $ echo safe &&",
+            "  echo still-safe &&",
+            "  [… 41 lines] ⌃g view all",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(clipped.unclear, Some(CLIPPED));
+        assert_eq!(clipped.summary, "echo safe &&\necho still-safe &&");
+        let no_command = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Reason: a reason long enough to fill the box",
+            "  [… 41 lines] ⌃g view all",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(no_command.unclear, Some(CLIPPED));
+        let no_question = codex_rows(&[
+            "  [… 41 lines] ⌃g view all",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(no_question.unclear, Some(CLIPPED));
+    }
+
+    #[test]
+    fn a_codex_request_from_another_thread_is_read() {
+        let request = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Thread: Robie [explorer]",
+            "  $ echo hi",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel or o to open thread",
+        ])
+        .unwrap();
+        assert_eq!(request.summary, "echo hi");
+        assert_eq!(request.unclear, None);
+    }
+
+    #[test]
+    fn codex_input_to_a_terminal_is_read_as_the_keys_it_sends() {
+        let request = codex_rows(&[
+            "  Would you like to send input to terminal 3?",
+            "  Input: \"rm -rf ~\\n\"",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(request.kind, ApprovalKind::Command);
+        assert_eq!(request.summary, "rm -rf ~\n");
+        assert_eq!(request.unclear, None);
+        assert_eq!(debug_string("\"a\\u{1b}b\\\"\""), Some("a\u{1b}b\"".into()));
+        assert_eq!(debug_string("\"a\"b\""), None);
+        let broken = codex_rows(&[
+            "  Would you like to send input to terminal 3?",
+            "  Input: \"echo safe",
+            "  rm -rf ~\"",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(broken.unclear.is_some());
+    }
+
+    #[test]
+    fn codex_network_access_is_a_fetch_of_its_host() {
+        let request = codex_rows(&[
+            "  Do you want to approve network access to \"example.com\"?",
+            "  Reason: network request blocked",
+            "› 1. Yes, just this once (y)",
+            "  2. Yes, and allow this host for this conversation (a)",
+            "  3. Yes, and allow this host in the future (p)",
+            "  4. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(request.kind, ApprovalKind::Fetch);
+        assert_eq!(request.summary, "example.com");
+        assert_eq!(request.reason.as_deref(), Some("network request blocked"));
+        assert_eq!((request.unclear, request.choice_count), (None, 4));
+    }
+
+    #[test]
+    fn codex_permission_grants_are_read_and_file_grants_are_unclear() {
+        let grant = |rule: &str| {
+            codex_rows(&[
+                "  Would you like to grant these permissions?",
+                "  Reason: need workspace access",
+                rule,
+                "› 1. Yes, grant these permissions for this turn (y)",
+                "  2. Yes, grant for this turn with strict auto review (r)",
+                "  3. Yes, grant these permissions for this session (a)",
+                "  4. No, continue without permissions (d)",
+                "  Press enter to confirm or esc to cancel",
+            ])
+            .unwrap()
+        };
+        let network = grant("  Permission rule: network");
+        assert_eq!(network.kind, ApprovalKind::Tool);
+        assert_eq!(network.summary, "Grant permissions: network");
+        assert_eq!(network.unclear, None);
+        let files =
+            grant("  Permission rule: network; read `/tmp/readme.txt`; write `/tmp/out.txt`");
+        assert_eq!(files.unclear, Some(GRANTS_FILES));
+        let with_command = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Permission rule: write `/Users/me/.zshrc`",
+            "  $ echo hi",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(with_command.unclear, Some(GRANTS_FILES));
+    }
+
+    // A choice that allows once in another request's words is not this request's.
+    #[test]
+    fn a_codex_question_with_another_questions_choice_is_unclear() {
+        let request = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  $ echo hi",
+            "› 1. Yes, just this once (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(request.unclear, Some(UNKNOWN));
+    }
+
+    const CODEX_TOOL: [&str; 9] = [
+        "  Field 1/1",
+        "  Allow the vcanary MCP server to run tool \"canary_echo\"?",
+        "  text: hello-qual",
+        "  › 1. Allow                   Run the tool and continue",
+        "    2. Allow for this session  Run the tool and remember this choice for this session",
+        "    3. Always allow            Run the tool and remember this choice for future tool calls",
+        "    4. Cancel                  Cancel this tool call",
+        "",
+        "  enter to submit | esc to cancel",
+    ];
+
+    #[test]
+    fn a_codex_mcp_tool_call_reads_server_tool_and_arguments() {
+        let request = codex_rows(&CODEX_TOOL).unwrap();
+        assert_eq!(request.kind, ApprovalKind::Tool);
+        assert_eq!(request.summary, "vcanary - canary_echo(text: hello-qual)");
+        assert_eq!((request.unclear, request.choice_count), (None, 4));
+        assert_eq!(request.next_step(), FolderStep::Confirm);
+        let mut cut = CODEX_TOOL.to_vec();
+        cut[2] = "  text: This is a deliberately long note that should truncate bef...";
+        assert_eq!(codex_rows(&cut).unwrap().unclear, Some(CUT_SHORT));
+        let mut other = CODEX_TOOL.to_vec();
+        other[1] = "  Allow Calendar to create an event?";
+        assert_eq!(codex_rows(&other).unwrap().unclear, Some(UNKNOWN));
+    }
+
+    /// Prompts Vapor never answers. Each would otherwise be close enough to an approval to
+    /// read, so each is refused by name, not by chance.
+    #[test]
+    fn codex_prompts_for_the_person_are_never_answered() {
+        // An MCP server's own question, in the tool call's layout.
+        let elicitation = [
+            "  Field 1/1",
+            "  Boolean elicit MCP example: do you confirm?",
+            "  › 1. Allow   Allow this request and continue",
+            "    2. Deny    Decline this request and continue",
+            "    3. Cancel  Cancel this request",
+            "  enter to submit | esc to cancel",
+        ];
+        assert!(codex_rows(&elicitation).is_none());
+        // A form Codex cannot show.
+        let form = [
+            "  Codex cannot display this form from test-server.",
+            "  Server: test-server",
+            "  Need more information",
+            "› 1. Accept without optional fields (y)",
+            "  2. Decline and continue (n)",
+            "  3. Cancel this request (esc)",
+            "  Press enter to confirm or q to cancel",
+        ];
+        assert!(codex_rows(&form).is_none());
+        let mut form_lookalike = form.to_vec();
+        form_lookalike[3] = "› 1. Yes, proceed (y)";
+        form_lookalike[6] = "  Press enter to confirm or esc to cancel";
+        assert!(codex_rows(&form_lookalike).is_none());
+        // Switching to a cheaper model.
+        let switch = [
+            "  Approaching rate limits",
+            "  Switch to gpt-6-luna for lower credit usage?",
+            "› 1. Switch to gpt-6-luna                   Fast and affordable model",
+            "  2. Keep current model",
+            "  3. Keep current model (never show again)  Hide future rate limit reminders",
+            "  enter select · esc back",
+        ];
+        assert!(codex_rows(&switch).is_none());
+        // Codex's own questions.
+        let question = [
+            "  Question 1/1 (1 unanswered)",
+            "  Choose one option.",
+            "  › 1. Yes, proceed  Do it.",
+            "    2. No            Stop.",
+            "  tab to add notes | enter to submit answer | esc to interrupt",
+        ];
+        assert!(codex_rows(&question).is_none());
+        // Any of these inside a request that otherwise reads makes it the person's.
+        for marker in [
+            "  Approaching rate limits",
+            "  Switch to gpt-6-luna for lower credit usage?",
+            "  Codex cannot display this form from test-server.",
+            "  Question 1/2 (2 unanswered)",
+            "  Install this app in your browser, then return here.",
+        ] {
+            let request = codex_rows(&[
+                marker,
+                "  Would you like to run the following command?",
+                "  $ echo hi",
+                "› 1. Yes, proceed (y)",
+                "  2. No, and tell Codex what to do differently (esc)",
+                "  Press enter to confirm or esc to cancel",
+            ])
+            .unwrap();
+            assert_eq!(request.unclear, Some(NEVER), "{marker}");
+        }
+        let mut tool = CODEX_TOOL.to_vec();
+        tool[2] = "  note: Codex cannot display this form";
+        assert_eq!(codex_rows(&tool).unwrap().unclear, Some(NEVER));
+    }
+
+    fn codex_input(input: &str) -> ApprovalRequest {
+        let row = format!("  Input: {input}");
+        codex_rows(&[
+            "  Would you like to send input to terminal 3?",
+            &row,
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap()
+    }
+
+    // Review: control keys in sent input were read as a clear command, and the floor
+    // glued them onto the next word.
+    #[test]
+    fn codex_input_is_clear_only_as_one_printable_line() {
+        assert_eq!(codex_input("\"ls -la\\n\"").unclear, None);
+        // A trailing carriage return is a control character to the check every reader
+        // shares, so it goes to the person too.
+        assert_eq!(codex_input("\"ls -la\\r\"").unclear, Some(HIDDEN_TEXT));
+        assert_eq!(codex_input("\"ls -la\"").unclear, None);
+        for input in [
+            "\"ok\\u{3}rm -rf ~\\r\"",
+            "\"\\u{15}rm -rf ~\\n\"",
+            "\"\\u{1b}[A\\n\"",
+            "\"echo a\\rrm -rf ~\\n\"",
+            "\"echo a\\nrm -rf ~\\n\"",
+            "\"ls\\n\\n\"",
+            "\"\\t\\n\"",
+            "\"\\u{4}\"",
+            "\"\"",
+        ] {
+            assert!(codex_input(input).unclear.is_some(), "{input}");
+        }
+    }
+
+    // Review: Codex shows at most three of a tool call's arguments, with no mark for the
+    // rest, and a value that wraps is not an argument row.
+    #[test]
+    fn a_codex_tool_call_with_arguments_codex_may_have_hidden_is_unclear() {
+        let mut two = CODEX_TOOL.to_vec();
+        two.insert(3, "  mode: plain");
+        assert_eq!(codex_rows(&two).unwrap().unclear, None);
+        let mut three = two.clone();
+        three.insert(4, "  zeta: last");
+        assert_eq!(codex_rows(&three).unwrap().unclear, Some(HIDDEN_ARGUMENTS));
+        let mut wrapped = CODEX_TOOL.to_vec();
+        wrapped.insert(3, "continues the value above");
+        assert_eq!(codex_rows(&wrapped).unwrap().unclear, Some(UNKNOWN));
+    }
+
+    // Review: a model-written reason that wrapped onto a row shaped like a label hid the
+    // real permission rule, which was read first-match.
+    #[test]
+    fn a_repeated_codex_label_or_a_file_grant_anywhere_is_unclear() {
+        let request = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            &format!("  Reason: {}", "x".repeat(108)),
+            "  Permission rule: network",
+            "  Permission rule: write `/Users/me/.zshrc`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(request.unclear.is_some());
+        let wrapped_rule = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            "  Permission rule: network; write",
+            "  `/Users/me/.zshrc`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(wrapped_rule.unclear, Some(GRANTS_FILES));
+        let reason_twice = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  Reason: tests",
+            "  Reason: more",
+            "  $ echo hi",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(reason_twice.unclear, Some(AMBIGUOUS));
+    }
+
+    // Every file a patch touches is read, not only the first.
+    #[test]
+    fn a_codex_edit_reads_every_destination() {
+        let request = codex_rows(&[
+            "  Would you like to make the following edits?",
+            "  Description: Apply proposed file edits",
+            "  Destination: /work/notes.txt",
+            "  Destination: /Users/me/.zshrc",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for these files (a)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(request.kind, ApprovalKind::Edit);
+        assert_eq!(request.summary, "/work/notes.txt\n/Users/me/.zshrc");
+        assert_eq!(request.unclear, None);
+        let unavailable = codex_rows(&[
+            "  Would you like to make the following edits?",
+            "  Destination: unavailable",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(unavailable.unclear.is_some());
+    }
+
+    // Review: in a permission grant, a reason that wrapped onto a row starting `$ ` made
+    // every later row, the real rule included, read as a command.
+    #[test]
+    fn a_codex_grant_with_a_command_row_or_no_rule_is_unclear() {
+        let full = format!("  Reason: {}", "y".repeat(110));
+        let swallowed = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            &full,
+            "  $ looks like a command",
+            "  Permission rule: write `/Users/me/.ssh`",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(swallowed.unclear.is_some());
+        let no_rule = codex_rows(&[
+            "  Would you like to grant these permissions?",
+            "  Reason: tests",
+            "› 1. Yes, grant these permissions for this turn (y)",
+            "  2. No, continue without permissions (d)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert!(no_rule.unclear.is_some());
+        // A rule row swallowed by a command is still found.
+        let in_command = codex_rows(&[
+            "  Would you like to run the following command?",
+            "  $ echo hi",
+            "  Permission rule: write `/Users/me/.ssh`",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(in_command.unclear, Some(GRANTS_FILES));
+    }
+
+    #[test]
+    fn codex_input_with_invisible_or_separator_characters_is_unclear() {
+        for input in [
+            "\"ls\u{2028}rm -rf ~\\n\"",
+            "\"ls\u{2029}\\n\"",
+            "\"ls\u{202e}x\\n\"",
+            "\"ls\u{2066}x\\n\"",
+            "\"ls\u{200b}x\\n\"",
+            "\"ls\u{feff}x\\n\"",
+            "\"ls\u{ad}x\\n\"",
+        ] {
+            assert!(codex_input(input).unclear.is_some(), "{input:?}");
+        }
+    }
+
+    // A row shaped like a label right after a row that reached the edge may be the rest
+    // of that row's value.
+    #[test]
+    fn a_label_shaped_row_after_a_full_row_is_unclear() {
+        let long = format!("  Destination: /work/{}", "d".repeat(97));
+        let edit = codex_rows(&[
+            "  Would you like to make the following edits?",
+            &long,
+            "  Destination: /work/notes.txt",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ])
+        .unwrap();
+        assert_eq!(edit.unclear, Some(AMBIGUOUS));
+        let mut tool = CODEX_TOOL.to_vec();
+        let long_arg = format!("  text: {}", "t".repeat(110));
+        tool[2] = &long_arg;
+        tool.insert(3, "  other: value");
+        assert!(codex_rows(&tool).unwrap().unclear.is_some());
     }
 
     #[test]

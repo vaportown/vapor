@@ -9,9 +9,12 @@ mod auto_claim;
 mod blocking;
 pub mod events_v2;
 pub mod http;
+pub mod inbox;
 mod missions;
 mod routing_preview;
 
+#[cfg(test)]
+mod forum_search_fixture;
 mod local_auth;
 pub mod plugin_host;
 pub mod plugins;
