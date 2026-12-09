@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 50eb641226cd6563586712edcf841c8e6aee38d15a9405de55151efd79d50b26 # shrinks to input = "¡"
+cc 0616b143708c98e2e64e1c8a37e19375a18aa0c46548072969069c223d8d0e11 # shrinks to before = "", after = "", local = "aa_", domain = "00a.pwd"

@@ -141,6 +141,16 @@ fn is_secret_key(key: &str) -> bool {
     .any(|name| key.ends_with(name))
 }
 
+/// A whole word that names a secret (`token`, `api_key`), not a word that only ends
+/// like one (`me@host.pwd`).
+fn is_key_name(word: &str) -> bool {
+    word.len() >= 3
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && is_secret_key(word)
+}
+
 fn is_auth_scheme(word: &str) -> bool {
     word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")
 }
@@ -182,13 +192,13 @@ fn words(input: &str) -> String {
             return;
         }
         if let Some(key) = word.strip_suffix(':').or_else(|| word.strip_suffix('='))
-            && is_secret_key(key)
+            && is_key_name(key)
         {
             out.push_str(word);
             *redact_next = true;
             return;
         }
-        if is_secret_key(word) && word.len() >= 3 {
+        if is_key_name(word) {
             out.push_str(word);
             *key_pending = true;
             return;
