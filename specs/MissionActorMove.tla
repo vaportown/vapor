@@ -3,8 +3,9 @@
  * Moving a session between missions: keep, move, and split.
  *
  * Session S starts as the only child of an ephemeral mission A. A move makes
- * another mission (B or C) its parent; a split is a move into a new mission, so
- * it is the same transition here. Keeping a session renames its mission and
+ * any other mission that has not ended its parent, kept (B or C) or not (A,
+ * before it ends); a split is a move into a new mission, so it is the same
+ * transition here. Keeping a session renames its mission and
  * changes no parent, so it needs no model of its own.
  *
  * Events about S are appended to the event log at any time. The router follows
@@ -167,7 +168,7 @@ StartEffect(m) ==
 \* The person moves S from `seen` (the parent shown) to `to`.
 Move(seen, to) ==
     /\ moves < NMoves
-    /\ to \in Kept /\ to # seen
+    /\ to # seen
     /\ status[to] = "active"
     /\ Flaw = "no_from_check" \/ parent = seen
     /\ LET q == Len(log) + 1 IN
@@ -176,9 +177,11 @@ Move(seen, to) ==
                    \cup {[m |-> to, from |-> q, to |-> 0]}
        /\ parent' = to
        /\ planned' = IF Flaw = "keep_planned" THEN planned ELSE planned \ {seen}
-       \* A kept target gives the session a reservation from its budget.
-       /\ reserve' = IF Flaw = "keep_reserve" THEN [reserve EXCEPT ![to] = 1]
-                     ELSE [reserve EXCEPT ![seen] = 0, ![to] = 1]
+       \* A kept target gives the session a reservation from its budget; an
+       \* ephemeral one gives none.
+       /\ reserve' = LET r == IF to \in Kept THEN 1 ELSE 0 IN
+                     IF Flaw = "keep_reserve" THEN [reserve EXCEPT ![to] = r]
+                     ELSE [reserve EXCEPT ![seen] = 0, ![to] = r]
        /\ mailbox' = IF Flaw = "direct_left"
                      THEN Enter(Enter(mailbox, seen, <<"left", q>>), to, <<"joined", q>>)
                      ELSE mailbox
