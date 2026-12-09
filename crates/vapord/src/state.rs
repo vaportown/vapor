@@ -309,6 +309,28 @@ impl std::fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
+/// Why [`DaemonState::focus_task`] did not show a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusError {
+    /// A later request, for another session, arrived before this one's turn. Rex shows
+    /// that session, and showing this one after it would undo the later choice.
+    Superseded,
+    Failed(String),
+}
+
+impl std::fmt::Display for FocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => {
+                f.write_str("A later request to open another session in Rex replaced this one.")
+            }
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for FocusError {}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -427,6 +449,17 @@ struct RuntimeNotes {
     rex_sessions: Mutex<Option<RecentRexSessions>>,
     /// Counts the panes vapord opened. A listing taken before the latest one is old.
     rex_launches: AtomicU64,
+    /// Held while one session is shown in Rex, with the last one shown.
+    focus_turn: Mutex<Option<RecentFocus>>,
+    /// Counts the requests to show a session in Rex.
+    focus_requests: AtomicU64,
+}
+
+/// The session Rex was last asked to show, and what it answered.
+struct RecentFocus {
+    task: String,
+    at: tokio::time::Instant,
+    response: FocusTaskResponse,
 }
 
 struct RecentRexSessions {
@@ -468,6 +501,8 @@ impl Default for RuntimeNotes {
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
             rex_launches: AtomicU64::new(0),
+            focus_turn: Mutex::default(),
+            focus_requests: AtomicU64::new(0),
         }
     }
 }
@@ -1014,12 +1049,15 @@ impl DaemonState {
         record: Option<&str>,
         id: &str,
     ) -> Option<u64> {
-        crate::events_v2::record(
+        let deadline = self.event_log().deadline();
+        crate::events_v2::record_with(
             self,
             event,
             vapor_events::Origin::INTERNAL,
             record,
             Some(id),
+            true,
+            &deadline,
         )
     }
 
@@ -1041,6 +1079,8 @@ impl DaemonState {
                 | PoolEvent::SessionEnded { .. }
                 | PoolEvent::SessionStatus { .. }
         ) {
+            #[cfg(test)]
+            self.event_log().note_wait("tasks");
             self.inner
                 .tasks
                 .write()
@@ -1072,14 +1112,43 @@ impl DaemonState {
                     .session_record(wrapper)
                     .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
+        // A session update or removal takes its place in the publish order first (see
+        // [`crate::events_v2::EventLogNotes`]). The deadline measures the log's hold on
+        // the event, which begins once that order is settled: a wait behind another
+        // publish is not the log's, and never costs the event its record.
+        let host_local = event.is_host_local();
+        let order = (!host_local
+            && matches!(
+                event,
+                PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+            ))
+        .then(|| {
+            #[cfg(test)]
+            self.event_log().note_wait("order");
+            self.publish_order()
+        });
+        // One deadline for the lookup and the append together. It starts after the
+        // wait on the session table above for the same reason.
+        let deadline = self.event_log().deadline();
         // The origin the event is recorded with, which the change it causes follows:
         // a started session's events lead back to the firing that started it.
-        let origin = crate::events_v2::effective_origin(self, &event, origin, record.as_deref());
-        let seq = if event.is_host_local() {
-            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, false)
+        let origin =
+            crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
+        let seq = if host_local {
+            crate::events_v2::record_with(
+                self,
+                &event,
+                origin,
+                record.as_deref(),
+                id,
+                false,
+                &deadline,
+            )
         } else {
-            self.publish_resolved(event, origin, record.as_deref(), id)
+            // The origin is resolved, so the log does not look it up a second time.
+            self.broadcast_with(event, origin, record.as_deref(), id, false, &deadline)
         };
+        drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
@@ -1149,21 +1218,10 @@ impl DaemonState {
         self.broadcast(event, origin, session, id)
     }
 
-    /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
-    /// gave already, so the log does not look it up a second time.
-    fn publish_resolved(
-        &self,
-        event: PoolEvent,
-        origin: vapor_events::Origin,
-        session: Option<&str>,
-        id: Option<&str>,
-    ) -> Option<u64> {
-        let _order = matches!(
-            event,
-            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
-        )
-        .then(|| self.publish_order());
-        self.broadcast_with(event, origin, session, id, false)
+    /// Holds the session table's write lock, as a persist of it does. For tests.
+    #[cfg(test)]
+    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+        self.inner.tasks.write().unwrap()
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1187,7 +1245,8 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
     ) -> Option<u64> {
-        self.broadcast_with(event, origin, session, id, true)
+        let deadline = self.event_log().deadline();
+        self.broadcast_with(event, origin, session, id, true, &deadline)
     }
 
     fn broadcast_with(
@@ -1197,8 +1256,10 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
         resolve: bool,
+        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record_with(self, &event, origin, session, id, resolve);
+        let seq =
+            crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -2600,16 +2661,61 @@ impl DaemonState {
         Ok(task)
     }
 
-    /// Focuses the Rex session/window/block associated with `id`.
-    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, String> {
+    /// Shows the session `id` in Rex: its tab becomes the active one and its pane takes
+    /// the focus.
+    ///
+    /// Requests take turns, in the order they arrived. A person who clicks a second
+    /// session while Rex is slow to show the first has two requests running, and
+    /// whichever finished last used to win. So a request that is not the latest when its
+    /// turn comes is skipped ([`FocusError::Superseded`]), and Rex ends on the session
+    /// asked for last. A repeat for the session shown while it waited gets that answer
+    /// without asking Rex again.
+    ///
+    /// The turn belongs to the daemon, not to the request: a client that stops waiting
+    /// does not let the next request start while `rex` still runs for this one.
+    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, FocusError> {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
         if task.host_id.as_ref().is_some_and(|id| id != self.host_id()) {
-            return Err("focus this session on its owning host".into());
+            return Err(FocusError::Failed(
+                "focus this session on its owning host".into(),
+            ));
+        }
+        let request = self
+            .inner
+            .runtime
+            .focus_requests
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let arrived = tokio::time::Instant::now();
+        let state = self.clone();
+        tokio::spawn(async move { state.focus_in_turn(task, request, arrived).await })
+            .await
+            .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+            .map(Some)
+    }
+
+    async fn focus_in_turn(
+        &self,
+        task: TaskRecord,
+        request: u64,
+        arrived: tokio::time::Instant,
+    ) -> Result<FocusTaskResponse, FocusError> {
+        let notes = &self.inner.runtime;
+        let mut recent = notes.focus_turn.lock().await;
+        if let Some(shown) = recent.as_ref()
+            && shown.task == task.id
+            && shown.at > arrived
+        {
+            return Ok(shown.response.clone());
+        }
+        if notes.focus_requests.load(Ordering::SeqCst) != request {
+            return Err(FocusError::Superseded);
         }
         let rex = Arc::clone(&self.inner.rex_client);
-        let resp = crate::blocking::run(move || {
+        let shown = task.id.clone();
+        let response = crate::blocking::run(move || {
             rex.focus_block(
                 &task.rex_session,
                 task.rex_window.as_deref(),
@@ -2617,9 +2723,14 @@ impl DaemonState {
             )
         })
         .await
-        .map_err(|e| format!("focus task panicked: {e}"))??;
-
-        Ok(Some(resp))
+        .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+        .map_err(FocusError::Failed)?;
+        *recent = Some(RecentFocus {
+            task: shown,
+            at: tokio::time::Instant::now(),
+            response: response.clone(),
+        });
+        Ok(response)
     }
 
     /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost
@@ -3764,6 +3875,7 @@ impl DaemonState {
         &self,
         account: AccountRecord,
         codex_bin: &str,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
         let owner_home = default_home_dir();
         let profile = account
@@ -3783,6 +3895,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some("This account's reset is managed by Diocles".into()),
+                reason_code: None,
                 claim_url: None,
                 source: "diocles".into(),
             });
@@ -3809,6 +3922,7 @@ impl DaemonState {
                 &journal_path,
                 now,
                 CODEX_CLAIM_TIMEOUT,
+                requester,
             )
         })
         .await
@@ -3855,6 +3969,7 @@ impl DaemonState {
                     provider: account.provider,
                     status: claim.status,
                     reason: claim.reason,
+                    reason_code: claim.reason_code,
                     claim_url: None,
                     source: "native:codex".to_string(),
                 })
@@ -3864,6 +3979,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some(err),
+                reason_code: None,
                 claim_url: None,
                 source: "native:codex".to_string(),
             }),
@@ -3872,7 +3988,11 @@ impl DaemonState {
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
-    pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
+    pub async fn claim_reset(
+        &self,
+        account_id: &AccountId,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> io::Result<ClaimResetResponse> {
         let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
             (
@@ -3894,6 +4014,7 @@ impl DaemonState {
                 provider: inferred_provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some(format!("account '{}' not found", account_id.0)),
+                reason_code: None,
                 claim_url: None,
                 source: "none".to_string(),
             });
@@ -3901,7 +4022,7 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin).await;
+            return self.claim_codex_reset(account, &bin, requester).await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
@@ -3949,6 +4070,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: resp.status,
                         reason: resp.reason,
+                        reason_code: None,
                         claim_url: resp.claim_url,
                         source: format!("plugin:{resolved_name}"),
                     });
@@ -3959,6 +4081,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: ClaimResetStatus::NotClaimed,
                         reason: Some(err),
+                        reason_code: None,
                         claim_url: None,
                         source: format!("plugin:{plugin_name}"),
                     });
@@ -4010,6 +4133,7 @@ impl DaemonState {
                     reason: Some(
                         "Verify this profile's Claude sign-in before claiming its reset.".into(),
                     ),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:claude-browser".into(),
                 });
@@ -4062,6 +4186,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: outcome.status,
                 reason: outcome.reason,
+                reason_code: None,
                 claim_url: outcome.claim_url,
                 source: "native:claude-browser".to_string(),
             });
@@ -4075,6 +4200,7 @@ impl DaemonState {
                 "no claim_reset handler configured for provider '{}'",
                 account.provider.as_str()
             )),
+            reason_code: None,
             claim_url: None,
             source: "none".to_string(),
         })

@@ -22,23 +22,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.7.8", path = "crates/vapor-proto" }
-vapor-events = { version = "0.7.8", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.8", path = "crates/vapor-triggers" }
-vapor-notify = { version = "0.7.8", path = "crates/vapor-notify" }
-vapor-core = { version = "0.7.8", path = "crates/vapor-core" }
-vapor-vt = { version = "0.7.8", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.7.8", path = "crates/vapor-providers" }
-vapor-store = { version = "0.7.8", path = "crates/vapor-store" }
-vapor-search = { version = "0.7.8", path = "crates/vapor-search" }
-vapor-app-core = { version = "0.7.8", path = "crates/vapor-app-core" }
-vapor-tui = { version = "0.7.8", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.8", path = "crates/vapor-view" }
+vapor-proto = { version = "0.7.9", path = "crates/vapor-proto" }
+vapor-events = { version = "0.7.9", path = "crates/vapor-events" }
+vapor-triggers = { version = "0.7.9", path = "crates/vapor-triggers" }
+vapor-notify = { version = "0.7.9", path = "crates/vapor-notify" }
+vapor-core = { version = "0.7.9", path = "crates/vapor-core" }
+vapor-vt = { version = "0.7.9", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.7.9", path = "crates/vapor-providers" }
+vapor-store = { version = "0.7.9", path = "crates/vapor-store" }
+vapor-search = { version = "0.7.9", path = "crates/vapor-search" }
+vapor-app-core = { version = "0.7.9", path = "crates/vapor-app-core" }
+vapor-tui = { version = "0.7.9", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.9", path = "crates/vapor-view" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
