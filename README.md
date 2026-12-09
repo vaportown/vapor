@@ -174,6 +174,10 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
 - **Transient API failures.** When a turn aborts on an overloaded or unreachable API, Vapor waits 15 seconds (doubling up to 30 minutes) and asks the agent to continue. Retries cap at 12 per six hours, trigger only at an idle prompt on an unshared transcript, and stop after manual keystrokes (`--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` turns it off).
 - **Attention tracking.** When a session waits on a permission, question, or sign-in, `vapord` marks the session `waiting` with the request summary (`attention` on `/v1/tasks`). [`Vapor.app`](https://github.com/vaportown/vapor-mac) renders that count in your menu bar. Interactive `vapor claude` sessions appear alongside dispatched sessions and disappear automatically within seconds after their local terminal closes.
 
+#### Row states
+
+Vapor has one vocabulary for the state of a session or a mission as one list row: `needs_you`, `working`, `paused`, `queued`, `ready`, `waiting`, `idle`, or `ended`, in that order of precedence, with one state sentence of at most 80 characters ("2 of 3 answered", "Paused for fuel until 00:00", "Next: tonight 01:00–06:00"). A mission that has had one session and that you have not kept is shown as that session. One pure function computes the word, the sentence, and the needs-you count from the mission's records and the time passed to it: `mission_row` in `crates/vapor-core/src/mission_row.rs`. No route or screen reads it yet.
+
 ### Quota resets
 
 <p align="center">
