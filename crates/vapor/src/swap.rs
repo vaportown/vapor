@@ -174,8 +174,87 @@ struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
     last_typed_ms: Arc<AtomicU64>,
-    /// Enters a person has typed into the session.
+    /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
+    /// What the person's keys have drafted since the last submit.
+    keys: Arc<Mutex<TurnKeys>>,
+    /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
+    at_limit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reads the person's keys for the one thing the limit latch needs: whether an Enter
+/// submits a new turn.
+///
+/// An Enter submits a new turn only when all three hold:
+/// - the screen is not a limit screen or limit picker of either client (an Enter there
+///   answers the picker, or does nothing);
+/// - something was typed or pasted since the latch was set or the last submit, so a draft
+///   exists (an Enter on an empty editor sends nothing);
+/// - the Enter is not inside a bracketed paste (a newline in pasted text is part of the
+///   draft).
+///
+/// Arrow keys, function keys, and other escape sequences draft nothing.
+/// [`TurnKeys::escape`] after `ESC O`: one more byte ends the sequence.
+const SS3: u8 = u8::MAX;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TurnKeys {
+    drafted: bool,
+    in_paste: bool,
+    /// Bytes of an escape sequence read so far: 0 outside one.
+    escape: u8,
+    /// The CSI parameters read so far, to find the paste markers `200~` and `201~`.
+    csi: [u8; 4],
+}
+
+impl TurnKeys {
+    /// Reads `bytes` from the person and returns how many Enters in them submit a turn.
+    fn read(&mut self, bytes: &[u8], at_limit: bool) -> u64 {
+        let mut submits = 0;
+        for &b in bytes {
+            match self.escape {
+                0 => match b {
+                    0x1b => self.escape = 1,
+                    b'\r' | b'\n' if self.in_paste => self.drafted = true,
+                    b'\r' | b'\n' => {
+                        if self.drafted && !at_limit {
+                            submits += 1;
+                        }
+                        self.drafted = false;
+                    }
+                    0x20..=0x7e | 0x80..=0xff | b'\t' => self.drafted = true,
+                    _ => {}
+                },
+                1 => {
+                    self.escape = match b {
+                        b'[' => 2,
+                        b'O' => SS3,
+                        _ => 0,
+                    };
+                    self.csi = [0; 4];
+                }
+                SS3 => self.escape = 0,
+                _ => {
+                    if (0x40..=0x7e).contains(&b) {
+                        let params = &self.csi[..usize::from(self.escape - 2).min(4)];
+                        if b == b'~' && params == b"200" {
+                            self.in_paste = true;
+                        } else if b == b'~' && params == b"201" {
+                            self.in_paste = false;
+                        }
+                        self.escape = 0;
+                    } else {
+                        let at = usize::from(self.escape - 2);
+                        if at < self.csi.len() {
+                            self.csi[at] = b;
+                        }
+                        self.escape = self.escape.saturating_add(1).min(SS3 - 1);
+                    }
+                }
+            }
+        }
+        submits
+    }
 }
 
 impl InputRouter {
@@ -185,6 +264,21 @@ impl InputRouter {
             started: Instant::now(),
             last_typed_ms: Arc::new(AtomicU64::new(0)),
             enters: Arc::new(AtomicU64::new(0)),
+            keys: Arc::new(Mutex::new(TurnKeys::default())),
+            at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Records whether the screen just read is a limit screen or a limit picker.
+    fn set_at_limit(&self, at_limit: bool) {
+        self.at_limit.store(at_limit, Ordering::Relaxed);
+    }
+
+    /// Forgets the person's draft: called when the limit latch is set, so only what is
+    /// typed after it makes a draft.
+    fn forget_draft(&self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.drafted = false;
         }
     }
 
@@ -198,8 +292,9 @@ impl InputRouter {
         if !is_terminal_report(bytes) {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
-            if submits(bytes) {
-                self.enters.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut keys) = self.keys.lock() {
+                let submitted = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                self.enters.fetch_add(submitted, Ordering::Relaxed);
             }
         }
         let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
@@ -227,8 +322,7 @@ impl InputRouter {
     }
 }
 
-/// Whether `bytes` sent to a client hold an Enter: a submit, the only way a new turn
-/// begins.
+/// Whether `bytes` Vapor sends to submit a turn hold its Enter.
 fn submits(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| b == b'\r' || b == b'\n')
 }
@@ -679,6 +773,9 @@ impl LivePty {
     /// and the answer is `false`. Every automated key goes through here.
     ///
     /// A frame part-way drawn is not read, so nothing is sent then either.
+    ///
+    /// Keys sent here never count as submitting a turn: answers to a folder question or an
+    /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
@@ -689,10 +786,18 @@ impl LivePty {
         self.write_bytes(bytes).map(|()| true)
     }
 
-    fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
-        if submits(bytes) {
+    /// Sends keys that type and submit a turn on the person's behalf (a handoff, a
+    /// continue sentence, a queued message), as [`Self::send_keys`] does. An Enter among
+    /// them that is written counts as a submitted turn for the limit latch.
+    fn send_turn(&self, bytes: &[u8]) -> io::Result<bool> {
+        let sent = self.send_keys(bytes)?;
+        if sent && submits(bytes) {
             self.enters_written.set(self.enters_written.get() + 1);
         }
+        Ok(sent)
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         let mut writer = self
             .writer
             .lock()
@@ -831,7 +936,7 @@ impl LivePty {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self
-                .send_keys(b"\r")
+                .send_turn(b"\r")
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
                 return Ok(PromptDelivery::Withheld { typed: true });
@@ -1384,6 +1489,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
+                    router.set_at_limit(limit_reason.is_some());
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
                             if tracker.hold_kind() == Some(AttentionKind::Limit) {
@@ -1475,6 +1581,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut last_osc_status,
                                 )?;
                                 suppressed_limit_epoch = Some(screen_epoch);
+                                router.forget_draft();
                                 limit.set_redeemed(router.enters() + active.enters_written.get());
                                 continue;
                             }
@@ -1497,6 +1604,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.switch_reason.replace(Some(reason.to_string()));
                         self.switch_misses.borrow_mut().clear();
                         // An Enter sent while the walk ran begins a new turn.
+                        router.forget_draft();
                         let enters_before = router.enters() + active.enters_written.get();
                         let swapped = self.drive_rotation_effects(
                             effects,
@@ -1534,6 +1642,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // The rotation may have taken in more of the client's output
                             // while it waited: a turn that began meanwhile ends the latch.
                             view = ScreenView::read(&active);
+                            router.set_at_limit(is_limit_state(view.classification).is_some());
                             let _ = limit.read(
                                 view.classification,
                                 router.enters() + active.enters_written.get(),
@@ -1764,7 +1873,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let _ = active.send_keys(&bytes);
+                    let _ = active.send_turn(&bytes);
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
@@ -1790,7 +1899,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut draft_shown =
                     |text: &str| view.approval.is_none() && active.shows_prompt(text);
                 match inbox.tick(seen, &active.modes, &mut draft_shown) {
-                    InboxAction::Type(bytes) => match active.send_keys(&bytes) {
+                    InboxAction::Type(bytes) => match active.send_turn(&bytes) {
                         Ok(true) => {}
                         Ok(false) => inbox.withheld(),
                         Err(_) => inbox.write_failed(),
@@ -3213,6 +3322,82 @@ mod tests {
         );
         // A limit no walk was made for is left to the walk.
         assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+    }
+
+    #[test]
+    fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
+        let submits = |chunks: &[&[u8]], at_limit: bool| {
+            let mut keys = TurnKeys::default();
+            chunks.iter().map(|c| keys.read(c, at_limit)).sum::<u64>()
+        };
+        assert_eq!(submits(&[b"go\r"], false), 1);
+        assert_eq!(submits(&[b"g", b"o", b"\r"], false), 1);
+        // An empty editor, arrows, and function keys draft nothing.
+        assert_eq!(submits(&[b"\r"], false), 0);
+        assert_eq!(submits(&[b"\x1b[A\x1b[B\x1bOP\x1b[15~\r"], false), 0);
+        // Newlines inside a bracketed paste, even split across reads, are the draft.
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[2", b"01~"], false), 0);
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[201~", b"\r"], false), 1);
+        // On a limit screen or picker, an Enter answers it.
+        assert_eq!(submits(&[b"go\r"], true), 0);
+        assert_eq!(submits(&[b"\x1b[B\r"], true), 0);
+        // One Enter submits once; the next needs a new draft.
+        assert_eq!(submits(&[b"go\r\r\r"], false), 1);
+    }
+
+    /// The latch after the person's `keys` on the screen `before`, then a redraw of
+    /// `limit` in two reads split at every byte, as the read handler takes them.
+    fn after_keys_and_a_redraw(
+        provider: vapor_vt::ProviderKind,
+        before: &str,
+        keys: &[u8],
+        limit: &str,
+    ) -> Vec<LimitLatch> {
+        let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
+        drawn.feed(before.as_bytes());
+        let at_limit = is_limit_state(classify(provider, &drawn)).is_some();
+        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit);
+        let bytes = limit.as_bytes();
+        (0..=bytes.len())
+            .map(|split| {
+                let mut screen = drawn.clone();
+                let mut latch = SET;
+                for part in [&bytes[..split], &bytes[split..]] {
+                    screen.feed(part);
+                    latch.read(classify(provider, &screen), enters);
+                }
+                latch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_that_submit_no_turn_leave_one_walk_and_one_claim_for_a_redrawn_limit() {
+        use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let paste: &[u8] = b"\x1b[200~first line\rsecond line\n\x1b[201~";
+        let no_turn: [&[u8]; 5] = [b"\r", paste, b"2\r", b"\x1b[B\r", b"\x1b[B\x1b[B\r"];
+        for (provider, first, redraw) in limit_redraws() {
+            let idle = match provider {
+                vapor_vt::ProviderKind::Codex => CODEX_IDLE,
+                _ => CLAUDE_IDLE,
+            };
+            // On the limit screen or its picker, any keys; at the prompt, an Enter on an
+            // empty editor, a paste with newlines, or arrows.
+            let at_prompt = [no_turn[0], no_turn[1], no_turn[3]];
+            let cases = no_turn
+                .iter()
+                .map(|k| (first, *k))
+                .chain(at_prompt.map(|k| (idle, k)));
+            for (before, keys) in cases {
+                for latch in after_keys_and_a_redraw(provider, before, keys, &redraw) {
+                    assert_eq!(latch, SET, "{provider:?} {keys:?} on {before:?}");
+                }
+            }
+            // A drafted turn submitted away from the limit makes the next limit a new one.
+            for latch in after_keys_and_a_redraw(provider, idle, b"go\r", &redraw) {
+                assert_eq!(latch, LimitLatch::default(), "{provider:?}");
+            }
+        }
     }
 
     /// A limit screen, and redraws of it in the orders a client may paint it.
