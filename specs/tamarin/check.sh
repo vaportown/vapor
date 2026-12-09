@@ -159,19 +159,21 @@ case "$TAMARIN_SET" in
         ;;
 esac
 
+# A copy of the join without the short-code equations. They only add to
+# what the relay can do, so a run that completes without them completes
+# with them, and an attack found without them is an attack with them.
+mutate "$J" "$WORK/join-noeq.spthy" \
+    "equations: short(code(pN, pA, rN, grind(<pN, pA, rN, hd, t>), hd)) = t,
+           short(code(pN, pA, grind(<pN, pA, rA, hd, t>), rA, hd)) = t" ""
+
 if [[ "$TAMARIN_SET" == join || "$TAMARIN_SET" == all ]]; then
     # The join's security lemmas, with the short-code equations.
     prove "join.spthy" "$J" relay_key_never_added add_needs_both_confirmations \
         joined_agrees_with_approver epoch_key_secret
 
-    # The join's runs complete. Proved on a copy without the short-code
-    # equations: they only add to what the relay can do, so a run that
-    # completes without them completes with them, and Tamarin does not end
-    # the search for a run with them.
-    mutate "$J" "$WORK/join-runs.spthy" \
-        "equations: short(code(pN, pA, rN, grind(<pN, pA, rN, hd, t>), hd)) = t,
-           short(code(pN, pA, grind(<pN, pA, rA, hd, t>), rA, hd)) = t" ""
-    prove "join.spthy runs" "$WORK/join-runs.spthy" join_possible join_possible_qr
+    # The join's runs complete. Proved on the copy without the short-code
+    # equations: with them, Tamarin does not end the search for a run.
+    prove "join.spthy runs" "$WORK/join-noeq.spthy" join_possible join_possible_qr
 fi
 
 if [[ "$TAMARIN_SET" == group || "$TAMARIN_SET" == all ]]; then
@@ -180,17 +182,20 @@ fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
     # Each mutant must falsify the lemma it is kept for (see sync-models.md).
+    # Only the commitment mutant needs the short-code equations (the relay
+    # chooses its nonce to match a code); the others start from the copy
+    # without them, where Tamarin finds the attack faster.
     mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
     unreuse "$WORK/join-no-commit.spthy"
     falsify "join without the commitment check" "$WORK/join-no-commit.spthy" relay_key_never_added
     falsify "join without the commitment check" "$WORK/join-no-commit.spthy" add_needs_both_confirmations
-    mutate "$J" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
+    mutate "$WORK/join-noeq.spthy" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
     unreuse "$WORK/join-no-mac.spthy"
     falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
-    mutate "$J" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
+    mutate "$WORK/join-noeq.spthy" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
     unreuse "$WORK/join-no-verify.spthy"
     falsify "join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
-    mutate "$J" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
+    mutate "$WORK/join-noeq.spthy" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
         "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
     unreuse "$WORK/join-clear-epoch.spthy"
     falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
