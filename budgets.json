@@ -2,7 +2,7 @@
   "description": "Code-enforced test-time & hot-path performance budgets for vaportown/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
   "ratchetHeadroomRatio": 0.2,
   "trailExecutableMiB": 6.0,
-  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.0: 5,204,496 bytes on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon (v0.2.0: 5,149,264, 4,410,936, and 4,135,984).",
+  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.1: 5,473,984 bytes on x86_64 musl, 5,204,496 on x86_64 GNU Linux, 4,617,904 on ARM64 musl, 4,185,600 on Apple silicon (v0.3.0: 5,204,496 on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon).",
   "budgets": {
     "workspace_test_ms": {
       "max": 10000,
@@ -97,6 +97,11 @@
       "imageMiB": 6.5,
       "executablesMiB": 10.82,
       "note": "Raised 6 -> 6.03 MiB image for the Claude, agy and Codex approval readers, by their measured growth on Apple silicon (the #113 release build measured 6,299,216 bytes, over the 6 MiB limit; with the Codex layouts, 6,315,760 bytes). Raised 6.03 -> 6.04 MiB image for the session inbox and landing tables, by their measured growth on Apple silicon (6,315,760 -> 6,332,336 bytes). Raised 6.04 -> 6.08 MiB image for typing the session inbox in the wrapper, by its measured growth on Apple silicon (6,332,400 -> 6,365,680 bytes). Raised 6.08 -> 6.14 MiB image for search.db, by its measured growth on Apple silicon (6,365,680 -> 6,432,272 bytes). Raised 6.14 -> 6.28 MiB image and 10.5 -> 10.58 MiB executables for the landing watcher and `vapor land`, by their measured growth on Apple silicon (image 6,432,272 -> 6,581,776 bytes; executables 10,942,640 -> 11,092,144 bytes). Raised 6.28 -> 6.33 MiB image and 10.58 -> 10.65 MiB executables for two changes on Apple silicon, from image 6,581,776 and executables 11,092,144 bytes: resuming sessions lost to a crash or reboot (alone 6,598,480 and 11,125,424 bytes) and keeping vapord answering on a busy machine (alone 6,598,576 and 11,125,520 bytes; with both, 6,631,760 and 11,158,704 bytes). Raised 6.33 -> 6.5 MiB image and 10.65 -> 10.82 MiB executables for notification records, by their measured growth on Apple silicon (image 6,631,760 -> 6,814,544 bytes; executables 11,158,704 -> 11,341,472 bytes)."
+    },
+    "x86_64-unknown-linux-musl": {
+      "imageMiB": 9.68,
+      "executablesMiB": 16.78,
+      "note": "Set for the new static x86-64 target from its first CI release build, which measured 9,893,568 bytes image and 17,329,152 bytes of native executables, against 8,687,616 and 14,934,808 for the glibc build of the same commit. The static build carries musl and its own SQLite. Raised 16.53 -> 16.54 MiB executables for keeping vapord answering on a busy machine (#128), by its measured growth on x86_64 musl (17,329,152 -> 17,333,248 bytes). Raised 9.44 -> 9.68 MiB image and 16.54 -> 16.78 MiB executables for notification records (#117), by their measured growth on x86_64 musl (image 9,889,472 -> 10,143,424 bytes; executables 17,333,248 -> 17,587,200 bytes)."
     },
     "aarch64-unknown-linux-musl": {
       "imageMiB": 8.28,

@@ -453,7 +453,7 @@ mod tests {
         let spec = adapter
             .build_spawn_spec(
                 &account,
-                "/Users/bg/src/vapor",
+                "/Users/dev/src/vapor",
                 Some("gpt-5.4"),
                 &["--full-auto".to_string()],
             )
@@ -465,7 +465,7 @@ mod tests {
             spec.env,
             vec![("CODEX_HOME".to_string(), "/tmp/codex-home-1".to_string())]
         );
-        assert_eq!(spec.cwd, "/Users/bg/src/vapor");
+        assert_eq!(spec.cwd, "/Users/dev/src/vapor");
         assert!(spec.initial_prompt_via_queue);
     }
 
@@ -524,7 +524,7 @@ mod tests {
         let cross = adapter
             .build_handoff(
                 &SessionId("sess-1".to_string()),
-                "/Users/bg/src/vapor",
+                "/Users/dev/src/vapor",
                 &src,
                 &claude_dst,
                 "usage limit hit",
@@ -544,7 +544,7 @@ mod tests {
         let same = adapter
             .build_handoff(
                 &SessionId("sess-1".to_string()),
-                "/Users/bg/src/vapor",
+                "/Users/dev/src/vapor",
                 &src,
                 &codex_dst,
                 "usage limit hit",

@@ -305,7 +305,7 @@ mod tests {
         HandoffBundle {
             handoff_id: id.to_string(),
             session_id: SessionId("sess-1".to_string()),
-            cwd: "/Users/bg/src/vapor".to_string(),
+            cwd: "/Users/dev/src/vapor".to_string(),
             source_provider: ProviderKind::Claude,
             source_account: AccountId("claude:a".to_string()),
             target_provider: ProviderKind::Claude,
@@ -418,13 +418,13 @@ mod tests {
     #[test]
     fn build_continuation_prompt_includes_cwd_path_and_optional_note() {
         let p = Path::new("/tmp/handoffs/h1.json");
-        let without_note = build_continuation_prompt("/Users/bg/src/vapor", p, None);
-        assert!(without_note.contains("/Users/bg/src/vapor"));
+        let without_note = build_continuation_prompt("/Users/dev/src/vapor", p, None);
+        assert!(without_note.contains("/Users/dev/src/vapor"));
         assert!(without_note.contains("/tmp/handoffs/h1.json"));
         assert!(!without_note.contains("Note:"));
 
         let with_note = build_continuation_prompt(
-            "/Users/bg/src/vapor",
+            "/Users/dev/src/vapor",
             p,
             Some("Switched from Claude to Codex."),
         );

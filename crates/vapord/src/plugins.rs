@@ -1796,7 +1796,7 @@ command = ["tokscale-hook"]
         let raw = r#"
 name = "browser"
 mode = "mcp"
-command = ["/Users/bg/.local/bin/vapor-browser", "mcp"]
+command = ["/Users/dev/.local/bin/vapor-browser", "mcp"]
 description = "Shared multi-profile macOS WKWebView browser daemon"
 "#;
         let path = PathBuf::from("/tmp/browser/plugin.toml");
@@ -1805,7 +1805,7 @@ description = "Shared multi-profile macOS WKWebView browser daemon"
         assert_eq!(manifest.mode, "mcp");
         assert_eq!(
             manifest.command,
-            vec!["/Users/bg/.local/bin/vapor-browser", "mcp"]
+            vec!["/Users/dev/.local/bin/vapor-browser", "mcp"]
         );
         assert!(manifest.enabled);
         assert_eq!(manifest.manifest_path, path);
@@ -1993,7 +1993,7 @@ enabled = false
             session_id: SessionId("sess-42".to_string()),
             account_id: AccountId("claude-1".to_string()),
             provider: ProviderKind::Claude,
-            cwd: "/Users/bg/src/vapor".to_string(),
+            cwd: "/Users/dev/src/vapor".to_string(),
             exit_code: 0,
             transcript_path: Some("/tmp/transcript.jsonl".to_string()),
             duration_secs: 125,

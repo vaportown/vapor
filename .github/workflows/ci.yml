@@ -17,6 +17,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Python tests must not leave __pycache__ folders in the checkout.
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   changes:
