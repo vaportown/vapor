@@ -460,12 +460,19 @@ impl DaemonState {
         }
         let home = self.effective_home_dir();
         let class = record.admission.pass_work_class();
+        // With `routing.scoped` on, the family orders come from the global definition;
+        // otherwise from the preferences file.
+        let orders = self
+            .scoped_snapshot()
+            .await
+            .map(|scoped| scoped.preferences.clone());
         let routes = crate::blocking::run(move || {
-            let routes = vapor_providers::mission_routing::resolve(&home, &cwd, class, &accounts);
+            use vapor_providers::mission_routing::resolve_ordered;
+            let routes = resolve_ordered(&home, &cwd, class, &accounts, false, orders.as_ref());
             if routes.as_ref().is_ok_and(|r| !r.is_empty()) {
                 return routes;
             }
-            vapor_providers::mission_routing::resolve_for_launch(&home, &cwd, class, &accounts)
+            resolve_ordered(&home, &cwd, class, &accounts, true, orders.as_ref())
         })
         .await
         .map_err(|e| e.to_string())??;

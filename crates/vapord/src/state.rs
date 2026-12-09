@@ -387,6 +387,8 @@ struct RuntimeNotes {
     focus_turn: Mutex<Option<RecentFocus>>,
     /// Counts the requests to show a session in Rex.
     focus_requests: AtomicU64,
+    /// The `routing.scoped` switch and what it last read.
+    scoped: crate::scoped_settings::ScopedNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -437,6 +439,7 @@ impl Default for RuntimeNotes {
             rex_launches: AtomicU64::new(0),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
+            scoped: crate::scoped_settings::ScopedNotes::from_env(),
         }
     }
 }
@@ -2086,8 +2089,17 @@ impl DaemonState {
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
+        // With `routing.scoped` on, placement reads the global definition's resolved
+        // settings; off, or when they cannot be seeded, it reads the file.
+        let scoped = if fixed_route {
+            None
+        } else {
+            self.scoped_snapshot().await
+        };
         let mut routing_config = if mission.is_some() || fixed_route {
             RoutingConfig::default()
+        } else if let Some(scoped) = &scoped {
+            scoped.placement.clone()
         } else {
             load_routing_config(&home).1
         };
@@ -2235,6 +2247,20 @@ impl DaemonState {
                 serde_json::json!({
                     "mission_id": run.mission_id, "run_id": run.id, "work_class": work_class
                 }),
+            );
+        }
+
+        if let Some(scoped) = &scoped {
+            // A mission's launch read the model route's family orders; any other
+            // dispatch read placement.
+            let keys: &[&str] = if mission.is_some() {
+                &[vapor_core::settings::CLASS_ORDERS_KEY]
+            } else {
+                &vapor_core::settings::PLACEMENT_KEYS
+            };
+            facets.insert(
+                crate::scoped_settings::SETTINGS_FACET.into(),
+                scoped.record(keys),
             );
         }
 
@@ -3411,6 +3437,10 @@ impl DaemonState {
         .await
         .unwrap_or_default();
         *self.inner.runtime.managed_codex_displays.write().await = (now, displays);
+    }
+
+    pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
+        &self.inner.runtime.scoped
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {

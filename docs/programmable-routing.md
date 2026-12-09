@@ -12,7 +12,7 @@ Passing `--provider`, setting `default_provider`, or selecting a provider throug
 
 ## Dispatch rules
 
-Create `~/.config/vapor/routing.toml` (or `routing.json`). The daemon reads it for each dispatch, so saving a policy changes the next dispatch without a restart.
+Create `~/.config/vapor/routing.toml` (or `routing.json`). The daemon reads it for each dispatch, so saving a policy changes the next dispatch without a restart. With the `routing.scoped` switch on, the daemon carries the file into its global settings before each dispatch and places from those, with the same result. [Scoped settings](settings-scopes.md#the-routingscoped-switch)
 
 ```toml
 max_panes_per_window = 4

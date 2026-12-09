@@ -861,6 +861,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if state.routing_scoped() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
     Json(meta)
 }
 

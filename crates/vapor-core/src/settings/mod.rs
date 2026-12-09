@@ -13,12 +13,16 @@
 //! whether a change widens what
 //! a mission may spend; the self-change check that acts on that is elsewhere.
 //!
-//! Nothing calls this module yet. The router, placement, a store, and commands read it
-//! in later changes.
+//! [`seed_global`] turns today's three files into the global definition, and
+//! [`placement`] and [`class_orders`] give back, from its resolved settings, what
+//! placement and the model route read when the `routing.scoped` switch is on.
 
+mod definition;
 mod table;
 mod today;
 
+#[cfg(test)]
+mod definition_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +31,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use definition::{
+    CLASS_ORDERS_KEY, DEFINITION_FORMAT, MAX_DEFINITION_BYTES, MAX_DIFF_BYTES, PLACEMENT_KEYS,
+    SeedRefusal, SeededGlobal, canonical_bytes, class_orders, global_document, json_patch,
+    placement, resolve_global, seed_global, set_by_keys,
+};
 pub use table::{
     EFFORTS, FAMILIES, Field, KEYS, Key, Merge, SIZES, Scopes, Shape, Wider, default_class_orders,
     key,
@@ -646,7 +655,9 @@ fn rank(rule: &Wider, value: &Value) -> Option<i128> {
 }
 
 /// Every earlier budget must survive, with the same id and kind, a limit no higher, and
-/// `on_cross` not moved from `stop` to `debt`. A row of the wrong shape is wider.
+/// `on_cross` not moved from `stop` to `debt`. A row of the wrong shape is wider, and so
+/// is any row of `after`, matched or newly added, whose `on_cross` is not `stop` or
+/// `debt` or whose limit is below 0.
 fn fuel_wider(before: &[Value], after: &[Value]) -> bool {
     fn row(v: &Value) -> Option<(&str, &str, i64, &str)> {
         Some((
@@ -662,6 +673,12 @@ fn fuel_wider(before: &[Value], after: &[Value]) -> bool {
     ) else {
         return true;
     };
+    if new
+        .iter()
+        .any(|(_, _, limit, cross)| *limit < 0 || !matches!(*cross, "stop" | "debt"))
+    {
+        return true;
+    }
     old.iter().any(|(id, kind, limit, cross)| {
         !new.iter().any(|(nid, nkind, nlimit, ncross)| {
             nid == id

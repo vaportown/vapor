@@ -63,8 +63,19 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
         .into_iter()
         .filter(|a| crate::trail::local_ready(a, host))
         .collect();
+    let orders = state
+        .scoped_snapshot()
+        .await
+        .map(|scoped| scoped.preferences.clone());
     let routes = crate::blocking::run(move || {
-        vapor_providers::mission_routing::resolve(&home, &cwd, request.work_class, &accounts)
+        vapor_providers::mission_routing::resolve_ordered(
+            &home,
+            &cwd,
+            request.work_class,
+            &accounts,
+            false,
+            orders.as_ref(),
+        )
     })
     .await
     .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?;
