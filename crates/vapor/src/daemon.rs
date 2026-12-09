@@ -204,6 +204,8 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
   <dict>
     <key>PATH</key>
     <string>{path_env}</string>
+    <key>VAPOR_SUPERVISOR</key>
+    <string>launchd</string>
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
@@ -441,7 +443,9 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     }
 
     let home = resolve_home_dir()?;
-    let current_exe = std::env::current_exe().ok();
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|exe| stable_exe_path(&exe));
     let vapord_bin = resolve_vapord_binary(current_exe.as_deref(), &home, opts.force)?;
     let state_path = match &opts.state {
         Some(raw) => expand_tilde(raw, &home),
@@ -462,6 +466,34 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     };
     let plist_xml = render_launch_agent_plist(&cfg);
     let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);
+
+    if crate::systemd::applies() {
+        let unit_path = crate::systemd::unit_path(&home);
+        let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
+            vapord_bin: vapord_bin.clone(),
+            listen: opts.listen.clone(),
+            state_path: state_path.clone(),
+            path_env: cfg.path_env.clone(),
+            relay,
+        });
+        if let Some(parent) = state_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+        }
+        crate::systemd::install(&unit_path, &unit)?;
+        println!("Installed systemd user service `{}`", crate::systemd::UNIT);
+        println!("  Unit:    {}", unit_path.display());
+        println!("  Binary:  {}", vapord_bin.display());
+        println!("  Listen:  {}", opts.listen);
+        println!("  State:   {}", state_path.display());
+        println!("  Log:     journalctl --user -u {}", crate::systemd::UNIT);
+        println!(
+            "A user service stops when you log out; run `loginctl enable-linger $USER` to keep vapord running."
+        );
+        return Ok(());
+    }
 
     #[cfg(not(target_os = "macos"))]
     {
@@ -522,8 +554,11 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     }
 }
 
-/// Starts the `town.vapor.vapord` LaunchAgent.
+/// Starts the `town.vapor.vapord` LaunchAgent (the systemd user service on Linux).
 pub fn start_daemon() -> Result<(), String> {
+    if crate::systemd::applies() {
+        return crate::systemd::start();
+    }
     #[cfg(not(target_os = "macos"))]
     {
         Err("`vapor daemon start` LaunchAgent management is only supported on macOS".to_string())
@@ -574,11 +609,17 @@ pub fn start_daemon() -> Result<(), String> {
 
 /// Restarts the `town.vapor.vapord` LaunchAgent.
 pub fn restart_daemon() -> Result<(), String> {
+    if crate::systemd::applies() {
+        return crate::systemd::restart();
+    }
     start_daemon()
 }
 
 /// Stops the `town.vapor.vapord` LaunchAgent.
 pub fn stop_daemon() -> Result<(), String> {
+    if crate::systemd::applies() {
+        return crate::systemd::stop();
+    }
     #[cfg(not(target_os = "macos"))]
     {
         Err("`vapor daemon stop` LaunchAgent management is only supported on macOS".to_string())
@@ -604,6 +645,9 @@ pub fn stop_daemon() -> Result<(), String> {
 
 /// Unloads and removes the `town.vapor.vapord` LaunchAgent plist.
 pub fn uninstall_daemon() -> Result<(), String> {
+    if crate::systemd::applies() {
+        return crate::systemd::uninstall(&crate::systemd::unit_path(&resolve_home_dir()?));
+    }
     #[cfg(not(target_os = "macos"))]
     {
         Err(
@@ -629,6 +673,63 @@ pub fn uninstall_daemon() -> Result<(), String> {
         );
         Ok(())
     }
+}
+
+/// The path a service should start: the install folder's `vapord` link rather than the
+/// release folder it resolves to, so the service follows updates.
+fn stable_exe_path(exe: &Path) -> PathBuf {
+    if let Ok(ctx) = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
+        && std::fs::canonicalize(exe).is_ok_and(|real| real.starts_with(ctx.layout.versions_dir()))
+    {
+        return ctx.layout.bin_dir.join("vapor");
+    }
+    exe.to_path_buf()
+}
+
+/// Refuses a restart while sessions are running unless `force`: the daemon's leases and
+/// supervision pause while it restarts. Running sessions are never stopped.
+pub async fn check_restart_allowed(force: bool) -> Result<(), String> {
+    let Some(daemon) = crate::update_cli::daemon_info().await else {
+        return Ok(());
+    };
+    let live = daemon.live_sessions.unwrap_or(0);
+    let jobs = daemon.running_jobs.unwrap_or(0);
+    if live == 0 && jobs == 0 {
+        return Ok(());
+    }
+    let names = VaporClient::from_env()
+        .ok()
+        .map(|client| async move { client.list_tasks().await.unwrap_or_default() });
+    let tasks = match names {
+        Some(f) => f.await,
+        None => Vec::new(),
+    };
+    let lines: Vec<String> = tasks
+        .iter()
+        .filter(|t| crate::update_cli::is_live(t.state))
+        .map(|t| format!("  {}  {}", t.id, t.title))
+        .collect();
+    let listing = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", lines.join("\n"))
+    };
+    let busy = match (live, jobs) {
+        (0, j) => format!("{j} trigger run(s) or landing(s) are in progress"),
+        (l, 0) => format!("{l} session(s) are running"),
+        (l, j) => format!(
+            "{l} session(s) are running and {j} trigger run(s) or landing(s) are in progress"
+        ),
+    };
+    if force {
+        eprintln!(
+            "warning: restarting vapord while {busy}. Sessions in your terminals keep running and vapord finds them again when it starts; leases and supervision pause meanwhile, and trigger runs or landings in progress are interrupted.{listing}"
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{busy}; run `vapor daemon restart --force` to restart vapord anyway.{listing}"
+    ))
 }
 
 /// Checks `GET /v1/health` and `launchctl print gui/<uid>/town.vapor.vapord`.
@@ -663,6 +764,23 @@ pub async fn status_daemon() -> Result<i32, String> {
     match &health {
         Some(h) => println!("HTTP /v1/health:  {} (vapord {})", h.status, h.version),
         None => println!("HTTP /v1/health:  unreachable"),
+    }
+
+    if crate::systemd::applies() {
+        let installed = home
+            .as_deref()
+            .map(crate::systemd::unit_path)
+            .is_some_and(|p| p.is_file());
+        println!(
+            "systemd unit:     {} ({})",
+            if installed {
+                "installed"
+            } else {
+                "not installed"
+            },
+            crate::systemd::active_state().unwrap_or_else(|| "unknown".into())
+        );
+        return if health.is_some() { Ok(0) } else { Ok(1) };
     }
 
     if let Some(ref plist) = plist_path {
@@ -831,7 +949,7 @@ mod tests {
         let xml = render_launch_agent_plist(&cfg);
 
         assert!(xml.contains(
-            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>"
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n    <key>VAPOR_SUPERVISOR</key>\n    <string>launchd</string>\n  </dict>"
         ));
     }
 

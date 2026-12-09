@@ -4152,6 +4152,7 @@ dependencies = [
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tui",
+ "vapor-update",
  "vapor-vt",
 ]
 
@@ -4360,6 +4361,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-update"
+version = "0.7.10"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+ "vapor-test-support",
+]
+
+[[package]]
 name = "vapor-view"
 version = "0.7.10"
 dependencies = [
@@ -4437,6 +4451,7 @@ dependencies = [
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-triggers",
+ "vapor-update",
  "webpki-roots 0.26.11",
 ]
 
