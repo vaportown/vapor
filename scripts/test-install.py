@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary.with_name("vapor-plugin-host"), payload / "vapor-plugin-host")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.3.0"
+    companion = "vapor-trail-0.3.1"
     (payload / companion).write_bytes(b"fixture companion")
     expected_names = {"vapor", "vapord", companion, ".vapor-install.user-owned"}
     if cli_binary:
@@ -85,7 +85,7 @@ archive = payload / name
 # Stored gzip still exercises real extraction and checksums; release
 # compression ratio is not part of this inode/state regression.
 with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.0"):
+    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.1"):
         if (payload / binary).exists():
             package.add(payload / binary, arcname=f"{directory}/{binary}")
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -106,7 +106,11 @@ name="${url##*/}"
 case "$name" in
     *.tar.gz)
         [ -f "$TEST_INSTALL_PAYLOAD/$name" ] || "$TEST_INSTALL_TOOLS/package" "$TEST_INSTALL_PAYLOAD" "$name" || exit 22 ;;
-    SHA256SUMS) ;;
+    SHA256SUMS)
+        # The installer reads SHA256SUMS first, so it packs the archive it will ask for.
+        name="vapor-$VAPOR_VERSION-$VAPOR_TARGET.tar.gz"
+        [ -f "$TEST_INSTALL_PAYLOAD/SHA256SUMS" ] || "$TEST_INSTALL_TOOLS/package" "$TEST_INSTALL_PAYLOAD" "$name" || exit 22
+        name=SHA256SUMS ;;
     *) exit 22 ;;
 esac
 exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
@@ -120,7 +124,10 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
 
     environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                        VAPOR_VERSION=f"v{version}" if cli_binary else "v0.6.6", VAPOR_INSTALL_DIR=str(installed),
-                       TEST_INSTALL_PAYLOAD=str(payload), TEST_INSTALL_TOOLS=str(tools))
+                       TEST_INSTALL_PAYLOAD=str(payload), TEST_INSTALL_TOOLS=str(tools),
+                       VAPOR_TARGET={("Darwin", "arm64"): "aarch64-apple-darwin",
+                                     ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+                                     ("Linux", "aarch64"): "aarch64-unknown-linux-musl"}[(os.uname().sysname, os.uname().machine)])
 
     def install(expect_success=True, destination=installed):
         env = dict(environment, VAPOR_INSTALL_DIR=str(destination))

@@ -5,3 +5,5 @@
 *.tla.old
 .DS_Store
 /.ra/
+__pycache__/
+*.pyc

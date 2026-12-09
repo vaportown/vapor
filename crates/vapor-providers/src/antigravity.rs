@@ -1673,7 +1673,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
 
         let dirty_tail = "Running cargo test...\n\
-                          Log: /Users/bg/.gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl\n\
+                          Log: /Users/dev/.gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl\n\
                           3 tests passed";
 
         let bundle = adapter

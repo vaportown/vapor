@@ -4,7 +4,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FAIL=0
+# Python run here must not leave __pycache__ folders in the checkout.
+export PYTHONDONTWRITEBYTECODE=1
 python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
+# 0. No compiled Python and no real home-folder path in tracked files; the test proves the check.
+python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
+python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
 python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
@@ -91,4 +96,4 @@ fi
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only)."
+echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only)."

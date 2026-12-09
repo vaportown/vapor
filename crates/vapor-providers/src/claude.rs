@@ -568,10 +568,10 @@ mod tests {
 
     #[test]
     fn slug_for_cwd_sanitizes_path_separators_and_symbols() {
-        assert_eq!(slug_for_cwd("/Users/bg/src/vapor"), "-Users-bg-src-vapor");
+        assert_eq!(slug_for_cwd("/Users/dev/src/vapor"), "-Users-dev-src-vapor");
         assert_eq!(
-            slug_for_cwd("/Users/bg/my_repo.v2/sub dir"),
-            "-Users-bg-my-repo-v2-sub-dir"
+            slug_for_cwd("/Users/dev/my_repo.v2/sub dir"),
+            "-Users-dev-my-repo-v2-sub-dir"
         );
     }
 
@@ -584,7 +584,7 @@ mod tests {
         let spec = adapter
             .build_spawn_spec(
                 &account,
-                "/Users/bg/src/vapor",
+                "/Users/dev/src/vapor",
                 Some("claude-opus-4-6"),
                 &["--verbose".to_string()],
             )
@@ -608,7 +608,7 @@ mod tests {
                 "/tmp/claude-profile-1".to_string()
             )]
         );
-        assert_eq!(spec.cwd, "/Users/bg/src/vapor");
+        assert_eq!(spec.cwd, "/Users/dev/src/vapor");
         assert!(spec.initial_prompt_via_queue);
     }
 
@@ -699,7 +699,7 @@ mod tests {
         let dir = unique_temp_dir("handoff");
         let src_cfg = dir.join("src-claude");
         let handoff_dir = dir.join("handoffs");
-        let cwd = "/Users/bg/src/vapor";
+        let cwd = "/Users/dev/src/vapor";
 
         let project_dir = src_cfg.join("projects").join(slug_for_cwd(cwd));
         fs::create_dir_all(&project_dir).unwrap();
