@@ -6,12 +6,13 @@
 //! routing settings first carries today's three files into the global definition in
 //! `vapor.db`: seeded on first use, and appended as a new version whenever the files
 //! change while every version so far came from them. Placement and the model route then
-//! read the definition's resolved settings. If the files hold a value no setting carries
+//! read the definition's resolved settings. Once a version comes from another writer, the
+//! files are no longer carried or read. If the files hold a value no setting carries
 //! unchanged, the seeding refuses, names the file and key, and this read falls back to
-//! the files.
+//! the files; `GET /v2/meta` names the file while it does.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,9 @@ use serde_json::{Value, json};
 use vapor_core::RoutingConfig;
 use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_core::settings::{self, Layer, TodayApprovals, TodayConfig};
+use vapor_proto::AccountRecord;
+use vapor_proto::missions::WorkClass;
+use vapor_providers::mission_routing::ModelRoute;
 use vapor_store::VaporStore;
 use vapor_store::definitions::{GLOBAL_OWNER, NewDefinitionVersion};
 
@@ -58,14 +62,20 @@ struct Files {
 }
 
 fn read_files(home: &Path) -> Files {
+    use std::io::Read;
     let mission_routing = vapor_providers::mission_routing::preference_path(home)
         .symlink_metadata()
         .is_ok()
         .then(|| vapor_providers::mission_routing::load_preferences(home));
-    let approvals = match std::fs::read_to_string(home.join(".config/vapor/approvals.json")) {
+    // Capped as the other two readers are.
+    let mut text = String::new();
+    let approvals = match std::fs::File::open(home.join(".config/vapor/approvals.json"))
+        .and_then(|f| f.take(MAX_APPROVALS_BYTES + 1).read_to_string(&mut text))
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(Err(e.to_string())),
-        Ok(text) => Some(serde_json::from_str::<TodayApprovals>(&text).map_err(|e| e.to_string())),
+        Ok(n) if n as u64 > MAX_APPROVALS_BYTES => Some(Err("over 64 KiB".into())),
+        Ok(_) => Some(serde_json::from_str::<TodayApprovals>(&text).map_err(|e| e.to_string())),
     };
     Files {
         routing: crate::state::load_routing_config(home).1,
@@ -73,6 +83,8 @@ fn read_files(home: &Path) -> Files {
         approvals,
     }
 }
+
+const MAX_APPROVALS_BYTES: u64 = 64 * 1024;
 
 /// What placement and the model route read from one version of the global definition.
 #[derive(Debug)]
@@ -90,21 +102,52 @@ impl Snapshot {
     /// The record a routing decision carries: the definition it read and the scope that
     /// supplied each key it used.
     pub(crate) fn record(&self, keys: &[&str]) -> Value {
-        let set_by: BTreeMap<&str, Layer> = keys
-            .iter()
-            .filter_map(|k| self.set_by.get(*k).map(|l| (*k, *l)))
-            .collect();
+        let mut set_by = serde_json::Map::new();
+        for k in keys {
+            if let Some(layer) = self.set_by.get(*k) {
+                set_by.insert((*k).to_owned(), json!(layer));
+            }
+        }
         json!({"config": {"global": self.global}, "set_by": set_by})
     }
 }
+
+/// Why a read fell back to the files.
+#[derive(Debug, Clone, PartialEq)]
+struct Fallback {
+    /// Names the file or the cause, never a value: shown in `GET /v2/meta`.
+    shown: String,
+    /// For the log.
+    detail: String,
+}
+
+impl Fallback {
+    fn new(shown: impl Into<String>, detail: impl std::fmt::Display) -> Self {
+        Self {
+            shown: shown.into(),
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// A test's stand-in for the model route's harness probes: given the family orders the
+/// route read (`None` for the preferences file), the routes it finds.
+#[cfg(test)]
+pub(crate) type FakeRoutes = Arc<
+    dyn Fn(WorkClass, Option<&MissionRoutingPreferences>) -> Result<Vec<ModelRoute>, String>
+        + Send
+        + Sync,
+>;
 
 /// The switch and the last snapshot.
 #[derive(Default)]
 pub(crate) struct ScopedNotes {
     on: AtomicBool,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// The last refusal written to the log, so one is not repeated on every dispatch.
-    refused: Mutex<Option<String>>,
+    /// Why the last read fell back, while it did.
+    fallback: Mutex<Option<Fallback>>,
+    #[cfg(test)]
+    pub(crate) fake_routes: Mutex<Option<FakeRoutes>>,
 }
 
 impl ScopedNotes {
@@ -118,11 +161,11 @@ impl ScopedNotes {
     }
 }
 
-fn seed(files: &Files) -> Result<settings::SeededGlobal, String> {
+fn seed(files: &Files) -> Result<settings::SeededGlobal, Fallback> {
     let mission_routing = match &files.mission_routing {
         // Today's model route stops on a file it cannot read: so does the seeding, and
         // the read falls back to the file, which gives today's error.
-        Some(Err(e)) => return Err(format!("mission_routing: the file cannot be used ({e})")),
+        Some(Err(e)) => return Err(Fallback::new("mission-routing.json cannot be read", e)),
         Some(Ok(prefs)) => Some(prefs),
         None => None,
     };
@@ -135,55 +178,83 @@ fn seed(files: &Files) -> Result<settings::SeededGlobal, String> {
         mission_routing,
         approvals,
     })
-    .map_err(|r| r.to_string())
+    .map_err(|r| {
+        let file = match r.source.as_str() {
+            "routing" => "routing.toml",
+            "mission_routing" => "mission-routing.json",
+            "approvals" => "approvals.json",
+            _ => "the settings files",
+        };
+        Fallback::new(
+            format!("{file} holds a value no setting carries unchanged"),
+            r,
+        )
+    })
 }
 
 /// Carries the files into the global definition when they changed and every version so
-/// far came from them, then reads the newest version.
-fn sync(db: &VaporStore, files: Files, now: u64) -> Result<Snapshot, String> {
-    let seeded = seed(&files)?;
-    let mut head = db.definition_head(GLOBAL_OWNER)?;
-    for _ in 0..3 {
-        let carry = match &head {
-            None => true,
-            Some(h) => h.cause == SEEDED_CAUSE && h.body != seeded.bytes,
-        };
-        if !carry {
-            break;
+/// far came from them, then reads the newest version. Once another writer writes a
+/// version, the files are no longer carried and are not read.
+fn sync(db: &VaporStore, files: Files, now: u64) -> Result<Snapshot, Fallback> {
+    let unreadable = |e: String| Fallback::new("the global definition cannot be read", e);
+    let mut head = db.definition_head(GLOBAL_OWNER).map_err(unreadable)?;
+    let seeded = match &head {
+        Some(h) if h.cause != SEEDED_CAUSE => None,
+        _ => Some(seed(&files)?),
+    };
+    if let Some(seeded) = &seeded {
+        for _ in 0..3 {
+            // A save that leaves the settings as they were adds no version.
+            if head
+                .as_ref()
+                .is_some_and(|h| h.cause != SEEDED_CAUSE || h.body == seeded.bytes)
+            {
+                break;
+            }
+            let diff = head
+                .as_ref()
+                .and_then(|h| serde_json::from_slice::<Value>(&h.body).ok())
+                .map(|before| settings::json_patch(&before, &seeded.document).to_string())
+                .filter(|d| d.len() <= settings::MAX_DIFF_BYTES);
+            let appended = db
+                .definition_append(&NewDefinitionVersion {
+                    owner: GLOBAL_OWNER,
+                    expected_revision: head.as_ref().map(|h| h.revision),
+                    body: &seeded.bytes,
+                    author: "host",
+                    author_session: None,
+                    cause: SEEDED_CAUSE,
+                    reason: "Carried from routing.toml, mission-routing.json, and approvals.json.",
+                    diff: diff.as_deref(),
+                    decision: None,
+                    created: now,
+                })
+                .map_err(unreadable)?;
+            head = match appended {
+                Some(written) => Some(written),
+                // Another writer moved the head: read it and decide again.
+                None => db.definition_head(GLOBAL_OWNER).map_err(unreadable)?,
+            };
         }
-        let diff = head
-            .as_ref()
-            .and_then(|h| serde_json::from_slice::<Value>(&h.body).ok())
-            .map(|before| settings::json_patch(&before, &seeded.document).to_string())
-            .filter(|d| d.len() <= settings::MAX_DIFF_BYTES);
-        let appended = db.definition_append(&NewDefinitionVersion {
-            owner: GLOBAL_OWNER,
-            expected_revision: head.as_ref().map(|h| h.revision),
-            body: &seeded.bytes,
-            author: "host",
-            author_session: None,
-            cause: SEEDED_CAUSE,
-            reason: "Carried from routing.toml, mission-routing.json, and approvals.json.",
-            diff: diff.as_deref(),
-            decision: None,
-            created: now,
-        })?;
-        head = match appended {
-            Some(written) => Some(written),
-            // Another writer moved the head: read it and decide again.
-            None => db.definition_head(GLOBAL_OWNER)?,
-        };
     }
-    let head = head.ok_or("the global definition could not be written")?;
-    let document: Value = serde_json::from_slice(&head.body).map_err(|e| e.to_string())?;
+    let head = head.ok_or_else(|| unreadable("no version was written".into()))?;
+    // A version carried from other files, after three lost appends, is not these files'.
+    if head.cause == SEEDED_CAUSE && seeded.is_none_or(|s| s.bytes != head.body) {
+        return Err(Fallback::new(
+            "the global definition holds other files' settings",
+            "another reader carried other files three times",
+        ));
+    }
+    let document: Value =
+        serde_json::from_slice(&head.body).map_err(|e| unreadable(e.to_string()))?;
     let resolved = settings::resolve_global(&document);
     let mut keys: Vec<&str> = settings::PLACEMENT_KEYS.to_vec();
     keys.push(settings::CLASS_ORDERS_KEY);
     Ok(Snapshot {
         files,
         global: head.hash,
-        placement: settings::placement(&resolved)?,
-        preferences: settings::class_orders(&resolved)?,
+        placement: settings::placement(&resolved).map_err(unreadable)?,
+        preferences: settings::class_orders(&resolved).map_err(unreadable)?,
         set_by: settings::set_by_keys(&resolved, &keys),
     })
 }
@@ -204,30 +275,44 @@ impl DaemonState {
         self.scoped_notes().on.store(on, Ordering::Relaxed);
     }
 
+    /// While the switch is on and its last read fell back to the files: why, naming the
+    /// file or the cause and no value.
+    pub(crate) fn routing_scoped_fallback(&self) -> Option<String> {
+        if !self.routing_scoped() {
+            return None;
+        }
+        let fallback = self.scoped_notes().fallback.lock();
+        let fallback = fallback.unwrap_or_else(|e| e.into_inner());
+        fallback.as_ref().map(|f| f.shown.clone())
+    }
+
     /// The settings placement and the model route read, from the global definition, or
-    /// `None` while the switch is off or when the seeding refused, in which case the
+    /// `None` while the switch is off or when the read fell back, in which case the
     /// caller reads the files as it always has. Blocking: reads files and the store.
     pub(crate) fn scoped_snapshot_blocking(&self, home: &Path) -> Option<Arc<Snapshot>> {
         if !self.routing_scoped() {
             return None;
         }
         let notes = self.scoped_notes();
-        let files = read_files(home);
         let db = match self.vapor_store() {
             Ok(db) => db,
             Err(e) => {
-                self.log_refusal(format!("the store is unavailable: {e}"));
+                self.note_fallback(Fallback::new("the store is unavailable", e));
                 return None;
             }
         };
+        // Files are read under the lock, so a reader that read older files never
+        // carries them after one that read newer files.
         let mut slot = notes.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let files = read_files(home);
         if let Some(cached) = slot.as_ref()
             && cached.files == files
             && db
-                .definition_head(GLOBAL_OWNER)
+                .definition_head_hash(GLOBAL_OWNER)
                 .ok()
                 .flatten()
-                .is_some_and(|h| h.hash == cached.global)
+                .as_deref()
+                == Some(cached.global.as_str())
         {
             return Some(Arc::clone(cached));
         }
@@ -235,13 +320,13 @@ impl DaemonState {
             Ok(snapshot) => {
                 let snapshot = Arc::new(snapshot);
                 *slot = Some(Arc::clone(&snapshot));
-                *notes.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *notes.fallback.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Some(snapshot)
             }
             Err(why) => {
                 *slot = None;
                 drop(slot);
-                self.log_refusal(why);
+                self.note_fallback(why);
                 None
             }
         }
@@ -259,20 +344,64 @@ impl DaemonState {
             .flatten()
     }
 
-    fn log_refusal(&self, why: String) {
+    /// The model route for `class` in `cwd` over `accounts`, and the version of the
+    /// global definition whose family orders it read (`None`: it read the preferences
+    /// file). With `retry_refreshed`, an empty route is resolved again after the
+    /// harnesses refresh, as a mission launch does. `Err` when the blocking pool fails.
+    pub(crate) async fn model_routes(
+        &self,
+        cwd: PathBuf,
+        class: WorkClass,
+        accounts: Vec<AccountRecord>,
+        retry_refreshed: bool,
+    ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
+        let scoped = self.scoped_snapshot().await;
+        let orders = scoped.as_ref().map(|s| s.preferences.clone());
+        #[cfg(test)]
+        if let Some(fake) = self.scoped_notes().fake_routes.lock().unwrap().clone() {
+            return Ok((fake(class, orders.as_ref()), scoped));
+        }
+        let home = self.effective_home_dir();
+        let routes = crate::blocking::run(move || {
+            let resolve = |refresh| {
+                vapor_providers::mission_routing::resolve_ordered(
+                    &home,
+                    &cwd,
+                    class,
+                    &accounts,
+                    refresh,
+                    orders.as_ref(),
+                )
+            };
+            let routes = resolve(false);
+            if !retry_refreshed || routes.as_ref().is_ok_and(|r| !r.is_empty()) {
+                return routes;
+            }
+            resolve(true)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok((routes, scoped))
+    }
+
+    fn note_fallback(&self, why: Fallback) {
         let mut last = self
             .scoped_notes()
-            .refused
+            .fallback
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if last.as_deref() != Some(why.as_str()) {
+        if last.as_ref() != Some(&why) {
             eprintln!(
-                "vapord: routing.scoped: reading the settings files instead of the global definition: {why}"
+                "vapord: routing.scoped: reading the settings files instead of the global definition: {}: {}",
+                why.shown, why.detail
             );
             *last = Some(why);
         }
     }
 }
+
+#[cfg(test)]
+mod scenario_tests;
 
 #[cfg(test)]
 mod tests {

@@ -81,7 +81,7 @@ fn write_canonical(value: &Value, at: &str, out: &mut Vec<u8>) -> Result<(), Str
         }
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             out.push(b'{');
             for (i, k) in keys.into_iter().enumerate() {
                 if i > 0 {
@@ -275,61 +275,48 @@ pub fn global_document(settings: Value) -> Value {
 /// The placement configuration the resolved settings give, in today's form. A key no
 /// layer set is unset, as it is when today's file leaves it out.
 pub fn placement(resolved: &Resolved) -> Result<RoutingConfig, String> {
-    let set = |pointer: &str| {
-        resolved
-            .nearest(pointer)
-            .filter(|l| *l != Layer::Default)
-            .and_then(|_| resolved.value(pointer))
-    };
-    let mut config = RoutingConfig::default();
-    if let Some(v) = set("/placement/max_panes_per_window") {
-        config.max_panes_per_window = Some(parse("/placement/max_panes_per_window", v)?);
+    // Read back through today's JSON reader, so the definition is held to the same
+    // checks as `routing.json`.
+    let mut file = Map::new();
+    for (name, only_if_set) in [
+        ("max_panes_per_window", true),
+        ("default_provider", true),
+        ("buckets", false),
+        ("rules", false),
+    ] {
+        let pointer = format!("/placement/{name}");
+        let set = resolved
+            .nearest(&pointer)
+            .is_some_and(|l| l != Layer::Default);
+        if let Some(v) = resolved.value(&pointer).filter(|_| set || !only_if_set) {
+            file.insert(name.into(), v.clone());
+        }
     }
-    if let Some(v) = set("/placement/default_provider") {
-        config.default_provider = Some(parse("/placement/default_provider", v)?);
-    }
-    if let Some(v) = resolved.value("/placement/buckets") {
-        config.buckets = parse("/placement/buckets", v)?;
-    }
-    if let Some(v) = resolved.value("/placement/rules") {
-        config.rules = parse("/placement/rules", v)?;
-    }
-    Ok(config)
-}
-
-fn parse<T: serde::de::DeserializeOwned>(pointer: &str, v: &Value) -> Result<T, String> {
-    serde_json::from_value(v.clone()).map_err(|e| format!("{pointer}: {e}"))
+    RoutingConfig::parse_json(&Value::Object(file).to_string())
 }
 
 /// The family order of each work class the resolved settings give, in today's form.
 pub fn class_orders(resolved: &Resolved) -> Result<MissionRoutingPreferences, String> {
-    let orders = resolved.value(CLASS_ORDERS_KEY).ok_or("no class orders")?;
-    let list = |class: &str| {
-        serde_json::from_value(orders.get(class).cloned().unwrap_or(Value::Null))
-            .map_err(|e| format!("{class}: {e}"))
+    let Some(Value::Object(orders)) = resolved.value(CLASS_ORDERS_KEY) else {
+        return Err("no class orders".into());
     };
-    let prefs = MissionRoutingPreferences {
-        version: 1,
-        taste: list("taste")?,
-        complex: list("complex")?,
-        routine: list("routine")?,
-    };
-    prefs.validate()?;
-    Ok(prefs)
+    // Read back through today's reader of the preferences file.
+    let mut file = orders.clone();
+    file.insert("version".into(), json!(1));
+    MissionRoutingPreferences::parse(Value::Object(file).to_string().as_bytes())
 }
 
 /// The scope that supplied each named key: the nearest layer that set any of it.
 #[must_use]
 pub fn set_by_keys(resolved: &Resolved, pointers: &[&str]) -> BTreeMap<String, Layer> {
-    pointers
-        .iter()
-        .map(|p| {
-            (
-                (*p).to_owned(),
-                resolved.nearest(p).unwrap_or(Layer::Default),
-            )
-        })
-        .collect()
+    let mut set_by = BTreeMap::new();
+    for p in pointers {
+        set_by.insert(
+            (*p).to_owned(),
+            resolved.nearest(p).unwrap_or(Layer::Default),
+        );
+    }
+    set_by
 }
 
 /// The global definition's settings, resolved alone: the chain placement and the model

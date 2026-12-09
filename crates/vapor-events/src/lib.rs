@@ -454,6 +454,14 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub running_jobs: Option<u32>,
+    /// While the `routing.scoped` switch is on and its last read fell back to the
+    /// settings files: why, naming the file or the cause and no value. Absent otherwise.
+    #[serde(
+        default,
+        rename = "routingScopedFallback",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_scoped_fallback: Option<String>,
 }
 
 /// The range of daemon protocol versions a release speaks.
@@ -523,6 +531,7 @@ impl Meta {
             update_pending: None,
             live_sessions: None,
             running_jobs: None,
+            routing_scoped_fallback: None,
         }
     }
 

@@ -73,11 +73,13 @@ Start `vapord` with `VAPOR_ROUTING_SCOPED=1` (`on`, `true`, and `yes` work too) 
 VAPOR_ROUTING_SCOPED=1 vapord
 ```
 
-With the switch on, each dispatch and each mission's model choice first carries the three files into the host's global definition in `vapor.db` (the `definitions`, `definition_versions`, and `definition_heads` tables). The first read writes version 1. A later edit to a file writes the next version, with the RFC 6902 patch from the one before, for as long as every version came from the files. The files are never written or deleted, so turning the switch off, or running an older release, reads them as before.
+With the switch on, each dispatch and each mission's model choice first carries the three files into the host's global definition in `vapor.db` (the `definitions`, `definition_versions`, and `definition_heads` tables). The first read writes version 1. A later edit to a file writes the next version, with the RFC 6902 patch from the one before, for as long as every version came from the files; a save that leaves the settings as they were writes none. Once a version comes from another writer, the files are no longer carried or read: placement and the model route follow that version. The files are never written or deleted, so turning the switch off, or running an older release, reads them as before.
+
+No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
 
 Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
 
-If a file holds a value that no setting carries unchanged, such as a pane count of 0, a number beyond 2^53, a definition over 64 KiB, or a `mission-routing.json` that the model route cannot read, `vapord` logs one line naming the file and key and reads the files for that dispatch.
+If a file holds a value that no setting carries unchanged, such as a pane count above 2^53, a definition over 64 KiB, or a `mission-routing.json` that the model route cannot read, `vapord` logs one line naming the file and key and reads the files for that dispatch. While it does, `GET /v2/meta` names the file or the cause in `routingScopedFallback`, without any value from it. A malformed `routing.toml` is read as the defaults, as it is with the switch off.
 
 A session record placed this way carries the settings it read in its `vapor.settings` facet: the definition's hash and the scope that supplied each key.
 

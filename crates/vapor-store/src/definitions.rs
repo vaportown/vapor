@@ -5,6 +5,11 @@
 //! the kernel adopts these rows as they are. Today only the host's global definition is
 //! written, by the `routing.scoped` switch. Host-local: nothing here feeds the
 //! replication outbox.
+//!
+//! No retention applies yet: every version and its diff is kept. While the switch carries
+//! today's files, each save that changes them adds a version (an unchanged save adds
+//! none). The kernel's store brings retention and the size checks it enforces itself;
+//! here the one caller canonicalizes and bounds what it writes.
 
 use sha2::{Digest, Sha256};
 
@@ -77,6 +82,16 @@ impl VaporStore {
     pub fn definition_head(&self, owner: &str) -> Result<Option<DefinitionHead>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         head(&guard.conn, owner)
+    }
+
+    /// The hash of an owner's newest version, if it has any, without reading its body.
+    pub fn definition_head_hash(&self, owner: &str) -> Result<Option<String>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT hash FROM definition_heads WHERE owner = ?1",
+            &[owner.into()],
+        )?;
+        Ok(rows.first().map(|r| r.get_string(0)))
     }
 
     /// Appends a version and makes it the owner's newest, in one transaction. Returns
@@ -196,6 +211,11 @@ mod tests {
             db.definition_head(GLOBAL_OWNER).unwrap(),
             Some(second.clone())
         );
+        assert_eq!(
+            db.definition_head_hash(GLOBAL_OWNER).unwrap(),
+            Some(second.hash.clone())
+        );
+        assert_eq!(db.definition_head_hash("project:none").unwrap(), None);
         // Going back to an earlier body is a new version over the same stored body.
         let third = db
             .definition_append(&version(Some(2), b"{}"))

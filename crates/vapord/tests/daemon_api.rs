@@ -4673,6 +4673,12 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
             .map(|f| f["name"].as_str().unwrap())
             .collect();
         assert_eq!(names.contains(&"routing.scoped"), listed, "{names:?}");
+        // While the switch is on, the fallback is shown by file, without its contents.
+        assert_eq!(
+            meta.get("routingScopedFallback").and_then(|v| v.as_str()),
+            listed.then_some("mission-routing.json cannot be read"),
+            "{meta}"
+        );
         server.abort();
     }
     let _ = std::fs::remove_dir_all(dir);

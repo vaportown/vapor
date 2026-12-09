@@ -279,7 +279,7 @@ pub fn resolve(layers: &Layers<'_>) -> Resolved {
         keys.insert(base, Setting { value, nearest });
     }
 
-    problems.sort();
+    problems.sort_unstable();
     problems.dedup();
     Resolved {
         values,
