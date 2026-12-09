@@ -29,7 +29,7 @@ use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::events_v2::HostRule;
 pub use crate::state::RoutingStatus;
-use crate::state::{DaemonState, DispatchError, RemoveAccountStateError};
+use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_HOLD_REASON: &str = "held by operator";
@@ -761,13 +761,12 @@ async fn focus_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    match state
-        .focus_task(&id)
-        .await
-        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?
-    {
-        Some(resp) => Ok(Json(resp)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+    match state.focus_task(&id).await {
+        Ok(Some(resp)) => Ok(Json(resp)),
+        Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+        // Nothing failed: Rex shows the session a later request asked for.
+        Err(err @ FocusError::Superseded) => Err((StatusCode::CONFLICT, err.to_string())),
+        Err(FocusError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
     }
 }
 

@@ -3250,11 +3250,11 @@ struct LimitLatch {
     enters_at: u64,
 }
 
-/// What the session tells the person when the daemon redeemed no earned reset because one
-/// was redeemed for this limit window already: why, and how to redeem another by hand.
 /// The environment variable that names the session to the client Vapor starts in it.
 pub(crate) const SESSION_ID_ENV: &str = "VAPOR_SESSION_ID";
 
+/// What the session tells the person when the daemon redeemed no earned reset because one
+/// was redeemed for this limit window already: why, and how to redeem another by hand.
 fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord) -> Option<String> {
     (resp.status == ClaimResetStatus::NotClaimed
         && resp.reason_code == Some(vapor_proto::ClaimResetReason::SpentOnThisWindow))
