@@ -610,7 +610,7 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
 /// 20 minutes, and every 60 s after; a merged pull request every 120 s. Forge
 /// errors in a row double a 30 s wait up to 10 minutes.
 #[must_use]
-pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
+pub   fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
     if state.phase.is_final() {
         return None;
     }
