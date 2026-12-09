@@ -477,6 +477,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
 
     let search_upkeep =
         crate::workspace_http::spawn_search_upkeep(state.clone(), shutdown_rx.clone());
+    let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());
 
     let mut server_handles = Vec::new();
 
@@ -542,6 +543,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     landing_supervisor.abort();
     retention.abort();
     search_upkeep.abort();
+    if let Some(sender) = telemetry_sender {
+        sender.abort();
+    }
     // Running trigger commands are stopped and their firings recorded as stopped,
     // never done, before the evaluator goes.
     state.stop_trigger_runs().await;
@@ -601,6 +605,7 @@ pub async fn run_from_env() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    crate::telemetry::init();
     if let Err(err) = run(cfg).await {
         eprintln!("vapord: {err}");
         return ExitCode::FAILURE;

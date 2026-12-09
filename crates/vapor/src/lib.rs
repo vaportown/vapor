@@ -22,6 +22,7 @@ pub mod plugin_scaffold;
 pub mod rex;
 pub mod surface_session;
 pub mod swap;
+mod telemetry;
 pub mod title;
 pub mod trail;
 pub mod trigger_cli;

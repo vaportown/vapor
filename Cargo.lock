@@ -4149,6 +4149,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-telemetry",
  "vapor-test-support",
  "vapor-tui",
  "vapor-vt",
@@ -4323,6 +4324,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-telemetry"
+version = "0.7.10"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+]
+
+[[package]]
 name = "vapor-test-support"
 version = "0.7.10"
 dependencies = [
@@ -4431,6 +4443,7 @@ dependencies = [
  "vapor-providers",
  "vapor-search",
  "vapor-store",
+ "vapor-telemetry",
  "vapor-test-support",
  "vapor-triggers",
  "webpki-roots 0.26.11",

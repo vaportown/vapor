@@ -11,6 +11,7 @@ vapor-core = { workspace = true }
 vapor-vt = { workspace = true }
 vapor-providers = { workspace = true }
 vapor-tui = { workspace = true }
+vapor-telemetry = { workspace = true }
 portable-pty = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
