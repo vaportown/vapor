@@ -73,6 +73,7 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::SessionStarted { .. } => "session.started",
         PoolEvent::SessionEnded { .. } => "session.ended",
         PoolEvent::SessionTitle { .. } => "session.titled",
+        PoolEvent::NativeSessionCopied(_) => "session.native.copied",
         _ => "session.updated",
     }
 }
@@ -385,6 +386,43 @@ async fn a_report_drives_the_same_broadcast_as_the_v1_route() {
     assert!(
         state.list_tasks().is_empty(),
         "a session started by hand leaves no row once it ends"
+    );
+}
+
+// A copy of a native session the wrapper had the client make is recorded under the
+// session record with ids and the outcome only, and reaches v1 subscribers as sent.
+#[tokio::test]
+async fn a_reported_native_session_copy_is_recorded_and_broadcast() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
+    let mut rx = state.subscribe();
+    let copied = PoolEvent::NativeSessionCopied(vapor_proto::NativeSessionCopy {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
+        to_id: Some("0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab".into()),
+        copied_at_secs: 1_765_000_100,
+        outcome: vapor_proto::NativeSessionCopyOutcome::Kept,
+    });
+    let (status, body) = report(addr, TOKEN, "c1", &copied).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(drain(&mut rx), [serde_json::to_value(&copied).unwrap()]);
+    let logged = events_of(addr, "session.native.copied").await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let record = state.list_tasks()[0].id.clone();
+    assert_eq!(logged[0].subject.to_string(), format!("session/{record}"));
+    assert_eq!(
+        logged[0].data,
+        json!({
+            "provider": "claude",
+            "harness": "claude:work",
+            "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "to_id": "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
+            "outcome": "kept",
+            "wrapper_session": "s1",
+        })
     );
 }
 

@@ -38,10 +38,11 @@ const MAX_REPORT_ID: usize = 64;
 const MAX_SESSION_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 8] = [
+pub(crate) const REPORTED: [&str; 9] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
+    "session.native.copied",
     "approval.requested",
     "approval.decided",
     "harness.limit.reached",
@@ -139,6 +140,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::SessionTitle { .. }
             | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
+            | PoolEvent::NativeSessionCopied(_)
     );
     let mapped = vapor_events::map::from_pool_event(&event, None)
         .first()

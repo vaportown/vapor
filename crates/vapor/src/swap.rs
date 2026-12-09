@@ -18,7 +18,8 @@ use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
     ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, InboxMessage, LeaseToken,
-    ModelTier, PoolEvent, ProviderKind, QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
+    ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind, QueuedPrompt,
+    SessionActivity, SessionId, SwapEpoch,
 };
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
@@ -801,9 +802,9 @@ impl LivePty {
     }
 
     /// Once the client copied a conversation to this account, looks for the copy's id.
-    /// Returns that id when it is found: from then on it is the conversation this client
-    /// continues.
-    fn find_copy(&mut self, now: Instant, cwd: &str, every: Duration) -> Option<String> {
+    /// Returns the copied conversation's id and the copy's when the copy is found: from
+    /// then on the copy is the conversation this client continues.
+    fn find_copy(&mut self, now: Instant, cwd: &str, every: Duration) -> Option<(String, String)> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.native_id.clone()
@@ -835,7 +836,7 @@ impl LivePty {
         )?;
         watch.found = true;
         self.native_id = Some(copy.clone());
-        Some(copy)
+        Some((watch.original.clone(), copy))
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -1923,7 +1924,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if let Some(copy) =
+            if let Some((original, copy)) =
                 active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
             {
                 // The copy is the conversation from here on: a later switch resumes it,
@@ -1931,6 +1932,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.copied.replace(Some(ResumeConversation {
                     id: copy.clone(),
                     account: active.account.id.clone(),
+                }));
+                self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+                    session_id: self.config.session_id.clone(),
+                    account_id: active.account.id.clone(),
+                    provider: active.provider,
+                    from_id: original,
+                    to_id: Some(copy.clone()),
+                    copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
+                    outcome: NativeSessionCopyOutcome::Continued,
                 }));
                 if let Some(cb) = &self.on_spawn {
                     cb(
@@ -3584,8 +3594,11 @@ fn discover_latest_transcript(
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    unix_secs(SystemTime::now())
+}
+
+fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
