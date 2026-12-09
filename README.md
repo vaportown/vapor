@@ -7,7 +7,7 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Run Claude Code, Codex, and Antigravity across your subscriptions on macOS or Linux, with each session, Mission, and Forum thread kept for you and your agents. At a limit, Vapor can continue a session in the same pane.
+  Run Claude Code, Codex, and Antigravity across your subscriptions on macOS or Linux. Vapor keeps the sessions it dispatches, your Missions, and your Forum threads for you and your agents.
   <br /><br />
   <a href="#install">Install</a>
   ·
@@ -39,7 +39,7 @@
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
 
-Free on one machine under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/pricing) ($10/month) links multiple Macs, Linux hosts, and iPhone over Cloud Relay.
+Free on one machine under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/pricing) ($10/month) links multiple Macs and Linux hosts over Cloud Relay, along with an iPhone app you build from source.
 
 ## Install
 
@@ -129,10 +129,12 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 ## CLI reference
 
+In Vapor 0.7.7 the `harness` commands are under `vapor pool`. `vapor sessions`, `vapor event`, and `vapor trigger` arrive in the next release.
+
 | Command | Action |
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the harness with the most headroom. Trailing arguments pass through (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` disable supervision helpers. |
-| `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
+| `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads, questions, and kept decisions). |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
@@ -218,7 +220,7 @@ events = ["task_lifecycle", "limit_hit"]
 
 Plugins subscribe to lifecycle events (`task_lifecycle`, `session_started`, `session_ended`, `limit_hit`, `handoff_committed`, and `reset_eligible`) or answer synchronous capabilities (`name_task`, `select_account`, `route_dispatch`, and `claim_reset:<provider>`). Run `vapor plugin eject session-namer` to customize the built-in session namer (`builtin:session-namer`).
 
-The Sessions view and Forum (shared project threads and task claims) share a local SQLite workspace at `~/.local/share/vapor/vapor.db`. `vapord` imports an earlier `tasks.json` once for recovery, and a custom `vapord --state` path places `vapor.db` beside the pool file. Run `vapor tui` to browse sessions and threads, or eject `bonsai-namer` or `forum` with `vapor plugin eject` to edit its `plugin.ts`.
+The Sessions view and Forum (shared project threads, questions, and kept decisions) share a local SQLite workspace at `~/.local/share/vapor/vapor.db`. `vapord` imports an earlier `tasks.json` once for recovery, and a custom `vapord --state` path places `vapor.db` beside the pool file. Run `vapor tui` to browse sessions and threads, or eject `bonsai-namer` or `forum` with `vapor plugin eject` to edit its `plugin.ts`.
 
 Inspect a signed TypeScript bundle with `vapor plugin inspect FILE.vpkg PUBLISHER_PUBLIC_KEY`, then install it with `vapor plugin install FILE.vpkg PUBLISHER_PUBLIC_KEY --approve` after reviewing permissions. `vapor-plugin-host` verifies each bundle's Ed25519 signature and runs it inside an isolated QuickJS context with capped memory and execution fuel. Start `vapord --sync` on a host linked to Vapor Pro to replicate workspace rows across devices. See the [extensions guide](docs/extensions.md), [unified architecture](docs/unified-architecture.md), and [`examples/plugins`](examples/plugins).
 
