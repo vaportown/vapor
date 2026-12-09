@@ -293,6 +293,19 @@ DevKeyOK(d, a) ==
     \* change made current) re-founds on d.
     /\ (Old \/ "no_order" \in Mutant \/ a \notin barred[d])
 
+\* A re-founding signed with key a that cancels the change: the recovery
+\* key becomes a, and no change is pending or held.
+Cancelled(st, s, a) ==
+    [st EXCEPT !.mem = s, !.rk = a, !.rprev = NoPrev, !.rp = NoRp, !.cnt = @ + 1]
+
+\* The recovery fields d recomputes. A re-founding signed with a key d holds
+\* in a row is a cancel on d even when the chain no longer records the
+\* change as held (after a final served before d's own count ended).
+DevEffect(d, st, k, s, a, n, i) ==
+    IF k = "refound" /\ ~Old /\ a # st.rk /\ a \in HeldKeys(d)
+    THEN Cancelled(st, s, a)
+    ELSE Effect(st, k, s, a, n, i)
+
 \* The skew bound: a device refuses a version served with a time later than
 \* its own clock plus this.
 
@@ -390,7 +403,9 @@ OfferL(x, lies) ==
     /\ Room
     /\ IF Liar
        THEN /\ Formed(Hd.st, x)
-            /\ \E sst \in Stated(Effect(Hd.st, x.kind, x.sg, x.arg, x.nk, Len1 + 1), x.kind, lies) :
+            /\ \E sst \in Stated(Effect(Hd.st, x.kind, x.sg, x.arg, x.nk, Len1 + 1), x.kind, lies)
+                          \cup (IF lies /\ x.kind = "refound" /\ x.arg # Hd.st.rk
+                                THEN {Cancelled(Hd.st, x.sg, x.arg)} ELSE {}) :
                  ch' = Append(ch, [x EXCEPT !.at = 0, !.st = sst])
        ELSE /\ Valid(Hd.st, x, T, IF x.kind \in {"confirm", "final"} THEN ch[x.arg].at ELSE 0)
             /\ ch' = Append(ch, [x EXCEPT !.at = T,
@@ -515,8 +530,12 @@ PersonRefound ==
         /\ LET x == Mk("refound", keep, a)
                ok == RelayKeyOK(Hd.st, a)
            IN IF Liar
+              \* The person's client states a cancel when it signs with a
+              \* key that is not the current one.
               THEN /\ ch' = Append(ch, [x EXCEPT !.at = 0,
-                                          !.st = Effect(Hd.st, "refound", keep, a, None, Len1 + 1)])
+                                          !.st = IF a # Hd.st.rk /\ ~Old
+                                                 THEN Cancelled(Hd.st, keep, a)
+                                                 ELSE Effect(Hd.st, "refound", keep, a, None, Len1 + 1)])
                    /\ UNCHANGED prevRefused
               ELSE IF ok
               THEN /\ ch' = Append(ch, [x EXCEPT !.at = T,
@@ -555,7 +574,7 @@ Fetch(d) ==
             st == DevSt(d)
             isRef == x.kind = "refound"
             \* The recovery fields recomputed from d's own state.
-            eff == Effect(st, x.kind, x.sg, x.arg, x.nk, i)
+            eff == DevEffect(d, st, x.kind, x.sg, x.arg, x.nk, i)
             recOK == IF "stated_prev" \in Mutant
                      THEN <<x.st.rk, x.st.rp>> = <<eff.rk, eff.rp>>
                      ELSE <<x.st.rk, x.st.rp, x.st.rprev>> = <<eff.rk, eff.rp, eff.rprev>>
@@ -602,7 +621,7 @@ Fetch(d) ==
                               ELSE IF isRef /\ ~Old /\ x.arg # st.rk
                               THEN {q \in @ : q.key # x.arg}
                               ELSE @]
-                /\ ahead' = [ahead EXCEPT ![d] = IF Ahead(d, a) /\ x.kind = "remove" THEN @ \cup {i} ELSE @]
+                /\ ahead' = [ahead EXCEPT ![d] = IF Ahead(d, a) /\ x.kind \in {"remove", "final"} THEN @ \cup {i} ELSE @]
                 /\ late' = [late EXCEPT ![d] =
                               IF ~NoTimeRule /\ Ahead(d, a) /\ st.rprev.conf # 0
                                  /\ x.st.rprev.conf = 0
@@ -804,7 +823,10 @@ ServedTimeChecked ==
         /\ \A i \in acc[d] \ {1} :
               LET b == St(Before(d, i)) IN
               (/\ b.rprev.conf # 0 /\ St(i).rprev.conf = 0 /\ ch[i].kind # "refound"
-               /\ Ahead(d, accAt[d][i])
+               \* Ahead of d's clock when d accepted it, and still ahead: a
+               \* key that had ended does not come back when the clock steps
+               \* back.
+               /\ i \in ahead[d] /\ Ahead(d, accAt[d][i])
                /\ ~\E j \in acc[d] : j > i /\ ch[j].kind = "refound")
                   => b.rprev.key \in HeldKeys(d) \cup {DevSt(d).rk}
 

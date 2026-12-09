@@ -516,6 +516,13 @@ PersonKey(st) ==
     IF st.rk \in PersonKeys THEN st.rk
     ELSE IF st.prev \in PersonKeys THEN st.prev ELSE None
 
+\* The devices the person is shown removed: the device fetches to the
+\* relay's head and shows every device a version after its own head
+\* removed, its cascade included, and every device removed at its head.
+Shown(d, base) ==
+    (UNION {RemovedBy(j) : j \in {j \in Path(base) \ Path(head[d]) : V(j).kind = "remove"}})
+    \cup (St(head[d]).ever \ St(head[d]).mem)
+
 Prepare(d) ==
     /\ Room
     /\ pend = {}
@@ -527,8 +534,12 @@ Prepare(d) ==
          /\ LET st == St(base)
                 hon == (st.ever \cap HonestDevs) \cup {d}
             \* Any subset of the thief's devices that were ever members
-            \* (ruling 77): the person cannot tell them from its own.
-            IN \E named \in {hon \cup S : S \in SUBSET (st.ever \cap ThiefDevs)} :
+            \* (ruling 77), a puppet without its adder included: the person
+            \* cannot tell them from its own. A device the person was shown
+            \* removed is not named (the naming screen shows the lineage;
+            \* naming it knowingly is the person's choice, which
+            \* AddedRemoverHolds leaves out).
+            IN \E named \in {hon \cup S : S \in SUBSET ((st.ever \cap ThiefDevs) \ Shown(d, base))} :
                  /\ Cardinality(named \ st.ever) <= 1
                  /\ pend' = {[d |-> d, base |-> base, named |-> named,
                              key |-> PersonKey(st), cnt |-> MaxCnt(base) + 1,
