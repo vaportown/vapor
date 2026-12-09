@@ -456,9 +456,6 @@ pub(crate) struct LandingNotes {
     wake: tokio::sync::Notify,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
-    /// The landings asked to end while they were busy. The read in flight, or the
-    /// next one, ends them instead of acting on the forge.
-    cancelling: StdMutex<HashSet<String>>,
     /// The required check names the forge gave for a landing's head commit, so
     /// they are read once per commit.
     required: StdMutex<HashMap<String, (String, Vec<String>)>>,
@@ -508,17 +505,12 @@ impl LandingNotes {
         })
     }
 
-    fn cancelling(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.cancelling.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn required(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Vec<String>)>> {
         self.required.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Drops what is kept about a landing that is over.
     fn forget(&self, id: &str) {
-        self.cancelling().remove(id);
         self.required().remove(id);
     }
 }
@@ -532,6 +524,8 @@ pub enum LandError {
     UnknownSession,
     /// No landing has this id. 404.
     UnknownLanding,
+    /// The pull request's landing is being cancelled, so nothing joins it. 409.
+    Cancelling,
     /// The forge could not be read. 502.
     Forge(String),
     /// The store failed. 500.
@@ -543,6 +537,7 @@ impl LandError {
         match self {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::UnknownSession | Self::UnknownLanding => StatusCode::NOT_FOUND,
+            Self::Cancelling => StatusCode::CONFLICT,
             Self::Forge(_) => StatusCode::BAD_GATEWAY,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -557,6 +552,9 @@ impl std::fmt::Display for LandError {
                 f.write_str("vapord has no session record for the session that asked")
             }
             Self::UnknownLanding => f.write_str("no landing has this id"),
+            Self::Cancelling => f.write_str(
+                "the landing of this pull request is being cancelled; run `vapor land` again once `vapor land --list` shows it ended",
+            ),
             Self::Forge(reason) => {
                 write!(
                     f,
@@ -616,40 +614,37 @@ fn record(row: &LandingRow) -> LandingRecord {
         head_sha: row.head_sha.clone(),
         sessions: row.sessions.iter().map(|s| s.session.clone()).collect(),
         merge_queued: row.next_poll.is_some() && row.merge_sha.is_some(),
+        cancelling: row.next_poll.is_some() && row.cancel_requested.is_some(),
         cannot_message: false,
         created_at_secs: row.created,
         updated_at_secs: row.updated,
     }
 }
 
-/// What a cancelled landing's detail says became of the merge it had queued.
-fn recall_detail(recall: MergeRecall) -> &'static str {
-    match recall {
-        MergeRecall::Recalled => "merge recalled",
-        MergeRecall::Merged => "the pull request merged first",
-        MergeRecall::Failed => "the merge could not be recalled",
-    }
-}
-
 /// Withdraws the merge a cancelled landing queued and says what became of it.
-/// When the forge refuses, the pull request is read once: it may have merged, or
-/// the forge may hold no queued merge for it any more. Two `gh` calls at most,
-/// each within [`GH_SECS`], and every outcome ends the landing.
+///
+/// The answer comes from a read of the pull request after the forge was asked,
+/// never from how the asking went: `gh` can exit with success for a pull request
+/// that had just merged. Merged is merged, no queued merge is recalled, and
+/// anything else, an unreadable pull request included, is a failed recall. Two
+/// `gh` calls, each within [`GH_SECS`], and every outcome ends the landing.
 async fn recall(forge: &dyn Forge, repo: &str, pr: u64) -> MergeRecall {
-    let Err(reason) = forge.recall_merge(repo, pr).await else {
-        return MergeRecall::Recalled;
-    };
-    match forge.pr(repo, pr).await {
-        Ok(view) if view.state == PrState::Merged => MergeRecall::Merged,
-        Ok(view) if !view.auto_merge => MergeRecall::Recalled,
-        _ => {
-            eprintln!(
-                "vapord: landing {repo}#{pr}: the merge was not recalled: {}",
-                brief(&reason)
-            );
-            MergeRecall::Failed
-        }
+    let asked = forge.recall_merge(repo, pr).await;
+    let view = forge.pr(repo, pr).await;
+    match &view {
+        Ok(view) if view.state == PrState::Merged => return MergeRecall::Merged,
+        Ok(view) if !view.auto_merge => return MergeRecall::Recalled,
+        _ => {}
     }
+    let reason = asked
+        .err()
+        .or(view.err())
+        .unwrap_or_else(|| "the forge holds the queued merge after it was asked".to_owned());
+    eprintln!(
+        "vapord: landing {repo}#{pr}: the merge was not recalled: {}",
+        brief(&reason)
+    );
+    MergeRecall::Failed
 }
 
 /// The end of a failed log as it is saved: its last [`LOG_LINES`] lines with
@@ -888,16 +883,26 @@ impl DaemonState {
         Some((task.id, wrapper))
     }
 
-    /// Whether the session a line would go to, the newest registered one that
-    /// runs, has a wrapper known to type its lines. `None` when none runs.
+    /// Whether a registered session's wrapper is known to type its lines, or
+    /// `None` for a session that does not run.
+    fn session_reads(&self, record_id: &str) -> Option<bool> {
+        let task = self.get_task(record_id)?;
+        if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+            return None;
+        }
+        Some(self.reads_inbox(&task.session_id?.0))
+    }
+
+    /// Whether any running session registered on the landing has a wrapper
+    /// known to type its lines. `None` when none runs.
     fn landing_reader(&self, row: &LandingRow) -> Option<bool> {
-        row.sessions.iter().rev().find_map(|session| {
-            let task = self.get_task(&session.session)?;
-            if matches!(task.state, TaskState::Exited | TaskState::Failed) {
-                return None;
-            }
-            Some(self.reads_inbox(&task.session_id?.0))
-        })
+        let mut running = row
+            .sessions
+            .iter()
+            .filter_map(|session| self.session_reads(&session.session))
+            .peekable();
+        running.peek()?;
+        Some(running.any(|reads| reads))
     }
 
     /// A stored landing as the routes list it, with whether a running landing's
@@ -906,19 +911,6 @@ impl DaemonState {
         let mut record = record(row);
         record.cannot_message = row.next_poll.is_some() && self.landing_reader(row) == Some(false);
         record
-    }
-
-    /// Makes a running landing due at `at`, with everything else as stored.
-    fn landing_due_now(&self, db: &VaporStore, row: &LandingRow, at: u64) -> Result<(), String> {
-        let due = LandingSave {
-            id: &row.id,
-            phase: &row.phase,
-            head_sha: row.head_sha.as_deref(),
-            merge_sha: row.merge_sha.as_deref(),
-            state_json: &row.state_json,
-            next_poll: Some(at),
-        };
-        db.landing_save(&due, at).map(|_| ())
     }
 
     /// Whether a session registered on the landing still runs and can be messaged.
@@ -982,6 +974,16 @@ impl DaemonState {
         if let Some(wrapper) = wrapper.as_deref().filter(|_| req.types_lines) {
             self.note_inbox_reader(wrapper);
         }
+        // A cancel that waits to be carried out wins: nothing joins that landing,
+        // and the pull request is landed again once it ended.
+        let cancelling = self
+            .landing_store()?
+            .landing_running(&self.host_id().0, &repo, req.pr)
+            .map_err(store_error)?
+            .is_some_and(|row| row.cancel_requested.is_some());
+        if cancelling {
+            return Err(LandError::Cancelling);
+        }
         let forge = self.landing_notes().forge();
         let wait = Duration::from_secs(REGISTER_SECS);
         match tokio::time::timeout(wait, forge.pr(&repo, req.pr)).await {
@@ -1043,11 +1045,12 @@ impl DaemonState {
     /// merge. A merge the landing queued is recalled; one somebody else queued
     /// stays on the forge. A landing that is over is returned as it is.
     ///
-    /// Never waits on the forge. While the landing's read is in flight, the cancel
-    /// is noted and that read ends the landing in place of acting on what it
-    /// found. A landing with a merge to recall is noted the same way and made due
-    /// at once, so the supervisor recalls the merge and then ends it. Either way
-    /// the landing is returned as it stands, not yet over.
+    /// Never waits on the forge. A landing with no merge to recall and no step in
+    /// flight ends here. Otherwise the cancel is stored on the landing, which is
+    /// made due at once, and the supervisor ends it: the read in flight acts on
+    /// the cancel in place of what it found, and a merge is recalled first. The
+    /// landing is then returned as it stands, not yet over. The stored cancel
+    /// outlives the daemon, so one started again carries it out.
     pub async fn cancel_landing(&self, id: &str) -> Result<LandingRecord, LandError> {
         let db = self.landing_store()?;
         let host = &self.host_id().0;
@@ -1062,15 +1065,19 @@ impl DaemonState {
             return Ok(record(&row));
         }
         let notes = self.landing_notes();
+        let now = Self::now_secs();
+        let later = || -> Result<LandingRecord, LandError> {
+            db.landing_cancel(id, now).map_err(store_error)?;
+            notes.wake.notify_one();
+            find().map(|row| self.landing_record(&row))
+        };
         let Some(held) = notes.hold(id) else {
-            notes.cancelling().insert(id.to_owned());
-            return find().map(|row| self.landing_record(&row));
+            return later();
         };
         let row = find()?;
         if row.next_poll.is_none() {
             return Ok(record(&row));
         }
-        let now = Self::now_secs();
         let mut state: LandingState = serde_json::from_str(&row.state_json)
             .unwrap_or_else(|_| LandingState::new(&row.repo, row.pr, &row.url, row.merge, now));
         state.merge = row.merge;
@@ -1079,11 +1086,8 @@ impl DaemonState {
         if effects.contains(&Effect::RecallMerge) {
             // The recall is a call to the forge. The step is dropped here and
             // taken again by the supervisor, which carries it out.
-            notes.cancelling().insert(id.to_owned());
-            self.landing_due_now(&db, &row, now).map_err(store_error)?;
             drop(held);
-            notes.wake.notify_one();
-            return find().map(|row| self.landing_record(&row));
+            return later();
         }
         // Only `Stop` is left: there is nothing to carry out.
         self.publish_landing(&row, &state).await;
@@ -1123,10 +1127,17 @@ impl DaemonState {
         Ok(wait.is_none())
     }
 
-    /// Queues `text` for the newest registered session that is live. Returns
+    /// Queues `text` for the newest registered session that runs and is known
+    /// to type its lines, or else for the newest that runs: a line for a session
+    /// that reads none would wait unread while another could take it. Returns
     /// whether a session took it, now or under the same key before.
     fn message_landing(&self, row: &LandingRow, key: &str, text: &str) -> Result<bool, String> {
-        for session in row.sessions.iter().rev() {
+        let (readers, others): (Vec<_>, Vec<_>) = row
+            .sessions
+            .iter()
+            .rev()
+            .partition(|session| self.session_reads(&session.session) == Some(true));
+        for session in readers.into_iter().chain(others) {
             match self.queue_session_message(&session.session, key, text) {
                 Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
                 Ok(Queued::NoSession) => {}
@@ -1176,8 +1187,13 @@ impl DaemonState {
     }
 
     /// Carries out what `step` returned, in order, and returns the head commit a
-    /// merge was queued for. A refused merge goes back to `step`, whose answer is
-    /// carried out too.
+    /// merge was queued for. A refused merge and the outcome of a recall go back
+    /// to `step`, whose answer is carried out too.
+    ///
+    /// The head commit of a merge is stored before the forge is asked and the
+    /// earlier value put back when the forge refuses. A daemon that stops between
+    /// the asking and the storing of the step therefore knows the merge is its
+    /// own, and recalls it when the landing is cancelled.
     async fn carry_out(
         &self,
         forge: &dyn Forge,
@@ -1193,6 +1209,8 @@ impl DaemonState {
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::QueueMerge { sha } => {
+                    let db = self.vapor_store().map_err(|e| e.to_string())?;
+                    db.landing_merge_sha(&row.id, Some(&sha))?;
                     match forge.queue_merge(&row.repo, row.pr, &sha).await {
                         Ok(()) => {
                             state.merge_queued = true;
@@ -1205,6 +1223,7 @@ impl DaemonState {
                                 row.pr,
                                 brief(&reason)
                             );
+                            db.landing_merge_sha(&row.id, row.merge_sha.as_deref())?;
                             effects.extend(step(state, Observation::MergeFailed { sha }, now));
                         }
                     }
@@ -1218,9 +1237,8 @@ impl DaemonState {
                     undelivered |= !self.message_landing(row, &key, &text)?;
                 }
                 Effect::RecallMerge => {
-                    let recall = recall(forge, &row.repo, row.pr).await;
-                    state.recall = Some(recall);
-                    state.detail = format!("{}; {}", state.detail, recall_detail(recall));
+                    let outcome = recall(forge, &row.repo, row.pr).await;
+                    effects.extend(step(state, Observation::Recall(outcome), now));
                 }
                 Effect::Stop => {}
             }
@@ -1253,7 +1271,8 @@ impl DaemonState {
         else {
             return Ok(());
         };
-        let mut seen = if notes.cancelling().contains(id) {
+        // A stored cancel is acted on without a read of the forge.
+        let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
             observe(forge, notes, id, &due.repo, due.pr).await
@@ -1263,14 +1282,25 @@ impl DaemonState {
         let Some(row) = db.landing(id)? else {
             return Ok(());
         };
-        // The note stays until the landing is over ([`LandingNotes::forget`]): if
-        // this step cannot be stored, the step that repeats it cancels too.
-        if notes.cancelling().contains(id) {
+        // A cancel stored during the read wins over what the read found. The
+        // store keeps it until the landing is over: if this step cannot be
+        // stored, or the daemon stops, the step that repeats it cancels too.
+        if row.cancel_requested.is_some() {
             seen = Observation::Cancelled;
         }
         let at = now.saturating_add(started.elapsed().as_secs());
         let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json) else {
             // A state this build cannot read is never acted on: the landing ends.
+            // A cancel still keeps its promise about the merge the landing queued.
+            if row.cancel_requested.is_some() && row.merge_sha.is_some() {
+                let outcome = recall(forge, &row.repo, row.pr).await;
+                eprintln!(
+                    "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {}",
+                    row.repo,
+                    row.pr,
+                    outcome.as_str()
+                );
+            }
             let save = LandingSave {
                 id,
                 phase: LandingPhase::Abandoned.as_str(),
@@ -1291,13 +1321,14 @@ impl DaemonState {
         let at = now.saturating_add(started.elapsed().as_secs());
         if self.save_landing(db, &row, &state, merge_sha, at)? {
             notes.forget(id);
-        } else if notes.cancelling().contains(id)
-            && let Some(row) = db.landing(id)?
+        } else if db
+            .landing(id)?
+            .is_some_and(|row| row.cancel_requested.is_some())
         {
             // The cancel came while this step was carried out, which may have
             // queued the merge. The landing is due again at once, so the cancel
             // and the recall do not wait for its next poll.
-            self.landing_due_now(db, &row, at)?;
+            db.landing_cancel(id, at)?;
             notes.wake.notify_one();
         }
         Ok(())

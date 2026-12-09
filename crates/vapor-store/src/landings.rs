@@ -19,7 +19,17 @@ pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, phase, head_sha, merge_sha, \
-    state_json, created, updated, next_poll";
+    state_json, created, updated, next_poll, cancel_requested";
+
+/// Adds the `cancel_requested` column to a `landings` table made before it.
+/// Another process opening the same file may add it first, between the check and
+/// this: the column is there either way.
+pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    match conn.exec_batch("ALTER TABLE landings ADD COLUMN cancel_requested INTEGER") {
+        Err(err) if err.contains("duplicate column") => Ok(()),
+        other => other,
+    }
+}
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
 
@@ -55,6 +65,9 @@ pub struct LandingRow {
     pub updated: u64,
     /// When to read the forge next. `None` once the landing is over.
     pub next_poll: Option<u64>,
+    /// When a cancel was accepted that the daemon has yet to carry out. Kept
+    /// here and not in memory, so a daemon started again carries it out.
+    pub cancel_requested: Option<u64>,
     /// The registered session records, the newest last.
     pub sessions: Vec<LandingSession>,
 }
@@ -161,6 +174,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         created: row.get_u64(10),
         updated: row.get_u64(11),
         next_poll: opt_u64(row, 12),
+        cancel_requested: opt_u64(row, 13),
         sessions,
     })
 }
@@ -308,6 +322,47 @@ impl VaporStore {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Records a cancel of a running landing for the daemon to carry out, and
+    /// makes the landing due at `now`. Returns `false` for a landing that is over
+    /// or gone. [`Self::landing_save`] leaves the record alone, so a step that is
+    /// stored while the cancel waits does not lose it.
+    pub fn landing_cancel(&self, id: &str, now: u64) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.execute(
+            "UPDATE landings SET cancel_requested = COALESCE(cancel_requested, ?2), \
+             next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
+            &[id.into(), now.into()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records the head commit a merge is about to be queued for, or was last
+    /// queued for, apart from a step. Returns `false` when the landing is gone.
+    pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.execute(
+            "UPDATE landings SET merge_sha = ?2 WHERE id = ?1",
+            &[id.into(), opt_text(merge_sha)],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The running landing of one pull request on `host`, when it has one.
+    pub fn landing_running(
+        &self,
+        host: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Option<LandingRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(landing_rows(
+            &guard.conn,
+            "WHERE host = ?1 AND repo = ?2 AND pr = ?3 AND next_poll IS NOT NULL",
+            &[host.into(), repo.into(), pr.into()],
+        )?
+        .pop())
     }
 
     /// When the next landing of `host` is due, or `None` when none is running.
@@ -833,6 +888,50 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, ["kept", "new"]);
+    }
+
+    #[test]
+    fn a_cancel_is_stored_until_the_landing_ends_and_a_step_does_not_lose_it() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .landing_register(&new("l1", 84, "record-1"), 100)
+            .unwrap();
+        store
+            .landing_save(&save("l1", "merging", Some(500)), 110)
+            .unwrap();
+        assert_eq!(store.landing("l1").unwrap().unwrap().cancel_requested, None);
+        assert!(store.landing_cancel("l1", 200).unwrap());
+        // Asked twice: the first time stands, and the landing is due again.
+        assert!(store.landing_cancel("l1", 300).unwrap());
+        let row = store.landing("l1").unwrap().unwrap();
+        assert_eq!(
+            (row.cancel_requested, row.next_poll),
+            (Some(200), Some(300))
+        );
+        // A step stored meanwhile keeps the cancel, and the merge it recorded
+        // apart from the step is the step's to keep or replace.
+        assert!(store.landing_merge_sha("l1", Some("bbb2")).unwrap());
+        store
+            .landing_save(&save("l1", "merging", Some(900)), 310)
+            .unwrap();
+        let row = store.landing("l1").unwrap().unwrap();
+        assert_eq!((row.cancel_requested, row.merge_sha), (Some(200), None));
+        assert_eq!(
+            store.landing_running(HOST, "o/r", 84).unwrap().unwrap().id,
+            "l1"
+        );
+        // Over: nothing is left to cancel, and the pull request has none running.
+        store
+            .landing_save(&save("l1", "abandoned", None), 320)
+            .unwrap();
+        assert!(!store.landing_cancel("l1", 400).unwrap());
+        assert!(!store.landing_cancel("unknown", 400).unwrap());
+        assert!(!store.landing_merge_sha("unknown", None).unwrap());
+        assert_eq!(store.landing_running(HOST, "o/r", 84).unwrap(), None);
+        // The column is added once, however often the file is opened.
+        let guard = store.inner.lock().unwrap();
+        migrate(&guard.conn).unwrap();
+        migrate(&guard.conn).unwrap();
     }
 
     #[test]

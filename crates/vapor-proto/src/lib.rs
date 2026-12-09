@@ -635,6 +635,10 @@ pub struct TaskLanding {
     /// facet written before this field reads as `true`.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// The forge refused the merge of the head commit too often for `vapord` to
+    /// ask again, so the merge is the person's to make. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_refused: bool,
 }
 
 impl TaskRecord {
@@ -723,6 +727,9 @@ pub struct LandingRecord {
     /// What became of that merge when the landing was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_recall: Option<MergeRecall>,
+    /// A cancel was accepted and `vapord` has not ended the landing yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelling: bool,
     /// The running session a line would go to has a wrapper that never asked
     /// `vapord` for one, so the landing's lines reach nobody.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2261,7 +2268,12 @@ mod tests {
         let landing = task.landing().unwrap();
         assert_eq!(landing.phase, LandingPhase::Checking);
         assert_eq!((landing.checks_passed, landing.checks_total), (3, 5));
-        assert!(!landing.merge);
+        assert!(!landing.merge && !landing.merge_refused);
+        let mut refused = facet.clone();
+        refused["merge_refused"] = true.into();
+        let read: TaskLanding = serde_json::from_value(refused.clone()).unwrap();
+        assert!(read.merge_refused);
+        assert_eq!(serde_json::to_value(&read).unwrap(), refused);
         // A facet from before the merge setting was sent is one that merges.
         let mut older = facet.clone();
         older.as_object_mut().unwrap().remove("merge");
@@ -2330,6 +2342,7 @@ mod tests {
                 sessions: vec!["record-1".into()],
                 merge_queued: false,
                 merge_recall: Some(MergeRecall::Recalled),
+                cancelling: false,
                 cannot_message: true,
                 created_at_secs: 10,
                 updated_at_secs: 20,

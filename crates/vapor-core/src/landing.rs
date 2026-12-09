@@ -23,8 +23,10 @@
 //!    to watch only.
 //!
 //! A cancelled landing whose own queued merge the forge took returns
-//! [`Effect::RecallMerge`] before it stops, so cancelling keeps the pull request
-//! from merging on its own.
+//! [`Effect::RecallMerge`] and stays open until the daemon reports what became
+//! of the merge as [`Observation::Recall`]. The landing then ends: `merged` when
+//! the pull request merged first, with the message a merge sends, and
+//! `abandoned` otherwise.
 //!
 //! Every effect is safe to carry out twice, so the daemon carries the effects out
 //! before it stores the state: a crash between the two repeats them.
@@ -141,6 +143,8 @@ pub enum Observation {
     MergeFailed { sha: String },
     /// The person or the session cancelled the landing.
     Cancelled,
+    /// What became of the merge an [`Effect::RecallMerge`] asked to withdraw.
+    Recall(MergeRecall),
 }
 
 /// The kind of message a landing sends to its session.
@@ -186,7 +190,8 @@ pub enum Effect {
     /// message stored under it is sent once.
     Notify { key: String, kind: NotifyKind },
     /// Withdraw the merge this landing queued, so the pull request does not merge
-    /// after the landing was cancelled. Always followed by [`Effect::Stop`].
+    /// after the landing was cancelled, and answer with [`Observation::Recall`].
+    /// The landing stays open until that answer.
     RecallMerge,
     /// The landing is over: stop polling.
     Stop,
@@ -246,10 +251,12 @@ pub struct LandingState {
     /// from what it stored when the forge answered.
     #[serde(default)]
     pub merge_queued: bool,
-    /// What became of that merge when the landing was cancelled. The daemon sets
-    /// it after it carried out [`Effect::RecallMerge`].
+    /// What became of that merge when the landing was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall: Option<MergeRecall>,
+    /// The landing was cancelled and waits to hear what became of its merge.
+    #[serde(default)]
+    recalling: bool,
     pub phase: LandingPhase,
     /// When the landing was registered, in seconds.
     pub created: u64,
@@ -303,6 +310,7 @@ impl LandingState {
             merge,
             merge_queued: false,
             recall: None,
+            recalling: false,
             phase: LandingPhase::Checking,
             created: now,
             head_sha: String::new(),
@@ -326,6 +334,34 @@ impl LandingState {
     #[must_use]
     pub fn notified(&self, key: &str) -> bool {
         self.notified.contains(key)
+    }
+
+    /// Whether the landing was cancelled and waits for [`Observation::Recall`].
+    #[must_use]
+    pub fn recalling(&self) -> bool {
+        self.recalling
+    }
+
+    /// Ends a cancelled landing once its merge was recalled, or was not. A pull
+    /// request that merged first is merged, and says so as any merge does.
+    fn recalled(&mut self, outcome: MergeRecall, now: u64, out: &mut Vec<Effect>) {
+        self.recalling = false;
+        self.recall = Some(outcome);
+        match outcome {
+            MergeRecall::Merged => {
+                self.merged_at.get_or_insert(now);
+                self.notify(MERGED_KEY.to_owned(), NotifyKind::Merged, out);
+                let detail = "cancelled; the pull request merged first";
+                self.finish(LandingPhase::Merged, detail, out);
+            }
+            MergeRecall::Recalled => {
+                self.finish(LandingPhase::Abandoned, "cancelled; merge recalled", out);
+            }
+            MergeRecall::Failed => {
+                let detail = "cancelled; the merge could not be recalled";
+                self.finish(LandingPhase::Abandoned, detail, out);
+            }
+        }
     }
 
     fn finish(&mut self, phase: LandingPhase, detail: &str, out: &mut Vec<Effect>) {
@@ -590,18 +626,27 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
     if state.phase.is_final() {
         return out;
     }
+    if state.recalling {
+        match seen {
+            Observation::Recall(outcome) => state.recalled(outcome, now, &mut out),
+            // The answer never came: ask again, and act on nothing else.
+            _ => out.push(Effect::RecallMerge),
+        }
+        return out;
+    }
     match seen {
         // A pull request that merged stays merged: cancelling only ends the watch.
         Observation::Cancelled if state.phase == LandingPhase::Advisory => {
             state.finish(LandingPhase::Merged, "", &mut out);
         }
-        Observation::Cancelled => {
-            // Only its own merge: one somebody else queued is theirs to withdraw.
-            if state.merge_queued {
-                out.push(Effect::RecallMerge);
-            }
-            state.finish(LandingPhase::Abandoned, "cancelled", &mut out);
+        // Only its own merge: one somebody else queued is theirs to withdraw.
+        Observation::Cancelled if state.merge_queued => {
+            state.recalling = true;
+            out.push(Effect::RecallMerge);
         }
+        Observation::Cancelled => state.finish(LandingPhase::Abandoned, "cancelled", &mut out),
+        // No recall is under way.
+        Observation::Recall(_) => {}
         Observation::Poll {
             pr,
             checks,
@@ -737,6 +782,7 @@ pub fn facet(state: &LandingState) -> TaskLanding {
         checks_total: state.checks_total,
         detail: state.detail.clone(),
         merge: state.merge,
+        merge_refused: state.merge_blocked,
     }
 }
 
@@ -824,7 +870,8 @@ pub fn verify_step(
                     NotifyKind::AdvisoryFailed => after.phase == Merged && failing,
                     NotifyKind::Merged => {
                         matches!(after.phase, Merged | Advisory)
-                            && poll.is_some_and(|(pr, _)| pr.state == PrState::Merged)
+                            && (poll.is_some_and(|(pr, _)| pr.state == PrState::Merged)
+                                || matches!(seen, Observation::Recall(MergeRecall::Merged)))
                     }
                     NotifyKind::NoChecks => {
                         after.phase == LandingPhase::Abandoned
@@ -838,11 +885,8 @@ pub fn verify_step(
             }
             Effect::RecallMerge => {
                 recalls += 1;
-                if !matches!(seen, Observation::Cancelled) || !before.merge_queued {
-                    return Err("a merge was recalled that no cancel of this landing owns".into());
-                }
-                if !matches!(effects.get(index + 1), Some(Effect::Stop)) {
-                    return Err("a recalled merge did not end the landing".into());
+                if !before.merge_queued || !after.recalling || after.phase.is_final() {
+                    return Err("a merge was recalled that this open landing does not own".into());
                 }
             }
             Effect::Stop => stops += 1,
@@ -851,15 +895,50 @@ pub fn verify_step(
     if merges > 1 {
         return Err("one step queued more than one merge".into());
     }
-    // A cancel leaves the landing's own queued merge on the forge only when the
-    // pull request already merged.
-    let owed =
-        matches!(seen, Observation::Cancelled) && before.merge_queued && before.phase != Advisory;
+    // A cancel recalls the landing's own queued merge unless the pull request
+    // already merged, and asks again until it hears what became of it.
+    let answer = match seen {
+        Observation::Recall(outcome) => Some(*outcome),
+        _ => None,
+    };
+    let owed = if before.recalling {
+        answer.is_none()
+    } else {
+        matches!(seen, Observation::Cancelled) && before.merge_queued && before.phase != Advisory
+    };
     if recalls != usize::from(owed) {
         return Err("a cancel recalls the landing's queued merge exactly once".into());
     }
-    if after.merge_queued != before.merge_queued || after.recall != before.recall {
+    if after.merge_queued != before.merge_queued {
         return Err("a step changed what only the daemon records about the merge".into());
+    }
+    match (before.recalling, answer) {
+        // The answer ends the landing: merged when the pull request merged first.
+        (true, Some(outcome)) => {
+            let phase = if outcome == MergeRecall::Merged {
+                Merged
+            } else {
+                LandingPhase::Abandoned
+            };
+            if after.phase != phase || after.recall != Some(outcome) || after.recalling {
+                return Err("a recall's answer did not end the landing as it says".into());
+            }
+        }
+        (true, None) => {
+            if after != before || effects.len() != 1 {
+                return Err("a landing that waits on a recall did something else".into());
+            }
+        }
+        (false, Some(_)) => {
+            if after != before || !effects.is_empty() {
+                return Err("an answer to no recall changed the landing".into());
+            }
+        }
+        (false, None) => {
+            if after.recall != before.recall {
+                return Err("a recall was answered without an answer".into());
+            }
+        }
     }
     if stops != usize::from(after.phase.is_final()) {
         return Err("a landing stops exactly when it reaches a final phase".into());
@@ -1368,6 +1447,7 @@ mod tests {
             at += 20;
         }
         assert_eq!(s.detail, "the merge could not be queued");
+        assert!(facet(&s).merge_refused);
         // A new head is tried again.
         assert_eq!(
             go(&mut s, poll(open(B), &passing, &["build"]), at),
@@ -1512,7 +1592,9 @@ mod tests {
     #[test]
     fn cancelling_recalls_the_merge_the_landing_queued_and_no_other() {
         let passing = [check("build", Bucket::Pass)];
-        let recalled = [Effect::RecallMerge, Effect::Stop];
+        let pending = [check("build", Bucket::Pending)];
+        let failing = [check("build", Bucket::Fail)];
+        let answer = |outcome| Observation::Recall(outcome);
         // The landing queued the merge and the forge took it.
         let mut s = new();
         assert_eq!(
@@ -1521,26 +1603,80 @@ mod tests {
         );
         s.merge_queued = true;
         let merging = s.clone();
-        assert_eq!(go(&mut s, Observation::Cancelled, 1_020), recalled);
-        assert_eq!((s.phase, s.detail.as_str()), (Abandoned, "cancelled"));
-        // Over: a second cancel recalls nothing.
-        assert!(go(&mut s, Observation::Cancelled, 1_021).is_empty());
+        // The cancel asks for the recall and waits for its answer.
+        assert_eq!(
+            go(&mut s, Observation::Cancelled, 1_020),
+            [Effect::RecallMerge]
+        );
+        assert!(s.recalling() && s.phase == Merging);
+        let waiting = s.clone();
+        // Until the answer comes, everything asks again and changes nothing.
+        for seen in [
+            Observation::Cancelled,
+            Observation::ForgeError,
+            poll(open(B), &failing, &["build"]),
+            Observation::MergeFailed { sha: A.into() },
+        ] {
+            assert_eq!(go(&mut s, seen, 99_999_999), [Effect::RecallMerge]);
+            assert_eq!(s, waiting);
+        }
+        assert_eq!(
+            go(&mut s, answer(MergeRecall::Recalled), 1_021),
+            [Effect::Stop]
+        );
+        assert_eq!(
+            (s.phase, s.detail.as_str(), s.recall),
+            (
+                Abandoned,
+                "cancelled; merge recalled",
+                Some(MergeRecall::Recalled)
+            )
+        );
+        assert!(go(&mut s, Observation::Cancelled, 1_022).is_empty());
+
+        let mut s = waiting.clone();
+        assert_eq!(
+            go(&mut s, answer(MergeRecall::Failed), 1_021),
+            [Effect::Stop]
+        );
+        assert_eq!(
+            (s.phase, s.detail.as_str()),
+            (Abandoned, "cancelled; the merge could not be recalled")
+        );
+        // The pull request merged first: the landing is merged and says so once.
+        let mut s = waiting.clone();
+        assert_eq!(
+            go(&mut s, answer(MergeRecall::Merged), 1_021),
+            [notify("merged", NotifyKind::Merged), Effect::Stop]
+        );
+        assert_eq!(
+            (s.phase, s.detail.as_str(), s.recall),
+            (
+                Merged,
+                "cancelled; the pull request merged first",
+                Some(MergeRecall::Merged)
+            )
+        );
 
         // A new commit, or a check that failed after, leaves the merge on the forge.
-        let pending = [check("build", Bucket::Pending)];
-        let failing = [check("build", Bucket::Fail)];
         for (pr, checks, phase) in [(open(B), &pending, Checking), (open(A), &failing, Failed)] {
             let mut s = merging.clone();
             go(&mut s, poll(pr, checks, &["build"]), 1_030);
             assert_eq!(s.phase, phase);
-            assert_eq!(go(&mut s, Observation::Cancelled, 1_040), recalled);
+            assert_eq!(
+                go(&mut s, Observation::Cancelled, 1_040),
+                [Effect::RecallMerge]
+            );
         }
 
         // The forge refused the merge, so the daemon recorded none.
         let mut s = new();
         go(&mut s, poll(open(A), &passing, &["build"]), 1_010);
         go(&mut s, Observation::MergeFailed { sha: A.into() }, 1_011);
+        // An answer to no recall changes nothing.
+        assert!(go(&mut s, answer(MergeRecall::Merged), 1_012).is_empty());
         assert_eq!(go(&mut s, Observation::Cancelled, 1_020), [Effect::Stop]);
+        assert_eq!((s.phase, s.detail.as_str()), (Abandoned, "cancelled"));
         // Somebody else queued the merge: it is theirs.
         let mut s = new();
         let theirs = PrView {
@@ -1561,19 +1697,27 @@ mod tests {
         assert_eq!(go(&mut s, Observation::Cancelled, 1_040), [Effect::Stop]);
         assert_eq!(s.phase, Merged);
 
-        // The invariant check refuses a cancel that forgets the merge, and a
-        // recall nobody asked for.
-        let mut after = merging.clone();
-        after.phase = Abandoned;
+        // The invariant check refuses a cancel that forgets the merge, a recall
+        // nobody asked for, and an answer that leaves the landing open.
         let cancel = Observation::Cancelled;
-        assert!(verify_step(&merging, &cancel, &after, &[Effect::Stop]).is_err());
-        assert!(verify_step(&merging, &cancel, &after, &recalled).is_ok());
+        let recall = [Effect::RecallMerge];
+        let mut ended = merging.clone();
+        ended.phase = Abandoned;
+        assert!(verify_step(&merging, &cancel, &ended, &[Effect::Stop]).is_err());
+        assert!(verify_step(&merging, &cancel, &waiting, &recall).is_ok());
+        assert!(verify_step(&merging, &Observation::ForgeError, &waiting, &recall).is_err());
         let mut unqueued = merging.clone();
         unqueued.merge_queued = false;
-        let mut ended = unqueued.clone();
-        ended.phase = Abandoned;
-        assert!(verify_step(&unqueued, &cancel, &ended, &recalled).is_err());
-        assert!(verify_step(&merging, &Observation::ForgeError, &after, &recalled).is_err());
+        let mut asked = unqueued.clone();
+        asked.recalling = true;
+        assert!(verify_step(&unqueued, &cancel, &asked, &recall).is_err());
+        let failed = answer(MergeRecall::Failed);
+        assert!(verify_step(&waiting, &failed, &waiting, &[]).is_err());
+        let mut wrong = waiting.clone();
+        wrong.recalling = false;
+        wrong.recall = Some(MergeRecall::Failed);
+        wrong.phase = Merged;
+        assert!(verify_step(&waiting, &failed, &wrong, &[Effect::Stop]).is_err());
     }
 
     #[test]
@@ -1705,6 +1849,7 @@ mod tests {
                 "detail": "docs failed", "merge": true
             })
         );
+        assert!(!facet(&loaded).merge_refused);
         // A state an earlier build stored, with only what it knew, still loads.
         let minimal: LandingState = serde_json::from_value(serde_json::json!({
             "repo": "o/r", "pr": 84, "url": "u", "merge": true,

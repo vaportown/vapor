@@ -14,7 +14,7 @@ use vapor_core::landing::{
     ADVISORY_SECS, Bucket, Check, Effect, LandingState, MAX_AGE_SECS, NotifyKind, Observation,
     PrState, PrView, next_poll_secs, step, verify_step,
 };
-use vapor_proto::LandingPhase;
+use vapor_proto::{LandingPhase, MergeRecall};
 
 /// How often each fault strikes, per step unless said otherwise.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +33,8 @@ pub struct LandingFaults {
     pub person: f64,
     /// The landing is cancelled.
     pub cancel: f64,
+    /// The forge refuses to withdraw a queued merge.
+    pub refuse_recall: f64,
     /// A check of a new head fails or is cancelled, per check.
     pub check_fails: f64,
 }
@@ -49,6 +51,7 @@ impl LandingFaults {
             stall: 0.01,
             person: 0.004,
             cancel: 0.002,
+            refuse_recall: 0.25,
             check_fails: 0.12,
         }
     }
@@ -64,6 +67,7 @@ impl LandingFaults {
             stall: 0.0,
             person: 0.0,
             cancel: 0.0,
+            refuse_recall: 0.0,
             check_fails: 0.05,
         }
     }
@@ -80,6 +84,9 @@ pub struct LandingReport {
     pub merges_refused: u32,
     /// Queued merges a cancel recalled.
     pub merges_recalled: u32,
+    /// Recalls that found the pull request merged, and recalls the forge refused.
+    pub recalls_merged: u32,
+    pub recalls_refused: u32,
     pub forge_merged: bool,
     pub was_advisory: bool,
     pub pushes: u32,
@@ -303,6 +310,8 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         merges_queued: 0,
         merges_refused: 0,
         merges_recalled: 0,
+        recalls_merged: 0,
+        recalls_refused: 0,
         forge_merged: false,
         was_advisory: false,
         pushes: 0,
@@ -316,6 +325,12 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     // The head and complete set of the poll before this one, when it had one.
     let mut last_complete: Option<(String, BTreeSet<String>)> = None;
     let mut stopped = false;
+    // The answer to a recall, handed to the reducer on the next step.
+    let mut recall: Option<MergeRecall> = None;
+    // The store keeps an accepted cancel and the merge the forge took, so a
+    // daemon that crashed has both.
+    let mut cancel_stored = false;
+    let mut queued_stored = false;
 
     while !stopped {
         report.steps += 1;
@@ -324,9 +339,12 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             "seed {seed}: the landing never ended"
         );
         forge.advance(now);
-        let seen = if let Some(sha) = refused.take() {
+        let seen = if let Some(outcome) = recall.take() {
+            Observation::Recall(outcome)
+        } else if let Some(sha) = refused.take() {
             Observation::MergeFailed { sha }
-        } else if forge.hit(faults.cancel) {
+        } else if cancel_stored || forge.hit(faults.cancel) {
+            cancel_stored = true;
             Observation::Cancelled
         } else if forge.hit(faults.forge_error) {
             report.forge_errors += 1;
@@ -391,21 +409,27 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     } else {
                         report.merges_queued += 1;
                         forge.auto_merge = true;
-                        // The daemon records the merge the forge took with the step.
-                        state.merge_queued = true;
+                        // The daemon records the merge before it asks the forge.
+                        queued_stored = true;
                     }
                 }
                 Effect::RecallMerge => {
                     assert!(
-                        matches!(seen, Observation::Cancelled) && before.merge_queued,
+                        cancel_stored && before.merge_queued && report.merges_queued > 0,
                         "seed {seed}: recall without a cancel of a queued merge"
                     );
-                    assert!(
-                        report.merges_queued > 0,
-                        "seed {seed}: recall of a merge the forge never took"
-                    );
-                    report.merges_recalled += 1;
-                    forge.auto_merge = false;
+                    // The daemon reads the pull request after it asked.
+                    recall = Some(if forge.state == PrState::Merged {
+                        report.recalls_merged += 1;
+                        MergeRecall::Merged
+                    } else if forge.hit(faults.refuse_recall) {
+                        report.recalls_refused += 1;
+                        MergeRecall::Failed
+                    } else {
+                        report.merges_recalled += 1;
+                        forge.auto_merge = false;
+                        MergeRecall::Recalled
+                    });
                 }
                 Effect::Notify { key, kind } => {
                     match kind {
@@ -436,7 +460,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         if !stopped && forge.hit(faults.crash) {
             report.crashes += 1;
             state = before;
+            // It never heard the answer to a recall it had asked for.
+            recall = None;
         }
+        state.merge_queued = queued_stored;
         let Some(wait) = next_poll_secs(&state, now) else {
             assert!(stopped, "seed {seed}: no next poll for a running landing");
             break;
@@ -475,10 +502,20 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             if state.detail == "closed without merging" {
                 assert_eq!(forge.state, PrState::Closed, "seed {seed}");
             }
-            // A cancelled landing leaves no merge of its own queued on the forge.
-            if state.detail == "cancelled" && state.merge_queued {
-                assert!(report.merges_recalled > 0, "seed {seed}: no recall");
-                assert!(!forge.auto_merge, "seed {seed}: the merge stayed queued");
+            // A cancelled landing leaves no merge of its own queued on the forge
+            // unless it says the recall failed.
+            match state.recall {
+                Some(MergeRecall::Recalled) => {
+                    assert!(!forge.auto_merge, "seed {seed}: the merge stayed queued");
+                }
+                Some(MergeRecall::Failed) => {
+                    assert!(report.recalls_refused > 0, "seed {seed}");
+                }
+                Some(MergeRecall::Merged) => panic!("seed {seed}: merged yet abandoned"),
+                None => assert!(
+                    state.detail != "cancelled" || !state.merge_queued,
+                    "seed {seed}: cancelled with its merge left queued"
+                ),
             }
         }
         other => panic!("seed {seed}: ended in {other:?}"),

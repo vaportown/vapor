@@ -333,6 +333,9 @@ fn line(landing: &Value) -> String {
         out.push_str("  ");
         out.push_str(&detail);
     }
+    if landing["cancelling"] == true {
+        out.push_str("  cancelling");
+    }
     if landing["cannot_message"] == true {
         out.push_str("  cannot message its session");
     }
@@ -378,8 +381,12 @@ fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String
 }
 
 /// How long a cancel waits for a landing the daemon could not end at once. The
-/// daemon ends it after the forge call in flight, or after it recalled the merge:
-/// two `gh` calls at most, of 20 seconds each.
+/// daemon ends it after the step in flight and the recall of its merge, which a
+/// forge that answers takes a few seconds. A forge that does not answer can
+/// hold it for seven `gh` calls of 20 seconds each: four reads, the call that
+/// queues the merge, and the two calls of the recall. The wait does not cover
+/// that: the daemon stores the cancel and carries it out without the command,
+/// which then prints what is left to happen.
 const CANCEL_WAIT: Duration = Duration::from_secs(45);
 const CANCEL_POLL: Duration = Duration::from_millis(500);
 
@@ -413,7 +420,7 @@ fn cancelled(left: &Value, merging: bool) -> String {
     let by_hand = format!("`gh pr merge --disable-auto {pr} -R {repo}`");
     if running(left) {
         return format!(
-            "vapord has not finished cancelling: {}\nIt stops watching when its call to the forge ends, and it recalls a merge it queued. `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
+            "vapord has not finished cancelling: {}\nThe cancel is stored. vapord ends the landing when its call to the forge ends, or when it next starts, and recalls a merge it queued. `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
             line(left)
         );
     }
@@ -744,10 +751,12 @@ mod tests {
             )
         );
         // The daemon did not end the landing within the wait.
-        let busy = json!({"repo": "a/b", "pr": 1, "phase": "merging"});
+        let busy = json!({"repo": "a/b", "pr": 1, "phase": "merging", "cancelling": true});
         let said = cancelled(&busy, true);
         assert!(
-            said.starts_with("vapord has not finished cancelling: a/b#1  merging  0/0 checks\n"),
+            said.starts_with(
+                "vapord has not finished cancelling: a/b#1  merging  0/0 checks  cancelling\nThe cancel is stored."
+            ),
             "{said}"
         );
         assert!(said.ends_with(by_hand), "{said}");

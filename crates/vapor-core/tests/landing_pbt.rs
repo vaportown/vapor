@@ -9,7 +9,7 @@ use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, Effect, LandingState, MERGE_ATTEMPTS, NotifyKind, Observation,
     PrState, PrView, job_ref, next_poll_secs, required_set, sanitize_check_name, step, verify_step,
 };
-use vapor_proto::LandingPhase;
+use vapor_proto::{LandingPhase, MergeRecall};
 
 const NAMES: [&str; 4] = ["build", "test", "docs", "deploy"];
 const SHAS: [&str; 4] = ["aaa1", "bbb2", "ccc3", ""];
@@ -76,6 +76,12 @@ fn arb_observation() -> impl Strategy<Value = Observation> {
         2 => Just(Observation::ForgeError),
         2 => (0..SHAS.len()).prop_map(|i| Observation::MergeFailed { sha: SHAS[i].to_owned() }),
         1 => Just(Observation::Cancelled),
+        2 => prop_oneof![
+            Just(MergeRecall::Recalled),
+            Just(MergeRecall::Merged),
+            Just(MergeRecall::Failed),
+        ]
+        .prop_map(Observation::Recall),
     ]
 }
 
@@ -109,15 +115,22 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
     #[test]
-    fn any_run_keeps_the_landing_invariants(run in arb_run(), merge in any::<bool>()) {
+    fn any_run_keeps_the_landing_invariants(
+        run in arb_run(),
+        merge in any::<bool>(),
+        merge_queued in any::<bool>(),
+    ) {
         let mut now = 10_000u64;
         let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", merge, now);
+        // A landing the daemon loads may have a merge of its own on the forge.
+        state.merge_queued = merge_queued;
         let mut keys = BTreeSet::new();
         let mut merged_messages = 0;
         let mut stops = 0;
         // Merges queued for the head since it last became the head.
         let mut queued = 0u32;
         let mut recalls = 0u32;
+        let mut answered = 0u32;
 
         for (seen, gap, flip, taken) in run {
             now = now.saturating_add_signed(gap);
@@ -159,9 +172,8 @@ proptest! {
                         state.merge_queued |= taken;
                     }
                     Effect::RecallMerge => {
-                        prop_assert!(matches!(seen, Observation::Cancelled));
                         prop_assert!(before.merge_queued, "recalled a merge it never queued");
-                        prop_assert_eq!(state.phase, LandingPhase::Abandoned);
+                        prop_assert!(state.recalling() && !state.phase.is_final());
                         recalls += 1;
                     }
                     Effect::Notify { key, kind } => {
@@ -174,15 +186,35 @@ proptest! {
             }
             // A cancel recalls the landing's own queued merge unless the pull
             // request merged, and nothing else does.
-            let owed = matches!(seen, Observation::Cancelled)
-                && before.merge_queued
-                && !before.phase.is_final()
-                && before.phase != LandingPhase::Advisory;
+            let answer = matches!(seen, Observation::Recall(_));
+            let owed = if before.recalling() {
+                !answer
+            } else {
+                matches!(seen, Observation::Cancelled)
+                    && before.merge_queued
+                    && !before.phase.is_final()
+                    && before.phase != LandingPhase::Advisory
+            };
             prop_assert_eq!(
                 effects.iter().any(|e| matches!(e, Effect::RecallMerge)),
                 owed
             );
-            prop_assert!(recalls <= 1, "a merge was recalled twice");
+            // The answer to a recall ends the landing, and nothing else is
+            // acted on while it is awaited.
+            if before.recalling() {
+                if let Observation::Recall(outcome) = &seen {
+                    prop_assert!(state.phase.is_final());
+                    prop_assert_eq!(state.recall, Some(*outcome));
+                    prop_assert_eq!(
+                        state.phase == LandingPhase::Merged,
+                        *outcome == MergeRecall::Merged
+                    );
+                    answered += 1;
+                } else {
+                    prop_assert_eq!(&state, &before);
+                }
+            }
+            prop_assert!(answered <= 1 && (answered == 0 || recalls > 0));
             // Failed is left only by a new head commit, or by the landing ending.
             if before.phase == LandingPhase::Failed && state.head_sha == before.head_sha {
                 prop_assert!(matches!(
