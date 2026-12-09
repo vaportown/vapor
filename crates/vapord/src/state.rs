@@ -3875,6 +3875,7 @@ impl DaemonState {
         &self,
         account: AccountRecord,
         codex_bin: &str,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
         let owner_home = default_home_dir();
         let profile = account
@@ -3894,6 +3895,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some("This account's reset is managed by Diocles".into()),
+                reason_code: None,
                 claim_url: None,
                 source: "diocles".into(),
             });
@@ -3920,6 +3922,7 @@ impl DaemonState {
                 &journal_path,
                 now,
                 CODEX_CLAIM_TIMEOUT,
+                requester,
             )
         })
         .await
@@ -3966,6 +3969,7 @@ impl DaemonState {
                     provider: account.provider,
                     status: claim.status,
                     reason: claim.reason,
+                    reason_code: claim.reason_code,
                     claim_url: None,
                     source: "native:codex".to_string(),
                 })
@@ -3975,6 +3979,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some(err),
+                reason_code: None,
                 claim_url: None,
                 source: "native:codex".to_string(),
             }),
@@ -3983,7 +3988,11 @@ impl DaemonState {
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
-    pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
+    pub async fn claim_reset(
+        &self,
+        account_id: &AccountId,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> io::Result<ClaimResetResponse> {
         let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
             (
@@ -4005,6 +4014,7 @@ impl DaemonState {
                 provider: inferred_provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some(format!("account '{}' not found", account_id.0)),
+                reason_code: None,
                 claim_url: None,
                 source: "none".to_string(),
             });
@@ -4012,7 +4022,7 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin).await;
+            return self.claim_codex_reset(account, &bin, requester).await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
@@ -4060,6 +4070,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: resp.status,
                         reason: resp.reason,
+                        reason_code: None,
                         claim_url: resp.claim_url,
                         source: format!("plugin:{resolved_name}"),
                     });
@@ -4070,6 +4081,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: ClaimResetStatus::NotClaimed,
                         reason: Some(err),
+                        reason_code: None,
                         claim_url: None,
                         source: format!("plugin:{plugin_name}"),
                     });
@@ -4121,6 +4133,7 @@ impl DaemonState {
                     reason: Some(
                         "Verify this profile's Claude sign-in before claiming its reset.".into(),
                     ),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:claude-browser".into(),
                 });
@@ -4173,6 +4186,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: outcome.status,
                 reason: outcome.reason,
+                reason_code: None,
                 claim_url: outcome.claim_url,
                 source: "native:claude-browser".to_string(),
             });
@@ -4186,6 +4200,7 @@ impl DaemonState {
                 "no claim_reset handler configured for provider '{}'",
                 account.provider.as_str()
             )),
+            reason_code: None,
             claim_url: None,
             source: "none".to_string(),
         })

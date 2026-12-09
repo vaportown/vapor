@@ -683,7 +683,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
-        cmd.env("VAPOR_SESSION_ID", &session_id.0);
+        cmd.env(SESSION_ID_ENV, &session_id.0);
 
         let child = pair
             .slave
@@ -1705,7 +1705,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && let Some(cb) = &self.on_claim_reset
                         {
                             reset_tried_epoch = Some(screen_epoch);
-                            if let Some(resp) = cb(&active.account)
+                            let resp = cb(&active.account);
+                            if let Some(notice) = resp
+                                .as_ref()
+                                .and_then(|resp| reset_not_redeemed_notice(resp, &active.account))
+                            {
+                                host_out
+                                    .write_all(notice.as_bytes())
+                                    .and_then(|()| host_out.flush())
+                                    .map_err(|e| {
+                                        format!("failed to write earned-reset notice: {e}")
+                                    })?;
+                            }
+                            if let Some(resp) = resp
                                 && resp.status == ClaimResetStatus::Restored
                             {
                                 let banner = format!(
@@ -3238,6 +3250,24 @@ struct LimitLatch {
     enters_at: u64,
 }
 
+/// The environment variable that names the session to the client Vapor starts in it.
+pub(crate) const SESSION_ID_ENV: &str = "VAPOR_SESSION_ID";
+
+/// What the session tells the person when the daemon redeemed no earned reset because one
+/// was redeemed for this limit window already: why, and how to redeem another by hand.
+fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord) -> Option<String> {
+    (resp.status == ClaimResetStatus::NotClaimed
+        && resp.reason_code == Some(vapor_proto::ClaimResetReason::SpentOnThisWindow))
+    .then(|| {
+        format!(
+            "\r\n[vapor] No earned reset was redeemed on {}: one was redeemed for this limit \
+             window already. To redeem another, run `vapor harness claim-reset {}` in your own \
+             terminal, outside this session.\r\n",
+            account.label, account.id.0
+        )
+    })
+}
+
 /// What a read of the screen does to the hold that tells the person a walk found no
 /// harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3500,6 +3530,41 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_claim_refused_for_its_window_tells_the_person_why_and_how_to_claim() {
+        let dir = unique_temp_dir("reset-refused");
+        let account = codex_account("codex:a", "Codex A", &dir, true);
+        let mut resp = ClaimResetResponse {
+            account_id: account.id.clone(),
+            provider: ProviderKind::Codex,
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some("worded by the daemon".into()),
+            reason_code: Some(vapor_proto::ClaimResetReason::SpentOnThisWindow),
+            claim_url: None,
+            source: "native:codex".into(),
+        };
+        let notice = reset_not_redeemed_notice(&resp, &account).unwrap();
+        assert!(
+            notice.contains("No earned reset was redeemed on Codex A"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("`vapor harness claim-reset codex:a`"),
+            "{notice}"
+        );
+        // Any other answer is not this notice.
+        // The code decides, not the wording; any other code is not this notice.
+        resp.reason = Some(vapor_providers::codex_rpc::already_spent_on_this_window(
+            "codex:a",
+        ));
+        resp.reason_code = Some(vapor_proto::ClaimResetReason::Other);
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+        resp.reason_code = None;
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+        resp.status = ClaimResetStatus::Restored;
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+    }
 
     /// Every state a screen can read as, but a turn at work.
     const NOT_AT_WORK: [ScreenClassification; 12] = [
@@ -4377,6 +4442,7 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
                     provider: acc.provider,
                     status: ClaimResetStatus::Restored,
                     reason: Some("redeemed".into()),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:codex".into(),
                 })

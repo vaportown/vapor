@@ -955,6 +955,7 @@ mod unix_e2e {
                     provider: account.provider,
                     status: ClaimResetStatus::Restored,
                     reason: None,
+                    reason_code: None,
                     claim_url: None,
                     source: "test".into(),
                 })
