@@ -128,6 +128,11 @@ enum Command {
         prompt: String,
     },
     Tasks,
+    /// Resume lost sessions: `ids`, every one with `all`, or with neither, list them.
+    SessionResume {
+        ids: Vec<String>,
+        all: bool,
+    },
     Doctor {
         json: bool,
     },
@@ -175,6 +180,7 @@ where
             None => Ok(Command::Tasks),
             Some("-h" | "--help") => Ok(Command::Help),
             Some("rename") => parse_task_rename_args(iter),
+            Some("resume") => parse_session_resume_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor sessions`")),
         },
         "search" | "index-media" => {
@@ -539,6 +545,30 @@ where
         id,
         title: Some(title.trim().to_string()),
     })
+}
+
+/// `vapor sessions resume [<session-id>... | --all]`; with neither, list what can be resumed.
+fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let (mut ids, mut all) = (Vec::new(), false);
+    for arg in iter {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--all" => all = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag `{flag}` (usage: vapor sessions resume [<session-id>... | --all])"
+                ));
+            }
+            _ => ids.push(arg),
+        }
+    }
+    if all && !ids.is_empty() {
+        return Err("`--all` takes no session ids".to_string());
+    }
+    Ok(Command::SessionResume { ids, all })
 }
 
 /// The flags `plugin eject` and `plugin new` share, plus `--capability` / `--events`.
@@ -943,6 +973,9 @@ USAGE:
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
+  vapor sessions resume [<session-id>... | --all]
+      Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
+      stopped. With no argument, list the sessions that can be resumed.
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
@@ -1681,6 +1714,54 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             );
             Ok(0)
         }
+        Command::SessionResume { ids, all } => {
+            let client = VaporClient::from_env()?;
+            let lost: Vec<vapor_proto::TaskRecord> = client
+                .list_tasks()
+                .await?
+                .into_iter()
+                .filter(|t| t.resumable_conversation().is_some())
+                .collect();
+            if ids.is_empty() && !all {
+                if lost.is_empty() {
+                    println!("No lost sessions to resume.");
+                    return Ok(0);
+                }
+                println!("{}", session_table_header());
+                for t in &lost {
+                    println!(
+                        "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
+                        t.id,
+                        format_task_state(t.state),
+                        t.project,
+                        t.provider.as_str(),
+                        t.title,
+                        t.headline
+                    );
+                }
+                println!(
+                    "\nResume one with `vapor sessions resume <session-id>`, or all with `--all`."
+                );
+                return Ok(0);
+            }
+            let targets: Vec<String> = if all {
+                lost.iter().map(|t| t.id.clone()).collect()
+            } else {
+                ids
+            };
+            let mut failed = 0;
+            // One at a time: each opens its pane before the next is asked for.
+            for id in targets {
+                match client.resume_task(&id).await {
+                    Ok(task) => println!("Resumed `{id}` as `{}` ({})", task.id, task.title),
+                    Err(err) => {
+                        failed += 1;
+                        eprintln!("vapor: {err}");
+                    }
+                }
+            }
+            Ok(i32::from(failed > 0))
+        }
         Command::Tasks => {
             let client = VaporClient::from_env()?;
             let tasks = client.list_tasks().await?;
@@ -1783,7 +1864,14 @@ async fn run_provider(
                     .map_err(|_| "Unknown work class in dispatched session")?,
             );
         }
-        config.initial_prompt = Some(task.prompt);
+        match resume_from(&task)? {
+            Some(resume) => {
+                // Resuming keeps the conversation on Claude, whichever account leases.
+                config.allow_cross_provider = false;
+                config.resume = Some(resume);
+            }
+            None => config.initial_prompt = Some(task.prompt),
+        }
     }
     let cwd = cwd.to_string_lossy().into_owned();
     config.extra_args = extra_args;
@@ -1899,7 +1987,7 @@ async fn run_provider(
             );
         }
         if let Some(tid) = attach_task_id {
-            runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+            runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
                 spawned.store(true, Ordering::Relaxed);
                 let req = AttachTaskRequest {
                     pid,
@@ -1907,14 +1995,16 @@ async fn run_provider(
                     session_id: session_id.clone(),
                     account_id: account_id.clone(),
                     rex_block: env::var("REX_BLOCK").ok(),
+                    native_session_id: native.map(str::to_owned),
                 };
                 let _ = register_tx.send(ToDaemon::Attach(tid.clone(), req));
             });
         } else {
             // Started by hand: register the session so the menu bar can show when
             // it needs the person.
-            runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+            runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
                 let req = AdoptSessionRequest {
+                    native_session_id: native.map(str::to_owned),
                     pid,
                     host_id: host_id.clone(),
                     session_id: session_id.clone(),
@@ -1954,6 +2044,33 @@ async fn run_provider(
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
     Ok(outcome?.exit_code)
+}
+
+/// The conversation a session record launched to resume another names, when it is one.
+/// A record meant to resume that names none usable is refused rather than started on its
+/// placeholder prompt.
+fn resume_from(
+    task: &vapor_proto::TaskRecord,
+) -> Result<Option<crate::swap::ResumeConversation>, String> {
+    let Some(facet) = task.facets.get(vapor_proto::RESUME_FACET) else {
+        return Ok(None);
+    };
+    let id = facet.get("id").and_then(|v| v.as_str());
+    let account = facet.get("account_id").and_then(|v| v.as_str());
+    match (id, account) {
+        (Some(id), Some(account))
+            if task.provider == ProviderKind::Claude && vapor_proto::is_conversation_id(id) =>
+        {
+            Ok(Some(crate::swap::ResumeConversation {
+                id: id.to_owned(),
+                account: vapor_proto::AccountId(account.to_owned()),
+            }))
+        }
+        _ => Err(format!(
+            "Session `{}` was opened to resume a Claude conversation it does not name",
+            task.id
+        )),
+    }
 }
 
 /// One thing a running session tells the daemon.
@@ -2780,6 +2897,34 @@ mod tests {
         assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());
         assert!(parse_args(vec_s(&["login", "--unknown"])).is_err());
         assert!(parse_args(vec_s(&["logout", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_session_resume() {
+        let parse = |a: &[&str]| parse_args(vec_s(a));
+        assert_eq!(
+            parse(&["sessions", "resume"]).unwrap(),
+            Command::SessionResume {
+                ids: vec![],
+                all: false
+            }
+        );
+        assert_eq!(
+            parse(&["sessions", "resume", "task-1", "task-2"]).unwrap(),
+            Command::SessionResume {
+                ids: vec_s(&["task-1", "task-2"]),
+                all: false
+            }
+        );
+        assert_eq!(
+            parse(&["tasks", "resume", "--all"]).unwrap(),
+            Command::SessionResume {
+                ids: vec![],
+                all: true
+            }
+        );
+        assert!(parse(&["sessions", "resume", "--all", "task-1"]).is_err());
+        assert!(parse(&["sessions", "resume", "--force"]).is_err());
     }
 
     #[test]
