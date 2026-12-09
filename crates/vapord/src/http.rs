@@ -25,6 +25,7 @@ use vapor_proto::{
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
     RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
 };
+use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::events_v2::HostRule;
 pub use crate::state::RoutingStatus;
@@ -567,12 +568,29 @@ async fn local_probe_usage(
     Ok(Json(state.local_snapshot().await))
 }
 
+/// Who asked for a claim. A person's own command says so (`?by=person`); any other
+/// request, an older client's included, is unattended, which redeems at most one credit
+/// per limit window.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ClaimResetQuery {
+    by: Option<String>,
+}
+
+fn claim_requester(by: Option<&str>) -> ClaimRequester {
+    if by == Some("person") {
+        ClaimRequester::Person
+    } else {
+        ClaimRequester::Unattended
+    }
+}
+
 async fn claim_reset(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ClaimResetQuery>,
 ) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
     state
-        .claim_reset(&AccountId(id))
+        .claim_reset(&AccountId(id), claim_requester(query.by.as_deref()))
         .await
         .map(Json)
         .map_err(internal_error)
@@ -868,6 +886,16 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_claim_that_says_a_person_asked_is_a_persons() {
+        // An older client sends no `by`: its claims count as unattended.
+        assert_eq!(claim_requester(None), ClaimRequester::Unattended);
+        assert_eq!(claim_requester(Some("")), ClaimRequester::Unattended);
+        assert_eq!(claim_requester(Some("session")), ClaimRequester::Unattended);
+        assert_eq!(claim_requester(Some("Person")), ClaimRequester::Unattended);
+        assert_eq!(claim_requester(Some("person")), ClaimRequester::Person);
+    }
     use crate::rex_client::{RexClient, RexSpawnResult};
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, Sender, channel};

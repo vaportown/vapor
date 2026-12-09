@@ -3748,6 +3748,7 @@ impl DaemonState {
         &self,
         account: AccountRecord,
         codex_bin: &str,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
         let owner_home = default_home_dir();
         let profile = account
@@ -3793,6 +3794,7 @@ impl DaemonState {
                 &journal_path,
                 now,
                 CODEX_CLAIM_TIMEOUT,
+                requester,
             )
         })
         .await
@@ -3856,7 +3858,11 @@ impl DaemonState {
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
-    pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
+    pub async fn claim_reset(
+        &self,
+        account_id: &AccountId,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> io::Result<ClaimResetResponse> {
         let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
             (
@@ -3885,7 +3891,7 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin).await;
+            return self.claim_codex_reset(account, &bin, requester).await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
