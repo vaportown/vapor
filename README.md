@@ -129,7 +129,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 ## CLI reference
 
-This table describes the main branch. In Vapor 0.7.7, the latest release, the harness commands are under `vapor pool` and the Sessions tab of `vapor tui` lists sessions; `vapor sessions`, `vapor event`, and `vapor trigger` are not released yet.
+This table describes the main branch. Every command in it is in Vapor 0.7.8, the latest release.
 
 | Command | Action |
 | --- | --- |
