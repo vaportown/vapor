@@ -87,6 +87,14 @@ pub(crate) fn note_pool_event(event: &PoolEvent) {
     }
 }
 
+/// vapor.town rejected this device's credentials: telemetry forgets the user id, so
+/// events stop arriving under a revoked device or a deleted account.
+pub(crate) fn device_rejected() {
+    if let Some(recorder) = telemetry::global() {
+        recorder.device_rejected();
+    }
+}
+
 /// Starts the sender, unless an override or debug mode turned sending off for this
 /// process.
 pub(crate) fn spawn_flusher(

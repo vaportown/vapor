@@ -36,6 +36,11 @@ pub struct LocalState {
     pub identified: Option<String>,
     #[serde(default)]
     pub remote: Option<RemoteConfig>,
+    /// A vapor.town user id whose device vapor.town rejected (revoked, or the account
+    /// deleted). While `cloud.json` still names it, events stay anonymous. Kept across
+    /// install ids; a sign-in clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_user: Option<String>,
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -64,6 +69,14 @@ impl LocalState {
             .ok()
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
             .and_then(|s| s.remote)
+    }
+
+    /// The rejected user id alone, whatever install it was stored under.
+    pub fn load_rejected(dir: &Path) -> Option<String> {
+        std::fs::read(path(dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .and_then(|s| s.rejected_user)
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {

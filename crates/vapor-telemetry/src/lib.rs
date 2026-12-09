@@ -115,6 +115,13 @@ pub fn read_user_id(cloud: &Path) -> Option<String> {
     ok.then(|| id.to_owned())
 }
 
+/// The user id `cloud.json` holds, unless vapor.town rejected that user's device.
+fn current_user(paths: &Paths) -> Option<String> {
+    let user = read_user_id(&paths.cloud)?;
+    (state::LocalState::load_rejected(&paths.state_dir).as_deref() != Some(user.as_str()))
+        .then_some(user)
+}
+
 struct Inner {
     user_id: Option<String>,
     command: Option<(&'static str, Instant)>,
@@ -141,7 +148,7 @@ impl Recorder {
         } else {
             consent::load(&paths.consent)
         };
-        let user_id = read_user_id(&paths.cloud);
+        let user_id = current_user(&paths);
         let remote = state::LocalState::load_remote(&paths.state_dir);
         let state = policy::decide(
             &overrides,
@@ -213,7 +220,7 @@ impl Recorder {
     pub fn refresh(&self) {
         let mut inner = self.lock();
         inner.consent = consent::load(&self.paths.consent);
-        inner.user_id = read_user_id(&self.paths.cloud);
+        inner.user_id = current_user(&self.paths);
         inner.state = self.decide(&inner.consent);
     }
 
@@ -305,7 +312,16 @@ impl Recorder {
     /// (`$identify`), then records `account_signed_in` under the user id.
     pub fn signed_in(&self) {
         let mut inner = self.lock();
-        inner.user_id = read_user_id(&self.paths.cloud);
+        // A new sign-in, even to the same account, ends an earlier rejection.
+        if state::LocalState::load_rejected(&self.paths.state_dir).is_some()
+            && let Some(install) = Self::install_id(&inner)
+            && let Some(_lock) = self.state_lock()
+        {
+            let mut local = state::LocalState::load(&self.paths.state_dir, install);
+            local.rejected_user = None;
+            let _ = local.save(&self.paths.state_dir);
+        }
+        inner.user_id = current_user(&self.paths);
         if inner.state != State::On && !self.debug {
             return;
         }
@@ -330,7 +346,9 @@ impl Recorder {
     }
 
     /// After a sign-out: records `account_signed_out` under `user` (the id signed in
-    /// before), then starts a new anonymous install id.
+    /// before), then starts a new anonymous install id. The rotation is a privacy step,
+    /// not a send, so it happens under overrides too; a missing consent file is never
+    /// created.
     pub fn signed_out(&self, user: Option<&str>) {
         let mut inner = self.lock();
         match user {
@@ -338,11 +356,46 @@ impl Recorder {
             None => self.emit_as_current(&inner, &Event::AccountSignedOut),
         }
         inner.user_id = None;
-        if self.overrides.is_empty()
-            && matches!(inner.consent, Loaded::Found(_))
+        self.rotate_install_id(&mut inner);
+    }
+
+    fn rotate_install_id(&self, inner: &mut Inner) {
+        // Taking the consent lock creates its directory and lock file, so a missing
+        // consent file is left alone before the lock is taken.
+        if self.paths.consent.exists()
             && let Ok(Some(consent)) = consent::rotate_existing(&self.paths.consent)
         {
             inner.consent = Loaded::Found(consent);
+            inner.state = self.decide(&inner.consent);
+        }
+    }
+
+    /// After vapor.town rejects this device (a 401, a revoked device, or the account
+    /// deleted from the web or iOS): forgets the telemetry identity. Events queued under
+    /// the user id are dropped, the install id starts over, and nothing links to the
+    /// user again until a new sign-in, even while `cloud.json` still names it. Records
+    /// nothing; repeated rejections of the same user change nothing more.
+    pub fn device_rejected(&self) {
+        let mut inner = self.lock();
+        let identified = Self::install_id(&inner)
+            .and_then(|install| state::LocalState::load(&self.paths.state_dir, install).identified);
+        let Some(user) = current_user(&self.paths)
+            .or_else(|| inner.user_id.clone())
+            .or(identified)
+        else {
+            return;
+        };
+        inner.user_id = None;
+        spool::clear(&self.paths.state_dir);
+        self.rotate_install_id(&mut inner);
+        // The marker lives next to the consent file's state; with no consent file
+        // (an override in force) nothing is written.
+        if let Some(install) = Self::install_id(&inner)
+            && let Some(_lock) = self.state_lock()
+        {
+            let mut local = state::LocalState::load(&self.paths.state_dir, install);
+            local.rejected_user = Some(user);
+            let _ = local.save(&self.paths.state_dir);
         }
     }
 
@@ -680,6 +733,105 @@ mod tests {
         );
         let text = serde_json::to_string(&events).unwrap();
         assert!(!text.contains("\"token\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn install_id_of(p: &Paths) -> String {
+        match consent::load(&p.consent) {
+            Loaded::Found(c) => c.install_id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sign_out_rotates_the_install_id_under_an_override() {
+        let dir = temp("signout-override");
+        let p = paths(&dir);
+        let on = Recorder::new(context(), p.clone(), vec![], false);
+        on.mark_notice_shown().unwrap();
+        let before = install_id_of(&p);
+        let r = Recorder::new(context(), p.clone(), vec![Override::DoNotTrack], false);
+        r.signed_out(Some("usr_123"));
+        assert_ne!(install_id_of(&p), before);
+        assert!(
+            queued(&dir)
+                .iter()
+                .all(|e| e["event"] != "account_signed_out")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sign_out_under_an_override_creates_no_consent_file() {
+        let dir = temp("signout-override-missing");
+        let r = Recorder::new(context(), paths(&dir), vec![Override::DoNotTrack], false);
+        r.signed_out(Some("usr_123"));
+        assert!(!dir.join("config").exists());
+        assert!(!dir.join("state").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejected_device_forgets_the_user_until_the_next_sign_in() {
+        let dir = temp("rejected");
+        let p = paths(&dir);
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        r.mark_notice_shown().unwrap();
+        std::fs::write(
+            &p.cloud,
+            br#"{"relay_url":"x","token":"t","user_id":"acct_gone"}"#,
+        )
+        .unwrap();
+        r.signed_in();
+        r.record(Event::AppDailyActive);
+        let before = install_id_of(&p);
+
+        // vapor.town answers 401: queued events under the user id are dropped and the
+        // install id starts over, though cloud.json still names the user.
+        r.device_rejected();
+        let after = install_id_of(&p);
+        assert_ne!(before, after);
+        assert!(queued(&dir).is_empty());
+        // A rejection repeated on every reconnect changes nothing more.
+        r.device_rejected();
+        assert_eq!(install_id_of(&p), after);
+
+        // The daemon rereads its files before each send and stays anonymous.
+        r.refresh();
+        r.record(Event::AppDailyActive);
+        let later = Recorder::new(context(), p.clone(), vec![], false);
+        later.record(Event::AppDailyActive);
+        let events = queued(&dir);
+        assert_eq!(events.len(), 2);
+        for e in &events {
+            assert_eq!(e["distinct_id"].as_str(), Some(after.as_str()));
+            assert_eq!(e["properties"]["$process_person_profile"], false);
+        }
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("acct_gone")
+        );
+
+        // Signing in again, even to the same account, links it once more.
+        r.signed_in();
+        let events = queued(&dir);
+        assert_eq!(events[0]["event"], "$identify");
+        assert_eq!(events[0]["distinct_id"], "acct_gone");
+        assert_eq!(
+            events[0]["properties"]["$anon_distinct_id"].as_str(),
+            Some(after.as_str())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejection_without_a_user_or_consent_file_writes_nothing() {
+        let dir = temp("rejected-none");
+        let r = Recorder::new(context(), paths(&dir), vec![Override::DoNotTrack], false);
+        r.device_rejected();
+        assert!(!dir.join("config").exists());
+        assert!(!dir.join("state").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

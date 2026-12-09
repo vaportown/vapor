@@ -209,6 +209,9 @@ struct RpcResponseMessage<T> {
 pub enum RelaySessionOutcome {
     Shutdown,
     PaymentRequired,
+    /// vapor.town refused the device credentials (HTTP 401 or 403): the device was
+    /// revoked or the account deleted.
+    Rejected,
     Disconnected(String),
 }
 
@@ -221,6 +224,7 @@ pub async fn run_relay_agent(
 ) {
     let mut backoff_secs = INITIAL_BACKOFF_SECS;
     let mut logged_payment_required = false;
+    let mut logged_rejected = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -242,8 +246,20 @@ pub async fn run_relay_agent(
                 }
                 backoff_secs = PAYMENT_REQUIRED_BACKOFF_SECS;
             }
+            RelaySessionOutcome::Rejected => {
+                if !logged_rejected {
+                    eprintln!(
+                        "vapord relay: vapor.town rejected this device (signed out or account \
+                         removed). Run `vapor login` to link this host again"
+                    );
+                    logged_rejected = true;
+                }
+                crate::telemetry::device_rejected();
+                backoff_secs = MAX_BACKOFF_SECS;
+            }
             RelaySessionOutcome::Disconnected(reason) => {
                 logged_payment_required = false;
+                logged_rejected = false;
                 if connected_at.elapsed() >= Duration::from_secs(10) {
                     backoff_secs = INITIAL_BACKOFF_SECS;
                 }
@@ -346,6 +362,9 @@ pub async fn run_relay_session(
             Ok(Ok(connected))=>connected,
             Ok(Err(WsError::Http(resp))) if resp.status().as_u16() == 402 => {
                 return RelaySessionOutcome::PaymentRequired;
+            }
+            Ok(Err(WsError::Http(resp))) if matches!(resp.status().as_u16(), 401 | 403) => {
+                return RelaySessionOutcome::Rejected;
             }
             Ok(Err(err))=>return RelaySessionOutcome::Disconnected(format!("connect failed: {err}")),
         },
@@ -1211,5 +1230,33 @@ mod tests {
         let outcome = run_relay_session(&cfg, &state, &mut rx).await;
         assert_eq!(outcome, RelaySessionOutcome::PaymentRequired);
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_reports_a_rejected_device_on_http_401_and_403() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let mock = Router::new().route(
+                "/api/relay/agent/ws",
+                get(move || async move { (status, "device revoked").into_response() }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock).await;
+            });
+
+            let state = DaemonState::new(RoutingPolicy::default(), None, None);
+            let (_tx, mut rx) = watch::channel(false);
+            let cfg = RelayConfig {
+                relay_url: format!("http://{addr}"),
+                token: "tok".to_string(),
+                host_id: "h1".to_string(),
+                host_name: "h1".to_string(),
+            };
+
+            let outcome = run_relay_session(&cfg, &state, &mut rx).await;
+            assert_eq!(outcome, RelaySessionOutcome::Rejected, "{status}");
+            server_handle.abort();
+        }
     }
 }
