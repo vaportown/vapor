@@ -533,6 +533,72 @@ fn own_title_ignores_the_neutral_title_even_pinned() {
 }
 
 #[test]
+fn unpin_on_another_device_reaches_the_owning_host() {
+    let host = VaporStore::open_in_memory("mac-a").unwrap();
+    let elsewhere = VaporStore::open_in_memory("mac-b").unwrap();
+    let task = marked_task("owned", "mac-a");
+    host.upsert_task(&task).unwrap();
+    let first = host.pending_outbox_ops(1).unwrap().remove(0);
+    let col_hlcs = serde_json::from_value(first.envelope["_col_hlcs"].clone()).unwrap();
+    elsewhere
+        .apply_remote_changes(
+            &[SyncChange {
+                server_seq: 1,
+                namespace: first.namespace,
+                table: first.table,
+                pk: first.pk,
+                op: first.op,
+                hlc: first.hlc,
+                fence: first.fence,
+                changed_cols: vec![],
+                col_hlcs,
+                envelope: first.envelope,
+                device_id: None,
+            }],
+            0,
+        )
+        .unwrap();
+    let pin_unpin = |copy: &mut TaskRecord, typed: Option<&str>, seq: i64| {
+        // Pin on the other device, as it shows the record or with a typed title, then unpin.
+        if let Some(title) = typed {
+            copy.title = title.into();
+        }
+        copy.title_pinned = true;
+        copy.updated_at_secs += 1;
+        host.apply_remote_changes(&[written_elsewhere(&elsewhere, copy, seq)], 0)
+            .unwrap();
+        let pinned = host.get_task("owned").unwrap().unwrap();
+        copy.title_pinned = false;
+        copy.updated_at_secs += 1;
+        host.apply_remote_changes(&[written_elsewhere(&elsewhere, copy, seq + 1)], 0)
+            .unwrap();
+        (pinned, host.get_task("owned").unwrap().unwrap())
+    };
+    let mut copy = elsewhere.get_task("owned").unwrap().unwrap();
+    assert_eq!(copy.title, scrub::UNKNOWN_HOST_TITLE);
+    // Pinning the neutral title changes nothing on the host; the unpin keeps its own title.
+    let (pinned, unpinned) = pin_unpin(&mut copy, None, 2);
+    assert_eq!(
+        (pinned.title.as_str(), pinned.title_pinned),
+        ("mark-title", false)
+    );
+    assert_eq!(
+        (unpinned.title.as_str(), unpinned.title_pinned),
+        ("mark-title", false)
+    );
+    // A typed pin is taken, and so is the unpin that follows: automatic naming resumes.
+    let (pinned, unpinned) = pin_unpin(&mut copy, Some("Typed on B"), 4);
+    assert_eq!(
+        (pinned.title.as_str(), pinned.title_pinned),
+        ("Typed on B", true)
+    );
+    assert_eq!(
+        (unpinned.title.as_str(), unpinned.title_pinned),
+        ("Typed on B", false)
+    );
+}
+
+#[test]
 fn deleted_own_record_written_again_elsewhere_keeps_its_text() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
     let other = hlc::normalize_device_hex16("mac-b");

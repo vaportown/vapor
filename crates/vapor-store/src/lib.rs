@@ -2016,13 +2016,15 @@ fn own_record(
 }
 
 /// Whether an own record keeps its value of `col` against the incoming record `remote`.
-/// A title, and its pin, are taken only when a person pinned a title that is not the
-/// relay's neutral one.
+/// A title is taken only when a person pinned one that is not the relay's neutral title;
+/// a pin comes with such a title, and an unpin is always taken.
 fn keeps_own_field(col: &str, remote: &serde_json::Map<String, Value>) -> bool {
-    let typed_title = remote.get("title_pinned") == Some(&Value::Bool(true))
-        && remote.get("title").and_then(Value::as_str) != Some(scrub::UNKNOWN_HOST_TITLE);
+    let pinned = remote.get("title_pinned") == Some(&Value::Bool(true));
+    let typed_title =
+        pinned && remote.get("title").and_then(Value::as_str) != Some(scrub::UNKNOWN_HOST_TITLE);
     match col {
-        "title" | "title_pinned" => !typed_title,
+        "title" => !typed_title,
+        "title_pinned" => pinned && !typed_title,
         _ => OWN_FIELDS.contains(&col),
     }
 }
