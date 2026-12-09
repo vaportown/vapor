@@ -164,9 +164,36 @@ pub fn plugin_name(
 /// How the helper starts each line about a `name_task` plugin it could not run.
 pub const NAME_FAILURE_PREFIX: &str = "name_task plugin ";
 
+/// The helper's line about a `name_task` plugin stopped by `cause`. The plugin id is the
+/// one part a plugin chooses, so it goes through [`log_safe`]: a line break in an id
+/// cannot start a second line.
+pub fn name_failure_line(plugin: &str, cause: &str) -> String {
+    format!(
+        "{NAME_FAILURE_PREFIX}{} stopped by {cause}",
+        log_safe(plugin)
+    )
+}
+
+/// `text` for one log line: control characters escaped, at most 128 characters kept.
+pub fn log_safe(text: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == 128 {
+            out.push_str("...");
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The daemon's warnings for the helper's lines about `name_task` plugins it could not
 /// run: the plugin and the limit that stopped it.
-fn name_failures(stderr: &str) -> Vec<String> {
+pub fn name_failures(stderr: &str) -> Vec<String> {
     stderr
         .lines()
         .filter(|line| line.starts_with(NAME_FAILURE_PREFIX))
@@ -174,19 +201,57 @@ fn name_failures(stderr: &str) -> Vec<String> {
         .collect()
 }
 
-/// Prints `line` to stderr the first time this process sees it, and says whether it did.
-/// A warning about a cause that repeats on every rename is printed once.
-pub(crate) fn warn_once(line: String) -> bool {
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let first = SEEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(line.clone());
-    if first {
+/// Warns once that the helper could not name a task, so the daemon used its built-in
+/// title. Returns what was printed.
+pub(crate) fn warn_name_fallback(cause: &str) -> Option<String> {
+    warn_once(format!(
+        "vapord: warning: the name_task plugins could not run ({}); using the built-in title",
+        log_safe(cause)
+    ))
+}
+
+/// Distinct warning lines remembered; past this, one line says the rest are suppressed.
+const WARNING_CAP: usize = 256;
+
+#[derive(Default)]
+struct Warnings {
+    seen: std::collections::BTreeSet<String>,
+    full: bool,
+}
+
+impl Warnings {
+    /// What to print for `line`: the line the first time, nothing on a repeat, and once
+    /// the set is full, one line saying further warnings are suppressed, then nothing.
+    fn note(&mut self, line: String) -> Option<String> {
+        if self.seen.contains(&line) {
+            return None;
+        }
+        if self.seen.len() >= WARNING_CAP {
+            if self.full {
+                return None;
+            }
+            self.full = true;
+            return Some(format!(
+                "vapord: warning: {WARNING_CAP} different warnings seen; further warnings suppressed"
+            ));
+        }
+        self.seen.insert(line.clone());
+        Some(line)
+    }
+}
+
+/// Prints `line` to stderr the first time this process sees it, and returns what it
+/// printed. A warning about a cause that repeats on every rename is printed once.
+pub(crate) fn warn_once(line: String) -> Option<String> {
+    static SEEN: std::sync::Mutex<Warnings> = std::sync::Mutex::new(Warnings {
+        seen: std::collections::BTreeSet::new(),
+        full: false,
+    });
+    let printed = SEEN.lock().unwrap_or_else(|e| e.into_inner()).note(line);
+    if let Some(line) = &printed {
         eprintln!("{line}");
     }
-    first
+    printed
 }
 
 /// A naming plugin's answer, less any facet in the daemon's own `vapor.` namespace
@@ -365,7 +430,8 @@ mod art_tests {
     #[test]
     fn a_namer_the_helper_could_not_run_is_logged_once() {
         let stderr = format!(
-            "{NAME_FAILURE_PREFIX}local/test-namer stopped by the step or CPU-time budget\nother output\n"
+            "{}\nother output\n",
+            name_failure_line("local/test-namer", "the step or CPU-time budget")
         );
         let lines = name_failures(&stderr);
         assert_eq!(
@@ -375,8 +441,51 @@ mod art_tests {
                     .to_string()
             ]
         );
-        assert!(warn_once(lines[0].clone()), "the first time is printed");
-        assert!(!warn_once(lines[0].clone()), "a repeat is not");
+        assert_eq!(warn_once(lines[0].clone()), Some(lines[0].clone()));
+        assert_eq!(warn_once(lines[0].clone()), None, "a repeat is not printed");
+    }
+
+    // A plugin id cannot start a second log line or make one unbounded.
+    #[test]
+    fn a_plugin_id_is_escaped_and_cut_in_a_warning() {
+        let line = name_failure_line(
+            "demo/x\nname_task plugin forged stopped by the memory cap",
+            "a script error",
+        );
+        assert_eq!(name_failures(&line).len(), 1, "{line}");
+        assert!(line.starts_with("name_task plugin demo/x\\nname_task plugin forged"));
+        let long = name_failure_line(&"a".repeat(1000), "the memory cap");
+        assert!(long.contains(&format!("{}... stopped by the memory cap", "a".repeat(128))));
+        assert!(long.len() < 200);
+    }
+
+    // The fallback warning from `state.rs` is printed once, with its cause made safe.
+    #[test]
+    fn the_built_in_title_fallback_is_warned_once() {
+        let printed = warn_name_fallback("helper\nexited");
+        assert_eq!(
+            printed.as_deref(),
+            Some(
+                "vapord: warning: the name_task plugins could not run (helper\\nexited); using the built-in title"
+            )
+        );
+        assert_eq!(warn_name_fallback("helper\nexited"), None);
+    }
+
+    #[test]
+    fn warnings_past_the_cap_are_suppressed_with_one_line() {
+        let mut warnings = Warnings::default();
+        for i in 0..WARNING_CAP {
+            assert_eq!(warnings.note(format!("w{i}")), Some(format!("w{i}")));
+        }
+        assert_eq!(warnings.note("w0".into()), None);
+        let suppressed = warnings.note("new".into()).unwrap();
+        assert!(
+            suppressed.ends_with("further warnings suppressed"),
+            "{suppressed}"
+        );
+        assert_eq!(warnings.note("newer".into()), None);
+        assert_eq!(warnings.seen.len(), WARNING_CAP);
     }
 
     #[test]

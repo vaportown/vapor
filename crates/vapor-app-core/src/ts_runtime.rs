@@ -7,9 +7,18 @@
 //!   50 ms of CPU time (`DEFAULT_SLOT_TIMEOUT`), or 1 s of wall time has passed
 //!   (`WALL_BACKSTOP`), whichever comes first. Where the thread's CPU time cannot be read
 //!   (another platform, or a failed clock call), the 50 ms counts wall time instead.
+//!   Both are read only at those calls, so an evaluation can pass either limit by one
+//!   stretch of up to 10,000 steps and the builtins and host calls they make. That
+//!   overrun is bounded in work, not in time: on a thread that gets little CPU it can
+//!   take longer than the limit itself.
 //! - Memory: 64 MB of heap per runtime (`DEFAULT_MAX_MEMORY_BYTES`).
 //! - Blocking: none is possible. There is no I/O or timer, `Atomics.wait` is refused, and
 //!   promise jobs left by the evaluated expression are never run (tests pin both).
+//!
+//! The limits apply to each plugin evaluation, not to a call into the app core. A call
+//! that evaluates several plugins (a slot, a registration) holds the `CoreInner` lock
+//! while it evaluates them one after another: at worst, the number of plugins times
+//! (1 s + the overrun above).
 //!
 //! In `vapord` each evaluation also runs in the `vapor-plugin-host` helper, which the
 //! daemon stops after 3 s for rendering and naming.

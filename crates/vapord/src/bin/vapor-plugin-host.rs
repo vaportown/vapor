@@ -112,10 +112,8 @@ fn main() -> Result<(), String> {
             // from its source or its input.
             for failure in failed {
                 eprintln!(
-                    "{}{} stopped by {}",
-                    vapord::plugin_host::NAME_FAILURE_PREFIX,
-                    failure.plugin,
-                    failure.cause
+                    "{}",
+                    vapord::plugin_host::name_failure_line(&failure.plugin, failure.cause)
                 );
             }
             serde_json::to_value(answer)
