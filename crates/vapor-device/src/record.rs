@@ -11,9 +11,18 @@ pub const SUITE: &str = "vapor-group-v1";
 /// The tag the co-signature input of an immediate recovery key replacement starts with.
 pub const COSIG_TAG: &str = "vapor-group-cosig-v1";
 
-/// The most members a version lists, removed and replaced ones included.
-pub const MAX_MEMBERS: usize = 64;
-/// The most trail ids one member entry adopts.
+/// The tag a device id's hash input starts with.
+pub const DEVICE_ID_TAG: &str = "vapor-device-id-v1";
+/// The tag a wait report's signature input starts with: the signature a device puts on its
+/// verified head (`gh`) everywhere.
+pub const HEAD_TAG: &str = "vapor-head-v1";
+
+/// The most entries a version lists, removed and replaced ones included. Entries are kept
+/// for the life of the group and never compacted, so this bounds the devices a group ever has.
+pub const MAX_MEMBERS: usize = 256;
+/// The most entries a version lists as active.
+pub const MAX_ACTIVE: usize = 64;
+/// The most trail ids one `add` adopts.
 pub const MAX_ADOPTS: usize = 256;
 /// The most bytes one sealed epoch box holds.
 pub const MAX_BOX_BYTES: usize = 512;
@@ -80,16 +89,16 @@ impl Hash {
 }
 
 /// A device id: `dev_` and 26 lowercase Crockford base32 digits holding the first 16 bytes
-/// of SHA-256 over the device's signing key and then its box key.
+/// of SHA-256 over `"vapor-device-id-v1"`, the device's signing key, and then its box key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceId(String);
 
 impl DeviceId {
     /// The id the keys derive.
     pub fn from_keys(sign: &SignKey, boxk: &BoxKey) -> DeviceId {
-        let mut input = [0u8; 64];
-        input[..32].copy_from_slice(&sign.0);
-        input[32..].copy_from_slice(&boxk.0);
+        let mut input = DEVICE_ID_TAG.as_bytes().to_vec();
+        input.extend_from_slice(&sign.0);
+        input.extend_from_slice(&boxk.0);
         let digest = Hash::of(&input);
         DeviceId(format!("dev_{}", base32(&digest.0[..16], 26)))
     }
@@ -278,8 +287,6 @@ pub struct Member {
     /// re-founding brought.
     pub added_by: Option<DeviceId>,
     pub added_at: u64,
-    /// Ascending, no duplicates.
-    pub adopts: Vec<TrailId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -291,7 +298,9 @@ pub struct RecoveryKeys {
 /// Encoding only: the rules of a pending recovery key change are not implemented.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RecoveryPending {
-    pub proposal: Hash,
+    /// The proposing version's hash; `None` in the proposing version itself, which cannot
+    /// hold its own hash.
+    pub proposal: Option<Hash>,
     pub v: u64,
     pub by: DeviceId,
     pub recovery: RecoveryKeys,
@@ -361,8 +370,37 @@ pub struct WaitReport {
     pub device: DeviceId,
     pub v: u64,
     pub hash: Hash,
-    pub rw: Hash,
+    /// The confirmation whose wait the device finished by its own count, or `None`.
+    pub rw: Option<Hash>,
     pub sig: Signature,
+}
+
+impl WaitReport {
+    /// Encoding only. The bytes the device signs: `"vapor-head-v1"` and then the device id,
+    /// `v` as 8 bytes big-endian, the hash, and `rw` (no bytes when there is none), each
+    /// preceded by its length as 4 bytes big-endian.
+    pub fn signature_input(&self) -> Vec<u8> {
+        let mut out = HEAD_TAG.as_bytes().to_vec();
+        let rw: &[u8] = self.rw.as_ref().map_or(&[], |h| &h.0);
+        for field in [
+            self.device.as_str().as_bytes(),
+            &self.v.to_be_bytes(),
+            &self.hash.0,
+            rw,
+        ] {
+            len_prefixed(&mut out, field);
+        }
+        out
+    }
+}
+
+/// `field` preceded by its length as 4 bytes big-endian, so no two splits of the fields give
+/// the same bytes.
+fn len_prefixed(out: &mut Vec<u8>, field: &[u8]) {
+    // Every field here is at most 32 bytes.
+    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(field);
 }
 
 /// A chain position: a version number and that version's hash.
@@ -396,6 +434,9 @@ pub enum Change {
         device: DeviceId,
         via: JoinVia,
         transcript: Hash,
+        /// The trail ids a copied host holds that the relay never received from the original,
+        /// ascending. Recorded only here, never in the member entry or carried forward.
+        adopts: Vec<TrailId>,
     },
     Remove {
         device: DeviceId,
@@ -414,6 +455,8 @@ pub enum Change {
         old: DeviceId,
         via: JoinVia,
         transcript: Hash,
+        /// One entry: the replaced id's, made as for a removal.
+        freeze: Vec<Freeze>,
     },
     ClockRepair {
         r: u64,
@@ -501,10 +544,12 @@ pub struct GroupVersion {
     pub recovery_prev: Option<RecoveryPrev>,
     pub epoch: Epoch,
     pub change: Change,
-    /// A re-founding's own view of the head it was made from; signed in place of `parent`.
+    /// A re-founding's own view of the head it was made from; signed in place of `parent`
+    /// and `v`. `null` in every other kind.
     pub seen: Option<Head>,
     pub signer: Signer,
     /// Encoding only: the recovery key's co-signature on an immediate `recovery_set`.
+    /// `null` in every other version.
     pub cosig: Option<Signature>,
     pub sig: Signature,
 }
@@ -528,11 +573,13 @@ impl GroupVersion {
         }
     }
 
-    /// The bytes the signer signs: `"vapor-group-v1"` and then the canonical record without
-    /// `sig`. A re-founding is appended at whatever head the relay holds, so its `parent` and
-    /// `v` are left out too; it signs `seen` instead.
-    pub fn signature_input(&self) -> Vec<u8> {
+    /// The bytes the signer signs: `"vapor-group-v1"`, the group id (the genesis version's
+    /// hash, or 32 zero bytes in the genesis version itself), and then the canonical record
+    /// without `sig`. A re-founding is appended at whatever head the relay holds, so its
+    /// `parent` and `v` are left out too; it signs `seen` instead.
+    pub fn signature_input(&self, group: &Hash) -> Vec<u8> {
         let mut out = SUITE.as_bytes().to_vec();
+        out.extend_from_slice(&group.0);
         let omit: &[&str] = if matches!(self.change, Change::Refound { .. }) {
             &["parent", "sig", "v"]
         } else {
@@ -543,12 +590,24 @@ impl GroupVersion {
     }
 
     /// Encoding only. The bytes the recovery key co-signs on an immediate `recovery_set`:
-    /// `"vapor-group-cosig-v1"` and the canonical record without `sig` and `cosig`. The
-    /// member's `sig` then covers `cosig`.
-    pub fn cosignature_input(&self) -> Vec<u8> {
+    /// `"vapor-group-cosig-v1"`, the group id, and the canonical record without `sig` and
+    /// `cosig`. The member's `sig` then covers `cosig`.
+    pub fn cosignature_input(&self, group: &Hash) -> Vec<u8> {
         let mut out = COSIG_TAG.as_bytes().to_vec();
+        out.extend_from_slice(&group.0);
         self.value(&["cosig", "sig"]).write(&mut out);
         out
+    }
+
+    /// The id of the epoch this version starts: its own hash, except for a re-founding,
+    /// whose hash depends on where the relay put it; its id is the SHA-256 of its signature
+    /// input, the same wherever it sits.
+    pub fn started_epoch_id(&self, group: &Hash) -> Hash {
+        if matches!(self.change, Change::Refound { .. }) {
+            Hash::of(&self.signature_input(group))
+        } else {
+            self.hash()
+        }
     }
 
     pub(crate) fn value(&self, omit: &[&str]) -> Value {
@@ -570,7 +629,7 @@ impl GroupVersion {
                 self.recovery_pending.as_ref().map_or(Value::Null, |p| {
                     Value::obj(vec![
                         ("by", p.by.value()),
-                        ("proposal", p.proposal.value()),
+                        ("proposal", p.proposal.map_or(Value::Null, |h| h.value())),
                         ("recovery", keys_value(&p.recovery)),
                         ("v", Value::Int(p.v)),
                     ])
@@ -598,13 +657,12 @@ impl GroupVersion {
             ("sig", self.sig.value()),
             ("suite", Value::str(SUITE)),
             ("v", Value::Int(self.v)),
+            ("seen", self.seen.as_ref().map_or(Value::Null, head_value)),
+            (
+                "cosig",
+                self.cosig.as_ref().map_or(Value::Null, Signature::value),
+            ),
         ];
-        if let Some(seen) = &self.seen {
-            pairs.push(("seen", head_value(seen)));
-        }
-        if let Some(cosig) = &self.cosig {
-            pairs.push(("cosig", cosig.value()));
-        }
         pairs.retain(|(key, _)| !omit.contains(key));
         Value::obj(pairs)
     }
@@ -637,15 +695,19 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
     let parent = nullable(top.take("parent")?, |v| Hash::read(v, "parent"))?;
     let refound = int(top.take("refound")?, "refound")?;
     let hlc = Hlc::parse(&string(top.take("hlc")?, "hlc")?).ok_or(DecodeError::Value("hlc"))?;
-    let members = list(top.take("members")?, "members", read_member)?;
+    let members = list(top.take("members")?, "members", MAX_MEMBERS, read_member)?;
     sorted(members.iter().map(|m| &m.device), "members")?;
-    bounded(members.len(), MAX_MEMBERS, "members")?;
+    let active = members
+        .iter()
+        .filter(|m| m.status == Status::Active)
+        .count();
+    bounded(active, MAX_ACTIVE, "members.active")?;
     let recovery = read_keys(top.take("recovery")?, "recovery")?;
     let recovery_pending = nullable(top.take("recovery_pending")?, |value| {
         let mut f = Fields::of(value, "recovery_pending")?;
         let pending = RecoveryPending {
             by: DeviceId::read(f.take("by")?, "recovery_pending")?,
-            proposal: Hash::read(f.take("proposal")?, "recovery_pending")?,
+            proposal: nullable(f.take("proposal")?, |v| Hash::read(v, "recovery_pending"))?,
             recovery: read_keys(f.take("recovery")?, "recovery_pending")?,
             v: int(f.take("v")?, "recovery_pending")?,
         };
@@ -669,11 +731,8 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
         text => Signer::Device(DeviceId::parse(text).ok_or(DecodeError::Value("signer"))?),
     };
     let sig = Signature::read(top.take("sig")?, "sig")?;
-    let seen = top.take_optional("seen").map(read_head).transpose()?;
-    let cosig = top
-        .take_optional("cosig")
-        .map(|value| Signature::read(value, "cosig"))
-        .transpose()?;
+    let seen = nullable(top.take("seen")?, read_head)?;
+    let cosig = nullable(top.take("cosig")?, |value| Signature::read(value, "cosig"))?;
     top.finish()?;
 
     let is_genesis = matches!(change, Change::Genesis);
@@ -697,7 +756,7 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
     {
         refound_names_agree(names, new.as_ref(), &members)?;
     }
-    Ok(GroupVersion {
+    let version = GroupVersion {
         v,
         parent,
         refound,
@@ -712,7 +771,26 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
         signer,
         cosig,
         sig,
-    })
+    };
+    if on(Check::Size) && !leaves_room(&version, bytes.len()) {
+        return Err(DecodeError::NoRoom);
+    }
+    Ok(version)
+}
+
+/// The most bytes the epoch of any version holds: boxes for 64 devices and two recovery keys.
+pub const MAX_EPOCH_BYTES: usize = 70_092;
+/// The most bytes the change of any version holds: an `add` adopting 256 trail ids.
+pub const MAX_CHANGE_BYTES: usize = 34_000;
+
+/// Whether the largest version that could follow this one fits the record cap: this
+/// version's size, less its change and epoch, plus the largest change and epoch. So no
+/// state blocks a later removal, rotation, or re-founding.
+pub(crate) fn leaves_room(version: &GroupVersion, size: usize) -> bool {
+    let change = change_value(&version.change).to_bytes().len();
+    let epoch = epoch_value(&version.epoch).to_bytes().len();
+    size.saturating_sub(change + epoch) + MAX_EPOCH_BYTES + MAX_CHANGE_BYTES
+        <= crate::canon::MAX_RECORD_BYTES
 }
 
 /// Within one re-founding: each named device is listed active, the one new device (if any)
@@ -756,6 +834,14 @@ fn read_change(value: Value) -> Result<Change, DecodeError> {
     let change = match kind.as_str() {
         "genesis" => Change::Genesis,
         "add" => Change::Add {
+            adopts: {
+                let adopts = list(f.take("adopts")?, "change.adopts", MAX_ADOPTS, |v| {
+                    TrailId::parse(&string(v, "change.adopts")?)
+                        .ok_or(DecodeError::Value("change.adopts"))
+                })?;
+                sorted(adopts.iter(), "change.adopts")?;
+                adopts
+            },
             device: DeviceId::read(f.take("device")?, "change.device")?,
             via: join_via(f.take("via")?)?,
             transcript: Hash::read(f.take("transcript")?, "change.transcript")?,
@@ -774,22 +860,27 @@ fn read_change(value: Value) -> Result<Change, DecodeError> {
         },
         "replace" => Change::Replace {
             device: DeviceId::read(f.take("device")?, "change.device")?,
+            freeze: freezes(f.take("freeze")?)?,
             old: DeviceId::read(f.take("old")?, "change.old")?,
             via: join_via(f.take("via")?)?,
             transcript: Hash::read(f.take("transcript")?, "change.transcript")?,
         },
         "clock_repair" => {
-            let counters = list(f.take("counters")?, "change.counters", |value| {
-                let mut c = Fields::of(value, "change.counters")?;
-                let counter = Counter {
-                    device: DeviceId::read(c.take("device")?, "change.counters")?,
-                    ictr: int(c.take("ictr")?, "change.counters")?,
-                };
-                c.finish()?;
-                Ok(counter)
-            })?;
+            let counters = list(
+                f.take("counters")?,
+                "change.counters",
+                MAX_ACTIVE,
+                |value| {
+                    let mut c = Fields::of(value, "change.counters")?;
+                    let counter = Counter {
+                        device: DeviceId::read(c.take("device")?, "change.counters")?,
+                        ictr: int(c.take("ictr")?, "change.counters")?,
+                    };
+                    c.finish()?;
+                    Ok(counter)
+                },
+            )?;
             sorted(counters.iter().map(|c| &c.device), "change.counters")?;
-            bounded(counters.len(), MAX_MEMBERS, "change.counters")?;
             let r = int(f.take("r")?, "change.r")?;
             if r > MAX_STAMP_MS {
                 return Err(DecodeError::Value("change.r"));
@@ -812,12 +903,12 @@ fn read_change(value: Value) -> Result<Change, DecodeError> {
             proposed_at: int(f.take("proposed_at")?, "change.proposed_at")?,
         },
         "recovery_final" => {
-            let reports = list(f.take("reports")?, "change.reports", |value| {
+            let reports = list(f.take("reports")?, "change.reports", MAX_ACTIVE, |value| {
                 let mut r = Fields::of(value, "change.reports")?;
                 let report = WaitReport {
                     device: DeviceId::read(r.take("device")?, "change.reports")?,
                     hash: Hash::read(r.take("hash")?, "change.reports")?,
-                    rw: Hash::read(r.take("rw")?, "change.reports")?,
+                    rw: nullable(r.take("rw")?, |v| Hash::read(v, "change.reports"))?,
                     sig: Signature::read(r.take("sig")?, "change.reports")?,
                     v: int(r.take("v")?, "change.reports")?,
                 };
@@ -825,7 +916,6 @@ fn read_change(value: Value) -> Result<Change, DecodeError> {
                 Ok(report)
             })?;
             sorted(reports.iter().map(|r| &r.device), "change.reports")?;
-            bounded(reports.len(), MAX_MEMBERS, "change.reports")?;
             Change::RecoveryFinal {
                 confirm: Hash::read(f.take("confirm")?, "change.confirm")?,
                 reports,
@@ -850,8 +940,13 @@ fn change_value(change: &Change) -> Value {
             device,
             via,
             transcript,
+            adopts,
         } => vec![
             kind,
+            (
+                "adopts",
+                Value::Arr(adopts.iter().map(|t| Value::str(t.0.clone())).collect()),
+            ),
             ("device", device.value()),
             ("transcript", transcript.value()),
             ("via", Value::str(via.via().name())),
@@ -883,9 +978,11 @@ fn change_value(change: &Change) -> Value {
             old,
             via,
             transcript,
+            freeze,
         } => vec![
             kind,
             ("device", device.value()),
+            ("freeze", freezes_value(freeze)),
             ("old", old.value()),
             ("transcript", transcript.value()),
             ("via", Value::str(via.via().name())),
@@ -946,7 +1043,7 @@ fn change_value(change: &Change) -> Value {
                             Value::obj(vec![
                                 ("device", r.device.value()),
                                 ("hash", r.hash.value()),
-                                ("rw", r.rw.value()),
+                                ("rw", r.rw.map_or(Value::Null, |h| h.value())),
                                 ("sig", r.sig.value()),
                                 ("v", Value::Int(r.v)),
                             ])
@@ -967,15 +1064,6 @@ fn read_member(value: Value) -> Result<Member, DecodeError> {
         added_by: nullable(f.take("added_by")?, |v| {
             DeviceId::read(v, "members.added_by")
         })?,
-        adopts: {
-            let adopts = list(f.take("adopts")?, "members.adopts", |v| {
-                TrailId::parse(&string(v, "members.adopts")?)
-                    .ok_or(DecodeError::Value("members.adopts"))
-            })?;
-            sorted(adopts.iter(), "members.adopts")?;
-            bounded(adopts.len(), MAX_ADOPTS, "members.adopts")?;
-            adopts
-        },
         boxk: BoxKey::read(f.take("box")?, "members.box")?,
         caps: caps(f.take("caps")?, "members.caps")?,
         device: DeviceId::read(f.take("device")?, "members.device")?,
@@ -1010,10 +1098,6 @@ fn member_value(m: &Member) -> Value {
             "added_by",
             m.added_by.as_ref().map_or(Value::Null, DeviceId::value),
         ),
-        (
-            "adopts",
-            Value::Arr(m.adopts.iter().map(|t| Value::str(t.0.clone())).collect()),
-        ),
         ("box", m.boxk.value()),
         ("caps", caps_value(&m.caps)),
         ("device", m.device.value()),
@@ -1032,7 +1116,7 @@ fn read_epoch(value: Value) -> Result<Epoch, DecodeError> {
     let mut f = Fields::of(value, "epoch")?;
     let boxes = match f.take("boxes")? {
         Value::Obj(pairs) => {
-            bounded(pairs.len(), MAX_MEMBERS + 2, "epoch.boxes")?;
+            bounded(pairs.len(), MAX_ACTIVE + 2, "epoch.boxes")?;
             let mut boxes = Vec::with_capacity(pairs.len());
             for (key, value) in pairs {
                 let name = match key.as_str() {
@@ -1106,7 +1190,7 @@ fn head_value(head: &Head) -> Value {
 }
 
 fn freezes(value: Value) -> Result<Vec<Freeze>, DecodeError> {
-    let freeze = list(value, "change.freeze", |value| {
+    let freeze = list(value, "change.freeze", MAX_ACTIVE, |value| {
         let mut f = Fields::of(value, "change.freeze")?;
         let entry = Freeze {
             device: DeviceId::read(f.take("device")?, "change.freeze")?,
@@ -1117,7 +1201,6 @@ fn freezes(value: Value) -> Result<Vec<Freeze>, DecodeError> {
         Ok(entry)
     })?;
     sorted(freeze.iter().map(|f| &f.device), "change.freeze")?;
-    bounded(freeze.len(), MAX_MEMBERS, "change.freeze")?;
     Ok(freeze)
 }
 
@@ -1137,9 +1220,8 @@ fn freezes_value(freeze: &[Freeze]) -> Value {
 }
 
 fn ids(value: Value, field: &'static str) -> Result<Vec<DeviceId>, DecodeError> {
-    let ids = list(value, field, |v| DeviceId::read(v, field))?;
+    let ids = list(value, field, MAX_ACTIVE, |v| DeviceId::read(v, field))?;
     sorted(ids.iter(), field)?;
-    bounded(ids.len(), MAX_MEMBERS, field)?;
     Ok(ids)
 }
 
@@ -1148,7 +1230,7 @@ fn ids_value(ids: &[DeviceId]) -> Value {
 }
 
 fn caps(value: Value, field: &'static str) -> Result<Vec<Cap>, DecodeError> {
-    let caps = list(value, field, |v| {
+    let caps = list(value, field, Cap::ALL.len(), |v| {
         let name = string(v, field)?;
         Cap::ALL
             .into_iter()
@@ -1231,13 +1313,18 @@ fn nullable<T>(
     }
 }
 
+/// A list of at most `max` items, counted before any is read.
 fn list<T>(
     value: Value,
     field: &'static str,
+    max: usize,
     read: impl FnMut(Value) -> Result<T, DecodeError>,
 ) -> Result<Vec<T>, DecodeError> {
     match value {
-        Value::Arr(items) => items.into_iter().map(read).collect(),
+        Value::Arr(items) => {
+            bounded(items.len(), max, field)?;
+            items.into_iter().map(read).collect()
+        }
         _ => Err(DecodeError::Value(field)),
     }
 }

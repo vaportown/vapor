@@ -2,7 +2,7 @@
 //! record needs, read strictly. Values are objects, arrays, strings, non-negative integers,
 //! and `null`. There is no whitespace, keys are in ascending byte order with no duplicates,
 //! integers are decimal digits with no leading zero and at most 2^53 - 1, and strings hold only
-//! printable ASCII other than `"` and `\`, so no string ever needs an escape. For these
+//! printable ASCII (0x20 to 0x7E) other than `"` and `\`, so no string ever needs an escape. For these
 //! values RFC 8785's output is exactly this text (ASCII keys sort the same in UTF-16 code
 //! units and in bytes), so a reader that follows RFC 8785 produces the same bytes.
 
@@ -10,7 +10,10 @@ use crate::DecodeError;
 use crate::check::{Check, on};
 
 /// The largest record accepted, in bytes.
-pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+pub const MAX_RECORD_BYTES: usize = 512 * 1024;
+/// The most items one array or object holds: the longest lists a record has, its member
+/// entries and an `add`'s adopted trail ids. Each field's own bound is checked when the record is read.
+pub(crate) const MAX_ITEMS: usize = crate::record::MAX_MEMBERS;
 /// The deepest nesting a record uses is four; one level of slack.
 pub(crate) const MAX_DEPTH: usize = 5;
 /// The longest string value, in bytes.
@@ -161,6 +164,15 @@ impl Reader<'_> {
         }
     }
 
+    /// Refuses an item past the bound before reading it.
+    fn room(&self, held: usize) -> Result<(), DecodeError> {
+        if on(Check::Bounds) && held >= MAX_ITEMS {
+            Err(DecodeError::TooMany("array"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn object(&mut self, depth: usize) -> Result<Value, DecodeError> {
         self.nest(depth)?;
         self.pos += 1;
@@ -176,6 +188,7 @@ impl Reader<'_> {
                 return Err(DecodeError::Syntax);
             }
             let key = self.string()?;
+            self.room(pairs.len())?;
             if let Some((last, _)) = pairs.last()
                 && on(Check::KeyOrder)
             {
@@ -210,6 +223,7 @@ impl Reader<'_> {
             return Ok(Value::Arr(items));
         }
         loop {
+            self.room(items.len())?;
             items.push(self.value(depth + 1)?);
             self.skip_whitespace()?;
             match self.peek() {
@@ -231,7 +245,7 @@ impl Reader<'_> {
                 None => return Err(DecodeError::Syntax),
                 Some(b'"') => break,
                 Some(byte) => {
-                    if on(Check::StringCharacter) && !(0x21..=0x7e).contains(&byte) || byte == b'\\'
+                    if on(Check::StringCharacter) && !(0x20..=0x7e).contains(&byte) || byte == b'\\'
                     {
                         return Err(DecodeError::StringCharacter);
                     }

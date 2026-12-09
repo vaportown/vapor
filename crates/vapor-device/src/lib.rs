@@ -5,8 +5,8 @@
 //! replaced by a restored copy, a key rotation, a re-founding with the recovery key) is one
 //! version that names its parent by hash and is signed by a device that is a member at that
 //! parent. The relay orders versions and cannot forge one. This crate reads and writes a
-//! version's bytes and judges one version against its parent's state, as pure functions:
-//! no clock, no storage, no network.
+//! version's bytes and judges one version against the chain a device verified, as pure
+//! functions: no clock, no storage, no network.
 //!
 //! What it does not do: seal or open epoch keys (boxes are opaque bytes here, and whether a
 //! box opens to the key `commit` names is left to the device that holds it), apply anything
@@ -28,14 +28,15 @@ mod tests;
 
 pub use canon::{MAX_INTEGER, MAX_RECORD_BYTES};
 pub use record::{
-    BoxKey, BoxName, COSIG_TAG, Cap, Change, Counter, DeviceId, Epoch, Freeze, GroupVersion, Hash,
-    Head, Hlc, HostId, JoinVia, MAX_ADOPTS, MAX_BOX_BYTES, MAX_MEMBERS, MAX_STAMP_MS, Member,
+    BoxKey, BoxName, COSIG_TAG, Cap, Change, Counter, DEVICE_ID_TAG, DeviceId, Epoch, Freeze,
+    GroupVersion, HEAD_TAG, Hash, Head, Hlc, HostId, JoinVia, MAX_ACTIVE, MAX_ADOPTS,
+    MAX_BOX_BYTES, MAX_CHANGE_BYTES, MAX_EPOCH_BYTES, MAX_MEMBERS, MAX_STAMP_MS, Member,
     PresenceKey, RecoveryKeys, RecoveryPending, RecoveryPrev, SUITE, SealedBox, SignKey, Signature,
     Signer, Status, TrailId, Via, WaitReport, decode,
 };
 pub use verify::{
-    Fetch, Invalid, Judgement, NotJudged, ServedAt, ServedVersion, Verified, verify_fetch,
-    verify_genesis, verify_next,
+    ACROSS_COUNT_STEP, Chain, Fetch, Invalid, Judgement, NotJudged, ServedAt, ServedVersion,
+    Verified, verify_fetch, verify_genesis, verify_next,
 };
 
 /// Why bytes are not a group version.
@@ -65,6 +66,7 @@ pub enum DecodeError {
     RefoundNames,
     RefoundNamesReplaced,
     NotCanonical,
+    NoRoom,
 }
 
 impl DecodeError {
@@ -95,6 +97,7 @@ impl DecodeError {
             DecodeError::RefoundNames => "refound-names",
             DecodeError::RefoundNamesReplaced => "refound-names-replaced",
             DecodeError::NotCanonical => "not-canonical",
+            DecodeError::NoRoom => "no-room",
         }
     }
 }

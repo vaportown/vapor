@@ -1,5 +1,5 @@
 //! Verification steps 1 to 5 of a fetched group version, as pure functions of the version
-//! and the state its parent left: extension, signer, state, epoch, and freeze.
+//! and the chain this device verified: extension, signer, state, epoch, and freeze.
 //!
 //! Not here: the served-time check and everything a served time ends (they land with the
 //! recovery wait), the hold of a re-founding that names a device a removal already took out,
@@ -13,6 +13,10 @@ use crate::{
     Signature, Signer, Status, Via,
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
+
+/// How far above the highest count a device accepted a re-founding met across a fork may
+/// go. In order the count is exactly one more than the parent's.
+pub const ACROSS_COUNT_STEP: u64 = 64;
 
 /// The relay's clock when it appended a version, in milliseconds, served beside the record
 /// and outside its signature. Carried as data: nothing here reads it.
@@ -32,6 +36,9 @@ pub struct Verified {
     version: GroupVersion,
     hash: Hash,
     at: ServedAt,
+    group: Hash,
+    forgotten: Vec<Member>,
+    frozen_at_zero: Vec<DeviceId>,
 }
 
 impl Verified {
@@ -54,9 +61,21 @@ impl Verified {
         self.at
     }
 
-    /// The current epoch's id: this version's own hash when it started the epoch.
+    /// The group id: the genesis version's hash.
+    pub fn group_id(&self) -> Hash {
+        self.group
+    }
+
+    /// The current epoch's id. A version that starts an epoch names none; the id is then its
+    /// own hash, or for a re-founding the hash of its signature input.
     pub fn epoch_id(&self) -> Hash {
-        self.version.epoch.eid.unwrap_or(self.hash)
+        match self.version.epoch.eid {
+            Some(eid) => eid,
+            None if matches!(self.version.change, Change::Refound { .. }) => {
+                Hash::of(&self.version.signature_input(&self.group))
+            }
+            None => self.hash,
+        }
     }
 
     /// The members listed active.
@@ -66,6 +85,20 @@ impl Verified {
             .iter()
             .filter(|m| m.status == Status::Active)
     }
+
+    /// A re-founding met across a fork whose `seen` this device could not find: the entries
+    /// this device held that the record does not list. The caller keeps them apart from the
+    /// compared state, as removed, with a freeze at counter 0; their keys are never added
+    /// again and none of their items is accepted.
+    pub fn forgotten(&self) -> &[Member] {
+        &self.forgotten
+    }
+
+    /// A re-founding: the devices that were active before it, that it neither names nor
+    /// freezes, and that are therefore frozen at counter 0 (none of their items is accepted).
+    pub fn frozen_at_zero(&self) -> &[DeviceId] {
+        &self.frozen_at_zero
+    }
 }
 
 /// Why a version that decodes is not valid at its parent.
@@ -74,7 +107,9 @@ pub enum Invalid {
     NotGenesis,
     NotNext,
     WrongParent,
+    NotForward,
     SeenAhead,
+    SeenOffChain,
     SignerNotMember,
     SignerNotEntitled,
     BadSignature,
@@ -84,6 +119,7 @@ pub enum Invalid {
     HostTaken,
     DeviceKnown,
     Target,
+    ReplacesSigner,
     CapsChange,
     Cascade,
     Keep,
@@ -105,7 +141,9 @@ impl Invalid {
             Invalid::NotGenesis => "not-genesis",
             Invalid::NotNext => "not-next",
             Invalid::WrongParent => "wrong-parent",
+            Invalid::NotForward => "not-forward",
             Invalid::SeenAhead => "seen-ahead",
+            Invalid::SeenOffChain => "seen-off-chain",
             Invalid::SignerNotMember => "signer-not-member",
             Invalid::SignerNotEntitled => "signer-not-entitled",
             Invalid::BadSignature => "bad-signature",
@@ -115,6 +153,7 @@ impl Invalid {
             Invalid::HostTaken => "host-taken",
             Invalid::DeviceKnown => "device-known",
             Invalid::Target => "target",
+            Invalid::ReplacesSigner => "replaces-signer",
             Invalid::CapsChange => "caps-change",
             Invalid::Cascade => "cascade-differs",
             Invalid::Keep => "keep-not-in-cascade",
@@ -150,7 +189,9 @@ impl NotJudged {
     }
 }
 
-/// The outcome of judging one version.
+/// The outcome of judging one version. The class (valid, invalid, refused at decode, not
+/// judged) is what a second implementation must match; the reason inside depends on the
+/// order checks run in and is informative.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Judgement {
     Valid(Box<Verified>),
@@ -173,11 +214,91 @@ impl Judgement {
     }
 }
 
-/// What a fetch left: the last version that verified, how many of the served versions it
-/// applied, and why it stopped, if it did. A version that fails is never the head.
+/// The versions this device verified that it knows lie on the way to its head, ascending,
+/// and the group id. After a re-founding met across a fork, only what the re-founding binds
+/// is kept: the versions up to its `seen`, when this device held `seen`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    group: Hash,
+    versions: Vec<Verified>,
+}
+
+/// Where a re-founding's `seen` is, seen from this device's chain.
+enum Located<'a> {
+    /// A version this device verified, on the way to its head.
+    On(&'a Verified),
+    /// This device holds another version at that number.
+    Off,
+    /// This device holds no version at that number.
+    Unknown,
+}
+
+impl Chain {
+    /// A chain of one verified genesis.
+    pub fn start(served: ServedVersion<'_>) -> Result<Chain, Judgement> {
+        match verify_genesis(served) {
+            Judgement::Valid(genesis) => Ok(Chain {
+                group: genesis.hash,
+                versions: vec![*genesis],
+            }),
+            other => Err(other),
+        }
+    }
+
+    pub fn head(&self) -> &Verified {
+        // A chain is never empty: it starts at a genesis and only grows or keeps its head.
+        &self.versions[self.versions.len() - 1]
+    }
+
+    pub fn group_id(&self) -> Hash {
+        self.group
+    }
+
+    pub fn versions(&self) -> &[Verified] {
+        &self.versions
+    }
+
+    fn locate(&self, seen: Head) -> Located<'_> {
+        match self.versions.iter().find(|known| known.version.v == seen.v) {
+            Some(known) if known.hash == seen.hash => Located::On(known),
+            Some(_) => Located::Off,
+            None if seen.v > self.head().version.v => Located::Off,
+            None => Located::Unknown,
+        }
+    }
+
+    /// The chain with `next` as its head: appended in order, or after a re-founding met
+    /// across a fork, the versions up to the `seen` it binds and then the re-founding.
+    fn extended(&self, next: Verified, across: bool) -> Chain {
+        let mut versions = if across {
+            match next.version.seen.map(|seen| self.locate(seen)) {
+                Some(Located::On(at)) => {
+                    let v = at.version.v;
+                    self.versions
+                        .iter()
+                        .filter(|known| known.version.v <= v)
+                        .cloned()
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            self.versions.clone()
+        };
+        versions.push(next);
+        Chain {
+            group: self.group,
+            versions,
+        }
+    }
+}
+
+/// What a fetch left: the chain up to the last version that verified, how many of the
+/// served versions it applied, and why it stopped, if it did. A version that fails is never
+/// the head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
-    pub head: Verified,
+    pub chain: Chain,
     pub applied: usize,
     pub stopped: Option<Judgement>,
 }
@@ -187,7 +308,14 @@ enum Stop {
     NotJudged(NotJudged),
 }
 
-type Step = Result<(), Stop>;
+type Step<T = ()> = Result<T, Stop>;
+
+/// What judging a re-founding learned beyond its verdict.
+#[derive(Default)]
+struct Learned {
+    forgotten: Vec<Member>,
+    frozen_at_zero: Vec<DeviceId>,
+}
 
 fn require(check: Check, ok: bool, why: Invalid) -> Step {
     if on(check) && !ok {
@@ -197,13 +325,24 @@ fn require(check: Check, ok: bool, why: Invalid) -> Step {
     }
 }
 
-fn finish(version: GroupVersion, at: ServedAt, judged: Step) -> Judgement {
+fn finish(version: GroupVersion, at: ServedAt, group: Hash, judged: Step<Learned>) -> Judgement {
     match judged {
-        Ok(()) => Judgement::Valid(Box::new(Verified {
-            hash: version.hash(),
-            version,
-            at,
-        })),
+        Ok(learned) => {
+            let hash = version.hash();
+            Judgement::Valid(Box::new(Verified {
+                // The genesis version is its own group.
+                group: if matches!(version.change, Change::Genesis) {
+                    hash
+                } else {
+                    group
+                },
+                hash,
+                version,
+                at,
+                forgotten: learned.forgotten,
+                frozen_at_zero: learned.frozen_at_zero,
+            }))
+        }
         Err(Stop::Invalid(why)) => Judgement::Invalid(why),
         Err(Stop::NotJudged(what)) => Judgement::NotJudged(what),
     }
@@ -215,8 +354,8 @@ pub fn verify_genesis(served: ServedVersion<'_>) -> Judgement {
         Ok(version) => version,
         Err(e) => return Judgement::Decode(e),
     };
-    let judged = judge_genesis(&version);
-    finish(version, served.at, judged)
+    let judged = judge_genesis(&version).map(|()| Learned::default());
+    finish(version, served.at, Hash::EMPTY, judged)
 }
 
 fn judge_genesis(version: &GroupVersion) -> Step {
@@ -238,11 +377,10 @@ fn judge_genesis(version: &GroupVersion) -> Step {
         version.members.len() == 1
             && first.status == Status::Active
             && first.via == Via::Genesis
-            && first.added_by.is_none()
-            && first.added_at == 1
-            && first.adopts.is_empty(),
+            && first.added_by.is_none(),
         Invalid::Members,
     )?;
+    require(Check::AddedAt, first.added_at == 1, Invalid::Members)?;
     require(
         Check::DeviceKeys,
         keys_derive_id(first),
@@ -253,7 +391,8 @@ fn judge_genesis(version: &GroupVersion) -> Step {
         version.signer == Signer::Device(first.device.clone()),
         Invalid::SignerNotMember,
     )?;
-    signature(&first.sign, version)?;
+    // The genesis version's group id is 32 zero bytes: it cannot hold its own hash.
+    signature(&first.sign, version, &Hash::EMPTY)?;
     require(Check::Count, version.refound == 0, Invalid::Count)?;
     require(
         Check::RecoveryState,
@@ -263,17 +402,18 @@ fn judge_genesis(version: &GroupVersion) -> Step {
     epoch_starts(version)
 }
 
-/// Judges `served` as the version after `parent` (verification steps 1 to 5).
-pub fn verify_next(parent: &Verified, served: ServedVersion<'_>) -> Judgement {
+/// Judges `served` as the version after the chain's head (verification steps 1 to 5).
+pub fn verify_next(chain: &Chain, served: ServedVersion<'_>) -> Judgement {
     let version = match decode(served.record) {
         Ok(version) => version,
         Err(e) => return Judgement::Decode(e),
     };
-    let judged = judge_next(parent, &version);
-    finish(version, served.at, judged)
+    let judged = judge_next(chain, &version);
+    finish(version, served.at, chain.group, judged)
 }
 
-fn judge_next(parent: &Verified, version: &GroupVersion) -> Step {
+fn judge_next(chain: &Chain, version: &GroupVersion) -> Step<Learned> {
+    let parent = chain.head();
     not_judged(parent, version)?;
     require(
         Check::Extends,
@@ -285,7 +425,11 @@ fn judge_next(parent: &Verified, version: &GroupVersion) -> Step {
         version.parent == Some(parent.hash),
         Invalid::WrongParent,
     )?;
-    judge_change(parent, version)
+    if matches!(version.change, Change::Refound { .. }) {
+        judge_refound(chain, version, false)
+    } else {
+        judge_change(parent, version, &chain.group).map(|()| Learned::default())
+    }
 }
 
 fn not_judged(parent: &Verified, version: &GroupVersion) -> Step {
@@ -300,32 +444,32 @@ fn not_judged(parent: &Verified, version: &GroupVersion) -> Step {
     Ok(())
 }
 
-/// Judges served versions in order from `head`, step 1's way: each must extend the last one
-/// verified, except a re-founding signed with the current recovery key whose count is higher
-/// than any accepted. The first version that fails stops the fetch and leaves the head where
-/// it was.
-pub fn verify_fetch(head: &Verified, served: &[ServedVersion<'_>]) -> Fetch {
-    let mut current = head.clone();
+/// Judges served versions in order from the chain's head, step 1's way: each must extend
+/// the last one verified, except a re-founding signed with the current recovery key whose
+/// count is above any accepted (met across a fork). The first version that fails stops the
+/// fetch and leaves the head where it was.
+pub fn verify_fetch(chain: &Chain, served: &[ServedVersion<'_>]) -> Fetch {
+    let mut current = chain.clone();
     for (applied, item) in served.iter().enumerate() {
-        let judgement = match decode(item.record) {
-            Err(e) => Judgement::Decode(e),
+        let (judgement, across) = match decode(item.record) {
+            Err(e) => (Judgement::Decode(e), false),
             Ok(version) => {
                 let across = matches!(version.change, Change::Refound { .. })
-                    && version.parent != Some(current.hash);
+                    && version.parent != Some(current.head().hash);
                 let judged = if across {
-                    not_judged(&current, &version)
+                    not_judged(current.head(), &version)
                         .and_then(|()| judge_refound(&current, &version, true))
                 } else {
                     judge_next(&current, &version)
                 };
-                finish(version, item.at, judged)
+                (finish(version, item.at, current.group, judged), across)
             }
         };
         match judgement {
-            Judgement::Valid(next) => current = *next,
+            Judgement::Valid(next) => current = current.extended(*next, across),
             stopped => {
                 return Fetch {
-                    head: current,
+                    chain: current,
                     applied,
                     stopped: Some(stopped),
                 };
@@ -334,16 +478,13 @@ pub fn verify_fetch(head: &Verified, served: &[ServedVersion<'_>]) -> Fetch {
     }
     Fetch {
         applied: served.len(),
-        head: current,
+        chain: current,
         stopped: None,
     }
 }
 
-fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
+fn judge_change(parent: &Verified, version: &GroupVersion, group: &Hash) -> Step {
     let state = &parent.version;
-    if let Change::Refound { .. } = version.change {
-        return judge_refound(parent, version, false);
-    }
     let Signer::Device(signer_id) = &version.signer else {
         return Err(Stop::Invalid(Invalid::SignerNotMember));
     };
@@ -362,7 +503,7 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
         _ => approves,
     };
     require(Check::SignerEntitled, entitled, Invalid::SignerNotEntitled)?;
-    signature(&signer.sign, version)?;
+    signature(&signer.sign, version, group)?;
     require(
         Check::Count,
         version.refound == state.refound,
@@ -400,7 +541,7 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
                 status: Status::Active,
                 via: via.via(),
                 added_by: Some(signer_id.clone()),
-                added_at: version.v,
+                added_at: added_at(version.v, new),
                 ..new.clone()
             };
             let mut members = state.members.clone();
@@ -409,13 +550,22 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
             epoch_carried(parent, version, vec![BoxName::Device(device.clone())])
         }
         Change::Replace {
-            device, old, via, ..
+            device,
+            old,
+            via,
+            freeze,
+            ..
         } => {
             let old_entry = entry(&state.members, old).filter(|m| m.status == Status::Active);
             require(Check::Target, old_entry.is_some(), Invalid::Target)?;
             let Some(old_entry) = entry(&state.members, old) else {
                 return Err(Stop::Invalid(Invalid::Target));
             };
+            require(
+                Check::ReplaceSelf,
+                old != signer_id,
+                Invalid::ReplacesSigner,
+            )?;
             require(
                 Check::NewDevice,
                 entry(&state.members, device).is_none(),
@@ -428,12 +578,15 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
                 Invalid::CapsNotSubset,
             )?;
             let expected = Member {
-                host: old_entry.host.clone(),
+                host: if on(Check::ReplaceHost) {
+                    old_entry.host.clone()
+                } else {
+                    new.host.clone()
+                },
                 status: Status::Active,
                 via: via.via(),
                 added_by: Some(signer_id.clone()),
-                added_at: version.v,
-                adopts: Vec::new(),
+                added_at: added_at(version.v, new),
                 ..new.clone()
             };
             let mut members = with_status(&state.members, |m| {
@@ -441,13 +594,12 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
             });
             members.push(expected);
             members_equal(version, members)?;
-            // A restored device whose old key lived in a copyable store needs a new epoch;
-            // the record says which by starting one or not.
-            if version.epoch.eid.is_none() {
-                epoch_starts(version)
-            } else {
-                epoch_carried(parent, version, vec![BoxName::Device(device.clone())])
+            if on(Check::ReplaceFreeze) {
+                freeze_covers(freeze, std::slice::from_ref(old))?;
             }
+            // Nothing in the record can show where the old key lived, so every replacement
+            // starts an epoch.
+            epoch_starts(version)
         }
         Change::Remove {
             device,
@@ -564,13 +716,34 @@ fn judge_change(parent: &Verified, version: &GroupVersion) -> Step {
     }
 }
 
-/// A re-founding, judged at the state it was appended after. `across` is step 1's exception:
-/// the version does not extend this device's head, so only what this device can know is
-/// judged (the devices it names against its own chain, the new device, the recovery key,
-/// the count, and the epoch); entries for devices it does not name come from a chain this
-/// device never verified and are not compared.
-fn judge_refound(parent: &Verified, version: &GroupVersion, across: bool) -> Step {
-    let state = &parent.version;
+/// A new entry's `added_at` is its version's `v`. A test's mutant takes the record's word.
+fn added_at(v: u64, new: &Member) -> u64 {
+    if on(Check::AddedAt) { v } else { new.added_at }
+}
+
+/// The count rule. In order, a re-founding's count is exactly one more than the parent's
+/// (the highest on the chain, since counts never fall). Across a fork this device cannot see
+/// the chain's count: it takes one above the highest it accepted by 1 to 64.
+fn count_holds(accepted: u64, count: u64, across: bool) -> bool {
+    if across {
+        let limit = if on(Check::CountAcross) {
+            ACROSS_COUNT_STEP
+        } else {
+            u64::MAX
+        };
+        count > accepted && count - accepted <= limit
+    } else {
+        count == accepted + 1
+    }
+}
+
+/// A re-founding. In order (`across` false) it extends the head; across a fork (step 1's
+/// exception) the relay put it after a head this device does not hold. Either way it is
+/// judged against the state at its `seen` when this device holds `seen`, and otherwise by
+/// what this device can know: its own entries are kept and none is named back to life.
+fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Learned> {
+    let head = chain.head();
+    let state = &head.version;
     let Change::Refound {
         names,
         new,
@@ -580,32 +753,49 @@ fn judge_refound(parent: &Verified, version: &GroupVersion, across: bool) -> Ste
     else {
         return Err(Stop::Invalid(Invalid::NotNext));
     };
-    if !across {
-        require(
-            Check::Extends,
-            version.v == state.v + 1 && version.parent == Some(parent.hash),
-            Invalid::NotNext,
-        )?;
-        require(
-            Check::Extends,
-            version.seen.is_some_and(|seen| seen.v <= state.v),
-            Invalid::SeenAhead,
-        )?;
-    }
+    // Decode makes every re-founding carry `seen`.
+    let Some(seen) = version.seen else {
+        return Err(Stop::Invalid(Invalid::SeenAhead));
+    };
     require(
         Check::Count,
-        version.refound > state.refound,
+        count_holds(state.refound, version.refound, across),
         Invalid::Count,
     )?;
-    signature(&state.recovery.sign, version)?;
+    if across {
+        require(Check::HeadForward, version.v > state.v, Invalid::NotForward)?;
+    } else {
+        require(Check::Extends, seen.v <= state.v, Invalid::SeenAhead)?;
+    }
+    signature(&state.recovery.sign, version, &chain.group)?;
+    let located = chain.locate(seen);
+    if !across && matches!(located, Located::Off) {
+        require(Check::SeenOnChain, false, Invalid::SeenOffChain)?;
+    }
+    let base = match located {
+        Located::On(at) => Some(&at.version),
+        Located::Off | Located::Unknown => None,
+    };
+    // What the named set and the recovery fields are judged against: the state at `seen`,
+    // or this device's own state when it does not hold `seen`.
+    let known = base.unwrap_or(state);
     for name in names {
-        match entry(&state.members, name) {
-            None => require(Check::RefoundNamed, false, Invalid::RefoundNotMember)?,
-            Some(m) => require(
-                Check::RefoundNamed,
-                m.status != Status::Replaced,
-                Invalid::RefoundNamesReplaced,
-            )?,
+        match entry(&known.members, name) {
+            None if base.is_some() => {
+                require(Check::RefoundNamed, false, Invalid::RefoundNotMember)?;
+            }
+            None => {
+                // Off this device's chain: a device it never held. Its keys must be its id.
+                new_entry(version, name)?;
+            }
+            Some(m) => {
+                let now = entry(&state.members, name).map_or(m.status, |n| n.status);
+                require(
+                    Check::RefoundNamed,
+                    m.status != Status::Replaced && now != Status::Replaced,
+                    Invalid::RefoundNamesReplaced,
+                )?;
+            }
         }
     }
     let new_member = match new {
@@ -619,7 +809,7 @@ fn judge_refound(parent: &Verified, version: &GroupVersion, across: bool) -> Ste
             let new = new_entry(version, id)?;
             require(
                 Check::HostFree,
-                !state
+                !version
                     .members
                     .iter()
                     .any(|m| names.contains(&m.device) && m.host == new.host),
@@ -629,37 +819,25 @@ fn judge_refound(parent: &Verified, version: &GroupVersion, across: bool) -> Ste
                 status: Status::Active,
                 via: Via::Recovery,
                 added_by: None,
-                added_at: version.seen.map_or(0, |seen| seen.v + 1),
-                adopts: Vec::new(),
+                added_at: seen.v + 1,
                 ..new.clone()
             })
         }
     };
     require(
         Check::RecoveryState,
-        version.recovery == recovery.clone().unwrap_or_else(|| state.recovery.clone())
-            && version.recovery_pending.is_none()
-            && version.recovery_prev == state.recovery_prev,
+        version.recovery == recovery.clone().unwrap_or_else(|| known.recovery.clone())
+            && version.recovery_prev == known.recovery_prev,
         Invalid::RecoveryState,
     )?;
-    if across {
-        // Each named entry is this device's own record of it, made active again.
-        let named_agree = names.iter().all(|name| {
-            entry(&state.members, name).map(|m| Member {
-                status: Status::Active,
-                ..m.clone()
-            }) == entry(&version.members, name).cloned()
-        });
-        let new_agrees = new_member
-            .as_ref()
-            .is_none_or(|m| entry(&version.members, &m.device) == Some(m));
-        require(Check::Members, named_agree && new_agrees, Invalid::Members)?;
-        require(
-            Check::Freeze,
-            freeze.iter().all(|f| !names.contains(&f.device)) && empty_hash_rule(freeze),
-            Invalid::Freeze,
-        )?;
-    } else {
+    require(
+        Check::RefoundPending,
+        version.recovery_pending.is_none(),
+        Invalid::RecoveryState,
+    )?;
+    let mut learned = Learned::default();
+    if !across && base.is_some() {
+        // In order with `seen` held: the whole list is recomputed from the parent.
         let mut members = with_status(&state.members, |m| {
             if names.contains(&m.device) {
                 Some(Status::Active)
@@ -671,15 +849,83 @@ fn judge_refound(parent: &Verified, version: &GroupVersion, across: bool) -> Ste
         });
         members.extend(new_member);
         members_equal(version, members)?;
-        let dropped: Vec<DeviceId> = state
-            .members
-            .iter()
-            .filter(|m| m.status == Status::Active && !names.contains(&m.device))
-            .map(|m| m.device.clone())
-            .collect();
-        freeze_covers(freeze, &dropped)?;
+    } else {
+        // Across a fork, or `seen` in a stretch this device skipped: every entry this device
+        // holds is kept with its keys, and none is named back from `replaced`, or from
+        // `removed` unless the state at `seen` listed it. The new device is exactly as
+        // derived.
+        if on(Check::AcrossNew)
+            && let Some(expected) = &new_member
+        {
+            require(
+                Check::Members,
+                entry(&version.members, &expected.device) == Some(expected),
+                Invalid::Members,
+            )?;
+        }
+        for own in &state.members {
+            let Some(listed) = entry(&version.members, &own.device) else {
+                if base.is_some() {
+                    // `seen` is on this device's chain, so the record holds every entry.
+                    require(Check::AcrossEntries, false, Invalid::Members)?;
+                } else {
+                    learned.forgotten.push(own.clone());
+                }
+                continue;
+            };
+            let same_keys = listed.sign == own.sign && listed.boxk == own.boxk;
+            let named = names.contains(&own.device);
+            let at_seen = base.and_then(|b| entry(&b.members, &own.device));
+            let status_kept = match own.status {
+                Status::Replaced => listed.status == Status::Replaced,
+                // A removed entry comes back only when the state at `seen` had it.
+                Status::Removed => listed.status == Status::Removed || (named && at_seen.is_some()),
+                Status::Active => {
+                    listed.status
+                        == if named {
+                            Status::Active
+                        } else {
+                            Status::Removed
+                        }
+                }
+            };
+            require(
+                Check::AcrossEntries,
+                same_keys && listed.host == own.host && status_kept,
+                Invalid::Members,
+            )?;
+        }
     }
-    epoch_starts(version)
+    // The freeze: one entry for each device active at `seen` that is not named. Devices
+    // active at the parent but not at `seen`, and not named, are dropped at counter 0.
+    match base {
+        Some(at_seen) => {
+            let dropped: Vec<DeviceId> = at_seen
+                .members
+                .iter()
+                .filter(|m| m.status == Status::Active && !names.contains(&m.device))
+                .map(|m| m.device.clone())
+                .collect();
+            freeze_covers(freeze, &dropped)?;
+        }
+        None => require(
+            Check::Freeze,
+            freeze.iter().all(|f| !names.contains(&f.device)) && empty_hash_rule(freeze),
+            Invalid::Freeze,
+        )?,
+    }
+    learned.frozen_at_zero = state
+        .members
+        .iter()
+        .filter(|m| {
+            m.status == Status::Active
+                && !names.contains(&m.device)
+                && !freeze.iter().any(|f| f.device == m.device)
+        })
+        .map(|m| m.device.clone())
+        .collect();
+    epoch_starts(version)?;
+    Ok(learned)
 }
 
 fn entry<'a>(members: &'a [Member], id: &DeviceId) -> Option<&'a Member> {
@@ -723,19 +969,29 @@ fn members_equal(version: &GroupVersion, mut expected: Vec<Member>) -> Step {
 }
 
 /// Every active device, other than the signer, whose line of adders reaches the target
-/// before it reaches the signer. The line passes through removed and replaced entries.
+/// before it reaches the signer. The line passes through removed and replaced entries. A
+/// device leaving on its own (target and signer the same) has no cascade.
 fn cascade_of(members: &[Member], target: &DeviceId, signer: &DeviceId) -> Vec<DeviceId> {
+    if on(Check::Leaving) && target == signer {
+        return Vec::new();
+    }
+    // A test's mutant takes only the target's own additions.
+    let steps = if on(Check::CascadeLine) {
+        members.len()
+    } else {
+        1
+    };
     let mut out: Vec<DeviceId> = members
         .iter()
         .filter(|m| m.status == Status::Active && &m.device != signer && &m.device != target)
         .filter(|m| {
             let mut adder = m.added_by.as_ref();
             // A line is at most as long as the list; a longer one is a cycle.
-            for _ in 0..members.len() {
+            for _ in 0..steps {
                 match adder {
                     None => return false,
-                    Some(a) if a == signer => return false,
                     Some(a) if a == target => return true,
+                    Some(a) if a == signer => return false,
                     Some(a) => adder = entry(members, a).and_then(|m| m.added_by.as_ref()),
                 }
             }
@@ -759,18 +1015,24 @@ fn freeze_covers(freeze: &[Freeze], leaving: &[DeviceId]) -> Step {
     )
 }
 
-/// A device that signed no item freezes at counter 0, whose hash is the empty hash; a device
-/// that signed one never freezes at the empty hash.
+/// A device that signed no item freezes at counter 0, whose hash is the empty hash (32 zero
+/// bytes); a device that signed one never freezes at the empty hash.
 fn empty_hash_rule(freeze: &[Freeze]) -> bool {
     freeze
         .iter()
         .all(|f| (f.ictr == 0) == (f.ihash == Hash::EMPTY))
 }
 
-fn signature(key: &SignKey, version: &GroupVersion) -> Step {
+fn signature(key: &SignKey, version: &GroupVersion, group: &Hash) -> Step {
+    // A test's mutant signs without the group id.
+    let group = if on(Check::GroupId) {
+        group
+    } else {
+        &Hash::EMPTY
+    };
     require(
         Check::Signature,
-        verify_ed25519(key, &version.signature_input(), &version.sig),
+        verify_ed25519(key, &version.signature_input(group), &version.sig),
         Invalid::BadSignature,
     )
 }
@@ -781,9 +1043,9 @@ fn verify_ed25519(key: &SignKey, message: &[u8], sig: &Signature) -> bool {
         .is_ok()
 }
 
-/// A version that starts an epoch leaves its id empty (its own hash is the id) and boxes the
-/// key to exactly the members it leaves active, the recovery key, and the previous recovery
-/// key while one is held.
+/// A version that starts an epoch leaves its id empty (the id is its own hash, or for a
+/// re-founding the hash of its signature input) and boxes the key to exactly the members it
+/// leaves active, the recovery key, and the previous recovery key while one is held.
 fn epoch_starts(version: &GroupVersion) -> Step {
     require(
         Check::EpochStart,

@@ -47,11 +47,24 @@ pub(crate) enum Check {
     Freeze,
     Counters,
     RefoundNamed,
+    CascadeLine,
+    Leaving,
+    AddedAt,
+    ReplaceHost,
+    ReplaceSelf,
+    ReplaceFreeze,
+    RefoundPending,
+    AcrossNew,
+    AcrossEntries,
+    SeenOnChain,
+    HeadForward,
+    CountAcross,
+    GroupId,
 }
 
 impl Check {
     #[cfg(test)]
-    pub(crate) const ALL: [Check; 38] = [
+    pub(crate) const ALL: [Check; 51] = [
         Check::Size,
         Check::Depth,
         Check::Whitespace,
@@ -90,6 +103,19 @@ impl Check {
         Check::Freeze,
         Check::Counters,
         Check::RefoundNamed,
+        Check::CascadeLine,
+        Check::Leaving,
+        Check::AddedAt,
+        Check::ReplaceHost,
+        Check::ReplaceSelf,
+        Check::ReplaceFreeze,
+        Check::RefoundPending,
+        Check::AcrossNew,
+        Check::AcrossEntries,
+        Check::SeenOnChain,
+        Check::HeadForward,
+        Check::CountAcross,
+        Check::GroupId,
     ];
 }
 

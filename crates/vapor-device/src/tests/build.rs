@@ -86,7 +86,6 @@ impl Dev {
             via,
             added_by: added_by.map(|d| d.id.clone()),
             added_at: at,
-            adopts: Vec::new(),
         }
     }
 }
@@ -205,8 +204,23 @@ pub(crate) fn sort(mut members: Vec<Member>) -> Vec<Member> {
     members
 }
 
+thread_local! {
+    /// The group id the versions built here sign under: the last genesis built.
+    static GROUP: std::cell::Cell<Hash> = const { std::cell::Cell::new(Hash::EMPTY) };
+}
+
+/// The group id a version signs under: 32 zero bytes in a genesis, the last genesis
+/// built's hash otherwise.
+pub(crate) fn group_of(version: &GroupVersion) -> Hash {
+    if matches!(version.change, Change::Genesis) {
+        Hash::EMPTY
+    } else {
+        GROUP.with(|g| g.get())
+    }
+}
+
 pub(crate) fn sign(mut version: GroupVersion, key: &Key) -> GroupVersion {
-    version.sig = key.sign(&version.signature_input());
+    version.sig = key.sign(&version.signature_input(&group_of(&version)));
     version
 }
 
@@ -239,7 +253,10 @@ pub(crate) fn genesis(cast: &Cast) -> GroupVersion {
         cosig: None,
         sig: Signature([0; 64]),
     };
-    sign(version, &cast.mac1.key)
+    let genesis = sign(version, &cast.mac1.key);
+    let group = genesis.hash();
+    GROUP.with(|g| g.set(group));
+    genesis
 }
 
 /// The version after `parent` with the given change, members, and epoch, signed by `by`.
@@ -282,6 +299,7 @@ pub(crate) fn add(
         device: new.id.clone(),
         via,
         transcript: Hash::of(format!("join transcript {}", new.id.as_str()).as_bytes()),
+        adopts: Vec::new(),
     };
     let epoch = carried(parent, &[&new.id]);
     next(parent, change, members, epoch, by)
@@ -383,21 +401,17 @@ pub(crate) fn replace(
     old: &DeviceId,
     new: &Dev,
     caps: &[Cap],
-    rotates: bool,
 ) -> GroupVersion {
     let mut members = set_status(&parent.members, &[old], Status::Replaced);
     members.push(new.member(caps, Via::Code, Some(by), parent.v + 1));
     let members = sort(members);
-    let epoch = if rotates {
-        new_epoch(parent.v + 1, &members, false)
-    } else {
-        carried(parent, &[&new.id])
-    };
+    let epoch = new_epoch(parent.v + 1, &members, false);
     let change = Change::Replace {
         device: new.id.clone(),
         old: old.clone(),
         via: JoinVia::Code,
         transcript: Hash::of(format!("join transcript {}", new.id.as_str()).as_bytes()),
+        freeze: freeze_for(&[old]),
     };
     next(parent, change, members, epoch, by)
 }
@@ -468,7 +482,8 @@ pub(crate) fn refound(
         entry.added_by = None;
         members.push(entry);
     }
-    let dropped: Vec<&DeviceId> = parent
+    // The freeze covers the devices active at `seen` that are not named.
+    let dropped: Vec<&DeviceId> = seen
         .members
         .iter()
         .filter(|m| m.status == Status::Active && !names.contains(&&m.device))
@@ -521,10 +536,14 @@ pub(crate) fn recovery_kind(
         if immediate {
             version.recovery = recovery;
             version.epoch = new_epoch(version.v, &version.members, false);
-            version.cosig = Some(cast.recovery.sign(&version.cosignature_input()));
+            version.cosig = Some(
+                cast.recovery
+                    .sign(&version.cosignature_input(&group_of(&version))),
+            );
         } else {
             version.recovery_pending = Some(RecoveryPending {
-                proposal: Hash::of(b"placeholder: the proposing version is this one"),
+                // Null in the proposing version, which cannot hold its own hash.
+                proposal: None,
                 v: version.v,
                 by: by.id.clone(),
                 recovery,
@@ -532,4 +551,17 @@ pub(crate) fn recovery_kind(
         }
     }
     sign(version, &by.key)
+}
+
+/// Encoding only: what a device signs in a wait report on `head`, naming the confirmation
+/// "confirmation".
+pub(crate) fn report_input(device: &DeviceId, head: &GroupVersion) -> Vec<u8> {
+    WaitReport {
+        device: device.clone(),
+        v: head.v,
+        hash: head.hash(),
+        rw: Some(Hash::of(b"confirmation")),
+        sig: Signature([0; 64]),
+    }
+    .signature_input()
 }

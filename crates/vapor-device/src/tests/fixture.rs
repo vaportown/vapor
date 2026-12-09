@@ -11,7 +11,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "71f5d863f6f5950e3001bee4fc94b5faeffd3123283334eb70ea1468a0527cda";
+const FIXTURE_SHA256: &str = "af4d09101e646cc47ae30392a96951462e729e226f30ca7e71d5b33ef5909259";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -97,7 +97,22 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         None,
     );
     // replaced: the phone restored from a backup comes back as a new incarnation.
-    let v4p = replace(&v3, &c.mac1, &c.phone.id, &c.phone2, &phone_caps, true);
+    let v4p = replace(&v3, &c.mac1, &c.phone.id, &c.phone2, &phone_caps);
+    // deep: Mac 2 (added by the phone) adds the Linux host, so removing the phone cascades
+    // through two adders.
+    let v4d = add(&v3, &c.mac2, &c.linux, &[Cap::Approves], JoinVia::Code);
+    // adopted: two copies that each adopt 256 trail ids of the longest length.
+    let adopting = |parent: &GroupVersion, by: &Dev, new: &Dev, tag: &str| {
+        let mut v = add(parent, by, new, &[Cap::FullReplica], JoinVia::Code);
+        if let Change::Add { adopts, .. } = &mut v.change {
+            *adopts = (0..MAX_ADOPTS)
+                .map(|i| TrailId::parse(&format!("{tag}{i:04}{}", "t".repeat(123))).unwrap())
+                .collect();
+        }
+        sign(v, &by.key)
+    };
+    let v4a = adopting(&v3, &c.mac1, &c.linux, "a");
+    let v5a = adopting(&v4a, &c.mac1, &c.fresh, "b");
 
     let chains = vec![
         Chain {
@@ -128,6 +143,14 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             name: "replaced",
             versions: vec![g.clone(), v2.clone(), v3.clone(), v4p.clone()],
         },
+        Chain {
+            name: "deep",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4d.clone()],
+        },
+        Chain {
+            name: "adopted",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4a.clone(), v5a.clone()],
+        },
     ];
 
     let mut cases = Vec::new();
@@ -157,15 +180,17 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
     );
     {
         let mut copy = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Qr);
+        if let Change::Add { adopts, .. } = &mut copy.change {
+            *adopts = vec![
+                TrailId::parse("trl_01a").unwrap(),
+                TrailId::parse("trl_01b").unwrap(),
+            ];
+        }
         let entry = copy
             .members
             .iter_mut()
             .find(|m| m.device == c.linux.id)
             .unwrap();
-        entry.adopts = vec![
-            TrailId::parse("trl_01a").unwrap(),
-            TrailId::parse("trl_01b").unwrap(),
-        ];
         entry.presence = Some(PresenceKey([2; 33]));
         case(
             "add/a-copy-that-adopts-trails",
@@ -213,17 +238,97 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         "valid",
     );
     case("replace/new-epoch", "base", text(&v4p), "valid");
+    {
+        // Every replacement starts an epoch: nothing in the record shows where the old key
+        // lived.
+        let mut carried_on = replace(&v3, &c.mac1, &c.phone.id, &c.phone2, &phone_caps);
+        carried_on.epoch = carried(&v3, &[&c.phone2.id]);
+        case(
+            "replace/epoch-carried",
+            "base",
+            text(&sign(carried_on, &c.mac1.key)),
+            "invalid:epoch-start",
+        );
+        let mut unfrozen = replace(&v3, &c.mac1, &c.phone.id, &c.phone2, &phone_caps);
+        if let Change::Replace { freeze, .. } = &mut unfrozen.change {
+            freeze.clear();
+        }
+        case(
+            "replace/freeze-left-out",
+            "base",
+            text(&sign(unfrozen, &c.mac1.key)),
+            "invalid:freeze-differs",
+        );
+        case(
+            "replace/the-signer-itself",
+            "base",
+            text(&replace(
+                &v3,
+                &c.mac1,
+                &c.mac1.id,
+                &c.mac1.incarnation("mac1 restored"),
+                &[Cap::Approves],
+            )),
+            "invalid:replaces-signer",
+        );
+        // The restored device's entry must keep the old entry's host.
+        case(
+            "replace/takes-another-host",
+            "base",
+            text(&replace(&v3, &c.mac1, &c.phone.id, &c.fresh, &phone_caps)),
+            "invalid:members-differ",
+        );
+    }
+    // A device leaving on its own takes nothing with it: the phone added Mac 2, which stays.
     case(
-        "replace/epoch-carried",
+        "remove/leaving-keeps-what-it-added",
         "base",
-        text(&replace(
-            &v3,
+        text(&remove(&v3, &c.phone, &c.phone.id, &[], &[])),
+        "valid",
+    );
+    case(
+        "remove/leaving-with-a-cascade",
+        "base",
+        text(&remove(&v3, &c.phone, &c.phone.id, &[&c.mac2.id], &[])),
+        "invalid:cascade-differs",
+    );
+    // The cascade follows the line of adders through more than one step.
+    case(
+        "remove/cascade-through-two-adders",
+        "deep",
+        text(&remove(
+            &v4d,
             &c.mac1,
             &c.phone.id,
-            &c.phone2,
-            &phone_caps,
-            false,
+            &[&c.mac2.id, &c.linux.id],
+            &[],
         )),
+        "valid",
+    );
+    case(
+        "remove/cascade-of-direct-additions-only",
+        "deep",
+        text(&remove(&v4d, &c.mac1, &c.phone.id, &[&c.mac2.id], &[])),
+        "invalid:cascade-differs",
+    );
+    // Adopted trail ids live in the change that records them, so two large adoptions leave
+    // room for any later version.
+    case(
+        "size/remove-after-two-large-adoptions",
+        "adopted",
+        text(&remove(&v5a, &c.mac1, &c.linux.id, &[], &[])),
+        "valid",
+    );
+    case(
+        "size/rotate-after-two-large-adoptions",
+        "adopted",
+        text(&rotate(&v5a, &c.mac1)),
+        "valid",
+    );
+    case(
+        "size/refound-after-two-large-adoptions",
+        "adopted",
+        text(&refound(&v5a, &v5a, &c.recovery, &[&c.mac1.id], None, None)),
         "valid",
     );
     case(
@@ -274,6 +379,129 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         "valid",
     );
     case("refound/replayed", "refounded", text(&v5f), "invalid:count");
+    // The count is exactly one more than the parent's in order, and at most 64 above the
+    // highest accepted across a fork.
+    {
+        let counted = |count: u64| {
+            let mut r = v5f.clone();
+            r.refound = count;
+            text(&sign(r, &c.recovery))
+        };
+        case(
+            "refound/count-two-ahead",
+            "removed",
+            counted(2),
+            "invalid:count",
+        );
+        case(
+            "refound/count-at-the-largest-integer",
+            "removed",
+            counted(MAX_INTEGER),
+            "invalid:count",
+        );
+        case(
+            "refound/across-count-sixty-four-ahead",
+            "rotated",
+            counted(64),
+            "valid",
+        );
+        case(
+            "refound/across-count-sixty-five-ahead",
+            "rotated",
+            counted(65),
+            "invalid:count",
+        );
+    }
+    {
+        // `seen` names version 3 by a hash this chain does not have there.
+        let mut off = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+        off.seen = Some(Head {
+            v: 3,
+            hash: Hash([3; 32]),
+        });
+        case(
+            "refound/seen-off-the-chain",
+            "removed",
+            text(&sign(off, &c.recovery)),
+            "invalid:seen-off-chain",
+        );
+        // Across a fork the head's version never goes back.
+        let mut back = v5f.clone();
+        back.v = 4;
+        back.parent = Some(Hash([4; 32]));
+        case(
+            "refound/across-not-forward",
+            "rotated",
+            text(&back),
+            "invalid:not-forward",
+        );
+        // Made at version 2, which this device holds, and put after a head it does not
+        // hold: the record must keep every entry this device has, and it leaves out Mac 2.
+        let mut stale = refound(&v2, &v2, &c.recovery, &[&c.phone.id], None, None);
+        stale.v = 5;
+        stale.parent = Some(Hash([5; 32]));
+        case(
+            "refound/across-erases-an-entry",
+            "removed",
+            text(&stale),
+            "invalid:members-differ",
+        );
+        // `seen` is not on this device's chain, and the record names Mac 1, which this
+        // device holds as removed, active again.
+        case(
+            "refound/across-names-a-removed-device-back",
+            "removed",
+            text(&refound(
+                &v4o,
+                &v4o,
+                &c.recovery,
+                &[&c.mac1.id, &c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "invalid:members-differ",
+        );
+        // `seen` is not on this device's chain and the record does not list the Linux host
+        // this device added: accepted, and the entry is returned to the caller as forgotten.
+        case(
+            "refound/across-forgets-an-entry-it-does-not-list",
+            "base-linux",
+            text(&refound(
+                &v4o,
+                &v4o,
+                &c.recovery,
+                &[&c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "valid",
+        );
+        // Across a fork the new device's entry is checked as in order: here its added_at.
+        let mut late = refound(&v4r, &v4r, &c.recovery, &[&c.mac2.id], Some(&c.fresh), None);
+        if let Some(m) = late.members.iter_mut().find(|m| m.device == c.fresh.id) {
+            m.added_at = 9;
+        }
+        case(
+            "refound/across-new-device-entry",
+            "rotated",
+            text(&sign(late, &c.recovery)),
+            "invalid:members-differ",
+        );
+        // A re-founding clears a pending recovery key change.
+        let mut pending = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+        pending.recovery_pending = Some(RecoveryPending {
+            proposal: None,
+            v: 5,
+            by: c.phone.id.clone(),
+            recovery: c.recovery2_keys(),
+        });
+        case(
+            "refound/leaves-a-pending-change",
+            "removed",
+            text(&sign(pending, &c.recovery)),
+            "invalid:recovery-differs",
+        );
+    }
     case(
         "refound/count-not-higher",
         "removed",
@@ -404,6 +632,12 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         "decode/space-in-string",
         "empty",
         replace_once(&gt, "\"status\":\"active\"", "\"status\":\"act ive\""),
+        "decode:value",
+    );
+    case(
+        "decode/control-byte-in-string",
+        "empty",
+        replace_once(&gt, "\"status\":\"active\"", "\"status\":\"act\tive\""),
         "decode:string-character",
     );
     case(
@@ -435,30 +669,68 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         case(
             "decode/string-too-long",
             "empty",
-            replace_once(&gt, "\"adopts\":[]", &format!("\"adopts\":[{long}]")),
+            replace_once(
+                &gt,
+                &format!("\"hlc\":\"{}\"", g.hlc.as_str()),
+                &format!("\"hlc\":{long}"),
+            ),
             "decode:string-length",
         );
         case(
             "decode/too-deep",
             "empty",
-            replace_once(&gt, "\"adopts\":[]", "\"adopts\":[[[\"t\"]]]"),
+            replace_once(&gt, "\"caps\":[", "\"caps\":[[[\"t\"]],"),
             "decode:too-deep",
         );
     }
     {
         let mut many = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
-        let entry = many
-            .members
-            .iter_mut()
-            .find(|m| m.device == c.linux.id)
-            .unwrap();
-        entry.adopts = (0..=MAX_ADOPTS)
-            .map(|i| TrailId::parse(&format!("t{i:04}")).unwrap())
-            .collect();
+        if let Change::Add { adopts, .. } = &mut many.change {
+            *adopts = (0..=MAX_ADOPTS)
+                .map(|i| TrailId::parse(&format!("t{i:04}")).unwrap())
+                .collect();
+        }
         case(
             "decode/too-many-adopted-trails",
             "base",
             text(&sign(many, &c.mac1.key)),
+            "decode:too-many",
+        );
+    }
+    {
+        // Entries are never compacted: the 257th entry ever, and a 65th active device, are
+        // refused.
+        let filler = |count: usize, status: Status| {
+            let mut v = g.clone();
+            for i in 0..count {
+                let sign = SignKey(Hash::of(format!("filler sign {i}").as_bytes()).0);
+                let boxk = BoxKey(Hash::of(format!("filler box {i}").as_bytes()).0);
+                v.members.push(Member {
+                    device: DeviceId::from_keys(&sign, &boxk),
+                    host: HostId::parse(&format!("host_{i:032x}")).unwrap(),
+                    sign,
+                    boxk,
+                    presence: None,
+                    caps: Vec::new(),
+                    status,
+                    via: Via::Code,
+                    added_by: Some(c.mac1.id.clone()),
+                    added_at: 1,
+                });
+            }
+            v.members = sort(v.members);
+            text(&sign(v, &c.mac1.key))
+        };
+        case(
+            "decode/a-257th-entry",
+            "empty",
+            filler(MAX_MEMBERS, Status::Removed),
+            "decode:too-many",
+        );
+        case(
+            "decode/a-65th-active-device",
+            "empty",
+            filler(MAX_ACTIVE, Status::Active),
             "decode:too-many",
         );
     }
@@ -660,11 +932,23 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             "invalid:bad-signature",
         );
         let mut tagless = rotate(&v3, &c.mac1);
-        tagless.sig = c.mac1.key.sign(&tagless.signature_input()[SUITE.len()..]);
+        tagless.sig = c
+            .mac1
+            .key
+            .sign(&tagless.signature_input(&group_of(&tagless))[SUITE.len()..]);
         case(
             "signature/without-the-tag",
             "base",
             text(&tagless),
+            "invalid:bad-signature",
+        );
+        // Signed as a version of another group: here, without the group id.
+        let mut other_group = rotate(&v3, &c.mac1);
+        other_group.sig = c.mac1.key.sign(&other_group.signature_input(&Hash::EMPTY));
+        case(
+            "signature/another-group",
+            "base",
+            text(&other_group),
             "invalid:bad-signature",
         );
         case(
@@ -732,6 +1016,47 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             text(&sign(drift, &c.mac1.key)),
             "invalid:members-differ",
         );
+        let mut late = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        late.members
+            .iter_mut()
+            .find(|m| m.device == c.linux.id)
+            .unwrap()
+            .added_at = 9;
+        case(
+            "add/added-at-not-its-version",
+            "base",
+            text(&sign(late, &c.mac1.key)),
+            "invalid:members-differ",
+        );
+        let genesis_with = |edit: &dyn Fn(&mut GroupVersion)| {
+            let mut v = g.clone();
+            edit(&mut v);
+            text(&sign(v, &c.mac1.key))
+        };
+        case(
+            "genesis/added-at-two",
+            "empty",
+            genesis_with(&|v| v.members[0].added_at = 2),
+            "invalid:members-differ",
+        );
+        case(
+            "genesis/via-code",
+            "empty",
+            genesis_with(&|v| v.members[0].via = Via::Code),
+            "invalid:members-differ",
+        );
+        case(
+            "genesis/added-by-itself",
+            "empty",
+            genesis_with(&|v| v.members[0].added_by = Some(c.mac1.id.clone())),
+            "invalid:members-differ",
+        );
+        case(
+            "genesis/names-an-epoch",
+            "empty",
+            genesis_with(&|v| v.epoch.eid = Some(Hash([1; 32]))),
+            "invalid:epoch-start",
+        );
         let mut two = g.clone();
         two.members
             .push(c.mac2.member(&[Cap::Approves], Via::Genesis, None, 1));
@@ -784,6 +1109,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             device: c.mac1.id.clone(),
             via: JoinVia::Code,
             transcript: Hash::of(b"join transcript again"),
+            adopts: Vec::new(),
         };
         again.epoch = carried(&v4r, &[&c.mac1.id]);
         case(
@@ -814,7 +1140,6 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             &c.mac1.id,
             &c.mac1.incarnation("mac1 restored"),
             &[Cap::Approves],
-            true,
         )),
         "invalid:target",
     );
@@ -1058,8 +1383,8 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
                         device: c.mac2.id.clone(),
                         v: 3,
                         hash: v3.hash(),
-                        rw: Hash::of(b"confirmation"),
-                        sig: c.mac2.key.sign(b"report"),
+                        rw: Some(Hash::of(b"confirmation")),
+                        sig: c.mac2.key.sign(&report_input(&c.mac2.id, &v3)),
                     }],
                 },
                 false,
@@ -1106,12 +1431,12 @@ fn at(i: usize) -> ServedAt {
     ServedAt(1_765_000_000_000 + i as u64)
 }
 
-/// The verified head of a chain of records, `None` for the empty chain.
-pub(crate) fn head_of(chain: &[Vec<u8>]) -> Result<Option<Verified>, String> {
+/// The verified chain of records, `None` for the empty chain.
+pub(crate) fn head_of(chain: &[Vec<u8>]) -> Result<Option<crate::Chain>, String> {
     let Some((first, rest)) = chain.split_first() else {
         return Ok(None);
     };
-    let Judgement::Valid(head) = verify_genesis(ServedVersion {
+    let Ok(head) = crate::Chain::start(ServedVersion {
         record: first,
         at: at(0),
     }) else {
@@ -1127,13 +1452,13 @@ pub(crate) fn head_of(chain: &[Vec<u8>]) -> Result<Option<Verified>, String> {
         .collect();
     let fetched = verify_fetch(&head, &served);
     match fetched.stopped {
-        None => Ok(Some(fetched.head)),
+        None => Ok(Some(fetched.chain)),
         Some(_) => Err("chain:invalid".to_owned()),
     }
 }
 
 /// Judges `record` after `head`, or as a genesis with no head.
-pub(crate) fn judge_after(head: Option<&Verified>, record: &[u8]) -> String {
+pub(crate) fn judge_after(head: Option<&crate::Chain>, record: &[u8]) -> String {
     let served = ServedVersion { record, at: at(9) };
     match head {
         None => verify_genesis(served).code(),
@@ -1159,6 +1484,86 @@ fn esc(bytes: &[u8]) -> String {
     out
 }
 
+/// Example byte strings for a second implementation: each input in hex and what it yields.
+fn inputs() -> Vec<(&'static str, Vec<u8>, String)> {
+    let cast = Cast::new();
+    let c = &cast;
+    let g = genesis(c);
+    let group = g.hash();
+    let v2 = add(
+        &g,
+        &c.mac1,
+        &c.phone,
+        &[Cap::AppKeys, Cap::Approves],
+        JoinVia::Code,
+    );
+    let v3 = add(&v2, &c.phone, &c.mac2, &[Cap::Approves], JoinVia::Qr);
+    let v4r = remove(&v3, &c.phone, &c.mac1.id, &[], &[]);
+    let r = refound(
+        &v4r,
+        &v4r,
+        &c.recovery,
+        &[&c.phone.id, &c.mac2.id],
+        None,
+        None,
+    );
+    let set = recovery_kind(
+        c,
+        &v3,
+        &c.mac1,
+        Change::RecoverySet {
+            recovery: c.recovery2_keys(),
+        },
+        true,
+    );
+    let mut id_input = DEVICE_ID_TAG.as_bytes().to_vec();
+    id_input.extend_from_slice(&c.mac1.key.public().0);
+    id_input.extend_from_slice(&c.mac1.boxk.0);
+    let sig = |s: &Signature| hex(&s.0);
+    vec![
+        (
+            "device-id: the first 16 bytes of SHA-256 of this, in Crockford base32",
+            id_input,
+            c.mac1.id.as_str().to_owned(),
+        ),
+        (
+            "signature input of chains.base[0], the genesis: group id 32 zero bytes; yields its sig",
+            g.signature_input(&Hash::EMPTY),
+            sig(&g.sig),
+        ),
+        (
+            "signature input of chains.base[1]: group id chains.base[0].hash; yields its sig",
+            v2.signature_input(&group),
+            sig(&v2.sig),
+        ),
+        (
+            "signature input of chains.refounded[4], without parent and v; yields its sig",
+            r.signature_input(&group),
+            sig(&r.sig),
+        ),
+        (
+            "epoch id of chains.refounded[4]: SHA-256 of its signature input",
+            r.signature_input(&group),
+            hex(&r.started_epoch_id(&group).0),
+        ),
+        (
+            "cosignature input of cases recovery/set-immediate, without sig and cosig; yields its cosig",
+            set.cosignature_input(&group),
+            sig(&set.cosig.unwrap_or(Signature([0; 64]))),
+        ),
+        (
+            "signature input of cases recovery/set-immediate, cosig included; yields its sig",
+            set.signature_input(&group),
+            sig(&set.sig),
+        ),
+        (
+            "wait report input of cases recovery/final: each field after its length, 4 bytes big-endian; yields the report's sig",
+            report_input(&c.mac2.id, &v3),
+            sig(&c.mac2.key.sign(&report_input(&c.mac2.id, &v3))),
+        ),
+    ]
+}
+
 pub(crate) fn generate() -> Vec<u8> {
     let (chains, cases) = chains_and_cases();
     let mut out = String::new();
@@ -1169,8 +1574,10 @@ pub(crate) fn generate() -> Vec<u8> {
         "Each record is the canonical text of one group version. A chain's records verify in order from genesis.",
         "A case judges its record after the named chain's last version, as a device fetching it would; with the empty chain it is judged as a genesis.",
         "expect is valid, decode:<reason>, invalid:<reason>, or not-judged:<kind>. not-judged means encoding only, rules not implemented: never valid, never invalid.",
+        "The class before the colon (valid, decode, invalid, not-judged) is normative: a second implementation must reach the same class for every case. The reason after it is informative: it names the first check that refused, in the order below, and depends on that order.",
+        "Check order. Decode: size and nesting, text form (whitespace, numbers, strings, key order, trailing bytes), fields and kinds, value forms, list bounds and sets, genesis shape, optional fields, a refound's names against its own members, room for the largest next version, canonical bytes. Verify: kind not judged, extension (v, parent), then a refound's count, place, signature, seen, names, new device, recovery fields, entries, and freeze; other kinds' signer, entitlement, signature, count, recovery fields, the change's own checks, members, freeze, and epoch.",
         "hash is SHA-256 of the record's bytes; fingerprint is the head as the Devices screen shows it.",
-        "The signature input is \"vapor-group-v1\" followed by the record without sig; a refound also leaves out parent and v.",
+        "The signature input is \"vapor-group-v1\", the group id (the genesis version's hash; 32 zero bytes in the genesis itself), and the record without sig; a refound also leaves out parent and v. inputs lists example inputs in hex.",
         "Every key in this file was made by the test from a fixed label; none is a key any device uses.",
     ];
     for (i, line) in about.iter().enumerate() {
@@ -1201,7 +1608,18 @@ pub(crate) fn generate() -> Vec<u8> {
             if i + 1 < chains.len() { "," } else { "" }
         ));
     }
-    out.push_str("  },\n  \"cases\": [\n");
+    out.push_str("  },\n  \"inputs\": [\n");
+    let inputs = inputs();
+    for (i, (name, input, yields)) in inputs.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\"name\": {}, \"input\": \"{}\", \"yields\": {}}}{}\n",
+            esc(name.as_bytes()),
+            hex(input),
+            esc(yields.as_bytes()),
+            if i + 1 < inputs.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ],\n  \"cases\": [\n");
     for (i, case) in cases.iter().enumerate() {
         let note = case
             .note
@@ -1318,22 +1736,37 @@ fn every_group_fixture_case_gets_its_outcome() {
 #[test]
 fn every_check_turned_off_changes_some_case() {
     let (chains, cases) = committed();
-    let heads: Vec<(String, Option<Verified>)> = chains
+    let heads: Vec<(String, Option<crate::Chain>)> = chains
         .iter()
         .map(|(name, records)| (name.clone(), head_of(records).expect("chain verifies")))
         .collect();
-    let mut survivors = Vec::new();
-    for check in Check::ALL {
-        OFF.with(|off| off.set(Some(check)));
-        let killed = cases.iter().any(|(_, chain, record, expect)| {
-            let head = &heads.iter().find(|(n, _)| n == chain).expect("chain").1;
-            judge_after(head.as_ref(), record) != *expect
-        });
-        OFF.with(|off| off.set(None));
-        if !killed {
-            survivors.push(check);
-        }
-    }
+    // Each thread turns its own check off: the switch is per thread.
+    let survivors: Vec<Check> = std::thread::scope(|scope| {
+        let runs: Vec<_> = Check::ALL
+            .chunks(Check::ALL.len().div_ceil(8))
+            .map(|checks| {
+                let (cases, heads) = (&cases, &heads);
+                scope.spawn(move || {
+                    let mut survivors = Vec::new();
+                    for &check in checks {
+                        OFF.with(|off| off.set(Some(check)));
+                        let killed = cases.iter().any(|(_, chain, record, expect)| {
+                            let head = &heads.iter().find(|(n, _)| n == chain).expect("chain").1;
+                            judge_after(head.as_ref(), record) != *expect
+                        });
+                        OFF.with(|off| off.set(None));
+                        if !killed {
+                            survivors.push(check);
+                        }
+                    }
+                    survivors
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .flat_map(|run| run.join().expect("mutation run"))
+            .collect()
+    });
     assert!(
         survivors.is_empty(),
         "checks no case notices: {survivors:?}"

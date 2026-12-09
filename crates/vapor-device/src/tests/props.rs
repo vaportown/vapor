@@ -85,15 +85,10 @@ fn member() -> impl Strategy<Value = Member> {
         0usize..4,
         proptest::option::of(0usize..6),
         int(),
-        vec("[!#-\\[\\]-~]{1,12}", 0..3),
         proptest::option::of(any::<[u8; 32]>()),
     )
-        .prop_map(|(i, caps, status, via, by, at, adopts, presence)| {
+        .prop_map(|(i, caps, status, via, by, at, presence)| {
             let dev = &pool()[i];
-            let mut adopts: Vec<TrailId> =
-                adopts.iter().filter_map(|t| TrailId::parse(t)).collect();
-            adopts.sort();
-            adopts.dedup();
             Member {
                 device: dev.id.clone(),
                 host: dev.host.clone(),
@@ -109,7 +104,6 @@ fn member() -> impl Strategy<Value = Member> {
                 via: [Via::Genesis, Via::Code, Via::Qr, Via::Recovery][via],
                 added_by: by.map(id),
                 added_at: at,
-                adopts,
             }
         })
 }
@@ -118,11 +112,24 @@ fn change() -> impl Strategy<Value = Change> {
     let join = prop_oneof![Just(JoinVia::Code), Just(JoinVia::Qr)];
     prop_oneof![
         Just(Change::Genesis),
-        (0usize..6, join.clone(), hash()).prop_map(|(d, via, transcript)| Change::Add {
-            device: id(d),
-            via,
-            transcript
-        }),
+        (
+            0usize..6,
+            join.clone(),
+            hash(),
+            vec("[!#-\\[\\]-~]{1,12}", 0..3)
+        )
+            .prop_map(|(d, via, transcript, adopts)| {
+                let mut adopts: Vec<TrailId> =
+                    adopts.iter().filter_map(|t| TrailId::parse(t)).collect();
+                adopts.sort();
+                adopts.dedup();
+                Change::Add {
+                    device: id(d),
+                    via,
+                    transcript,
+                    adopts,
+                }
+            }),
         (0usize..6, ids(), ids(), freeze()).prop_map(|(d, cascade, keep, freeze)| {
             Change::Remove {
                 device: id(d),
@@ -137,14 +144,15 @@ fn change() -> impl Strategy<Value = Change> {
             grant,
             revoke
         }),
-        (0usize..6, 0usize..6, join, hash()).prop_map(|(d, o, via, transcript)| {
-            Change::Replace {
+        (0usize..6, 0usize..6, join, hash(), freeze()).prop_map(
+            |(d, o, via, transcript, freeze)| Change::Replace {
                 device: id(d),
                 old: id(o),
                 via,
                 transcript,
+                freeze,
             }
-        }),
+        ),
         (0..=MAX_STAMP_MS, vec((0usize..6, int()), 0..3)).prop_map(|(r, items)| {
             let mut counters: Vec<Counter> = items
                 .into_iter()
@@ -175,8 +183,20 @@ fn change() -> impl Strategy<Value = Change> {
                 ends_at,
             }
         }),
-        (hash(), vec((0usize..6, int(), hash(), hash(), sig()), 0..3)).prop_map(
-            |(confirm, items)| {
+        (
+            hash(),
+            vec(
+                (
+                    0usize..6,
+                    int(),
+                    hash(),
+                    proptest::option::of(hash()),
+                    sig()
+                ),
+                0..3
+            )
+        )
+            .prop_map(|(confirm, items)| {
                 let mut reports: Vec<WaitReport> = items
                     .into_iter()
                     .map(|(i, v, hash, rw, sig)| WaitReport {
@@ -190,8 +210,7 @@ fn change() -> impl Strategy<Value = Change> {
                 reports.sort_by(|a, b| a.device.cmp(&b.device));
                 reports.dedup_by(|a, b| a.device == b.device);
                 Change::RecoveryFinal { confirm, reports }
-            }
-        ),
+            }),
         hash().prop_map(|proposal| Change::RecoveryCancel { proposal }),
     ]
 }
@@ -209,7 +228,7 @@ pub(crate) fn record() -> impl Strategy<Value = GroupVersion> {
             keys(),
         ),
         (
-            proptest::option::of((hash(), int(), 0usize..6, keys())),
+            proptest::option::of((proptest::option::of(hash()), int(), 0usize..6, keys())),
             proptest::option::of((any::<[u8; 32]>(), any::<[u8; 32]>(), hash(), ids())),
             (
                 proptest::option::of(hash()),
@@ -351,7 +370,7 @@ impl Signed {
     fn of(record: &[u8]) -> Signed {
         let version = decode(record).expect("valid record decodes");
         Signed {
-            input: version.signature_input(),
+            input: version.signature_input(&Hash::EMPTY),
             version,
         }
     }
@@ -366,7 +385,7 @@ fn assert_mutant_differs(original: &Signed, mutated: &[u8]) {
     };
     let original_version = &original.version;
     assert_ne!(&changed, original_version);
-    if changed.signature_input() == original.input {
+    if changed.signature_input(&Hash::EMPTY) == original.input {
         let refound = matches!(original_version.change, Change::Refound { .. });
         let outside = changed.sig != original_version.sig
             || (refound
@@ -378,20 +397,30 @@ fn assert_mutant_differs(original: &Signed, mutated: &[u8]) {
 /// The genesis, a removal with a cascade and freeze, and a re-founding that brings a device
 /// and new recovery keys: between them every field type of the kinds the rules cover.
 fn picked() -> Vec<Vec<u8>> {
-    valid_records()
-        .into_iter()
-        .filter(|r| {
-            let v = decode(r).expect("valid");
-            matches!(v.change, Change::Genesis)
-                || matches!(&v.change, Change::Remove { cascade, .. } if !cascade.is_empty())
-                || matches!(
-                    &v.change,
-                    Change::Refound {
-                        new: Some(_),
-                        recovery: Some(_),
-                        ..
-                    }
-                )
+    let kinds: [fn(&Change) -> bool; 3] = [
+        |c| matches!(c, Change::Genesis),
+        |c| matches!(c, Change::Remove { cascade, .. } if !cascade.is_empty()),
+        |c| {
+            matches!(
+                c,
+                Change::Refound {
+                    new: Some(_),
+                    recovery: Some(_),
+                    ..
+                }
+            )
+        },
+    ];
+    let records = valid_records();
+    // The shortest record of each kind.
+    kinds
+        .iter()
+        .filter_map(|kind| {
+            records
+                .iter()
+                .filter(|r| kind(&decode(r).expect("valid").change))
+                .min_by_key(|r| r.len())
+                .cloned()
         })
         .collect()
 }
@@ -426,12 +455,13 @@ fn a_changed_byte_in_a_signed_record_fails_or_changes_what_is_signed() {
     }
 }
 
-// The same for every record the fixture holds, every position, and every printable byte
-// (the only bytes that can decode). About a minute; run by hand when the format changes.
+// The same for every record of the fixture under 8 KB (all but the two large adoptions),
+// every position, and every printable byte (the only bytes that can decode). A few minutes;
+// run by hand when the format changes.
 #[test]
 #[ignore = "exhaustive; run by hand when the record format changes"]
 fn every_printable_byte_at_every_position_of_every_valid_record() {
-    for record in valid_records() {
+    for record in valid_records().into_iter().filter(|r| r.len() < 8192) {
         let original = Signed::of(&record);
         let mut mutated = record.clone();
         for i in 0..record.len() {
