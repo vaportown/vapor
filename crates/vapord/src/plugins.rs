@@ -1652,6 +1652,8 @@ mod tests {
         }
     }
 
+    // Tests run the scripts this writes through `/bin/sh`: executing the file itself fails
+    // with "Text file busy" when another test thread forks while it is open for writing.
     #[cfg(unix)]
     fn write_executable_script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
@@ -1939,7 +1941,7 @@ enabled = false
         let manifest = PluginManifest {
             sandbox: None,
             name: "tokscale".to_string(),
-            command: vec![script.display().to_string()],
+            command: vec!["/bin/sh".into(), script.display().to_string()],
             mode: "hook".to_string(),
             events: vec!["session_ended".to_string()],
             capabilities: Vec::new(),
@@ -1998,7 +2000,7 @@ enabled = false
         let manifest = PluginManifest {
             sandbox: None,
             name: "claude-reset".to_string(),
-            command: vec![script.display().to_string()],
+            command: vec!["/bin/sh".into(), script.display().to_string()],
             mode: "hook".to_string(),
             events: Vec::new(),
             capabilities: vec!["claim_reset:claude".to_string()],
@@ -2160,7 +2162,7 @@ echo '{{"status":"submitted"}}'
         let manifest = PluginManifest {
             sandbox: None,
             name: "echo-hook".to_string(),
-            command: vec![script.display().to_string()],
+            command: vec!["/bin/sh".into(), script.display().to_string()],
             mode: "hook".to_string(),
             events: vec!["*".to_string()],
             capabilities: Vec::new(),
@@ -2238,7 +2240,7 @@ printf '%s\n' '{"provider":"sensitive-plugin-output"}'
         let registry = PluginRegistry::from_manifests(vec![PluginManifest {
             sandbox: None,
             name: "router".into(),
-            command: vec![script.display().to_string()],
+            command: vec!["/bin/sh".into(), script.display().to_string()],
             mode: "hook".into(),
             events: vec![],
             capabilities: vec!["route_dispatch".into()],
@@ -2643,7 +2645,7 @@ with socket.socket(socket.AF_UNIX) as connection:
         let manifest_path = plugin_dir.join("plugin.toml");
         std::fs::write(
             &manifest_path,
-            "name = \"env-check\"\ncommand = [\"./run.sh\"]\ncapabilities = [\"name_task\"]\n",
+            "name = \"env-check\"\ncommand = [\"/bin/sh\", \"run.sh\"]\ncapabilities = [\"name_task\"]\n",
         )
         .unwrap();
 
