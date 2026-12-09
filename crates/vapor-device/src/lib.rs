@@ -62,6 +62,7 @@ pub enum DecodeError {
     Repeated(&'static str),
     TooMany(&'static str),
     DeviceKeys,
+    RecoveryForm,
     NotCanonical,
     NoRoom,
 }
@@ -90,6 +91,7 @@ impl DecodeError {
             DecodeError::Repeated(_) => "repeated",
             DecodeError::TooMany(_) => "too-many",
             DecodeError::DeviceKeys => "device-keys",
+            DecodeError::RecoveryForm => "recovery-form",
             DecodeError::NotCanonical => "not-canonical",
             DecodeError::NoRoom => "no-room",
         }

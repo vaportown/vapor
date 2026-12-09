@@ -268,14 +268,23 @@ impl Chain {
 
     /// Every entry this device held that a re-founding met across a fork did not list. The
     /// caller keeps them apart from the compared state, as removed with a freeze at counter
-    /// 0. Their ids are never added again: an `add`, a `replace`, or a re-founding's new
-    /// device naming one is invalid.
+    /// 0. Any later version that lists one of their ids, in any status, is invalid. The list
+    /// has no bound of its own: each re-founding met across a fork adds at most the 256
+    /// entries a record can hold, and it lives beside the chain, not in any record.
     pub fn forgotten(&self) -> &[Member] {
         &self.forgotten
     }
 
-    fn is_forgotten(&self, id: &DeviceId) -> bool {
-        on(Check::Forgotten) && entry(&self.forgotten, id).is_some()
+    /// Any version that lists a forgotten id, in any status, is invalid, for good.
+    fn lists_none_forgotten(&self, version: &GroupVersion) -> Step {
+        require(
+            Check::Forgotten,
+            !version
+                .members
+                .iter()
+                .any(|m| entry(&self.forgotten, &m.device).is_some()),
+            Invalid::DeviceKnown,
+        )
     }
 
     fn locate(&self, seen: Head) -> Located<'_> {
@@ -305,7 +314,12 @@ impl Chain {
         } else {
             self.versions.clone()
         };
-        let mut forgotten = self.forgotten.clone();
+        // A test's mutant keeps the list for one version only.
+        let mut forgotten = if on(Check::ForgottenKept) {
+            self.forgotten.clone()
+        } else {
+            Vec::new()
+        };
         for gone in next.forgotten() {
             if entry(&forgotten, &gone.device).is_none() {
                 forgotten.push(gone.clone());
@@ -440,6 +454,7 @@ fn judge_next(chain: &Chain, version: &GroupVersion) -> Step<Learned> {
     let parent = chain.head();
     not_judged(parent, version)?;
     form(version)?;
+    chain.lists_none_forgotten(version)?;
     require(
         Check::Extends,
         version.v == parent.version.v + 1,
@@ -484,6 +499,7 @@ pub fn verify_fetch(chain: &Chain, served: &[ServedVersion<'_>]) -> Fetch {
                 let judged = if across {
                     not_judged(current.head(), &version)
                         .and_then(|()| form(&version))
+                        .and_then(|()| current.lists_none_forgotten(&version))
                         .and_then(|()| judge_refound(&current, &version, true))
                 } else {
                     judge_next(&current, &version)
@@ -551,11 +567,6 @@ fn judge_change(chain: &Chain, version: &GroupVersion) -> Step {
                 entry(&state.members, device).is_none(),
                 Invalid::DeviceKnown,
             )?;
-            require(
-                Check::Forgotten,
-                !chain.is_forgotten(device),
-                Invalid::DeviceKnown,
-            )?;
             let new = new_entry(version, device)?;
             require(
                 Check::CapsSubset,
@@ -602,11 +613,6 @@ fn judge_change(chain: &Chain, version: &GroupVersion) -> Step {
             require(
                 Check::NewDevice,
                 entry(&state.members, device).is_none(),
-                Invalid::DeviceKnown,
-            )?;
-            require(
-                Check::Forgotten,
-                !chain.is_forgotten(device),
                 Invalid::DeviceKnown,
             )?;
             let new = new_entry(version, device)?;
@@ -844,11 +850,6 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
                 entry(&state.members, id).is_none(),
                 Invalid::DeviceKnown,
             )?;
-            require(
-                Check::Forgotten,
-                !chain.is_forgotten(id),
-                Invalid::DeviceKnown,
-            )?;
             let new = new_entry(version, id)?;
             require(
                 Check::HostFree,
@@ -894,11 +895,9 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
         members.extend(new_member);
         members_equal(version, members)?;
     } else {
-        // Across a fork: every entry this device holds is kept with its keys and host, and
-        // none is named back from `replaced`, or from `removed` unless the state at `seen`
-        // listed it. A named entry equals, in every field but its status, the state at
-        // `seen`'s entry when this device holds `seen`, else its own. The new device is
-        // exactly as derived.
+        // Across a fork: every entry this device holds is kept, and none is named back from
+        // `replaced`, or from `removed` unless the state at `seen` listed it. The new device
+        // is exactly as derived.
         if on(Check::AcrossNew)
             && let Some(expected) = &new_member
         {
@@ -918,20 +917,21 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
                 }
                 continue;
             };
-            // Decode bound each id to its keys, so a listed entry has this one's keys.
+            // Every listed entry, named or not, equals in every field but its status the
+            // entry at `seen` when this device holds `seen`, else its own: so no entry gains
+            // a capability, a key, or a host here to carry into a later version. Decode bound
+            // each id to its keys.
             let named = names.contains(&own.device);
             let at_seen = base.and_then(|b| entry(&b.members, &own.device));
-            if named {
-                let reference = at_seen.unwrap_or(own);
-                require(
-                    Check::AcrossFields,
-                    Member {
-                        status: listed.status,
-                        ..reference.clone()
-                    } == *listed,
-                    Invalid::Members,
-                )?;
-            }
+            let reference = at_seen.unwrap_or(own);
+            require(
+                Check::AcrossFields,
+                Member {
+                    status: listed.status,
+                    ..reference.clone()
+                } == *listed,
+                Invalid::Members,
+            )?;
             let status_kept = match own.status {
                 Status::Replaced => listed.status == Status::Replaced,
                 // A removed entry comes back only when the state at `seen` had it.
@@ -945,11 +945,7 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
                         }
                 }
             };
-            require(
-                Check::AcrossEntries,
-                listed.host == own.host && status_kept,
-                Invalid::Members,
-            )?;
+            require(Check::AcrossEntries, status_kept, Invalid::Members)?;
         }
     }
     // The freeze: one entry for each device active at `seen` that is not named. Devices
@@ -983,7 +979,7 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
         .filter(|m| {
             m.status == Status::Active
                 && !names.contains(&m.device)
-                && !freeze.iter().any(|f| f.device == m.device)
+                && !(on(Check::FrozenFreeze) && freeze.iter().any(|f| f.device == m.device))
         })
         .map(|m| m.device.clone())
         .collect();
@@ -993,7 +989,8 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
 
 /// The kind table's form rules, read from the record alone: the genesis shape, which kinds
 /// carry `seen`, `cosig`, and the recovery signer, and a re-founding's names against its own
-/// entries. They are invalid, not refused at decode, like every rule of the kind table.
+/// entries. They are invalid, not refused at decode, like every rule of the kind table, except
+/// in a recovery kind: its rules are not judged, so decode refuses a malformed one.
 fn form(version: &GroupVersion) -> Step {
     let is_genesis = matches!(version.change, Change::Genesis);
     let is_refound = matches!(version.change, Change::Refound { .. });
@@ -1046,6 +1043,12 @@ fn refound_names_agree(names: &[DeviceId], new: Option<&DeviceId>, members: &[Me
         return Err(Stop::Invalid(Invalid::RefoundNames));
     }
     Ok(())
+}
+
+/// Whether a record keeps the kind table's form rules, for decode to refuse a malformed
+/// recovery kind.
+pub(crate) fn well_formed(version: &GroupVersion) -> bool {
+    form(version).is_ok()
 }
 
 fn entry<'a>(members: &'a [Member], id: &DeviceId) -> Option<&'a Member> {

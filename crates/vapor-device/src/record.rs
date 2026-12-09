@@ -672,6 +672,10 @@ impl GroupVersion {
 /// form of a well-formed version is refused: a byte of whitespace, a key out of order or
 /// repeated, an unknown field or kind, a value out of range, a set out of order, trailing
 /// bytes, or a record over the size limit.
+///
+/// Decoding is not validity: the kind table's rules (the genesis shape, which kinds carry
+/// `seen`, `cosig`, and the recovery signer, a re-founding's names) and every chain rule are
+/// judged by the `verify_*` functions, so a record that decodes may still be invalid.
 pub fn decode(bytes: &[u8]) -> Result<GroupVersion, DecodeError> {
     let version = decode_unguarded(bytes)?;
     // Every rule above already forces the canonical form; this guard keeps that true if a
@@ -751,6 +755,14 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
         cosig,
         sig,
     };
+    // A recovery kind's rules are not judged, but its form is: a malformed one is refused
+    // here rather than left as not judged.
+    if on(Check::RecoveryForm)
+        && version.change.is_recovery_kind()
+        && !crate::verify::well_formed(&version)
+    {
+        return Err(DecodeError::RecoveryForm);
+    }
     if on(Check::Size) && !leaves_room(&version, bytes.len()) {
         return Err(DecodeError::NoRoom);
     }

@@ -11,7 +11,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "dd4143e070edeb01d63e450aef562f28ead01f39ae67315943c0c007eb09c4a7";
+const FIXTURE_SHA256: &str = "cb8c53bae0b94dfe63e4e1cc04d605015109f4daf74be69bdfc2557d75f15f4d";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -26,6 +26,8 @@ pub(crate) struct Case {
     pub(crate) record: Vec<u8>,
     pub(crate) expect: String,
     pub(crate) note: Option<&'static str>,
+    /// For a valid case, the active devices it leaves frozen at counter 0, as ids.
+    pub(crate) frozen: Vec<String>,
 }
 
 fn text(version: &GroupVersion) -> Vec<u8> {
@@ -125,6 +127,10 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         None,
         None,
     );
+    // forgot-later: one more version after the forgetting.
+    let v6x = legacy_off(&v5x, &c.phone);
+    // The relay's other fork, where the Linux host stayed and Mac 1 rotated.
+    let v5l = rotate(&v4l, &c.mac1);
 
     let chains = vec![
         Chain {
@@ -168,6 +174,17 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             versions: vec![g.clone(), v2.clone(), v3.clone(), v4o.clone(), v5f.clone()],
         },
         Chain {
+            name: "forgot-later",
+            versions: vec![
+                g.clone(),
+                v2.clone(),
+                v3.clone(),
+                v4l.clone(),
+                v5x.clone(),
+                v6x.clone(),
+            ],
+        },
+        Chain {
             name: "forgot",
             versions: vec![g.clone(), v2.clone(), v3.clone(), v4l.clone(), v5x.clone()],
         },
@@ -181,6 +198,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             record,
             expect: expect.to_owned(),
             note: None,
+            frozen: Vec::new(),
         });
     };
 
@@ -692,6 +710,94 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
                 None,
             )),
             "invalid:device-known",
+        );
+        // The list outlasts the version that made it.
+        case(
+            "add/a-forgotten-device-versions-later",
+            "forgot-later",
+            text(&add(
+                &v6x,
+                &c.phone,
+                &c.linux,
+                &[Cap::FullReplica],
+                JoinVia::Code,
+            )),
+            "invalid:device-known",
+        );
+        // Any version listing a forgotten id is invalid, in any status: here a re-founding
+        // from the relay's other fork lists the Linux host as removed.
+        let mut relisted = refound(
+            &v5l,
+            &v5l,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        relisted.refound = 2;
+        case(
+            "refound/across-lists-a-forgotten-device",
+            "forgot",
+            text(&sign(relisted.clone(), &c.recovery)),
+            "invalid:device-known",
+        );
+        // The same re-founding without the Linux host's entry is accepted: the list is what
+        // refuses it.
+        relisted.members.retain(|m| m.device != c.linux.id);
+        case(
+            "refound/across-after-forgetting",
+            "forgot",
+            text(&sign(relisted, &c.recovery)),
+            "valid",
+        );
+        // Across a fork, an entry this device holds that the record lists but does not name
+        // keeps every field but its status: a removed device gains no capability to carry
+        // into a later version that names it.
+        let over_removal = refound(
+            &v4o,
+            &v3,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        case(
+            "refound/across-seen-held-over-a-removal",
+            "removed",
+            text(&over_removal),
+            "valid",
+        );
+        let all = |m: &mut Member| {
+            m.caps = vec![Cap::AppKeys, Cap::Approves, Cap::RunsSessions];
+        };
+        case(
+            "refound/across-seen-held-changes-an-unnamed-entry",
+            "removed",
+            edited(&over_removal, &c.mac1.id, &all),
+            "invalid:members-differ",
+        );
+        case(
+            "refound/across-changes-an-unnamed-entry",
+            "rotated",
+            edited(&v5f, &c.mac1.id, &all),
+            "invalid:members-differ",
+        );
+        // A recovery kind is not judged, but its form is: one carrying `seen` is refused.
+        let mut malformed = recovery_kind(
+            c,
+            &v3,
+            &c.mac1,
+            Change::RecoveryCancel {
+                proposal: Hash([7; 32]),
+            },
+            false,
+        );
+        malformed.seen = Some(v3.head());
+        case(
+            "decode/recovery-kind-with-seen",
+            "base",
+            text(&sign(malformed, &c.mac1.key)),
+            "decode:recovery-form",
         );
     }
     case(
@@ -1604,9 +1710,24 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             record: text(&version),
             expect: expect.to_owned(),
             note: Some(ENCODING_ONLY),
+            frozen: Vec::new(),
         });
     }
 
+    // The valid cases that leave active devices frozen at counter 0: what the re-founding
+    // neither names nor freezes, of this device's own state.
+    for (name, frozen) in [
+        ("refound/across-a-different-chain", &c.mac1.id),
+        ("refound/across-count-sixty-four-ahead", &c.mac1.id),
+        (
+            "refound/across-forgets-an-entry-it-does-not-list",
+            &c.linux.id,
+        ),
+        ("refound/over-a-device-added-after-seen", &c.linux.id),
+    ] {
+        let case = cases.iter_mut().find(|k| k.name == name).expect("case");
+        case.frozen = vec![frozen.as_str().to_owned()];
+    }
     (chains, cases)
 }
 
@@ -1654,9 +1775,26 @@ pub(crate) fn judge_after(head: Option<&crate::Chain>, record: &[u8]) -> String 
     let served = ServedVersion { record, at: at(9) };
     match head {
         None => verify_genesis(served).code(),
-        Some(head) => verify_fetch(head, &[served])
-            .stopped
-            .map_or_else(|| "valid".to_owned(), |j| j.code()),
+        Some(head) => {
+            let fetched = verify_fetch(head, &[served]);
+            match fetched.stopped {
+                Some(j) => j.code(),
+                None => {
+                    let frozen: Vec<&str> = fetched
+                        .chain
+                        .head()
+                        .frozen_at_zero()
+                        .iter()
+                        .map(DeviceId::as_str)
+                        .collect();
+                    if frozen.is_empty() {
+                        "valid".to_owned()
+                    } else {
+                        format!("valid frozen_at_zero={}", frozen.join(","))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1765,11 +1903,11 @@ pub(crate) fn generate() -> Vec<u8> {
         "Generated by crates/vapor-device (tests::fixture::generate); do not edit by hand.",
         "Each record is the canonical text of one group version. A chain's records verify in order from genesis.",
         "A case judges its record after the named chain's last version, as a device fetching it would; with the empty chain it is judged as a genesis.",
-        "expect is valid, decode:<reason>, invalid:<reason>, or not-judged:<kind>. not-judged means encoding only, rules not implemented: never valid, never invalid.",
+        "expect is valid, decode:<reason>, invalid:<reason>, or not-judged:<kind>. not-judged means encoding only, rules not implemented: never valid, never invalid. It applies only to a well-formed recovery kind; one that breaks a form rule (the rules a refused-at-decode or form case shows) is decode:recovery-form, never not-judged.",
         "The class before the colon (valid, decode, invalid, not-judged) is normative: a second implementation must reach the same class for every case. The reason after it is informative: it names the first check that refused, in the order below, and depends on that order.",
-        "Classes. decode is the record's form and bounds, judged from its bytes before any chain: canonical text, sizes, list bounds, sets, hex, ids bound to their keys, kinds and fields. invalid is every rule of the kind table and of verification, even one readable from the bytes alone (the genesis shape, which kinds carry seen, cosig, and the recovery signer, a refound's names against its own entries).",
+        "Classes. decode is the record's form and bounds, judged from its bytes before any chain: canonical text, sizes, list bounds, sets, hex, ids bound to their keys, kinds and fields. invalid is every rule of the kind table and of verification, even one readable from the bytes alone (the genesis shape, which kinds carry seen, cosig, and the recovery signer, a refound's names against its own entries), except in a recovery kind, whose form is refused at decode.",
         "Check order. Decode: size and nesting, text form (whitespace, numbers, strings, key order, trailing bytes), fields and kinds, value forms and each entry's id against its keys, list bounds and sets, room for the largest next version (a redundant guard no record within the bounds reaches), canonical bytes. Verify: kind not judged, form (genesis shape, optional fields, a refound's names), extension (v, parent), then a refound's count, place, signature, seen, names, new device and the forgotten list, recovery fields, entries, and freeze; other kinds' signer, entitlement, signature, count, recovery fields, the change's own checks (a new device against the forgotten list included), members, freeze, and epoch.",
-        "A re-founding verified across a fork may forget entries this device held and does not list, and leaves unnamed, unfrozen active devices frozen at counter 0. Those two lists are outputs this file does not compare; a forgotten id shows in the cases that add it again after such a chain (chain forgot).",
+        "A re-founding verified across a fork may forget entries this device held and does not list, and leaves unnamed, unfrozen active devices frozen at counter 0. A valid case that leaves any device frozen at counter 0 states their ids in frozen_at_zero, and a second implementation must reach the same list. The forgotten list is kept with the chain for every later version, and any version listing a forgotten id in any status is invalid (chains forgot and forgot-later).",
         "hash is SHA-256 of the record's bytes; fingerprint is the head as the Devices screen shows it.",
         "The signature input is \"vapor-group-v1\", the group id (the genesis version's hash; 32 zero bytes in the genesis itself), and the record without sig; a refound also leaves out parent and v. inputs lists example inputs in hex.",
         "Every key in this file was made by the test from a fixed label; none is a key any device uses.",
@@ -1819,13 +1957,19 @@ pub(crate) fn generate() -> Vec<u8> {
             .note
             .map(|n| format!(", \"note\": {}", esc(n.as_bytes())))
             .unwrap_or_default();
+        let frozen = if case.frozen.is_empty() {
+            String::new()
+        } else {
+            let ids: Vec<String> = case.frozen.iter().map(|id| esc(id.as_bytes())).collect();
+            format!(", \"frozen_at_zero\": [{}]", ids.join(", "))
+        };
         let hash = if case.expect == "valid" {
             format!(", \"hash\": \"{}\"", hex(&Hash::of(&case.record).0))
         } else {
             String::new()
         };
         out.push_str(&format!(
-            "    {{\"name\": {}, \"chain\": {}, \"expect\": {}{hash}{note}, \"record\": {}}}{}\n",
+            "    {{\"name\": {}, \"chain\": {}, \"expect\": {}{hash}{frozen}{note}, \"record\": {}}}{}\n",
             esc(case.name.as_bytes()),
             esc(case.chain.as_bytes()),
             esc(case.expect.as_bytes()),
@@ -1869,11 +2013,24 @@ pub(crate) fn committed() -> (Vec<NamedChain>, Vec<CommittedCase>) {
                 c["name"].as_str().expect("name").to_owned(),
                 c["chain"].as_str().expect("chain").to_owned(),
                 c["record"].as_str().expect("record").as_bytes().to_vec(),
-                c["expect"].as_str().expect("expect").to_owned(),
+                expected(c),
             )
         })
         .collect();
     (chains, cases)
+}
+
+/// A case's outcome as `judge` states it: the class and reason, and for a valid case that
+/// leaves devices frozen at counter 0, their ids.
+fn expected(case: &serde_json::Value) -> String {
+    let expect = case["expect"].as_str().expect("expect").to_owned();
+    match case["frozen_at_zero"].as_array() {
+        None => expect,
+        Some(ids) => {
+            let ids: Vec<&str> = ids.iter().map(|id| id.as_str().expect("id")).collect();
+            format!("{expect} frozen_at_zero={}", ids.join(","))
+        }
+    }
 }
 
 fn run_committed() -> Vec<(String, String, String)> {
@@ -1920,7 +2077,11 @@ fn every_group_fixture_case_gets_its_outcome() {
     let (chains, _) = committed();
     for (name, records) in &chains {
         if let Some((last, before)) = records.split_last() {
-            assert_eq!(judge(before, last), "valid", "chain {name}");
+            let got = judge(before, last);
+            assert!(
+                got.split(" ").next() == Some("valid"),
+                "chain {name}: {got}"
+            );
         }
     }
 }
@@ -1930,23 +2091,27 @@ fn every_group_fixture_case_gets_its_outcome() {
 #[test]
 fn every_check_turned_off_changes_some_case() {
     let (chains, cases) = committed();
-    let heads: Vec<(String, Option<crate::Chain>)> = chains
-        .iter()
-        .map(|(name, records)| (name.clone(), head_of(records).expect("chain verifies")))
-        .collect();
     // Each thread turns its own check off: the switch is per thread.
     let survivors: Vec<Check> = std::thread::scope(|scope| {
         let runs: Vec<_> = Check::ALL
             .chunks(Check::ALL.len().div_ceil(8))
             .map(|checks| {
-                let (cases, heads) = (&cases, &heads);
+                let (cases, chains) = (&cases, &chains);
                 scope.spawn(move || {
                     let mut survivors = Vec::new();
                     for &check in checks {
                         OFF.with(|off| off.set(Some(check)));
+                        // The chains are verified with the check off too, so a rule of how
+                        // the chain is kept is exercised by the cases after it.
+                        let heads: Vec<(&String, Result<Option<crate::Chain>, String>)> = chains
+                            .iter()
+                            .map(|(name, records)| (name, head_of(records)))
+                            .collect();
                         let killed = cases.iter().any(|(_, chain, record, expect)| {
-                            let head = &heads.iter().find(|(n, _)| n == chain).expect("chain").1;
-                            judge_after(head.as_ref(), record) != *expect
+                            match &heads.iter().find(|(n, _)| *n == chain).expect("chain").1 {
+                                Ok(head) => judge_after(head.as_ref(), record) != *expect,
+                                Err(_) => true,
+                            }
                         });
                         OFF.with(|off| off.set(None));
                         if !killed {

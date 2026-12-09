@@ -66,11 +66,14 @@ pub(crate) enum Check {
     FreezeAtSeen,
     FreezeHeld,
     AcrossNamed,
+    FrozenFreeze,
+    RecoveryForm,
+    ForgottenKept,
 }
 
 impl Check {
     #[cfg(test)]
-    pub(crate) const ALL: [Check; 57] = [
+    pub(crate) const ALL: [Check; 60] = [
         Check::Size,
         Check::Depth,
         Check::Whitespace,
@@ -128,6 +131,9 @@ impl Check {
         Check::FreezeAtSeen,
         Check::FreezeHeld,
         Check::AcrossNamed,
+        Check::FrozenFreeze,
+        Check::RecoveryForm,
+        Check::ForgottenKept,
     ];
 }
 
