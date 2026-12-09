@@ -633,12 +633,13 @@ mod unix_e2e {
             ),
         );
         // A launch dialog the wrapper does not answer, such as a question about paying for
-        // the default model, keeps this client off its prompt.
+        // the default model, keeps this client off its prompt until it exits. Admission
+        // ends the same way when its wait runs out; an exit gets there without the wait.
         let stuck = dir.join("mock_claude_b.sh");
         write_executable_script(
             &stuck,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 30\n",
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 0.3\nexit 0\n",
                 frame_file(
                     &dir,
                     "launch-dialog",
@@ -667,9 +668,7 @@ mod unix_e2e {
         config.session_id = SessionId("e2e-stuck-1".to_string());
         config.pace = fast_pace();
         config.handoff_dir = handoff_dir;
-        // Long enough for a mock on a loaded runner to draw its prompt; the stuck one
-        // costs this much.
-        config.admission_timeout = Duration::from_secs(3);
+        config.admission_timeout = Duration::from_secs(10);
 
         let scripts = [limited, stuck, ready].map(|p| p.to_string_lossy().into_owned());
         let host_out = SharedBuf::default();
@@ -713,6 +712,12 @@ mod unix_e2e {
                 .unwrap();
         }
         let menu = frame_file(&dir, "limit", &fable_limit_menu());
+        // The client redraws its menu once later; that is the same limit, not a new one.
+        let redrawn = frame_file(
+            &dir,
+            "limit-again",
+            &fable_limit_menu().replace("10pm", "11pm"),
+        );
         let fifo = dir.join("needs-you.fifo");
         assert!(
             std::process::Command::new("mkfifo")
@@ -728,7 +733,7 @@ mod unix_e2e {
             &original,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{menu}'\n\
-                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
+                 IFS= read -r ack < '{}' || exit 2\ncat '{redrawn}'\nsleep 1\nexit 0\n",
                 fifo.display()
             ),
         );
@@ -751,6 +756,8 @@ mod unix_e2e {
         config.admission_timeout = Duration::from_secs(10);
 
         let scripts = [original, replacement].map(|p| p.to_string_lossy().into_owned());
+        let replacements = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&replacements);
         let (events, sink) = event_log();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
@@ -758,6 +765,7 @@ mod unix_e2e {
                 spec.program = if account.id.0 == "claude:a" {
                     scripts[0].clone()
                 } else {
+                    *counted.lock().unwrap() += 1;
                     scripts[1].clone()
                 };
                 spec
@@ -797,6 +805,128 @@ mod unix_e2e {
                 "Claude Fable limit reached. No other harness took over: Account B is at its \
                  limit too. To keep working, press Esc and switch models with /model."
             ),
+            "captured:\n{captured}"
+        );
+        assert_eq!(
+            *replacements.lock().unwrap(),
+            1,
+            "a redraw of the same limit does not start another walk:\n{captured}"
+        );
+    }
+
+    /// A pool that offers `claude:b` again whatever the request excludes.
+    struct ForgetsExclusions(LocalPoolStore);
+
+    impl vapor_core::contracts::PoolTransport for ForgetsExclusions {
+        fn acquire_lease(
+            &self,
+            mut req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            req.exclude_accounts.retain(|a| a.0 != "claude:b");
+            self.0.acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.0.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.0.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.0.list_accounts()
+        }
+    }
+
+    /// Each harness is tried once per walk. A pool that offers a tried harness again ends
+    /// the walk instead of starting it there a second time.
+    fn real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again() {
+        // spec[verify session.rotation.none-left]
+        let dir = unique_temp_dir("offered-again");
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("a", "Account A"), ("b", "Account B")] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            store
+                .upsert_account(make_claude_account(&format!("claude:{id}"), label, &cfg))
+                .unwrap();
+        }
+        let menu = frame_file(&dir, "limit", &fable_limit_menu());
+        let fifo = dir.join("needs-you.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let original = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &original,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{menu}'\n\
+                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
+                fifo.display()
+            ),
+        );
+        let stuck = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &stuck,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 0.3\nexit 0\n",
+                frame_file(
+                    &dir,
+                    "dialog",
+                    "\x1b[2J\x1b[H A launch dialog\r\n ❯ 1. Yes\r\n   2. No"
+                )
+            ),
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-offered-again-1".to_string());
+        config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+
+        let scripts = [original, stuck].map(|p| p.to_string_lossy().into_owned());
+        let replacements = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&replacements);
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, ForgetsExclusions(store))
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    scripts[0].clone()
+                } else {
+                    *counted.lock().unwrap() += 1;
+                    scripts[1].clone()
+                };
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(attention),
+                    ..
+                } = &event
+                    && attention.kind == AttentionKind::Limit
+                {
+                    (&ack).write_all(b"needs you\n").unwrap();
+                }
+                sink(event);
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(*replacements.lock().unwrap(), 1, "captured:\n{captured}");
+        assert_eq!(
+            needs_you_kinds(&events.lock().unwrap()).first(),
+            Some(&AttentionKind::Limit),
             "captured:\n{captured}"
         );
     }
@@ -2394,5 +2524,6 @@ mod unix_e2e {
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
     ];
 }

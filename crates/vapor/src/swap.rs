@@ -1264,6 +1264,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
+        // Set when a walk of the pool found no harness to take over. A redraw of the same
+        // limit (the client's own repaint, a resize) is not a new limit: another walk would
+        // retry every harness and hold the terminal again. Cleared once the screen leaves
+        // its limit state.
+        let mut walked_this_limit = false;
         let mut reset_tried_epoch: Option<u64> = None;
         let mut reset_redeemed_active = false;
         let mut last_resize_check = Instant::now();
@@ -1363,6 +1368,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let limit_reason = is_limit_state(cls);
                     if limit_reason.is_none() {
                         reset_redeemed_active = false;
+                        walked_this_limit = false;
                         if tracker.hold_kind() == Some(AttentionKind::Limit) {
                             tracker.set_hold(None);
                         }
@@ -1396,6 +1402,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !reset_redeemed_active
                         && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
+                        && !walked_this_limit
                     {
                         let screen_epoch = active.screen.screen_epoch();
                         self.emit_event(PoolEvent::LimitHit {
@@ -1490,6 +1497,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
+                            walked_this_limit = true;
                             // The rotation may have taken in more of the client's output
                             // while it waited.
                             view = ScreenView::read(&active);
@@ -1854,6 +1862,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::RequestReplacementLease { exclude } => {
+                    let tried = exclude.clone();
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
                         host_id: self.config.host_id.clone(),
@@ -1867,6 +1876,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
 
                     match self.acquire(req) {
+                        // Each harness is tried once per walk. A pool that offers a tried
+                        // one again would start the walk over without end.
+                        Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {
+                            let _ = self.transport.release_lease(new_lease.token);
+                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
+                                now_secs: now_secs(),
+                                reason: "all eligible harnesses exhausted".to_string(),
+                            });
+                            queue.extend(next);
+                        }
                         Ok(Some(new_lease)) => {
                             let target_account = match self.find_account(&new_lease.account_id) {
                                 Ok(acc) => acc,
@@ -1903,6 +1922,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 }
                                 Err(err) => {
                                     let _ = self.transport.release_lease(new_lease.token);
+                                    self.switch_misses.borrow_mut().push((
+                                        target_account.label.clone(),
+                                        SwitchMiss::DidNotStart,
+                                    ));
                                     let (next, _) =
                                         rotation.step(RotationInput::NoAccountAvailable {
                                             now_secs: now_secs(),
@@ -2814,30 +2837,47 @@ fn rotation_failed_headline(
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
         None => format!("{reason}."),
     };
-    if misses.is_empty() {
+    let named = |miss: SwitchMiss| -> Vec<&str> {
+        misses
+            .iter()
+            .filter(|(_, m)| *m == miss)
+            .map(|(label, _)| label.as_str())
+            .collect()
+    };
+    let limited = named(SwitchMiss::Limited);
+    let stuck = named(SwitchMiss::DidNotStart);
+    let mut outcomes = Vec::new();
+    match limited.as_slice() {
+        [] => {}
+        [one] => outcomes.push(format!("{one} is at its limit too")),
+        many => outcomes.push(format!("{} are at their limits too", series(many))),
+    }
+    match stuck.as_slice() {
+        [] => {}
+        [one] => outcomes.push(format!("{one} did not reach its prompt")),
+        many => outcomes.push(format!("{} did not reach their prompts", series(many))),
+    }
+    if outcomes.is_empty() {
         text.push_str(" No other harness is available.");
     } else {
         text.push_str(" No other harness took over: ");
-        for (i, (label, miss)) in misses.iter().enumerate() {
-            if i > 0 {
-                text.push_str(if i + 1 == misses.len() {
-                    ", and "
-                } else {
-                    ", "
-                });
-            }
-            text.push_str(label);
-            text.push_str(match miss {
-                SwitchMiss::Limited => " is at its limit too",
-                SwitchMiss::DidNotStart => " did not reach its prompt",
-            });
-        }
+        text.push_str(&outcomes.join(", and "));
         text.push('.');
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
     }
     text
+}
+
+/// `a`, `a and b`, or `a, b, and c`.
+fn series(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
 }
 
 fn is_admitted_state(cls: ScreenClassification) -> bool {
@@ -3665,8 +3705,8 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
                     ("personal", SwitchMiss::Limited)
                 ]),
             ),
-            "Claude Fable limit reached. No other harness took over: work did not reach its \
-             prompt, and personal is at its limit too. \
+            "Claude Fable limit reached. No other harness took over: personal is at its limit \
+             too, and work did not reach its prompt. \
              To keep working, press Esc and switch models with /model."
         );
         assert_eq!(
@@ -3688,8 +3728,21 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
                     ("c", SwitchMiss::DidNotStart)
                 ]),
             ),
-            "Codex usage limit reached. No other harness took over: a is at its limit too, b \
-             is at its limit too, and c did not reach its prompt."
+            "Codex usage limit reached. No other harness took over: a and b are at their limits \
+             too, and c did not reach its prompt."
+        );
+        assert_eq!(
+            rotation_failed_headline(
+                "Claude usage limit reached",
+                None,
+                &tried(&[
+                    ("a", SwitchMiss::DidNotStart),
+                    ("b", SwitchMiss::DidNotStart),
+                    ("c", SwitchMiss::DidNotStart)
+                ]),
+            ),
+            "Claude usage limit reached. No other harness took over: a, b, and c did not reach \
+             their prompts."
         );
     }
 }

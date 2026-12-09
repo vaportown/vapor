@@ -591,7 +591,8 @@ const HEADING_ROWS: usize = 3;
 const MODEL_NAME_CHARS: usize = 24;
 
 /// The model a Claude model-limit menu at the foot of the screen names, read only from
-/// the block right above its choices. `None` when the screen does not end in that menu.
+/// the block right above its choices. `None` when the screen does not end in that menu,
+/// or when its heading, if in view, does not say the limit is on one model.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     let heading = model_limit_heading(lines)?;
     let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
@@ -600,21 +601,17 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    Some(
-        text.split_once("hit your ")
-            .and_then(|(_, rest)| rest.split_once(" limit"))
-            .map(|(name, _)| name)
-            .filter(|name| {
-                name.chars().count() <= MODEL_NAME_CHARS
-                    && name.starts_with(|c: char| c.is_ascii_uppercase())
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-'))
-            })
-            .map_or(LimitedModel::Unnamed, |name| {
-                LimitedModel::Named(name.to_string())
-            }),
-    )
+    let rest = text.split_once("hit your ")?.1;
+    if rest.starts_with("limit for this model") {
+        return Some(LimitedModel::Unnamed);
+    }
+    let name = rest.split_once(" limit")?.0;
+    (name.chars().count() <= MODEL_NAME_CHARS
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-')))
+    .then(|| LimitedModel::Named(name.to_string()))
 }
 
 /// The block of rows right above Claude's model-limit choices (empty when there is none),
@@ -1472,15 +1469,17 @@ mod tests {
             menu(&["  You've hit your limit for this model."]),
             Some(LimitedModel::Unnamed)
         );
+        // A heading that names no model, or none in view, may stand for a limit on the
+        // whole account, so no model is read from it.
         for heading in [
             "  You've hit your usage limit",
             "  You've hit your monthly spend limit",
             "  You've hit your limit",
             "  Something else entirely",
         ] {
-            assert_eq!(menu(&[heading]), Some(LimitedModel::Unnamed), "{heading}");
+            assert_eq!(menu(&[heading]), None, "{heading}");
         }
-        assert_eq!(menu(&[]), Some(LimitedModel::Unnamed));
+        assert_eq!(menu(&[]), None);
         // Not a model-limit menu: nothing is read, whatever the conversation says.
         assert_eq!(
             limited_model(&screen(&[
