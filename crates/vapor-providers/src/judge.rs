@@ -438,14 +438,50 @@ mod tests {
     // output then hung on whatever it had started.
     #[test]
     fn a_judge_past_its_time_is_killed_with_everything_it_started() {
+        let directory =
+            std::env::temp_dir().join(format!("vapor-judge-kill-{:x}", rand::random::<u128>()));
+        fs::create_dir(&directory).unwrap();
+        let pid_file = directory.join("background.pid");
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & cat >/dev/null; sleep 30"]);
+        command.args([
+            "-c",
+            r#"sleep 30 & echo $! > "$1"; cat >/dev/null; sleep 30"#,
+            "judge",
+        ]);
+        command.arg(&pid_file);
         let started = Instant::now();
-        // The shell starts its background sleep before it reads, within milliseconds,
-        // so the judge's time can end at 150 ms with both sleeps running.
+        // The shell starts its background sleep and records its id before it reads,
+        // within milliseconds, so the judge's time can end at 150 ms with both running.
         let err = run_process(command, "prompt", Duration::from_millis(150)).unwrap_err();
         assert!(err.starts_with("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        // The background sleep was started, and the kill took it with the shell.
+        let pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .expect("the judge recorded its background process")
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = || {
+            // SAFETY: signal 0 only checks that the process exists; it sends nothing.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let survived = alive();
+        if survived {
+            // SAFETY: as above; this only cleans up after a failed check.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            !survived,
+            "the judge's background process {pid} outlived the kill"
+        );
     }
 
     // Regression: a judge inherited Vapor's own sign-in token instead of using the chosen
