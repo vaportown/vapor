@@ -6,6 +6,7 @@
 //! the pass belongs to the daemon: a request starts one or joins the one in flight, waits
 //! as long as it likes, and the pass runs to its end either way.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +19,16 @@ pub(crate) enum Joined {
     Finished,
     /// That pass failed.
     Failed(String),
-    /// The wait ended first. The pass is still running and finishes without the caller.
+    /// The wait ended first. The pass goes on and finishes without the caller.
     StillRunning,
 }
+
+/// Failures kept for callers that have yet to read theirs. A caller reads its own as soon
+/// as it wakes, so only passes that end back to back can be waiting here together.
+const FAILURES_KEPT: usize = 8;
+
+/// What a caller is told when its pass panicked.
+const STOPPED_EARLY: &str = "the pass stopped before it finished";
 
 #[derive(Clone, Default)]
 pub(crate) struct SharedPass {
@@ -47,8 +55,23 @@ struct Flight {
     /// Someone asked while a pass was running: run one more when it ends.
     again: bool,
     finished: u64,
-    /// The pass that failed last, by its number, and why.
-    failure: Option<(u64, String)>,
+    /// The passes that failed lately, by number, and why. One slot would not do: the next
+    /// pass can end before a caller of the failed one has read it.
+    failures: VecDeque<(u64, String)>,
+}
+
+impl Flight {
+    /// Counts one pass as ended and returns its number.
+    fn land(&mut self, result: Result<(), String>) -> u64 {
+        self.finished += 1;
+        if let Err(why) = result {
+            if self.failures.len() == FAILURES_KEPT {
+                self.failures.pop_front();
+            }
+            self.failures.push_back((self.finished, why));
+        }
+        self.finished
+    }
 }
 
 impl SharedPass {
@@ -79,9 +102,9 @@ impl SharedPass {
         {
             return Joined::StillRunning;
         }
-        match &self.flight().failure {
-            Some((n, why)) if *n == target => Joined::Failed(why.clone()),
-            _ => Joined::Finished,
+        match self.flight().failures.iter().find(|(n, _)| *n == target) {
+            Some((_, why)) => Joined::Failed(why.clone()),
+            None => Joined::Finished,
         }
     }
 
@@ -90,14 +113,21 @@ impl SharedPass {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        // A pass that panics must not leave `running` set, or no pass would start again.
+        // A pass that panics takes this task with it. Its callers, and those queued for
+        // the pass after it, are told it failed, and `running` is cleared so the next
+        // caller starts a pass. Left as they were, they would wait out their whole
+        // deadline for a pass number that is never reached.
         struct Landing<'a>(&'a SharedPass, bool);
         impl Drop for Landing<'_> {
             fn drop(&mut self) {
                 if self.1 {
                     let mut flight = self.0.flight();
                     flight.running = false;
-                    flight.again = false;
+                    let mut n = flight.land(Err(STOPPED_EARLY.into()));
+                    if std::mem::take(&mut flight.again) {
+                        n = flight.land(Err(STOPPED_EARLY.into()));
+                    }
+                    self.0.inner.finished.send_replace(n);
                 }
             }
         }
@@ -105,9 +135,7 @@ impl SharedPass {
         loop {
             let result = pass().await;
             let mut flight = self.flight();
-            flight.finished += 1;
-            let n = flight.finished;
-            flight.failure = result.err().map(|why| (n, why));
+            let n = flight.land(result);
             self.inner.finished.send_replace(n);
             if !flight.again {
                 // Cleared under the same lock a caller takes to decide whether to start.
@@ -192,7 +220,7 @@ mod tests {
         assert_eq!(joined, Joined::StillRunning);
         assert_eq!(work.started(), 1);
 
-        // Nobody is waiting. The pass still ends, and the next caller starts a new one.
+        // Nobody is waiting. The pass ends all the same, and the next caller starts one.
         work.finish_one();
         until(|| !shared.flight().running).await;
         assert_eq!(shared.flight().finished, 1);
@@ -263,24 +291,87 @@ mod tests {
         assert_eq!(shared.join(LONG, pass).await, Joined::Finished);
     }
 
+    /// The pass after a failed one can end before the failed one's caller reads its
+    /// answer. That caller is told of the failure, not of the later pass.
     #[tokio::test(start_paused = true)]
-    async fn a_pass_that_panics_does_not_block_the_next() {
+    async fn a_failure_is_reported_after_a_later_pass_ended() {
         let shared = SharedPass::default();
         let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
         let pass = {
-            let calls = calls.clone();
+            let (calls, gate) = (calls.clone(), gate.clone());
             move || {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
                 async move {
+                    if n == 0 {
+                        gate.acquire().await.unwrap().forget();
+                        return Err("pool file is read-only".to_string());
+                    }
+                    Ok(())
+                }
+            }
+        };
+        let first = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        let second = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| shared.flight().again).await;
+
+        // The second pass has nothing to wait for, so both end before either caller runs.
+        gate.add_permits(1);
+        assert_eq!(
+            first.await.unwrap(),
+            Joined::Failed("pool file is read-only".into())
+        );
+        assert_eq!(second.await.unwrap(), Joined::Finished);
+        assert_eq!(shared.flight().finished, 2);
+    }
+
+    /// A pass that panics fails its caller and the callers queued behind it at once, and
+    /// the next caller starts a pass. None of them waits out its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_panics_fails_its_callers_and_does_not_block_the_next() {
+        let shared = SharedPass::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let pass = {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
+                async move {
+                    if n == 0 {
+                        gate.acquire().await.unwrap().forget();
+                    }
                     assert!(n > 0, "first pass panics");
                     Ok(())
                 }
             }
         };
-        assert_eq!(
-            shared.join(Duration::from_secs(1), pass.clone()).await,
-            Joined::StillRunning
-        );
+        let starter = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        let queued = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| shared.flight().again).await;
+
+        let before = tokio::time::Instant::now();
+        gate.add_permits(1);
+        assert_eq!(starter.await.unwrap(), Joined::Failed(STOPPED_EARLY.into()));
+        assert_eq!(queued.await.unwrap(), Joined::Failed(STOPPED_EARLY.into()));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
         assert_eq!(shared.join(LONG, pass).await, Joined::Finished);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -337,8 +337,8 @@ fn run_launchctl(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("failed to invoke `launchctl {}`: {e}", args.join(" ")))
 }
 
-/// `launchctl bootstrap`, retried briefly: straight after `bootout`, `launchd` can still be
-/// taking the old job down and answers "Input/output error" until it is gone.
+/// `launchctl bootstrap`, retried briefly: straight after `bootout`, `launchd` can be
+/// taking the old job down, and answers "Input/output error" until it is gone.
 #[cfg(target_os = "macos")]
 fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
     let mut last = String::new();
@@ -353,8 +353,25 @@ fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
         last = String::from_utf8_lossy(&output.stderr).trim().to_string();
     }
     Err(format!(
-        "`launchctl bootstrap {domain} {plist}` failed: {last}"
+        "`launchctl bootstrap {domain} {plist}` failed: {last}. \
+         `vapord` is stopped; run `vapor daemon start` to start it"
     ))
+}
+
+/// `launchctl bootout`, then waits for `launchd` to let go of the job. `vapord` finishes
+/// the requests it holds before it exits, and `launchd` gives it 20 seconds, so the job
+/// can outlast the command by that long. `bootstrap` fails until it is gone.
+#[cfg(target_os = "macos")]
+fn bootout_launch_agent(service: &str) {
+    let _ = run_launchctl(&["bootout", service]);
+    for _ in 0..125 {
+        match run_launchctl(&["print", service]) {
+            Ok(print) if print.status.success() => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Brings an installed plist written by an earlier `vapor` up to date. `Ok(true)` when the
@@ -367,9 +384,11 @@ fn upgrade_installed_launch_agent(plist_path: &Path) -> Result<bool, String> {
     let Some(upgraded) = upgrade_launch_agent_plist(&xml) else {
         return Ok(false);
     };
-    let staged = plist_path.with_extension("plist.tmp");
+    // A plist kept elsewhere and linked here is updated where it is kept.
+    let target = fs::canonicalize(plist_path).unwrap_or_else(|_| plist_path.to_path_buf());
+    let staged = target.with_extension("plist.tmp");
     fs::write(&staged, upgraded)
-        .and_then(|()| fs::rename(&staged, plist_path))
+        .and_then(|()| fs::rename(&staged, &target))
         .map_err(|e| format!("failed to update plist `{}`: {e}", plist_path.display()))?;
     Ok(true)
 }
@@ -446,7 +465,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         let domain = launchctl_domain()?;
         let service = launchctl_service_target()?;
         // Unload any previous instance before bootstrapping the updated plist.
-        let _ = run_launchctl(&["bootout", &service]);
+        bootout_launch_agent(&service);
 
         let plist_str = plist_path.to_string_lossy().into_owned();
         bootstrap_launch_agent(&domain, &plist_str)?;
@@ -481,9 +500,9 @@ pub fn start_daemon() -> Result<(), String> {
         let print_out = run_launchctl(&["print", &service])?;
         let plist_str = plist_path.to_string_lossy().into_owned();
         if upgrade_installed_launch_agent(&plist_path)? {
-            // `kickstart` would restart the job `launchd` already holds, without the key.
+            // `kickstart` would restart the job as `launchd` holds it, without the key.
             if print_out.status.success() {
-                let _ = run_launchctl(&["bootout", &service]);
+                bootout_launch_agent(&service);
             }
             bootstrap_launch_agent(&domain, &plist_str)?;
             println!("Updated the LaunchAgent to run `vapord` at interactive priority.");
@@ -626,7 +645,7 @@ pub async fn status_daemon() -> Result<i32, String> {
             .is_some_and(|xml| upgrade_launch_agent_plist(&xml).is_some())
     {
         println!(
-            "Priority:         background (run `vapor daemon restart` to run vapord at interactive priority)"
+            "Priority:         standard (run `vapor daemon restart` to run vapord at interactive priority)"
         );
     }
 

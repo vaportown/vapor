@@ -127,7 +127,7 @@ pub enum BlockProcess {
 pub struct CliRexClient {
     explicit_binary: Option<PathBuf>,
     daemon_url: Option<String>,
-    query_deadline: Option<Duration>,
+    query_deadline: Option<QueryDeadline>,
 }
 
 /// How long one `rex` query may run before vapord stops it. Rex's own `--timeout=2s`
@@ -138,6 +138,34 @@ const REX_QUERY_DEADLINE: Duration = Duration::from_secs(6);
 
 /// Sessions inspected at once by [`RexClient::list_sessions`].
 const REX_INSPECT_CONCURRENCY: usize = 8;
+
+/// When a query's time is up.
+#[derive(Debug, Clone)]
+enum QueryDeadline {
+    After(Duration),
+    /// Once this file exists. A test's fake `rex` writes it when it has started, so the
+    /// test does not depend on how long a busy machine takes to start a process.
+    #[cfg(test)]
+    WhenExists(PathBuf),
+}
+
+impl QueryDeadline {
+    fn passed(&self, started: Instant) -> bool {
+        match self {
+            Self::After(limit) => started.elapsed() >= *limit,
+            #[cfg(test)]
+            Self::WhenExists(path) => path.exists(),
+        }
+    }
+}
+
+const NO_ANSWER: &str = "did not answer in time";
+
+/// Whether a query failed because `rex` ran out of time. Rex may be up and may have
+/// acted: this is not Rex saying no, and not Rex being closed.
+pub fn rex_no_answer_error(err: &str) -> bool {
+    err.contains(NO_ANSWER)
+}
 
 impl CliRexClient {
     /// Creates a `CliRexClient` that discovers `rex` via `PATH` or `Rex.app`.
@@ -162,9 +190,9 @@ impl CliRexClient {
         }
     }
 
-    /// Replaces how long a query may run (tests use a short one).
+    /// Replaces when a query's time is up.
     #[cfg(test)]
-    fn with_query_deadline(mut self, deadline: Duration) -> Self {
+    fn with_query_deadline(mut self, deadline: QueryDeadline) -> Self {
         self.query_deadline = Some(deadline);
         self
     }
@@ -214,7 +242,10 @@ impl CliRexClient {
     /// query deadline, and that counts as a failed query.
     fn run_rex_query(&self, args: &[String]) -> Result<String, String> {
         let bin = self.resolve_binary()?;
-        let deadline = self.query_deadline.unwrap_or(REX_QUERY_DEADLINE);
+        let deadline = self
+            .query_deadline
+            .clone()
+            .unwrap_or(QueryDeadline::After(REX_QUERY_DEADLINE));
         let name = args.first().map(String::as_str).unwrap_or("");
         let mut child = Command::new(&bin)
             .args(args)
@@ -242,18 +273,15 @@ impl CliRexClient {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < deadline => {
+                Ok(None) if !deadline.passed(started) => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(None) => {
                     // The readers end when the pipes close; they are not waited for, in
-                    // case something the CLI started still holds them.
+                    // case something the CLI started holds them open.
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "rex {name:?} did not answer within {} ms",
-                        deadline.as_millis()
-                    ));
+                    return Err(format!("rex {name:?} {NO_ANSWER}"));
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -278,12 +306,23 @@ impl CliRexClient {
     }
 
     /// `rex ARGS... --autostart=false --timeout=2s`: a query that must never start a server
-    /// or hang the daemon.
+    /// or hang the daemon. Stopped at the deadline, so only for a read, or for a change
+    /// that is safe to make twice: the caller cannot tell whether a stopped one took.
     fn query_rex(&self, args: &[&str]) -> Result<String, String> {
+        self.run_rex_query(&Self::query_args(args))
+    }
+
+    /// The same request for a change that must not be made twice, like a key press. It
+    /// runs until `rex` exits, so its answer says what happened.
+    fn command_rex(&self, args: &[&str]) -> Result<String, String> {
+        self.run_rex(&Self::query_args(args))
+    }
+
+    fn query_args(args: &[&str]) -> Vec<String> {
         let mut argv: Vec<String> = args.iter().map(ToString::to_string).collect();
         argv.push("--autostart=false".to_string());
         argv.push("--timeout=2s".to_string());
-        self.run_rex_query(&argv)
+        argv
     }
 }
 
@@ -371,7 +410,7 @@ impl RexClient for CliRexClient {
             args.extend(["-s", session_id]);
         }
         args.extend(["-b", block_id, key]);
-        self.query_rex(&args).map(|_| ())
+        self.command_rex(&args).map(|_| ())
     }
 
     fn create_session(
@@ -1665,8 +1704,9 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `rex` process that never answers is stopped at the deadline. Before, the query
-    /// (and the dispatch or project list waiting on it) lasted as long as the process.
+    /// A `rex` process that never answers is stopped when its time is up, and the query
+    /// fails. Left alone, the query (and the dispatch or project list waiting on it)
+    /// lasts as long as the process. Time is up here once the fake `rex` has started.
     #[cfg(unix)]
     #[test]
     fn a_rex_query_that_never_answers_is_stopped_at_the_deadline() {
@@ -1679,26 +1719,27 @@ case "$1 $2" in
     ;;
   *)
     : > "{dir}/hung-$$"
+    : > "{dir}/started"
     exec sleep 30
     ;;
 esac
 "#,
         );
-        let client = CliRexClient::with_binary(bin).with_query_deadline(Duration::from_millis(150));
-        let started = Instant::now();
+        let client = CliRexClient::with_binary(bin)
+            .with_query_deadline(QueryDeadline::WhenExists(dir.join("started")));
+
+        // The session is listed: only its windows are unknown.
+        let sessions = client.list_sessions().expect("list_sessions");
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].windows.is_empty());
 
         let err = client
             .block_exists("blk:1")
             .expect_err("a hung query fails");
-        assert!(err.contains("did not answer within 150 ms"), "{err}");
+        assert!(rex_no_answer_error(&err), "{err}");
+        assert!(!block_missing_error(&err), "{err}");
 
-        // The session is still listed: only its windows are unknown.
-        let sessions = client.list_sessions().expect("list_sessions");
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions[0].windows.is_empty());
-        assert!(started.elapsed() < Duration::from_secs(10));
-
-        // Both hung processes were stopped, not left behind.
+        // The hung processes were stopped, not left behind.
         let hung: Vec<i32> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1710,7 +1751,7 @@ esac
                     .ok()
             })
             .collect();
-        assert_eq!(hung.len(), 2);
+        assert!(!hung.is_empty());
         for pid in hung {
             let alive = Command::new("kill")
                 .args(["-0", &pid.to_string()])

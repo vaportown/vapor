@@ -624,9 +624,10 @@ async fn dispatch_task(
     State(state): State<DaemonState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
-    // The launch belongs to the daemon, not the request. A client that stops waiting part
-    // way (the apps give a dispatch 60 seconds) used to end it there: after the session
-    // record was written and before its pane opened, or the other way round.
+    // The launch belongs to the daemon, not the request. Run inside the request, it ends
+    // where it stands when a client stops waiting part way (the apps give a dispatch 60
+    // seconds): after the session record was written and before its pane opened, or the
+    // other way round.
     crate::spawn_background(async move { state.dispatch_task(req).await })
         .await
         .map_err(|err| {
@@ -918,7 +919,8 @@ mod tests {
 
     /// The apps give a dispatch 60 seconds. On a busy machine Rex can take longer to
     /// answer, the client hangs up, and the server drops the request's future where it
-    /// stands. The launch used to stop there. It belongs to the daemon and goes on.
+    /// stands. A launch run inside the request stops there. It belongs to the daemon and
+    /// goes on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dispatch_finishes_after_its_client_stops_waiting() {
         let home = std::env::temp_dir().join(format!(
@@ -955,7 +957,7 @@ mod tests {
             started = listing_started => started.unwrap().expect("the dispatch asks Rex for its sessions"),
         }
 
-        // The client hangs up while Rex is still answering. Then Rex answers.
+        // The client hangs up before Rex has answered. Then Rex answers.
         drop(waiting);
         let_rex_answer.send(()).unwrap();
         drop(let_rex_answer);
@@ -983,8 +985,8 @@ mod tests {
     }
 
     /// The apps ask for the project list and the host summary often, and both at once.
-    /// Each used to list Rex's sessions for itself: a `rex` process per session, per
-    /// request. Reads within a moment of each other share one listing.
+    /// A listing per read is a `rex` process per session, per request. Reads within a
+    /// moment of each other share one listing.
     #[tokio::test(start_paused = true)]
     async fn project_and_host_reads_share_one_rex_listing() {
         let home = std::env::temp_dir().join(format!(
@@ -1014,10 +1016,148 @@ mod tests {
         assert_eq!(projects.0, again.0);
         assert_eq!(listings.try_iter().count(), 1);
 
-        // Once the listing is no longer recent, the next read asks Rex again.
+        // Once the listing is a second old, the next read asks Rex again.
         tokio::time::advance(crate::state::REX_SESSIONS_FRESH).await;
         let _ = list_hosts(State(state.clone())).await;
         assert_eq!(listings.try_iter().count(), 1);
+
+        // So does the next read after vapord opened a pane, however recent the listing.
+        state.forget_recent_rex_sessions();
+        let _ = list_hosts(State(state.clone())).await;
+        assert_eq!(listings.try_iter().count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A launch marks the listing old between opening its pane and recording it. It must
+    /// not wait for a listing in flight, which on a busy machine takes seconds, and that
+    /// listing must not be served afterwards as recent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_does_not_wait_for_a_listing_in_flight() {
+        let home = std::env::temp_dir().join(format!(
+            "vapord-http-test-listing-in-flight-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (listing, listings) = channel();
+        let (let_rex_answer, answer) = channel();
+        let (opened, _opened) = channel();
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.clone())
+            .with_rex_client(Arc::new(GatedRex {
+                listing: Mutex::new(listing),
+                answer: Mutex::new(answer),
+                opened: Mutex::new(opened),
+            }));
+
+        let reading = tokio::spawn(list_projects(State(state.clone())));
+        let listings = tokio::task::spawn_blocking(move || {
+            listings
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the read asks Rex for its sessions");
+            listings
+        })
+        .await
+        .unwrap();
+
+        // Rex has not answered. A plain call returns at once; it has no lock to wait on.
+        state.forget_recent_rex_sessions();
+        let_rex_answer.send(()).unwrap();
+        drop(let_rex_answer);
+        let _ = reading.await.unwrap();
+
+        let _ = list_projects(State(state.clone())).await;
+        assert_eq!(listings.try_iter().count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A Rex whose `rex` never answers a listing in time, and says what it opened.
+    struct SilentRex {
+        opened: Mutex<Sender<String>>,
+    }
+
+    impl RexClient for SilentRex {
+        fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+            Err(r#"rex "session" did not answer in time"#.into())
+        }
+        fn create_session(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            task_id: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            let _ = self.opened.lock().unwrap().send(task_id.to_string());
+            Err("this test opens nothing".into())
+        }
+        fn create_window(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            Err("this test opens nothing".into())
+        }
+        fn split_block(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: SplitDirection,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            Err("this test opens nothing".into())
+        }
+        fn focus_block(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<FocusTaskResponse, String> {
+            Err("this test focuses nothing".into())
+        }
+    }
+
+    /// When `rex` runs out of time listing its sessions, vapord cannot tell whether the
+    /// project has one. Taking the silence for "none" would open a second session for
+    /// it, so the dispatch fails with nothing opened and nothing recorded.
+    #[tokio::test]
+    async fn a_dispatch_opens_nothing_when_rex_does_not_list_its_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "vapord-http-test-dispatch-no-listing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (opened, opened_task) = channel();
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.clone())
+            .with_rex_client(Arc::new(SilentRex {
+                opened: Mutex::new(opened),
+            }));
+
+        let request = DispatchRequest {
+            prompt: "fix the flaky upload test".into(),
+            project: None,
+            cwd: None,
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        let (status, why) = dispatch_task(State(state.clone()), Json(request))
+            .await
+            .expect_err("the dispatch fails");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(why.contains("nothing was opened"), "{why}");
+        assert!(opened_task.try_recv().is_err());
+        assert!(state.list_tasks().is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
