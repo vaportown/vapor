@@ -3,7 +3,9 @@
 //! Three small state machines, each a pure function of what the session loop observed and
 //! the time it observed it, so every rule is unit-tested without a terminal:
 //!
-//! - [`FolderAnswerer`] answers the folder question a client asks at launch.
+//! - [`FolderAnswerer`] answers the folder question a client asks at launch, and
+//!   [`AccountCopier`] Claude Code's questions about a conversation another account
+//!   started, with the same rules.
 //! - [`StatusTracker`] turns the client's own status reports (or, without them, the screen)
 //!   into `SessionStatus` events, so "needs you" means a person really is being waited on.
 //! - [`Continuation`] retypes a turn that died of a transient failure.
@@ -15,7 +17,7 @@
 //! under the same rules as [`Continuation`].
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use vapor_proto::{
     AttentionKind, InboxMessage, InboxSettle, PoolEvent, SessionActivity, SessionId, TaskAttention,
@@ -23,7 +25,10 @@ use vapor_proto::{
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
-use vapor_vt::{BlockedKind, FolderQuestion, FolderStep, ProgramStatus, StatusReport};
+use vapor_vt::{
+    AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
+    StatusReport,
+};
 
 // ---------------------------------------------------------------------------
 // Pace
@@ -201,39 +206,77 @@ const STARTUP_WINDOW: Duration = Duration::from_secs(300);
 /// Arrow keys sent in total before giving up.
 const MAX_MOVES: u32 = 4;
 
-/// Why a folder question was left for the person.
+/// Why a launch question was left for the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftToPerson {
     /// A person typed in this terminal: the session is theirs.
     Typed,
-    /// The question names a folder other than the one the session was started in.
+    /// The question names a folder other than the one the session was started in, or an
+    /// account other than the one the profile is signed in to.
     OtherFolder,
     /// The pointer never reached the accepting choice.
     Stuck,
 }
 
-/// Answers one folder question, one key at a time.
+/// A question a client asks at launch that the wrapper may answer: a menu with one
+/// accepting choice, about something the wrapper can check.
+pub trait LaunchQuestion: Clone + PartialEq {
+    /// The next key toward the accepting choice.
+    fn next_step(&self) -> FolderStep;
+    /// Whether the question is only about what `allowed` names. `None` when the question
+    /// names nothing to check, which leaves it unverified.
+    fn names_only(&self, allowed: &[String]) -> Option<bool>;
+}
+
+impl LaunchQuestion for FolderQuestion {
+    fn next_step(&self) -> FolderStep {
+        FolderQuestion::next_step(self)
+    }
+
+    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+        FolderQuestion::names_only(self, allowed)
+    }
+}
+
+impl LaunchQuestion for AccountCopyQuestion {
+    fn next_step(&self) -> FolderStep {
+        AccountCopyQuestion::next_step(self)
+    }
+
+    /// `allowed` holds the account the profile is signed in to. With none known the copy is
+    /// never confirmed.
+    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+        Some(allowed.iter().any(|login| self.copies_to(login)))
+    }
+}
+
+/// Answers one launch question, one key at a time.
 ///
 /// Enter is sent exactly once, only while the pointer is drawn on the accepting choice,
-/// only for the folder the session was started in, and never after a person has typed.
+/// only for what the session may answer for (its own folder, its own account), and never
+/// after a person has typed.
 #[derive(Debug)]
-pub struct FolderAnswerer {
+pub struct LaunchAnswerer<Q> {
     enabled: bool,
     pace: Pace,
     allowed_folders: Vec<String>,
     started: Instant,
     first_seen: Option<Instant>,
-    reading: Option<FolderQuestion>,
+    reading: Option<Q>,
     reading_since: Instant,
-    acted_on: Option<FolderQuestion>,
+    acted_on: Option<Q>,
     last_sent: Option<Instant>,
     moves: u32,
     answered: bool,
     left: Option<LeftToPerson>,
 }
 
-impl FolderAnswerer {
-    /// `allowed_folders` is the session's folder in every spelling the client may print.
+/// Answers the folder question a client asks at launch.
+pub type FolderAnswerer = LaunchAnswerer<FolderQuestion>;
+
+impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
+    /// `allowed_folders` is what the question may name: the session's folder in every
+    /// spelling the client may print, or the account the profile is signed in to.
     #[must_use]
     pub fn new(enabled: bool, allowed_folders: Vec<String>, started: Instant, pace: Pace) -> Self {
         Self {
@@ -284,13 +327,19 @@ impl FolderAnswerer {
         self.left
     }
 
+    /// Whether Enter went to the accepting choice.
+    #[must_use]
+    pub fn answered(&self) -> bool {
+        self.answered && self.last_sent.is_some()
+    }
+
     /// The key to send now, if any. Call whenever the screen was read and on every idle
     /// tick; `question` is the current reading and `quiet_for` the time since the child
     /// last wrote anything.
     pub fn observe(
         &mut self,
         now: Instant,
-        question: Option<&FolderQuestion>,
+        question: Option<&Q>,
         quiet_for: Duration,
         person_typed: bool,
         modes: &TermModes,
@@ -348,6 +397,92 @@ impl FolderAnswerer {
         self.acted_on = Some(question.clone());
         self.last_sent = Some(now);
         Some(modes.key_for(step))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A conversation another account started
+// ---------------------------------------------------------------------------
+
+/// Answers Claude Code's two questions about a resumed conversation that another account
+/// started: "Copy to <account> and continue", then "Continue". Copying is what a switch to
+/// another harness needs to keep the conversation; the client makes a new conversation id
+/// for the copy on the signed-in account and leaves the original where it was.
+///
+/// Each question is answered like the folder question ([`LaunchAnswerer`]): arrow keys
+/// one at a time, Enter only on the copying choice, never "Change login", never after a
+/// person has typed, and only for the account the profile is signed in to, which both
+/// questions name. With that account unknown neither question is answered. The second
+/// question is answered only after this copier chose to copy on the first.
+#[derive(Debug)]
+pub struct AccountCopier {
+    other: LaunchAnswerer<AccountCopyQuestion>,
+    confirm: LaunchAnswerer<AccountCopyQuestion>,
+    copied_at: Option<SystemTime>,
+}
+
+impl AccountCopier {
+    /// `login` is the email address the profile is signed in to, when it is known.
+    #[must_use]
+    pub fn new(enabled: bool, login: Option<String>, started: Instant, pace: Pace) -> Self {
+        let allowed: Vec<String> = login.into_iter().collect();
+        Self {
+            other: LaunchAnswerer::new(enabled, allowed.clone(), started, pace),
+            confirm: LaunchAnswerer::new(enabled, allowed, started, pace),
+            copied_at: None,
+        }
+    }
+
+    /// The key to send now, if any. Call whenever the screen was read and on every idle
+    /// tick, with the question on screen.
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        question: Option<&AccountCopyQuestion>,
+        quiet_for: Duration,
+        person_typed: bool,
+        modes: &TermModes,
+    ) -> Option<&'static [u8]> {
+        let at = |stage| question.filter(|q| q.stage == stage);
+        let other = at(AccountCopyStage::OtherAccount);
+        if let Some(key) = self
+            .other
+            .observe(now, other, quiet_for, person_typed, modes)
+        {
+            return Some(key);
+        }
+        if !self.other.answered() {
+            return None;
+        }
+        let confirm = at(AccountCopyStage::ConfirmCopy);
+        let key = self
+            .confirm
+            .observe(now, confirm, quiet_for, person_typed, modes)?;
+        if self.confirm.answered() && self.copied_at.is_none() {
+            self.copied_at = Some(SystemTime::now());
+        }
+        Some(key)
+    }
+
+    /// Whether the copier is dealing with a question itself, or just answered one and the
+    /// client has not redrawn yet. While it is, the session does not need a person.
+    #[must_use]
+    pub fn answering(&self, now: Instant) -> bool {
+        self.other.answering(now) || self.confirm.answering(now)
+    }
+
+    /// Why a question was left for the person, if one was.
+    #[must_use]
+    pub fn left_to_person(&self) -> Option<LeftToPerson> {
+        self.confirm
+            .left_to_person()
+            .or(self.other.left_to_person())
+    }
+
+    /// When Enter confirmed the copy, if it did.
+    #[must_use]
+    pub fn copied_at(&self) -> Option<SystemTime> {
+        self.copied_at
     }
 }
 
@@ -1197,6 +1332,117 @@ mod tests {
         assert_eq!(a.observe(t5, Some(&on_yes), QUIET, false, &modes), None);
         assert!(!a.engaged());
         assert_eq!(a.left_to_person(), None);
+    }
+
+    fn copy_question(stage: AccountCopyStage, selected: usize) -> AccountCopyQuestion {
+        let (accept, choice_count) = match stage {
+            AccountCopyStage::OtherAccount => (2, 3),
+            AccountCopyStage::ConfirmCopy => (0, 2),
+        };
+        AccountCopyQuestion {
+            stage,
+            login: "user@example.com".to_string(),
+            selected,
+            accept,
+            choice_count,
+        }
+    }
+
+    /// Feeds `copier` each screen until it sends a key, and returns that key.
+    fn next_key(
+        copier: &mut AccountCopier,
+        now: &mut Instant,
+        question: Option<&AccountCopyQuestion>,
+    ) -> Option<&'static [u8]> {
+        let modes = TermModes::default();
+        for _ in 0..10 {
+            *now += Duration::from_millis(400);
+            if let Some(key) = copier.observe(*now, question, QUIET, false, &modes) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn both_copy_questions_are_walked_to_the_copy_with_arrows_then_enter() {
+        use AccountCopyStage::{ConfirmCopy, OtherAccount};
+        let start = Instant::now();
+        let mut now = start;
+        let mut copier = AccountCopier::new(
+            true,
+            Some("User@Example.com".into()),
+            start,
+            Pace::default(),
+        );
+        // Exit Claude Code, Change login, then the copy: Down, Down, Enter.
+        for (selected, key) in [(0, b"\x1b[B".as_slice()), (1, b"\x1b[B"), (2, b"\r")] {
+            let q = copy_question(OtherAccount, selected);
+            assert_eq!(next_key(&mut copier, &mut now, Some(&q)), Some(key));
+            assert!(copier.answering(now));
+        }
+        assert_eq!(copier.copied_at(), None);
+        // Go Back, then Continue: Up, Enter.
+        for (selected, key) in [(1, b"\x1b[A".as_slice()), (0, b"\r")] {
+            let q = copy_question(ConfirmCopy, selected);
+            assert_eq!(next_key(&mut copier, &mut now, Some(&q)), Some(key));
+        }
+        assert!(copier.copied_at().is_some());
+        assert_eq!(copier.left_to_person(), None);
+        // Nothing more, whatever the screen shows.
+        let again = copy_question(ConfirmCopy, 0);
+        assert_eq!(next_key(&mut copier, &mut now, Some(&again)), None);
+    }
+
+    #[test]
+    fn no_copy_is_confirmed_for_another_or_an_unknown_account_or_after_typing() {
+        use AccountCopyStage::{ConfirmCopy, OtherAccount};
+        let start = Instant::now();
+        let first = copy_question(OtherAccount, 0);
+        for login in [Some("other@example.com".to_string()), None] {
+            let mut now = start;
+            let mut copier = AccountCopier::new(true, login.clone(), start, Pace::default());
+            assert_eq!(
+                next_key(&mut copier, &mut now, Some(&first)),
+                None,
+                "{login:?}"
+            );
+            assert_eq!(copier.left_to_person(), Some(LeftToPerson::OtherFolder));
+            assert!(!copier.answering(now));
+        }
+        // Switched off.
+        let mut now = start;
+        let mut off = AccountCopier::new(
+            false,
+            Some("user@example.com".into()),
+            start,
+            Pace::default(),
+        );
+        assert_eq!(next_key(&mut off, &mut now, Some(&first)), None);
+        // A person typed: the session is theirs.
+        let mut typed = AccountCopier::new(
+            true,
+            Some("user@example.com".into()),
+            start,
+            Pace::default(),
+        );
+        let later = start + Duration::from_secs(1);
+        assert_eq!(
+            typed.observe(later, Some(&first), QUIET, true, &TermModes::default()),
+            None
+        );
+        assert_eq!(typed.left_to_person(), Some(LeftToPerson::Typed));
+        // The second question is never answered unless this copier chose to copy.
+        let mut now = start;
+        let mut fresh = AccountCopier::new(
+            true,
+            Some("user@example.com".into()),
+            start,
+            Pace::default(),
+        );
+        let confirm = copy_question(ConfirmCopy, 0);
+        assert_eq!(next_key(&mut fresh, &mut now, Some(&confirm)), None);
+        assert_eq!(fresh.copied_at(), None);
     }
 
     #[test]

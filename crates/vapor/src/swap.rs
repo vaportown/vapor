@@ -28,16 +28,16 @@ use vapor_providers::interrupted::{
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
-    AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState, CodexState,
-    FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame, VtScreen,
-    classify, claude_limited_model, encode_osc_7501, offers_paid_usage, read_approval_request,
-    read_folder_question, shows_draft,
+    AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
+    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
+    VtScreen, classify, claude_limited_model, encode_osc_7501, offers_paid_usage,
+    read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
 };
 
 use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
 use crate::autopilot::{
-    Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed, Pace, Status,
-    StatusTracker, TermModes,
+    AccountCopier, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
+    Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
@@ -495,6 +495,25 @@ struct LivePty {
     reported: Option<Status>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    /// Answers Claude Code's questions about a conversation another account started.
+    copier: AccountCopier,
+    /// Looks for the conversation the client made when it copied one to this account.
+    copy_watch: Option<CopyWatch>,
+}
+
+/// How long after the copy its new conversation is looked for, and how often.
+const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
+const COPY_WATCH_EVERY: Duration = Duration::from_millis(500);
+
+/// The search for the conversation Claude Code made when it copied `original` to this
+/// account's profile.
+struct CopyWatch {
+    profile: PathBuf,
+    original: String,
+    since: SystemTime,
+    until: Instant,
+    next: Instant,
+    found: bool,
 }
 
 impl LivePty {
@@ -639,7 +658,58 @@ impl LivePty {
             native_status: false,
             reported: None,
             blocked_handoff: None,
+            copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
+            copy_watch: None,
         })
+    }
+
+    /// Answers the client's questions about a conversation another account started.
+    fn answer_copy(
+        &mut self,
+        now: Instant,
+        question: Option<&AccountCopyQuestion>,
+        person_typed: bool,
+    ) {
+        if let Some(key) = self.copier.observe(
+            now,
+            question,
+            now.duration_since(self.last_output),
+            person_typed,
+            &self.modes,
+        ) {
+            let _ = self.send_keys(key);
+        }
+    }
+
+    /// Once the client copied a conversation to this account, looks for the copy's id.
+    /// Returns that id when it is found: from then on it is the conversation this client
+    /// continues.
+    fn find_copy(&mut self, now: Instant, cwd: &str) -> Option<String> {
+        if self.copy_watch.is_none()
+            && let Some(at) = self.copier.copied_at()
+            && let Some(original) = self.native_id.clone()
+            && let Some(profile) = provider_config_dir(&self.account, ProviderKind::Claude)
+        {
+            self.copy_watch = Some(CopyWatch {
+                profile,
+                original,
+                // A file system that keeps whole seconds can date the copy before Enter.
+                since: at.checked_sub(Duration::from_secs(2)).unwrap_or(at),
+                until: now + COPY_WATCH_FOR,
+                next: now,
+                found: false,
+            });
+        }
+        let watch = self.copy_watch.as_mut()?;
+        if watch.found || now < watch.next || now > watch.until {
+            return None;
+        }
+        watch.next = now + COPY_WATCH_EVERY;
+        let copy =
+            claude::find_copied_conversation(&watch.profile, cwd, &watch.original, watch.since)?;
+        watch.found = true;
+        self.native_id = Some(copy.clone());
+        Some(copy)
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -1042,6 +1112,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     switch_reason: RefCell<Option<String>>,
     /// The harnesses the current rotation tried that did not take over, and why.
     switch_misses: RefCell<Vec<(String, SwitchMiss)>>,
+    /// The Claude conversation a launch that resumes one continues, once the client copied
+    /// it to another account under a new id, and the harness that holds the copy.
+    copied: RefCell<Option<ResumeConversation>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -1068,6 +1141,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             mission_route: RefCell::new(None),
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
+            copied: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -1629,6 +1703,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ) {
                 let _ = active.send_keys(key);
             }
+            active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
+            if let Some(copy) = active.find_copy(now, &self.config.cwd) {
+                // The copy is the conversation from here on: a later switch resumes it,
+                // and the daemon is told, so `vapor sessions resume` does too.
+                self.copied.replace(Some(ResumeConversation {
+                    id: copy.clone(),
+                    account: active.account.id.clone(),
+                }));
+                if let Some(cb) = &self.on_spawn {
+                    cb(
+                        std::process::id(),
+                        &self.config.session_id,
+                        &active.account.id,
+                        Some(&copy),
+                    );
+                }
+            }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((approval_id, result)) = judged_rx.try_recv() {
@@ -1638,6 +1729,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             if active.blocked_handoff.is_none()
                 && view.folder_question.is_none()
+                && view.account_copy.is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
@@ -1682,7 +1774,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
                 }
             }
-            let answering = answerer.answering(now) || approver.engaged();
+            let answering =
+                answerer.answering(now) || approver.engaged() || active.copier.answering(now);
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if let Some(status) = active.supervision_status(&view) {
@@ -1710,27 +1803,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 tracker.set_base(status);
             }
-            // A folder question nobody is going to answer waits on the person, whatever
+            // A launch question nobody is going to answer waits on the person, whatever
             // else the client reports.
-            let folder_waits =
-                active.blocked_handoff.is_none() && view.folder_question.is_some() && !answering;
+            let question_waits = if active.blocked_handoff.is_some() || answering {
+                None
+            } else if view.folder_question.is_some() {
+                Some("Asking whether to work in this folder")
+            } else if view.account_copy.is_some() {
+                Some("Asking whether to copy this conversation from another account")
+            } else {
+                None
+            };
             let approval_waits = approver.waiting_on_person();
-            if folder_waits
+            if let Some(question) = question_waits
                 && !active.native_status
                 && last_osc_status != Some(ProgramStatus::Blocked)
             {
                 emit_osc(
                     &mut host_out,
                     ProgramStatus::Blocked,
-                    "Asking whether to work in this folder",
+                    question,
                     &mut last_osc_status,
                 )?;
             }
             match tracker.hold_kind() {
-                None if folder_waits => tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Permission,
-                    "Asking whether to work in this folder",
-                ))),
+                None if let Some(question) = question_waits => {
+                    tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
+                }
                 None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Permission,
                     approval_waits.clone().unwrap_or_default(),
@@ -1738,7 +1837,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // Not while the screen is waiting to be redrawn at a new width: the
                 // question is unreadable then, not gone.
                 Some(AttentionKind::Permission)
-                    if !folder_waits
+                    if question_waits.is_none()
                         && approval_waits.is_none()
                         && active.screen.drawn_since_resize() =>
                 {
@@ -1769,6 +1868,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 working: tracker.is_working(),
                 last_typed_ms,
                 clear_to_submit: view.folder_question.is_none()
+                    && view.account_copy.is_none()
                     && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
                     && tracker.is_idle()
                     && tracker.hold_kind().is_none()
@@ -2409,7 +2509,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map_err(|e| e.to_string())?;
             crate::trail::mission_segment_started(run, lease.token).map_err(|e| e.to_string())?;
         }
-        LivePty::spawn(
+        // Only a launch that resumes a conversation is asked about copying one. The
+        // profile's record of its login can be large, so it is read for those alone.
+        let login = (lease.provider == ProviderKind::Claude
+            && claude::resumed_conversation(&spec.argv).is_some())
+        .then(|| claude_login(&account))
+        .flatten();
+        let mut pty = LivePty::spawn(
             &spec,
             account,
             lease.provider,
@@ -2417,7 +2523,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.size.get().cols,
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
-        )
+        )?;
+        // Copying a conversation from another account is part of resuming it here, and is
+        // answered with the client's other launch questions.
+        pty.copier = AccountCopier::new(
+            self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
+            login,
+            pty.started,
+            self.config.pace,
+        );
+        Ok(pty)
     }
 
     /// Reports a change to an approval request: the event for the daemon, and for a client
@@ -2470,13 +2585,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return Err("A Claude conversation resumes only on a Claude harness".into());
         }
         let profile = |account: &AccountRecord| {
-            account
-                .config_dir
-                .as_deref()
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+            provider_config_dir(account, ProviderKind::Claude)
                 .ok_or_else(|| format!("Cannot locate the profile of `{}`", account.id.0))
         };
         let target = profile(leased)?;
@@ -2493,6 +2602,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             now_secs(),
         )
         .map(|_| ())
+    }
+
+    /// The harness whose profile holds the newest copy of Claude conversation `id` of this
+    /// session's folder, if any does.
+    fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
+        self.transport
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .filter(|account| account.provider == ProviderKind::Claude)
+            .filter_map(|account| {
+                let profile = provider_config_dir(&account, ProviderKind::Claude)?;
+                let path = claude::conversation_path(&profile, &self.config.cwd, id);
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                meta.file_type().is_file().then(|| {
+                    (
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        account.id,
+                    )
+                })
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, account)| ResumeConversation {
+                id: id.to_string(),
+                account,
+            })
     }
 
     fn build_spawn_spec(
@@ -2524,6 +2659,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.place_resumed_conversation(resume, account)?;
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
             extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
+        } else if account.provider == ProviderKind::Claude
+            && let Some((_, named)) = claude::resumed_conversation(&extra)
+        {
+            // A command line that resumes a conversation by id resumes it on whichever
+            // harness is leased, and after the client copied it to another account, resumes
+            // the copy.
+            let copied = self.copied.borrow().clone();
+            let resume = match copied {
+                Some(copy) => {
+                    claude::resume_instead(&mut extra, &copy.id);
+                    Some(copy)
+                }
+                None => self.holder_of(&named),
+            };
+            if let Some(resume) = resume {
+                self.place_resumed_conversation(&resume, account)?;
+            }
         }
         let mut spec = adapter.build_spawn_spec(
             account,
@@ -2589,6 +2741,14 @@ fn wait_for_replacement_admission(
         ) {
             let _ = rep.send_keys(key);
         }
+        rep.answer_copy(now, view.account_copy.as_ref(), false);
+        if view.account_copy.is_some() {
+            // Nobody else will answer it: a replacement left to wait cannot take over.
+            if rep.copier.left_to_person().is_some() {
+                return AdmissionResult::TimedOut;
+            }
+            continue;
+        }
         if view.folder_question.is_some() {
             continue;
         }
@@ -2609,6 +2769,8 @@ struct ScreenView {
     folder_question: Option<FolderQuestion>,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
+    /// Claude Code's question about a conversation another account started.
+    account_copy: Option<AccountCopyQuestion>,
     at_empty_prompt: bool,
 }
 
@@ -2618,6 +2780,7 @@ impl Default for ScreenView {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
             approval: None,
+            account_copy: None,
             at_empty_prompt: false,
         }
     }
@@ -2631,6 +2794,9 @@ impl ScreenView {
             classification,
             folder_question: read_folder_question(provider, &pty.screen),
             approval: read_approval_request(provider, &pty.screen),
+            account_copy: (pty.provider == ProviderKind::Claude)
+                .then(|| read_account_copy_question(&pty.screen))
+                .flatten(),
             at_empty_prompt: is_admitted_state(classification),
         }
     }
@@ -3038,6 +3204,18 @@ fn default_handoff_dir() -> PathBuf {
         .join("state")
         .join("vapor")
         .join("handoffs")
+}
+
+/// The email address a Claude harness's profile is signed in to, when it can be read.
+fn claude_login(account: &AccountRecord) -> Option<String> {
+    let dir = account
+        .config_dir
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude::signed_in_email(dir.as_deref(), home.as_deref())
 }
 
 /// The directory a client keeps its conversations under for `account`.
