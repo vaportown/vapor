@@ -392,16 +392,20 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 }
                 Effect::Notify { key, kind } => {
                     match kind {
-                        NotifyKind::Merged => assert_eq!(forge.state, PrState::Merged),
-                        NotifyKind::Failed | NotifyKind::AdvisoryFailed => assert!(truth_fails),
-                        NotifyKind::NoChecks => assert!(truth.is_empty()),
+                        NotifyKind::Merged => {
+                            assert_eq!(forge.state, PrState::Merged, "seed {seed}")
+                        }
+                        NotifyKind::Failed | NotifyKind::AdvisoryFailed => {
+                            assert!(truth_fails, "seed {seed}")
+                        }
+                        NotifyKind::NoChecks => assert!(truth.is_empty(), "seed {seed}"),
                         NotifyKind::MergeFailed => {}
                     }
                     // The inbox keeps the first message under a key, as the store does.
                     let kept = *report.inbox.entry(key.clone()).or_insert(*kind);
                     assert_eq!(kept, *kind, "seed {seed}: {key} changed its kind");
                 }
-                Effect::FetchLog { check } => assert!(truth.contains(check)),
+                Effect::FetchLog { check } => assert!(truth.contains(check), "seed {seed}"),
                 Effect::Stop => stopped = true,
             }
         }
@@ -452,7 +456,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 "seed {seed}: abandoned yet reported merged"
             );
             if state.detail == "closed without merging" {
-                assert_eq!(forge.state, PrState::Closed);
+                assert_eq!(forge.state, PrState::Closed, "seed {seed}");
             }
         }
         other => panic!("seed {seed}: ended in {other:?}"),

@@ -641,7 +641,7 @@ async fn plugins_list_and_test_endpoints() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let manifest = format!(
-        "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
+        "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
         script.display()
     );
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
@@ -713,7 +713,7 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"./observe.sh\"]\n";
+    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"observe.sh\"]\n";
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
 
     let registry = PluginRegistry::load_from_dir(dir.path());
@@ -935,7 +935,7 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let manifest = format!(
-        "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"{}\"]\n",
+        "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
         script.display()
     );
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
@@ -2422,7 +2422,7 @@ async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing
 name = "smart-router"
 mode = "hook"
 capabilities = ["route_dispatch"]
-command = ["{}"]
+command = ["/bin/sh", "{}"]
 timeout_secs = 5
 "#,
             script_path.display()
@@ -2518,7 +2518,7 @@ async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
 name = "broken-router"
 mode = "hook"
 capabilities = ["route_dispatch"]
-command = ["{}"]
+command = ["/bin/sh", "{}"]
 timeout_secs = 5
 "#,
             script_path.display()
@@ -3489,7 +3489,7 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
     std::fs::write(
         dir.join("plugin.toml"),
         format!(
-            "name = \"{name}\"\ncommand = [\"./run.sh\"]\ntimeout_secs = 5\n{manifest_extra}\n"
+            "name = \"{name}\"\ncommand = [\"/bin/sh\", \"run.sh\"]\ntimeout_secs = 5\n{manifest_extra}\n"
         ),
     )
     .unwrap();
