@@ -148,28 +148,84 @@ fn print_help() {
     );
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+/// The signals that stop the daemon. Each handler is registered when this is called,
+/// before the daemon serves anything, so a SIGTERM that arrives as soon as the socket
+/// answers reaches the shutdown path instead of the default action, which kills the
+/// process before it persists and removes its socket. The returned future ends at the
+/// first signal.
+#[cfg(unix)]
+mod shutdown {
+    use tokio::signal::unix::{SignalKind, signal};
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let mut interrupt = signal(SignalKind::interrupt()).ok();
+        async move {
+            let terminated = async {
+                match terminate.as_mut() {
+                    Some(sig) => drop(sig.recv().await),
+                    None => std::future::pending().await,
+                }
+            };
+            let interrupted = async {
+                match interrupt.as_mut() {
+                    Some(sig) => drop(sig.recv().await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = terminated => {}
+                _ = interrupted => {}
+            }
         }
-    };
+    }
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    #[cfg(test)]
+    mod tests {
+        /// A SIGTERM raised right after the call, before the future is first polled,
+        /// still ends the future: the handler was in place. Run in a child copy of the
+        /// test binary, since without a handler the signal ends the process.
+        #[test]
+        fn a_sigterm_right_after_registration_reaches_the_shutdown_path() {
+            const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
+            const NAME: &str = "command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path";
+            if std::env::var_os(CHILD).is_some() {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let ended = runtime.block_on(async {
+                    let stop = super::signals();
+                    nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+                        .await
+                        .is_ok()
+                });
+                std::process::exit(if ended { 42 } else { 1 });
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(42),
+                "{:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
 
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+#[cfg(not(unix))]
+mod shutdown {
+    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -305,6 +361,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     if let Some(plugins_dir) = cfg.plugins_dir {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
     }
+
+    // Before anything is bound or served: see `shutdown`.
+    let stop = shutdown::signals();
 
     let tcp_bound = if let Some(addr) = listen_addr {
         let listener = tokio::net::TcpListener::bind(addr)
@@ -474,7 +533,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         })
     });
 
-    shutdown_signal().await;
+    stop.await;
     eprintln!("vapord shutting down...");
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]

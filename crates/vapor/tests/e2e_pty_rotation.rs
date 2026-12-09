@@ -12,9 +12,15 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`. Do not mark it `#[test]`: this harness would never run it, so the
-//! harness refuses to start while this file holds a test attribute or an unlisted
-//! `real_pty_` function.
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over a second
+//! waiting. Do not mark it `#[test]`: this harness would never run it, so the harness
+//! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
+//! function, or a test named in both lists.
+//!
+//! The harness treats `LONG_RUN` as libtest treats ignored tests: a plain run leaves
+//! those tests out and counts them as ignored, `--ignored` runs them alone, and
+//! `--include-ignored` runs every test. CI's timed run is a plain run; the same jobs run
+//! `--ignored` right after it, in `scripts/check-budgets.sh` and the macOS smoke job.
 
 /// `(name, function)` pairs whose names cannot drift from the functions they run.
 #[cfg(unix)]
@@ -26,7 +32,7 @@ macro_rules! trials {
 
 fn main() {
     #[cfg(unix)]
-    std::process::exit(harness::run(unix_e2e::TRIALS));
+    std::process::exit(harness::run(unix_e2e::TRIALS, unix_e2e::LONG_RUN));
     #[cfg(not(unix))]
     println!(
         "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
@@ -53,7 +59,15 @@ mod harness {
 
     /// Every `real_pty_` function in this file is listed, and no test attribute is left
     /// for libtest, which does not run this binary.
-    fn check_registry(trials: &[Trial]) -> Result<(), String> {
+    fn check_registry(trials: &[Trial], long_run: &[Trial]) -> Result<(), String> {
+        if let Some((name, _)) = long_run
+            .iter()
+            .find(|(name, _)| trials.iter().any(|(listed, _)| listed == name))
+        {
+            return Err(format!(
+                "{name} is named in both TRIALS and LONG_RUN; name it in one"
+            ));
+        }
         let attributes = [concat!("#[", "test"), concat!("#[", "tokio::test")];
         if let Some(line) = SOURCE.lines().map(str::trim).find(|line| {
             attributes
@@ -72,7 +86,11 @@ mod harness {
                 "unix_e2e::real_pty_{}",
                 rest.split('(').next().unwrap_or_default()
             );
-            if !trials.iter().any(|(listed, _)| *listed == name) {
+            if !trials
+                .iter()
+                .chain(long_run)
+                .any(|(listed, _)| *listed == name)
+            {
                 return Err(format!(
                     "{name} is not named in trials!, so it would never run"
                 ));
@@ -90,6 +108,7 @@ mod harness {
         terse: bool,
         help: bool,
         ignored_only: bool,
+        include_ignored: bool,
         report_time: bool,
         threads: Option<usize>,
     }
@@ -133,10 +152,11 @@ mod harness {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
+                "--include-ignored" => args.include_ignored = true,
                 "--report-time" => args.report_time = true,
                 "-h" | "--help" => args.help = true,
-                "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
-                | "--show-output" | "--bench" | "--test" => {}
+                "-q" | "--quiet" | "--nocapture" | "--no-capture" | "--show-output" | "--bench"
+                | "--test" => {}
                 "--skip" => args.skips.push(value()?),
                 "--test-threads" => {
                     args.threads = Some(parse_threads(&value()?, "--test-threads")?);
@@ -171,8 +191,25 @@ mod harness {
         }
     }
 
-    pub fn run(trials: &'static [Trial]) -> i32 {
-        if let Err(problem) = check_registry(trials) {
+    /// Runs `trials`, and `long_run` only when asked with `--ignored` (those alone) or
+    /// `--include-ignored` (both), as libtest does with ignored tests.
+    /// This file cannot hold a test of its own harness, so the harness checks, before
+    /// each run, that its registry refuses a test named in both lists.
+    fn registry_refuses_a_test_in_both_lists() -> Result<(), String> {
+        fn nothing() {}
+        let one: &[Trial] = &[("unix_e2e::twice", nothing)];
+        match check_registry(one, one) {
+            Err(problem) if problem.contains("named in both TRIALS and LONG_RUN") => Ok(()),
+            other => Err(format!(
+                "the registry check let a test in both lists through: {other:?}"
+            )),
+        }
+    }
+
+    pub fn run(trials: &'static [Trial], long_run: &'static [Trial]) -> i32 {
+        if let Err(problem) =
+            registry_refuses_a_test_in_both_lists().and_then(|()| check_registry(trials, long_run))
+        {
             eprintln!("e2e_pty_rotation: {problem}");
             return 101;
         }
@@ -191,25 +228,36 @@ mod harness {
             );
             return 0;
         }
-        let selected: Vec<Trial> = trials
-            .iter()
-            .copied()
-            .filter(|_| !args.ignored_only)
-            .filter(|(name, _)| {
-                args.filters.is_empty() || args.filters.iter().any(|f| matches(name, f, args.exact))
-            })
-            .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
-            .collect();
-        let filtered_out = trials.len() - selected.len();
+        let wanted = |(name, _): &Trial| {
+            (args.filters.is_empty() || args.filters.iter().any(|f| matches(name, f, args.exact)))
+                && !args.skips.iter().any(|s| matches(name, s, args.exact))
+        };
+        // The long-run tests are the slowest, so they start first when they run.
+        let long: Vec<Trial> = long_run.iter().copied().filter(wanted).collect();
+        let timed: Vec<Trial> = trials.iter().copied().filter(wanted).collect();
+        let (selected, left_out): (Vec<Trial>, Vec<Trial>) = if args.ignored_only {
+            (long, Vec::new())
+        } else if args.include_ignored {
+            (long.into_iter().chain(timed).collect(), Vec::new())
+        } else {
+            (timed, long)
+        };
+        let ignored = left_out.len();
+        let filtered_out = trials.len() + long_run.len() - selected.len() - ignored;
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         if args.list {
-            let mut names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+            // As in libtest, a list names the ignored tests too.
+            let mut names: Vec<&str> = selected
+                .iter()
+                .chain(&left_out)
+                .map(|(name, _)| *name)
+                .collect();
             names.sort_unstable();
-            for name in names {
+            for name in &names {
                 println!("{name}: test");
             }
             if !args.terse {
-                let n = selected.len();
+                let n = names.len();
                 let gap = if n == 0 { "" } else { "\n" };
                 println!("{gap}{n} test{}, 0 benchmarks", plural(n));
             }
@@ -308,7 +356,7 @@ mod harness {
             }
         }
         println!(
-            "\ntest result: {}. {passed} passed; {} failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s\n",
+            "\ntest result: {}. {passed} passed; {} failed; {ignored} ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s\n",
             if failed.is_empty() { "ok" } else { "FAILED" },
             failed.len(),
             started.elapsed().as_secs_f64(),
@@ -2962,18 +3010,15 @@ mod unix_e2e {
         }
     }
 
-    /// Every test in this file. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list. It starts the tests in this
+    /// Every test in the timed run. The harness at the top refuses to run while a
+    /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
-        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
-        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_escalates_a_hard_floor_command_without_a_key,
@@ -2996,8 +3041,18 @@ mod unix_e2e {
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
-        real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
+    ];
+
+    /// Tests the timed run leaves out, as libtest leaves out an ignored test. Each one
+    /// spends over a second waiting, most of it in windows that prove a key is never
+    /// sent, so they run on their own after the timed run (`--ignored`), in the same
+    /// required CI jobs. A test listed here is a test this file has, like any other.
+    pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
+        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
     ];
 }
