@@ -526,6 +526,9 @@ impl TuiState {
         }
         let v = &mut self.voice;
         v.mode = VoiceMode::Off;
+        if v.notice.as_deref() == Some(FIRST_USE) {
+            v.told_first = false;
+        }
         v.notice = Some(line);
     }
 
@@ -1381,6 +1384,18 @@ mod tests {
             }
         }
         assert_eq!(crate::workspace::voice_row(&state, 72), None);
+        // Outside the composer no key is voice's, so nothing reaches a session's own voice.
+        let mut outside = composer(VoiceMode::Hold);
+        outside.editor = InputMode::Normal;
+        for code in [KeyCode::F(2), KeyCode::Char(' '), KeyCode::Esc] {
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Release,
+            ] {
+                assert_eq!(outside.voice_key(ev(code, kind), t0, true), VoiceStep::Pass);
+            }
+        }
     }
 
     #[derive(Debug, Clone)]

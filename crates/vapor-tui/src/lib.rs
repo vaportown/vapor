@@ -132,7 +132,7 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
-    let mut voice = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
+    let mut recorder = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -164,7 +164,7 @@ where
 
     while !state.should_quit {
         apply_updates(&mut state);
-        for action in voice.poll(&mut state, Instant::now()) {
+        for action in recorder.poll(&mut state, Instant::now()) {
             on_tick_or_action(Some(action), &mut state);
         }
         render_synchronized_frame(
@@ -189,7 +189,7 @@ where
                 Event::Paste(text) if state.editor == vapor_app_core::InputMode::Composer => {
                     match state.voice_paste(&text) {
                         Some(outs) => {
-                            for action in voice.run(&mut state, outs) {
+                            for action in recorder.run(&mut state, outs) {
                                 on_tick_or_action(Some(action), &mut state);
                             }
                         }
@@ -202,7 +202,7 @@ where
                         && key.code == KeyCode::Enter
                         && voice::parse_command(&state.draft).is_some()
                     {
-                        state.voice.host = voice.check();
+                        state.voice.host = recorder.check();
                     }
                     let step = if composer {
                         state.voice_key(key, Instant::now(), _guard.key_releases)
@@ -210,10 +210,11 @@ where
                         voice::VoiceStep::Pass
                     };
                     if let voice::VoiceStep::Took(outs) = step {
-                        for action in voice.run(&mut state, outs) {
+                        for action in recorder.run(&mut state, outs) {
                             on_tick_or_action(Some(action), &mut state);
                         }
                     } else if key.kind != KeyEventKind::Press {
+                        // Only voice reads key repeats and releases.
                     } else if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c')
                     {
