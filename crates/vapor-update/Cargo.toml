@@ -1,0 +1,18 @@
+[package]
+name = "vapor-update"
+description = "Checks for, verifies, installs, and rolls back signed Vapor releases."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+vapor-os = { workspace = true }
+ring = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+vapor-test-support = { workspace = true }

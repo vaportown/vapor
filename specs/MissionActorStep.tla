@@ -16,9 +16,13 @@
  * target carried out or refused gives that exact result; a request still queued
  * is cancelled at the target (a conditional fence) and gives `failed`; a request
  * already claimed gives `unknown`. An `unknown` result opens an outcome Decision
- * (`it_happened`, `it_did_not`, `leave_unknown`). The model's mission retries a
- * failed effect once, as a new effect with a new key, which is the kind of rule
- * a mission may hold.
+ * (`it_happened`, `it_did_not`, `retry`, `leave_unknown`); a later exact
+ * observation of what the target did resolves it, and no observation writes
+ * `failed` for a request the target may still carry out. `retry` is the
+ * person's act: it records `it_did_not` and carries out the same command again
+ * under a new key. A result is accepted only for a row that is `started`. The
+ * model's mission retries a failed effect once, as a new effect with a new
+ * key, which is the kind of rule a mission may hold.
  *
  * The mission's state is the sequence of events it has handled, so the state
  * the journal implies is the journal itself. Each external event asks for one
@@ -40,6 +44,10 @@
  *   "retry_on_unknown" a step that takes an `unknown` result retries at once
  *   "answer_keeps_open" an answer resolves the effect and leaves its Decision
  *                    open
+ *   "rule_retries"   a rule, not the person, answers an outcome Decision with
+ *                    `retry`
+ *   "observe_fails_claimed" a later observation resolves an unknown row as
+ *                    `failed` while its target may still carry out the request
  *)
 
 EXTENDS Integers, Sequences, FiniteSets
@@ -59,14 +67,18 @@ Gen(k) == k[2]
 Statuses == {"none", "planned", "started", "ok", "failed", "unknown"}
 Writers == {"", "exec", "fence", "observe", "rule", "person"}
 Outs == {"ok", "failed", "unknown"}
+\* A result event; "retry" is the person's `retry` answer.
+EventOuts == Outs \cup {"retry"}
 ExtEvents == [src : {"ext"}, id : Ext]
-ResultEvents == [src : {"res"}, key : Keys, out : Outs]
+ResultEvents == [src : {"res"}, key : Keys, out : EventOuts]
 
 \* The effects a step asks for. An external event asks for one per slot. A
-\* failed result asks for the next generation of the same operation.
+\* failed result, or the person's retry, asks for the next generation of the
+\* same operation.
 Eff(ev) ==
     IF ev.src = "ext" THEN {<<<<ev.id, s>>, 0>> : s \in Slots}
-    ELSE IF (ev.out = "failed" \/ (Flaw = "retry_on_unknown" /\ ev.out = "unknown"))
+    ELSE IF (ev.out \in {"failed", "retry"}
+             \/ (Flaw = "retry_on_unknown" /\ ev.out = "unknown"))
             /\ Gen(ev.key) < MaxRetry
          THEN {<<Op(ev.key), Gen(ev.key) + 1>>}
          ELSE {}
@@ -175,9 +187,10 @@ Perform(r, out) ==
     /\ UNCHANGED <<log, arrived, journal, cursor, snap, status, by, asked, queued,
                    up, life, mem, lag, sent>>
 
-\* The result row and its result event, in one transaction.
+\* The result row and its result event, in one transaction. A retry records
+\* `failed` and its event asks for the new key.
 WriteResult(k, out, who) ==
-    /\ status' = [status EXCEPT ![k] = out]
+    /\ status' = [status EXCEPT ![k] = IF out = "retry" THEN "failed" ELSE out]
     /\ by' = [by EXCEPT ![k] = who]
     /\ log' = Append(log, [src |-> "res", key |-> k, out |-> out])
     /\ asked' = IF out = "unknown" THEN asked \cup {k}
@@ -187,7 +200,7 @@ Record(k, out) ==
     /\ Idle
     /\ <<k, out>> \in replies
     /\ replies' = replies \ {<<k, out>>}
-    /\ IF status[k] \in {"started", "planned"}
+    /\ IF status[k] = "started"
        THEN WriteResult(k, out, "exec")
        ELSE UNCHANGED <<status, by, log, asked>>
     /\ UNCHANGED <<arrived, journal, cursor, snap, world, up, life, mem, lag, sent>>
@@ -226,15 +239,29 @@ Observe(k) ==
     /\ UNCHANGED <<arrived, journal, cursor, snap, landed, done, up, life, mem, lag,
                    sent, replies>>
 
+\* A later observation of an unknown row: an exact result the target gave
+\* resolves it. It never writes `failed` for a request still at the target.
+ResolveUnknown(k) ==
+    /\ Idle
+    /\ status[k] = "unknown"
+    /\ IF landed[k] # "no"
+       THEN WriteResult(k, landed[k], "observe")
+       ELSE /\ Flaw = "observe_fails_claimed" /\ OnWire(k)
+            /\ WriteResult(k, "failed", "observe")
+    /\ UNCHANGED <<arrived, journal, cursor, snap, world, up, life, mem, lag, sent,
+                   replies>>
+
 \* A handler stage answers an outcome Decision. Only the person may say
-\* `it_did_not` about a request a target may still carry out.
+\* `it_did_not`, or `retry`, about a request a target may still carry out.
 Answer(k, stage, choice) ==
     /\ Idle
     /\ k \in asked
     /\ status[k] = "unknown"
     /\ (choice = "it_did_not" /\ stage = "rule") => Flaw = "rule_did_not"
+    /\ (choice = "retry" /\ stage = "rule") => Flaw = "rule_retries"
     /\ CASE choice = "it_happened"   -> WriteResult(k, "ok", stage)
          [] choice = "it_did_not"    -> WriteResult(k, "failed", stage)
+         [] choice = "retry"         -> WriteResult(k, "retry", stage)
          [] choice = "leave_unknown" -> /\ asked' = asked \ {k}
                                         /\ UNCHANGED <<status, by, log>>
     /\ UNCHANGED <<arrived, journal, cursor, snap, world, up, life, mem, lag, sent,
@@ -244,9 +271,9 @@ Next ==
     \/ \E e \in Ext : Arrive(e)
     \/ Step
     \/ FinishLag
-    \/ \E k \in Keys : Start(k) \/ Observe(k)
+    \/ \E k \in Keys : Start(k) \/ Observe(k) \/ ResolveUnknown(k)
     \/ \E k \in Keys, s \in {"rule", "person"},
-          c \in {"it_happened", "it_did_not", "leave_unknown"} : Answer(k, s, c)
+          c \in {"it_happened", "it_did_not", "retry", "leave_unknown"} : Answer(k, s, c)
     \/ \E r \in queued : Claim(r)
     \/ \E r \in claimed, out \in {"ok", "failed"} : Perform(r, out)
     \/ \E r \in replies : Record(r[1], r[2])

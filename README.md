@@ -57,7 +57,29 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/instal
 
 Since Vapor 0.7.3, the x86_64 GNU archive has supported Ubuntu 24.04 LTS and 26.04 LTS. It needs glibc 2.39 or later and the system SQLite library. The release workflow also builds a static `x86_64-unknown-linux-musl` archive with SQLite built in, for Debian 12, Ubuntu 22.04, AlmaLinux 9, Alpine, and other x86-64 Linux systems with an older glibc, with musl, or without the system SQLite library. The static build takes about 1.2 times the glibc build's time on x86-64 in our test workload, the performance-budget tests, which are mostly SQLite work (measured on three runner CPU types), and about the same on ARM64 (one type). In this workload its peak memory was 4.5 to 5.3 MiB above the glibc build's (52.4 to 52.5 MiB against 47.2 to 47.9 MiB); how much memory a long-running daemon keeps has not been measured. Before the static builds gave SQLite its own allocator, the x86-64 static build took about twice the glibc build's time. The static build ships only in releases that carry that archive: 0.7.8 and earlier carry only the GNU archive for x86-64. The installer asks `getconf GNU_LIBC_VERSION`, then `ldd --version`, looks for `libsqlite3.so.0` with `ldconfig -p` or in the library folders, picks the static archive on those systems, and prints the reason; from a release without the static archive it stops with an error rather than install a build that cannot start. Set `VAPOR_TARGET` to choose an archive for this system yourself. On Linux ARM64, the installer picks the static musl archive. [Download the latest CLI release](https://github.com/vaportown/vapor/releases/latest)
 
-The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
+The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). Each release goes in its own folder under `~/.local/share/vapor/versions`, `current` names the one in use, and the commands in the install folder are links through `current`, so an upgrade switches every program at once. When the install folder is outside your home folder, or the installer runs as root, the commands stay plain files instead. The installer writes a receipt to `~/.config/vapor/install.json`. Each release also publishes `vapor-release.json`, an Ed25519-signed list of its archives with their digests and sizes, and GitHub build provenance attestations for the archives (`gh attestation verify <archive> --repo vaportown/vapor`). The signing key lives in the `release` environment, whose deployments should be limited to protected `v*` tags. From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
+
+### Update
+
+```bash
+vapor update            # install the newest release, after a prompt
+vapor update --check    # say whether one is available; install nothing
+vapor update --rollback # go back to the newest kept older release
+```
+
+`vapor update` (also `vapor self-update`) installs a release only from a `vapor-release.json` signed with the Vapor release key, checks each archive's size and SHA-256 against it, unpacks the release beside the current one, and switches the `current` link in one rename. Each install gets a new folder, so a folder in use is never changed; `vapor update` and the installer take the same lock on `~/.local/share/vapor/.update.lock`, so two never interleave. It keeps the current release, any newer one, any release a running `vapord` uses, and the two before the current one. A rollback skips releases the check endpoint lists as withdrawn, and so does `--version`. An install as root, or into a folder outside your home folder, keeps plain files, and only the installer updates it. `--channel beta` follows prereleases and `--version 0.8.0` installs one release. A copy installed with Homebrew, npm, pip, or Cargo prints the command that updates it instead (set `VAPOR_MANAGED_BY` to name the tool).
+
+`vapord` checks `vapor.town/api/update/check` every 12 to 24 hours, falling back to the latest GitHub release. With `mode = "auto"` (the default for the installer) it installs a newer release in the background; with `mode = "notify"` (the default for package managers) it records it, and interactive `vapor` commands mention it at most once a day. A running `vapord` restarts into an installed release after no session, trigger run, or landing has run for a minute, and never while one runs; `vapor daemon restart` restarts it sooner and asks for `--force` while any runs. On Linux, `vapor daemon install` writes a systemd user unit (`~/.config/systemd/user/vapord.service`); a user unit stops when you log out unless lingering is on (`loginctl enable-linger $USER`).
+
+```bash
+cat >> ~/.config/vapor/config.toml <<'EOF'
+[update]
+mode = "notify"    # auto, notify, or off
+channel = "stable" # or beta
+EOF
+```
+
+`VAPOR_DISABLE_AUTOUPDATE=1` stops background checks, `VAPOR_DISABLE_UPDATES=1` turns updates off entirely, and a set `CI` variable stops background checks. The check sends the product, version, channel, operating system, architecture, and install method, and nothing that identifies you.
 
 ## Quickstart
 
@@ -154,11 +176,13 @@ This table describes the main branch. Every command in it is in Vapor 0.7.10, th
 | `vapor plugin new <name>` · `vapor plugin eject <session-namer\|bonsai-namer\|forum>` | Scaffold a new plugin, or eject a built-in plugin as an editable script or TypeScript lens. |
 | `vapor plugin inspect <file.vpkg> <key>` · `install <file.vpkg> <key> --approve` | Inspect permissions and Ed25519 signature of a `.vpkg` bundle, or install it after approval. |
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
-| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS. The service runs at interactive priority, so requests are answered while a build has every core busy; `vapor daemon restart` adds that setting to a LaunchAgent installed by an earlier release. On Linux, run `vapord --state ~/.config/vapor/pool.json` (add `--sync` for Vapor Pro workspace replication). |
+| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS or the `vapord.service` systemd user service on Linux. The macOS service runs at interactive priority, so requests are answered while a build has every core busy; `vapor daemon restart` adds that setting to a LaunchAgent installed by an earlier release. `vapor daemon restart` lists running sessions and needs `--force` while any run. |
+| `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
+| `vapor telemetry status` · `enable` · `disable` · `reset` | Show whether usage data is sent and which setting decides it, or turn it on or off for every Vapor app on this machine. See [telemetry](#telemetry). |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
 
@@ -245,6 +269,46 @@ vapor pool status
 ```
 
 `vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
+
+## Telemetry
+
+Release builds of `vapor` and `vapord` send usage counts and crash reports to vapor.town, so bugs get fixed and work goes to the commands people use. Nothing is sent before the CLI shows a one-time notice in your terminal, and debug, test, fork, and source builds never send. The release workflow marks its builds by compiling with `VAPOR_OFFICIAL_BUILD=1`; this is a build flag, not a secret, so a source build compiled with it sends like a release.
+
+```console
+$ vapor telemetry status
+Telemetry: on
+Consent file: /home/you/.config/vapor/telemetry.json (enabled)
+Notice shown: 2026-12-09T10:11:12Z
+Install id: 6f1c2d3e-4b5a-4c6d-8e7f-90a1b2c3d4e5
+Sends to: https://vapor.town/t/batch, from vapord
+Details: https://vapor.town/privacy
+```
+
+Any one of these turns it off:
+
+- `vapor telemetry disable`, which sets `"enabled": false` in `~/.config/vapor/telemetry.json` (every Vapor app on the machine reads this file) and deletes events not yet sent. This is the switch that reaches a daemon already running.
+- `VAPOR_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` in the environment. These only affect processes that inherit them; `vapor daemon install` and `vapor daemon start` copy them into the LaunchAgent when they are set.
+- `CI` set in the environment.
+- The macOS preference `DisableTelemetry` in the `town.vapor` domain, from a configuration profile or `defaults write town.vapor DisableTelemetry -bool true`.
+
+`vapor telemetry enable` turns it back on with a new install id, and `vapor telemetry reset` replaces the install id. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
+
+Every event carries the app (`vapor-cli` or `vapord`), its version, build, and channel, the OS with its major and minor version, the CPU architecture, and the install method. Events name a random install id, or your opaque vapor.town user id while you are signed in, never your email. These are all the events:
+
+| Event | Recorded when | Properties |
+| --- | --- | --- |
+| `install_first_run` | The first-run notice is shown. | None |
+| `app_daily_active` | The CLI or the daemon first runs on a UTC day. | None |
+| `command_run` | A CLI command ends, except `event`, `report`, `notification`, `ask`, and `land`, which sessions run for themselves. | `command` (the subcommand's name, never its arguments), `exit_class` (`ok`, `user_error`, `error`, or `panic`), `duration_bucket` (`<1s`, `1-10s`, `10-60s`, or `>60s`) |
+| `session_started` | `vapord` sees a session start. | `harness` (`claude`, `codex`, or `agy`) |
+| `rotation_performed` | A session moves to another harness at a limit. | `harness` |
+| `account_signed_in` · `account_signed_out` | `vapor login` or `vapor logout` succeeds. | None |
+| `$identify` | The first sign-in on this install. | The install id it links to the user id |
+| `update_checked` | An update check finishes. | `result` (`current`, `available`, `blocked`, or `error`) |
+| `update_applied` | An update is installed. | `from_version`, `to_version`, `method` (`auto`, `manual`, or `rollback`) |
+| `$exception` | `vapor` or `vapord` panics. | The panic message only when it is a constant in the source (a composed message is sent as `panic (message withheld)`), cut to 1 KB, and stack frames by module, function, source file within the repository, and line. URLs, absolute paths, emails, bearer tokens, API keys, JWTs, AWS key ids, and `token=` or `password=` values are removed first. |
+
+Prompts, terminal output, file paths, repository, host, and branch names, command arguments, and emails are never sent. The CLI writes events to a local queue (`~/.local/state/vapor/telemetry/spool.jsonl`, at most 256 KB) and never waits on the network; `vapord` sends the queue to `https://vapor.town/t/batch` every 15 minutes and drops it when a send fails. vapor.town removes IP addresses before storing events, and can pause collection for every install through `https://vapor.town/t/config`, which `vapord` checks once a day. The privacy policy is at [vapor.town/privacy](https://vapor.town/privacy).
 
 ## Limits
 

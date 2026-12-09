@@ -1007,6 +1007,7 @@ impl DaemonState {
         origin: vapor_events::Origin,
         id: Option<&str>,
     ) -> (Option<u64>, Option<String>) {
+        crate::telemetry::note_pool_event(&event);
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)

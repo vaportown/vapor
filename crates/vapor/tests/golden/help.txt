@@ -53,7 +53,11 @@ USAGE:
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-  vapor daemon start | restart | stop | uninstall | status
+  vapor daemon start | restart [--force] | stop | uninstall | status
+      macOS LaunchAgent, or a systemd user service on Linux. restart refuses while
+      sessions are running unless --force is given.
+  vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
+      Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]
   vapor logout
   vapor cloud status
@@ -75,6 +79,9 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
+  vapor telemetry [status | enable | disable | reset]
+      Usage data and crash reports, on by default in release builds after a one-time
+      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
   vapor --help | --version
 
 ENVIRONMENT:
