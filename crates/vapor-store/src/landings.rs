@@ -409,8 +409,10 @@ impl VaporStore {
     }
 
     /// Records what became of a message its wrapper session claimed: `delivered`
-    /// for [`InboxSettle::SENT`] and [`InboxSettle::LEFT_IN_EDITOR`], `failed` for
-    /// any other outcome. Returns `false` when that session has no such message
+    /// for [`InboxSettle::SENT`], the one outcome in which the session received it,
+    /// and `failed` for any other, [`InboxSettle::LEFT_IN_EDITOR`] included: a
+    /// message that sits unsent in the composer has reached nobody. The outcome is
+    /// kept beside the state. Returns `false` when that session has no such message
     /// waiting. A claim that timed out can still be settled, so a slow wrapper
     /// does not type its message twice.
     pub fn inbox_settle(
@@ -420,7 +422,7 @@ impl VaporStore {
         outcome: &str,
         now: u64,
     ) -> Result<bool, String> {
-        let state = if outcome == InboxSettle::SENT || outcome == InboxSettle::LEFT_IN_EDITOR {
+        let state = if outcome == InboxSettle::SENT {
             "delivered"
         } else {
             "failed"
@@ -676,7 +678,29 @@ mod tests {
                 .inbox_settle("wrapper-1", "k/3", "left_in_editor", 201)
                 .unwrap()
         );
-        assert_eq!(store.inbox("record-1").unwrap()[2].state, "delivered");
+        // Typed and never submitted is not a delivery, and neither is any outcome a
+        // wrapper reports for a message it gave up.
+        let third = &store.inbox("record-1").unwrap()[2];
+        assert_eq!(
+            (third.state.as_str(), third.outcome.as_deref()),
+            ("failed", Some("left_in_editor"))
+        );
+        for (n, outcome) in ["session_ended", "write_failed", "empty", "unconfirmed"]
+            .into_iter()
+            .enumerate()
+        {
+            let key = format!("gave-up/{n}");
+            assert!(store.inbox_put(&put(&key, "text"), 300).unwrap());
+            let claimed = store.inbox_claim("wrapper-1", 301).unwrap().unwrap();
+            assert_eq!(claimed.0, key);
+            assert!(store.inbox_settle("wrapper-1", &key, outcome, 302).unwrap());
+            let rows = store.inbox("record-1").unwrap();
+            let row = rows.iter().find(|r| r.id == key).unwrap();
+            assert_eq!(
+                (row.state.as_str(), row.outcome.as_deref()),
+                ("failed", Some(outcome))
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6061bb8864b8ef880a2b640d22c1137f5bd6d018b86f9bbd2f90c748a216096c # shrinks to writes = [Post { n: 0, words: [0], kept: false }, Follow, Post { n: 0, words: [0], kept: true }]
+cc a91a4b18b8cf0e6ee8e066ca52e23eb8e65760b34d7f9ebf3b26587340f48426 # shrinks to text = "0AaAaA0A"
+cc 4dca91e23fb8762951237c2ea1f039d041a5f565a7cd7854513e84b7f8f9d46d # shrinks to writes = [Post { n: 0, words: [0], kept: false }, FollowWithBurst { n: 9 }]
