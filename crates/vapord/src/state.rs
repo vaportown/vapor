@@ -365,6 +365,8 @@ struct RuntimeNotes {
     /// Serializes Rex pane relabelling so rapid renames always apply in order.
     relabel_lock: Mutex<()>,
     auto_claim_reset: std::sync::atomic::AtomicBool,
+    /// `forum.wake_by_event`, read from `VAPOR_FORUM_WAKE_BY_EVENT` at start.
+    forum_wake_by_event: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     event_log: crate::events_v2::EventLogNotes,
@@ -422,6 +424,10 @@ impl Default for RuntimeNotes {
             relabel_lock: Mutex::new(()),
             auto_claim_reset: crate::auto_claim::enabled(
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
+            )
+            .into(),
+            forum_wake_by_event: crate::missions::forum_wake::enabled(
+                std::env::var("VAPOR_FORUM_WAKE_BY_EVENT").ok().as_deref(),
             )
             .into(),
             auto_claims: Mutex::default(),
@@ -661,6 +667,9 @@ impl DaemonState {
         // but search.
         if let Err(err) = db.enable_search_log() {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
+        }
+        if let Err(err) = self.follow_forum_switch(&db) {
+            eprintln!("vapord: Forum answers will not reach the event log: {err}");
         }
         *slot = Some(db.clone());
         Ok(db)
@@ -3415,6 +3424,10 @@ impl DaemonState {
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
         &self.inner.runtime.auto_claim_reset
+    }
+
+    pub(crate) fn forum_wake_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.inner.runtime.forum_wake_by_event
     }
 
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {

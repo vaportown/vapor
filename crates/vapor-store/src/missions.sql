@@ -55,6 +55,18 @@ BEGIN
     UPDATE mission_records SET due=affordable_at
     WHERE waiting_question=NEW.id AND project=NEW.project;
 END;
+-- With forum.wake_by_event on, the Mission supervisor wakes Missions from the
+-- forum.post.changed events in the log. One row per event it handled, keyed by the
+-- event's source and id, so handling an event again wakes nothing twice. The two
+-- triggers above stay, so a build without the switch keeps working on this file.
+-- Additive only: an older daemon ignores this table.
+CREATE TABLE IF NOT EXISTS mission_forum_wakes (
+    effect TEXT PRIMARY KEY,
+    post TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mission_forum_wake_post ON mission_forum_wakes(post);
 
 CREATE INDEX IF NOT EXISTS forum_open_questions
 ON plugin_forum__questions(project, updated_at_secs DESC, id) WHERE answer IS NULL;

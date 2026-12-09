@@ -861,6 +861,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    // Recorded only with forum.wake_by_event on; the registry lists it as silent.
+    if state.forum_wake_by_event() {
+        for spec in &mut meta.event_types {
+            spec.emitted |= spec.name == "forum.post.changed";
+        }
+    }
     Json(meta)
 }
 
