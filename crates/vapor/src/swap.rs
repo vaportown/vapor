@@ -2180,18 +2180,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
         let last = ScreenView::read(&active);
-        let last_screen = if !output_ended
-            || !active.screen.frame_complete()
-            || !active.screen.drawn_since_resize()
-        {
-            LastScreen::Unread
-        } else if let Some(request) = last.approval.as_ref() {
-            LastScreen::Request(request)
-        } else if last.at_empty_prompt {
-            LastScreen::Prompt
-        } else {
-            LastScreen::Neither
-        };
+        let last_screen = LastScreen::of(
+            output_ended && active.screen.frame_complete() && active.screen.drawn_since_resize(),
+            last.approval.as_ref(),
+            last.at_empty_prompt,
+        );
         if let Some(record) = approver.client_exited(now_secs(), last_screen) {
             // The daemon hears of it even if the host terminal is gone.
             let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
@@ -4269,14 +4262,12 @@ mod tests {
 
     #[test]
     fn a_settled_request_reaches_the_daemon_though_its_status_line_cannot_be_written() {
-        // The client takes Vapor's Enter and clears the request while it runs on; the
+        // The client takes Vapor's Enter and shows its prompt while it runs on; the
         // status line "Vapor approved" fails to reach the host terminal.
         let (states, result) = run_approval_with(
             "status-line-fails",
-            &format!(
-                "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
-                 dd bs=1 count=1 >/dev/null 2>&1\n{CLEAR}sleep 1\n"
-            ),
+            "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+             dd bs=1 count=1 >/dev/null 2>&1\ncat '$IDLE'\nsleep 1\n",
             approves,
             // The status line's message is base64: this is "Vapor approved:".
             FailingHost(|buf: &[u8]| {

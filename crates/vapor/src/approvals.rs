@@ -237,6 +237,21 @@ pub enum LastScreen<'a> {
     Unread,
 }
 
+impl<'a> LastScreen<'a> {
+    /// The last screen from its reading: `whole` when all of the client's output arrived
+    /// and the screen is a complete frame, `request` the request it shows, and
+    /// `at_prompt` whether it shows the client's empty prompt.
+    #[must_use]
+    pub const fn of(whole: bool, request: Option<&'a ApprovalRequest>, at_prompt: bool) -> Self {
+        match (whole, request) {
+            (false, _) => Self::Unread,
+            (true, Some(request)) => Self::Request(request),
+            (true, None) if at_prompt => Self::Prompt,
+            (true, None) => Self::Neither,
+        }
+    }
+}
+
 /// Facts about the session a judge is told.
 #[derive(Debug, Clone, Default)]
 pub struct SessionFacts {
@@ -1193,6 +1208,37 @@ mod tests {
         assert_eq!(done.records[0].judge, Some(judge()));
         assert_eq!(done.records[0].rationale.as_deref(), Some("Tests."));
         assert!(!rig.approver.engaged());
+    }
+
+    #[test]
+    fn the_last_screen_settles_a_pressed_request_only_on_evidence_the_client_moved_on() {
+        let r = request("cargo test", 0);
+        let other = request("cargo build", 0);
+        // (whole, request shown, prompt shown) -> the state a pressed request settles to.
+        let cases = [
+            ((false, None, true), ApprovalState::Withdrawn),
+            ((false, Some(&other), false), ApprovalState::Withdrawn),
+            ((true, None, false), ApprovalState::Withdrawn),
+            ((true, Some(&r), false), ApprovalState::Withdrawn),
+            ((true, Some(&r), true), ApprovalState::Withdrawn),
+            ((true, None, true), ApprovalState::Approved),
+            ((true, Some(&other), false), ApprovalState::Approved),
+        ];
+        for ((whole, shown, at_prompt), state) in cases {
+            let (mut rig, r) = approved_rig();
+            assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+            let last = LastScreen::of(whole, shown, at_prompt);
+            let done = rig.approver.client_exited(1_002, last).unwrap();
+            assert_eq!(done.state, state, "{whole} {shown:?} {at_prompt}");
+        }
+        assert!(matches!(
+            LastScreen::of(false, None, true),
+            LastScreen::Unread
+        ));
+        assert!(matches!(
+            LastScreen::of(true, None, false),
+            LastScreen::Neither
+        ));
     }
 
     #[test]
