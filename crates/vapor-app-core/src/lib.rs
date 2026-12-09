@@ -411,6 +411,38 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_session_whose_pull_request_lands_is_working() {
+        use crate::presenter::SessionBucket;
+        let mut task = mk_task("t1", "ship it", TaskState::Idle, 10);
+        assert_eq!(SessionBucket::classify(&task), SessionBucket::Ready);
+        let mut phase = |phase: &str, state: TaskState| {
+            task.state = state;
+            task.facets.insert(
+                vapor_proto::LANDING_FACET.into(),
+                serde_json::json!({
+                    "repo": "vaportown/vapor", "pr": 84, "phase": phase,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "checks_passed": 1, "checks_total": 2,
+                }),
+            );
+            SessionBucket::classify(&task)
+        };
+        for held in ["checking", "failed", "merging"] {
+            assert_eq!(
+                phase(held, TaskState::Idle),
+                SessionBucket::Working,
+                "{held}"
+            );
+        }
+        for over in ["merged", "advisory", "abandoned", "a-later-phase"] {
+            assert_eq!(phase(over, TaskState::Idle), SessionBucket::Ready, "{over}");
+        }
+        // The landing changes nothing for a session that is not idle.
+        assert_eq!(phase("checking", TaskState::Exited), SessionBucket::Recent);
+        assert_eq!(phase("merged", TaskState::Working), SessionBucket::Working);
+    }
+
+    #[test]
     fn bonsai_namer_and_around_slot_lens_wrap_default_slot_in_icon_tile() {
         let core = AppCoreStore::new_in_memory("test-dev").unwrap();
         let mut task = mk_task("t-1", "vapor", TaskState::Working, 100);

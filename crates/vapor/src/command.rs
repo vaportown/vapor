@@ -37,6 +37,7 @@ enum Command {
     Notification(Vec<String>),
     Ask(Vec<String>),
     Report(Vec<String>),
+    Land(Vec<String>),
     Mission(Vec<String>),
     Routing(Vec<String>),
     Search {
@@ -156,6 +157,7 @@ where
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
+        "land" => Ok(Command::Land(iter.collect())),
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "claude" => Ok(Command::RunProvider {
@@ -945,6 +947,7 @@ USAGE:
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
+  vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
@@ -1031,6 +1034,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,
+        Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Routing(args) => crate::mission::routing(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
@@ -2726,6 +2730,18 @@ mod tests {
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
         assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
         assert!(parse_args(vec_s(&["doctor", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_the_land_command() {
+        assert_eq!(
+            parse_args(vec_s(&["land"])).unwrap(),
+            Command::Land(Vec::new())
+        );
+        assert_eq!(
+            parse_args(vec_s(&["land", "84", "--no-merge"])).unwrap(),
+            Command::Land(vec_s(&["84", "--no-merge"]))
+        );
     }
 
     #[test]

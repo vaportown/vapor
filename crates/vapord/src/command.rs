@@ -384,6 +384,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         eprintln!("vapord: failed to settle sessions left over from before a restart: {err}");
     }
     let mission_supervisor = state.spawn_mission_supervisor();
+    let landing_supervisor = state.spawn_landing_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let probe_interval_secs = cfg
         .probe_interval_secs
@@ -469,6 +470,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     embedding_index.abort();
     mission_supervisor.abort();
+    landing_supervisor.abort();
     retention.abort();
     search_upkeep.abort();
     // Running trigger commands are stopped and their firings recorded as stopped,
