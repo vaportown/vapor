@@ -1689,15 +1689,11 @@ mod tests {
         }
     }
 
-    // Tests run the scripts this writes through `/bin/sh`: executing the file itself fails
-    // with "Text file busy" when another test thread forks while it is open for writing.
+    // Written by `vapor_test_support`, so running the script cannot fail with "Text file
+    // busy" (see `write_executable`).
     #[cfg(unix)]
     fn write_executable_script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).expect("write script");
-        let mut perms = std::fs::metadata(path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod +x");
+        vapor_test_support::write_executable(path, body, 0o755);
     }
 
     fn sample_account() -> AccountRecord {
@@ -2632,8 +2628,6 @@ with socket.socket(socket.AF_UNIX) as connection:
     #[cfg(unix)]
     #[tokio::test]
     async fn plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens() {
-        use std::os::unix::fs::PermissionsExt;
-
         if std::env::var_os("VAPOR_TEST_SCRUB_SUBPROC").is_none() {
             let exe = std::env::current_exe().expect("current test binary");
             let out = std::process::Command::new(exe)
@@ -2670,15 +2664,14 @@ with socket.socket(socket.AF_UNIX) as connection:
         std::fs::create_dir_all(&plugin_dir).unwrap();
         let script = plugin_dir.join("run.sh");
         let dump = plugin_dir.join("seen.txt");
-        std::fs::write(
+        vapor_test_support::write_executable(
             &script,
             format!(
                 "#!/bin/sh\ncat >/dev/null\nprintf 'relay=%s|auth=%s\\n' \"${{VAPOR_RELAY_TOKEN:-}}\" \"${{VAPOR_AUTH_TOKEN:-}}\" > '{}'\necho '{{\"title\":\"clean\"}}'\n",
                 dump.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let manifest_path = plugin_dir.join("plugin.toml");
         std::fs::write(
             &manifest_path,

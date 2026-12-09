@@ -821,9 +821,7 @@ mod tests {
         let cwd = temp.path().join("src").join("sample");
         std::fs::create_dir_all(cwd.join(".git")).unwrap();
         let rex = temp.path().join("rex");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&rex, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        vapor_test_support::write_executable(&rex, "#!/bin/sh\nexit 1\n", 0o700);
         let state = DaemonState::new(Default::default(), None, None)
             .with_home_dir(temp.path().to_owned())
             .with_rex_client(std::sync::Arc::new(crate::CliRexClient::with_binary(rex)));
@@ -985,16 +983,14 @@ mod tests {
         assert!(!db.mission_run(&host, id).unwrap().unwrap().launch_claimed);
         // Once Rex is executable, even a nonzero exit cannot exclude an
         // already-created session. The supervisor keeps that claim on recovery.
-        use std::os::unix::fs::PermissionsExt;
         let rex = temp.path().join("unavailable");
-        std::fs::write(
+        vapor_test_support::write_executable(
             &rex,
             "#!/bin/sh
 exit 1
 ",
-        )
-        .unwrap();
-        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         assert!(
             state
                 .launch_resolved_mission(&db, &r, ProviderKind::Claude)

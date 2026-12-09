@@ -33,6 +33,8 @@ pub use search_source::{
 };
 pub mod sqlite_ffi;
 pub mod sync_blobs;
+pub mod sync_clock;
+pub mod sync_merge;
 pub mod triggers;
 pub mod vectors;
 

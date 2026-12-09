@@ -141,7 +141,33 @@ sys.exit(1 if errs else 0)
 ' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
 fi
 
+# 6. Tests write the scripts they run with vapor_test_support::write_executable. A file
+#    a test writes and makes executable itself can be run while another test thread's
+#    fork holds it open for writing, which fails with "Text file busy" (ETXTBSY) on
+#    Linux; check-test-scripts.py says what it matches, and its test proves it.
+#    vapor-test-support itself is for tests only: no crate may depend on it outside its
+#    dev-dependencies. A missing python3 or cargo fails the check, never skips it.
+for tool in python3 cargo; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "FAIL: $tool is missing, so the test-script checks cannot run" >&2; FAIL=1; }
+done
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I "$ROOT_DIR/scripts/test-check-test-scripts.py" >/dev/null || FAIL=1
+  python3 -I "$ROOT_DIR/scripts/check-test-scripts.py" "$ROOT_DIR" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs') || FAIL=1
+fi
+if command -v cargo >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  if cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+import json, sys
+bad = [p["name"] for p in json.load(sys.stdin)["packages"]
+       for d in p["dependencies"] if d["name"] == "vapor-test-support" and d.get("kind") != "dev"]
+print(*bad, sep="\n")
+sys.exit(1 if bad else 0)
+' >/dev/null; then :; else
+    echo "FAIL: a crate depends on vapor-test-support outside its dev-dependencies" >&2
+    FAIL=1
+  fi
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step)."
+echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step; test scripts written without ETXTBSY races)."

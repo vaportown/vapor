@@ -586,9 +586,12 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
 }
 
 // Another process holds `vapor.db`'s write lock, and the daemon's own store write
-// waits on it holding the store's lock. Each broadcast still goes out within a bound
-// far under the store's five-second wait, and `/v2/meta` counts the events the log
-// could not record.
+// waits on it holding the store's lock. Each broadcast still goes out while that write
+// is waiting: the emit gives up on the log at its own deadline instead of waiting for
+// the store. Nothing here reads a clock: the other process keeps its lock until every
+// emit has returned, so an emit that waited for the store would return only after the
+// store's write gave up, and `is_finished` shows it. `/v2/meta` counts the events the
+// log could not record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
     let dir = temp_dir("locked");
@@ -608,13 +611,14 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
     };
 
     for n in 0..3 {
-        let started = Instant::now();
         state.emit_event(PoolEvent::LeaseReleased {
             token: vapor_proto::LeaseToken(n),
             session_id: SessionId(format!("locked-{n}")),
         });
-        let took = started.elapsed();
-        assert!(took < Duration::from_millis(500), "emit waited {took:?}");
+        assert!(
+            !writer.is_finished(),
+            "emit {n} returned only after the store's write gave up waiting"
+        );
         assert!(matches!(rx.try_recv(), Ok(PoolEvent::LeaseReleased { .. })));
     }
     other.execute_batch("ROLLBACK").unwrap();

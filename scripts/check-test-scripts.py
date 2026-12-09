@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Fail when Rust code writes a file and makes it executable itself.
+
+A test that writes a script and runs it can fail with "Text file busy" (ETXTBSY on
+Linux): another test thread that forks while the file is open for writing carries the
+writer into its child until that child execs. Tests write scripts with
+`vapor_test_support::write_executable`, whose writer process holds the file instead.
+
+A heuristic over the text: a line that writes a file (`fs::write`, `File::create`, or
+`OpenOptions`), followed within 15 lines by a mode with an execute bit (`set_mode`,
+`from_mode`, or `.mode`, with an octal literal of any width, a constant this file defines,
+or any other name, which is assumed executable). Lines that make folders are skipped, and
+so is `plugin_scaffold.rs`, which writes a plugin's files for a person and runs none.
+Usage: check-test-scripts.py ROOT [FILE ...]
+"""
+import re
+import sys
+
+ALLOWED = {"crates/vapor/src/plugin_scaffold.rs"}
+WRITES = re.compile(r"\bfs::write\(|\bFile::create\(|\bOpenOptions\b")
+MODE_CALL = re.compile(r"(?:\bset_mode|\bfrom_mode|\.mode)\(\s*(?:&mut\s+\w+\s*,\s*)?([^()]*?)\s*\)")
+CONSTANT = re.compile(r"\bconst\s+(\w+)\s*:\s*\w+\s*=\s*((?:0o|0x|0b)?[0-9a-fA-F_]+)\s*;")
+FOLDER = re.compile(r"\bDirBuilder\b|\bcreate_dir")
+
+
+def executable(arg, constants):
+    arg = constants.get(arg.strip(), arg.strip())
+    if not arg:
+        return False  # a getter such as `metadata.mode()`
+    for prefix, base in (("0o", 8), ("0x", 16), ("0b", 2)):
+        if arg.startswith(prefix) and re.fullmatch(r"[0-9a-fA-F_]+", arg[2:]):
+            return int(arg[2:].replace("_", ""), base) & 0o111 != 0
+    if re.fullmatch(r"[0-9_]+", arg):
+        return int(arg.replace("_", "")) & 0o111 != 0
+    return True
+
+
+def problems(root, files):
+    for path in files:
+        if path in ALLOWED:
+            continue
+        text = open(f"{root}/{path}", encoding="utf-8").read()
+        constants = dict(CONSTANT.findall(text))
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if WRITES.search(line) and any(
+                    not FOLDER.search(l) and any(executable(a, constants) for a in MODE_CALL.findall(l))
+                    for l in lines[i:i + 15]):
+                yield (f"{path}:{i + 1}: writes a file and makes it executable; "
+                       "tests use vapor_test_support::write_executable")
+
+
+def main():
+    errors = list(problems(sys.argv[1], sys.argv[2:]))
+    for error in errors:
+        print("FAIL:", error, file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

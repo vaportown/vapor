@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+vapor-test-support = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 # Starts every real-PTY test at once instead of one per CPU: see the file's header.

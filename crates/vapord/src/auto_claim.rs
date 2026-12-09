@@ -93,7 +93,6 @@ mod tests {
     use crate::state::DaemonState;
     use futures_util::future::join_all;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 
@@ -145,8 +144,7 @@ done
             fs::create_dir_all(home.join(".codex")).unwrap();
             fs::write(home.join(".codex/auth.json"), "{}\n").unwrap();
             let bin = home.join("codex");
-            fs::write(&bin, MOCK).unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            vapor_test_support::write_executable(&bin, MOCK, 0o755);
             Self {
                 home,
                 bin,
