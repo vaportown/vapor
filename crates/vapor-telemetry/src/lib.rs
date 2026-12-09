@@ -22,6 +22,7 @@ pub mod state;
 pub mod time;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -41,12 +42,13 @@ pub const DEBUG_ENV: &str = "VAPOR_TELEMETRY_DEBUG";
 /// The first-run notice, shown once on the first interactive run.
 pub fn notice_text() -> String {
     format!(
-        "Vapor collects usage data to fix bugs and decide what to build: the commands \
-you run and how they end, the app version, your OS, and crash reports with paths, \
-emails, and tokens removed. It never collects prompts, terminal output, file or \
-project names. Events carry a random install id, or your vapor.town user id when you \
-are signed in.\nDetails: {PRIVACY_URL}\nTurn it off: vapor telemetry disable (or set \
-DO_NOT_TRACK=1)"
+        "Turn off usage data for every Vapor app on this machine: vapor telemetry disable\n\
+Vapor collects usage data to fix bugs and decide what to build: the commands you run \
+and how they end, the app version, your OS, and crash reports with paths, emails, and \
+tokens removed. It never collects prompts, terminal output, file or project names. \
+Events carry a random install id, or your vapor.town user id when you are signed in.\n\
+DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1 only affect processes that inherit them, \
+not a daemon already running.\nDetails: {PRIVACY_URL}"
     )
 }
 
@@ -123,6 +125,7 @@ pub struct Recorder {
     paths: Paths,
     overrides: Vec<Override>,
     debug: bool,
+    panicked: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -147,6 +150,7 @@ impl Recorder {
             paths,
             overrides,
             debug,
+            panicked: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 consent,
                 user_id,
@@ -172,6 +176,30 @@ impl Recorder {
         self.lock().state
     }
 
+    /// Whether `VAPOR_TELEMETRY_DEBUG` is set: events are printed, none recorded or sent.
+    pub fn debug(&self) -> bool {
+        self.debug
+    }
+
+    /// Whether the main thread's panic already recorded this run's `command_run`.
+    pub fn command_panicked(&self) -> bool {
+        self.panicked.load(Ordering::SeqCst)
+    }
+
+    fn decide(&self, consent: &Loaded) -> State {
+        let remote = state::LocalState::load_remote(&self.paths.state_dir);
+        policy::decide(
+            &self.overrides,
+            consent,
+            state::remote_enabled(remote.as_ref(), time::now_secs()),
+        )
+    }
+
+    /// Holds the lock shared with every consent writer while `state.json` changes.
+    fn state_lock(&self) -> Option<std::fs::File> {
+        consent::lock(&self.paths.consent).ok()
+    }
+
     /// Whether this run should show the first-run notice before anything is recorded.
     pub fn notice_pending(&self) -> bool {
         self.state() == State::AwaitingNotice
@@ -183,12 +211,7 @@ impl Recorder {
         let mut inner = self.lock();
         inner.consent = consent::load(&self.paths.consent);
         inner.user_id = read_user_id(&self.paths.cloud);
-        let remote = state::LocalState::load_remote(&self.paths.state_dir);
-        inner.state = policy::decide(
-            &self.overrides,
-            &inner.consent,
-            state::remote_enabled(remote.as_ref(), time::now_secs()),
-        );
+        inner.state = self.decide(&inner.consent);
     }
 
     fn install_id(inner: &Inner) -> Option<&str> {
@@ -240,16 +263,14 @@ impl Recorder {
         if inner.state != State::AwaitingNotice {
             return Ok(());
         }
-        let now = time::rfc3339(time::now_secs());
-        let mut consent = match &inner.consent {
-            Loaded::Found(c) => c.clone(),
-            _ => return Ok(()),
-        };
-        consent.notice_shown_at = Some(now);
-        consent::save(&self.paths.consent, &mut consent)?;
-        inner.consent = Loaded::Found(consent);
-        inner.state = State::On;
-        self.emit_as_current(&inner, &Event::InstallFirstRun);
+        // Another process may have changed the file since this one started: the
+        // notice is marked only while the file on disk is still enabled and unshown.
+        let (after, marked) = consent::mark_notice_shown(&self.paths.consent)?;
+        inner.consent = after.map_or(Loaded::Missing, Loaded::Found);
+        inner.state = self.decide(&inner.consent);
+        if marked && inner.state == State::On {
+            self.emit_as_current(&inner, &Event::InstallFirstRun);
+        }
         Ok(())
     }
 
@@ -260,6 +281,9 @@ impl Recorder {
             return;
         }
         let Some(install) = Self::install_id(&inner) else {
+            return;
+        };
+        let Some(_lock) = self.state_lock() else {
             return;
         };
         let mut local = state::LocalState::load(&self.paths.state_dir, install);
@@ -284,6 +308,7 @@ impl Recorder {
         }
         let install = Self::install_id(&inner).unwrap_or("unknown").to_owned();
         if let Some(user) = inner.user_id.clone() {
+            let _lock = self.state_lock();
             let mut local = state::LocalState::load(&self.paths.state_dir, &install);
             if local.identified.as_deref() != Some(user.as_str()) {
                 self.emit(
@@ -312,7 +337,7 @@ impl Recorder {
         inner.user_id = None;
         if self.overrides.is_empty()
             && matches!(inner.consent, Loaded::Found(_))
-            && let Ok(consent) = consent::reset(&self.paths.consent)
+            && let Ok(Some(consent)) = consent::rotate_existing(&self.paths.consent)
         {
             inner.consent = Loaded::Found(consent);
         }
@@ -333,11 +358,15 @@ impl Recorder {
             return;
         }
         let message = panic::payload_message(info.payload());
+        // `command_run` ends the run once, from the main thread's panic; a panic on a
+        // worker thread leaves the command to finish and record itself.
+        let ends_run = std::thread::current().name() == Some("main")
+            && !self.panicked.swap(true, Ordering::SeqCst);
         let location = info.location().map(|l| (l.file(), l.line()));
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         let props = panic::exception(message, location, &backtrace, false);
         self.emit_as_current(&inner, &Event::Exception(props));
-        if let Some((command, started)) = inner.command {
+        if let Some((command, started)) = inner.command.filter(|_| ends_run) {
             self.emit_as_current(
                 &inner,
                 &Event::CommandRun {
@@ -371,6 +400,7 @@ impl Recorder {
             Self::install_id(&inner).map(str::to_owned)
         };
         if let Some(install) = install {
+            let _lock = self.state_lock();
             let mut local = state::LocalState::load(&self.paths.state_dir, &install);
             local.remote = Some(remote);
             let _ = local.save(&self.paths.state_dir);
@@ -528,6 +558,39 @@ mod tests {
     }
 
     #[test]
+    fn a_disable_from_another_process_survives_a_late_notice() {
+        let dir = temp("late-notice");
+        let p = paths(&dir);
+        let first = Recorder::new(context(), p.clone(), vec![], false);
+        assert_eq!(first.state(), State::AwaitingNotice);
+        // A second process turns telemetry off while the first session runs.
+        consent::disable(&p.consent).unwrap();
+        first.mark_notice_shown().unwrap();
+        match consent::load(&p.consent) {
+            Loaded::Found(c) => assert!(!c.enabled && c.notice_shown_at.is_none()),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(first.state(), State::Off(Off::Disabled));
+        first.record(Event::AppDailyActive);
+        assert!(queued(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_consent_file_is_off_and_left_alone() {
+        let dir = temp("unreadable");
+        let p = paths(&dir);
+        std::fs::create_dir_all(p.consent.parent().unwrap()).unwrap();
+        std::fs::write(&p.consent, b"{\"schema\":1}").unwrap();
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        assert_eq!(r.state(), State::Off(Off::Unreadable));
+        r.mark_notice_shown().unwrap();
+        r.signed_out(None);
+        assert_eq!(std::fs::read(&p.consent).unwrap(), b"{\"schema\":1}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_override_writes_nothing_and_records_nothing() {
         let dir = temp("override");
         let r = Recorder::new(context(), paths(&dir), vec![Override::DoNotTrack], false);
@@ -631,7 +694,11 @@ mod tests {
         assert!(r.take_batches().is_empty());
         assert!(queued(&dir).is_empty());
 
-        consent::update(&p.consent, |c| c.enabled = true).unwrap();
+        consent::update(&p.consent, consent::Mode::Existing, |c| {
+            c.enabled = true;
+            true
+        })
+        .unwrap();
         r.refresh();
         assert!(r.remote_config_due());
         r.store_remote_config(br#"{"enabled":false,"sampleRate":1.0}"#);

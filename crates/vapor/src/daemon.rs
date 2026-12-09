@@ -256,6 +256,38 @@ pub fn upgrade_launch_agent_plist(xml: &str) -> Option<String> {
     Some(out)
 }
 
+/// The telemetry opt-outs set where `vapor daemon install` or `start` runs, as `1`, so
+/// the daemon launchd starts honours them too: it does not inherit a shell's variables.
+pub fn telemetry_opt_out_env() -> Vec<(String, String)> {
+    ["DO_NOT_TRACK", "VAPOR_TELEMETRY_DISABLED"]
+        .into_iter()
+        .filter(|key| vapor_telemetry::policy::truthy(std::env::var(key).ok().as_deref()))
+        .map(|key| (key.to_string(), "1".to_string()))
+        .collect()
+}
+
+/// Adds each of `vars` the plist's `EnvironmentVariables` does not name yet, and
+/// returns the new document; `None` when nothing is missing or there is no such dict.
+pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
+    const ANCHOR: &str = "  <key>EnvironmentVariables</key>\n  <dict>\n";
+    let at = xml.find(ANCHOR)? + ANCHOR.len();
+    let lines: String = vars
+        .iter()
+        .filter(|(key, _)| !xml.contains(&format!("<key>{}</key>", xml_escape(key))))
+        .map(|(key, value)| {
+            format!(
+                "    <key>{}</key>\n    <string>{}</string>\n",
+                xml_escape(key),
+                xml_escape(value)
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("{}{lines}{}", &xml[..at], &xml[at..]))
+}
+
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -381,7 +413,13 @@ fn upgrade_installed_launch_agent(plist_path: &Path) -> Result<bool, String> {
     let Ok(xml) = fs::read_to_string(plist_path) else {
         return Ok(false);
     };
-    let Some(upgraded) = upgrade_launch_agent_plist(&xml) else {
+    let mut changed = upgrade_launch_agent_plist(&xml);
+    if let Some(with_env) =
+        add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())
+    {
+        changed = Some(with_env);
+    }
+    let Some(upgraded) = changed else {
         return Ok(false);
     };
     // A plist kept elsewhere and linked here is updated where it is kept.
@@ -423,6 +461,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         relay,
     };
     let plist_xml = render_launch_agent_plist(&cfg);
+    let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);
 
     #[cfg(not(target_os = "macos"))]
     {
@@ -505,7 +544,7 @@ pub fn start_daemon() -> Result<(), String> {
                 bootout_launch_agent(&service);
             }
             bootstrap_launch_agent(&domain, &plist_str)?;
-            println!("Updated the LaunchAgent to run `vapord` at interactive priority.");
+            println!("Updated the installed LaunchAgent.");
             println!("Started `{LAUNCH_AGENT_LABEL}`.");
             return Ok(());
         }
@@ -794,6 +833,18 @@ mod tests {
         assert!(xml.contains(
             "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>"
         ));
+    }
+
+    #[test]
+    fn telemetry_opt_outs_are_added_to_the_daemon_environment_once() {
+        let xml = render_launch_agent_plist(&sample_config());
+        let vars = vec![("DO_NOT_TRACK".to_string(), "1".to_string())];
+        let with = add_environment(&xml, &vars).unwrap();
+        assert!(with.contains(
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>DO_NOT_TRACK</key>\n    <string>1</string>\n    <key>PATH</key>"
+        ));
+        assert_eq!(add_environment(&with, &vars), None);
+        assert_eq!(add_environment(&xml, &[]), None);
     }
 
     #[test]

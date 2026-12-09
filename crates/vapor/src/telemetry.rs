@@ -66,6 +66,8 @@ impl Run {
         let Some(recorder) = telemetry::global() else {
             return;
         };
+        // Another process may have changed the consent file during a long session.
+        recorder.refresh();
         if recorder.notice_pending() && interactive() {
             eprintln!("\n{}", telemetry::notice_text());
             let _ = recorder.mark_notice_shown();
@@ -75,11 +77,15 @@ impl Run {
             Outcome::Exit(0) => ExitClass::Ok,
             Outcome::Exit(_) | Outcome::Failed => ExitClass::Error,
         };
-        recorder.record(Event::CommandRun {
-            command: self.command,
-            exit_class,
-            duration: self.started.elapsed(),
-        });
+        // Commands sessions run for themselves would swamp the counts of commands people
+        // type, and a panic on the main thread already recorded this run.
+        if !AGENT_COMMANDS.contains(&self.command) && !recorder.command_panicked() {
+            recorder.record(Event::CommandRun {
+                command: self.command,
+                exit_class,
+                duration: self.started.elapsed(),
+            });
+        }
         recorder.daily_active();
         if exit_class != ExitClass::Ok {
             return;
@@ -94,6 +100,9 @@ impl Run {
         }
     }
 }
+
+/// Subcommands that agent sessions run on their own; `command_run` leaves them out.
+const AGENT_COMMANDS: &[&str] = &["event", "report", "notification", "ask", "land"];
 
 const HARNESS: &[(&str, &str)] = &[
     ("ls", "harness ls"),
@@ -181,28 +190,37 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
     }
 }
 
-const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset]";
+const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset [--force]]";
 
 /// `vapor telemetry status|enable|disable|reset`.
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     let paths = Paths::current().ok_or("HOME must name an absolute folder")?;
     let sub = args.first().map(String::as_str).unwrap_or("status");
-    if args.len() > 1 {
-        return Err(USAGE.to_string());
-    }
-    let failed = |e: std::io::Error| format!("could not write `{}`: {e}", paths.consent.display());
+    let force = match args.get(1).map(String::as_str) {
+        None => false,
+        Some("--force") if sub == "reset" && args.len() == 2 => true,
+        Some(_) => return Err(USAGE.to_string()),
+    };
+    let failed = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            e.to_string()
+        } else {
+            format!("could not write `{}`: {e}", paths.consent.display())
+        }
+    };
     match sub {
         "status" => {
             print!("{}", status_text(&paths));
             Ok(0)
         }
         "enable" => {
-            let mut consent = consent::enable(&paths.consent).map_err(failed)?;
+            let consent = consent::enable(&paths.consent).map_err(failed)?;
             if consent.notice_shown_at.is_none() {
                 eprintln!("{}", telemetry::notice_text());
-                consent.notice_shown_at =
-                    Some(telemetry::time::rfc3339(telemetry::time::now_secs()));
-                consent::save(&paths.consent, &mut consent).map_err(failed)?;
+                // Marked only when a person could read it.
+                if std::io::stderr().is_terminal() {
+                    consent::mark_notice_shown(&paths.consent).map_err(failed)?;
+                }
             }
             println!("Telemetry is on, with a new install id.");
             print_overrides();
@@ -217,7 +235,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "reset" => {
-            let consent = consent::reset(&paths.consent).map_err(failed)?;
+            let consent = consent::reset(&paths.consent, force).map_err(failed)?;
             println!("New install id: {}", consent.install_id);
             Ok(0)
         }

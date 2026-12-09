@@ -1,18 +1,22 @@
 //! Removes personal details and secrets from crash text before it is stored (C2).
 //!
-//! Rules, in order: URL user information becomes `<redacted>`; `/Users/<name>` and
-//! `/home/<name>` become `~`; emails become `<email>`; the word after `Bearer`, the
-//! value of a `token`, `password`, or `secret` key, `sk-` keys, JWTs, and AWS access key
-//! ids are redacted; the result is cut to [`MAX_MESSAGE_BYTES`].
+//! Rules, in order: the input is cut to [`MAX_INPUT_BYTES`]; every `scheme://...` URL
+//! becomes `[url]`; `/Users/<name>` and `/home/<name>` become `~`; the word after
+//! `Bearer`, the value of a `token`, `password`, or `secret` key, `sk-` keys, JWTs, and
+//! AWS access key ids are redacted; every absolute or `~` path becomes `[path]`; emails
+//! become `<email>`; the result is cut to [`MAX_MESSAGE_BYTES`].
 
 /// The most bytes a scrubbed message keeps.
 pub const MAX_MESSAGE_BYTES: usize = 1024;
+/// The most bytes of input the scrubber reads.
+pub const MAX_INPUT_BYTES: usize = 8 * 1024;
 
 const REDACTED: &str = "<redacted>";
 
 /// `input` with personal details and secrets removed, at most [`MAX_MESSAGE_BYTES`].
 pub fn scrub(input: &str) -> String {
-    let text = url_userinfo(input);
+    let input = truncate(input.to_owned(), MAX_INPUT_BYTES);
+    let text = urls(&input);
     let text = home_paths(&text);
     let text = words(&text);
     truncate(text, MAX_MESSAGE_BYTES)
@@ -43,25 +47,24 @@ fn truncate(mut text: String, max: usize) -> String {
     text
 }
 
-fn ends_authority(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>')
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | '|')
 }
 
-fn url_userinfo(input: &str) -> String {
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
+}
+
+/// Every `scheme://...` up to the next space or bracket becomes `[url]`.
+fn urls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end = tail.find(ends_authority).unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(sign) => {
-                out.push_str(REDACTED);
-                out.push_str(&authority[sign..]);
-            }
-            None => out.push_str(authority),
-        }
+        let start = after_last(&rest[..at], |c| !is_scheme_char(c));
+        out.push_str(&rest[..start]);
+        let tail = &rest[at + 3..];
+        let end = tail.find(ends_url).unwrap_or(tail.len());
+        out.push_str("[url]");
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -212,6 +215,7 @@ fn words(input: &str) -> String {
 /// AWS access key ids.
 fn redact_word(word: &str) -> String {
     let word = key_values(word);
+    let word = paths(&word);
     let word = emails(&word);
     let word = sk_keys(&word);
     let word = jwts(&word);
@@ -246,6 +250,38 @@ fn key_values(word: &str) -> String {
             }
             i += end;
         }
+    }
+    out
+}
+
+/// Each absolute or `~` path that starts the word, or follows `=` or `:`, becomes
+/// `[path]`, up to the next `:` (so `file.rs:12` keeps its line).
+fn paths(word: &str) -> String {
+    if !word.contains(['/', '~']) {
+        return word.to_owned();
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut i = 0;
+    while i < word.len() {
+        let rest = &word[i..];
+        let starts = word[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c == '=' || c == ':');
+        let path =
+            (rest.starts_with('/') && rest.len() > 1) || rest.starts_with("~/") || rest == "~";
+        if starts && path {
+            out.push_str("[path]");
+            i += rest.find(':').unwrap_or(rest.len());
+            if i < word.len() {
+                out.push(':');
+                i += 1;
+            }
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -391,19 +427,19 @@ mod tests {
         let cases = [
             (
                 "could not open /Users/alice/src/app/x.rs: denied",
-                "could not open ~/src/app/x.rs: denied",
+                "could not open [path]: denied",
             ),
-            ("in /home/bob", "in ~"),
+            ("in /home/bob", "in [path]"),
+            ("at /etc/vapor/x.toml:3", "at [path]:3"),
+            ("see https://vapor.town/x?a=b now", "see [url] now"),
+            ("q?token=abc123&page=2", "q?token=<redacted>&page=2"),
             ("mail bob.smith+x@example.co.uk now", "mail <email> now"),
             (
                 "Authorization: Bearer abc.def",
                 "Authorization: Bearer <redacted>",
             ),
             ("key sk-ant-api03-abcdefgh used", "key <redacted> used"),
-            (
-                "GET /x?token=abc123&page=2",
-                "GET /x?token=<redacted>&page=2",
-            ),
+            ("GET /x?token=abc123&page=2", "GET [path]"),
             ("password=hunter2", "password=<redacted>"),
             (
                 "CloudConfig { token: \"abc\" }",
@@ -411,10 +447,7 @@ mod tests {
             ),
             ("{\"token\":\"abc\"}", "{\"token\":\"<redacted>\"}"),
             ("id AKIAIOSFODNN7EXAMPLE x", "id <aws-key> x"),
-            (
-                "https://user:pw@example.com/path",
-                "https://<redacted>@example.com/path",
-            ),
+            ("https://user:pw@example.com/path", "[url]"),
             (
                 "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end",
                 "jwt <jwt> end",
@@ -448,6 +481,10 @@ mod tests {
             "lib.rs"
         );
         assert_eq!(
+            scrub(&"a".repeat(MAX_INPUT_BYTES * 2)).len(),
+            MAX_MESSAGE_BYTES
+        );
+        assert_eq!(
             relative_path("crates/vapord/src/http.rs"),
             "crates/vapord/src/http.rs"
         );
@@ -477,6 +514,20 @@ mod tests {
             let out = scrub(&format!("{before} {path} {after}"));
             let leaked = format!("{home}{user}");
             prop_assert!(!out.contains(&leaked), "{out}");
+        }
+
+        #[test]
+        fn removes_absolute_paths_and_urls(before in filler(), after in filler(),
+                                           name in "[a-z0-9_.-]{6,16}",
+                                           form in 0usize..4) {
+            let embedded = match form {
+                0 => format!("/var/{name}/x"),
+                1 => format!("~/{name}"),
+                2 => format!("file=/opt/{name}"),
+                _ => format!("https://host.example/{name}?q=1"),
+            };
+            let out = scrub(&format!("{before} {embedded} {after}"));
+            prop_assert!(!out.contains(&name), "{embedded} -> {out}");
         }
 
         #[test]

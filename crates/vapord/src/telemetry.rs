@@ -84,12 +84,14 @@ pub(crate) fn note_pool_event(event: &PoolEvent) {
     }
 }
 
-/// Starts the sender, unless an override turned telemetry off for this process.
+/// Starts the sender, unless an override or debug mode turned sending off for this
+/// process.
 pub(crate) fn spawn_flusher(
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let recorder = telemetry::global()?;
-    if matches!(recorder.state(), State::Off(Off::Override(_))) {
+    // Debug mode prints events and sends nothing, so it starts no sender at all.
+    if recorder.debug() || matches!(recorder.state(), State::Off(Off::Override(_))) {
         return None;
     }
     Some(crate::spawn_background(async move {

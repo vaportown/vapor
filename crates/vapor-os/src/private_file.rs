@@ -79,6 +79,31 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     }
 }
 
+/// Opens (creating, owner-only) the lock file `path` and takes an exclusive `flock` on
+/// it, waiting for other holders. The lock is released when the returned file is dropped.
+pub fn lock(path: &Path) -> io::Result<File> {
+    let file = open(path, Create::OpenOrCreate)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which is open for this call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(crate::unsupported("locking a file"))
+    }
+}
+
 /// Whether no one but the owner may read, write, or enter the file or folder `metadata`
 /// describes. `None` where this platform cannot tell.
 pub fn is_private(metadata: &Metadata) -> Option<bool> {
@@ -212,5 +237,26 @@ mod tests {
         let link = root.0.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(open(&link, Create::Append).is_err());
+    }
+
+    #[test]
+    fn lock_files_are_owner_only_and_exclusive() {
+        let root = temp("lock");
+        let path = root.0.join("x.lock");
+        let held = lock(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = path.clone();
+        let waiter = std::thread::spawn(move || {
+            let _second = lock(&other).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(held);
+        rx.recv().unwrap();
+        waiter.join().unwrap();
     }
 }

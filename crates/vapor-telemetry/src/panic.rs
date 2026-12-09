@@ -10,13 +10,17 @@ use crate::scrub::{relative_path, scrub};
 
 const MAX_FRAMES: usize = 40;
 
-/// The message a panic carried, or `panic` when it carried something else.
-pub fn payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+/// What a panic message becomes when it was composed at run time.
+pub const WITHHELD: &str = "panic (message withheld)";
+
+/// The message a panic carried when it is a constant written in the source
+/// (`panic!("literal")`, `expect("literal")`); a message composed at run time may hold
+/// anything, so it is never sent and [`WITHHELD`] stands in for it.
+pub fn payload_message(payload: &(dyn std::any::Any + Send)) -> &'static str {
     payload
-        .downcast_ref::<&str>()
+        .downcast_ref::<&'static str>()
         .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("panic")
+        .unwrap_or(WITHHELD)
 }
 
 /// One stack frame as PostHog's raw stack trace reads it.
@@ -278,6 +282,14 @@ mod tests {
             again["$exception_fingerprint"]
         );
         assert_eq!(props["$exception_fingerprint"].as_str().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn only_constant_panic_messages_are_kept() {
+        let constant: Box<dyn std::any::Any + Send> = Box::new("index out of range");
+        assert_eq!(payload_message(constant.as_ref()), "index out of range");
+        let composed: Box<dyn std::any::Any + Send> = Box::new(format!("bad {}", "alice"));
+        assert_eq!(payload_message(composed.as_ref()), WITHHELD);
     }
 
     #[test]

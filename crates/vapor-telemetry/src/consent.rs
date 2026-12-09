@@ -107,41 +107,132 @@ pub fn load_or_create(path: &Path) -> Loaded {
     }
 }
 
-/// Writes `consent` to `path` atomically, stamping `updated_at`.
-pub fn save(path: &Path, consent: &mut Consent) -> io::Result<()> {
+/// The schema this version writes. A file with a higher one is read but never rewritten.
+pub const SCHEMA: u32 = 1;
+
+/// The lock every writer of the consent file (and telemetry's `state.json`) holds:
+/// `telemetry.lock` beside the consent file.
+pub fn lock_path(consent: &Path) -> PathBuf {
+    consent.with_file_name("telemetry.lock")
+}
+
+/// Holds the consent lock until dropped.
+pub fn lock(consent: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = consent.parent().filter(|p| !p.as_os_str().is_empty()) {
+        vapor_os::private_file::create_dir(parent, true)?;
+    }
+    vapor_os::private_file::lock(&lock_path(consent))
+}
+
+fn save(path: &Path, consent: &mut Consent) -> io::Result<()> {
     consent.updated_at = time::rfc3339(time::now_secs());
     let bytes = serde_json::to_vec_pretty(consent).map_err(io::Error::other)?;
     fsutil::write_private_atomic(path, &bytes)
 }
 
-/// Applies `change` to the consent file (a fresh one when it is missing or unreadable)
-/// and writes it back.
-pub fn update(path: &Path, change: impl FnOnce(&mut Consent)) -> io::Result<Consent> {
-    let mut consent = match load(path) {
-        Loaded::Found(consent) => consent,
-        Loaded::Missing | Loaded::Unreadable => Consent::fresh(true),
-    };
-    change(&mut consent);
-    save(path, &mut consent)?;
-    Ok(consent)
+/// What [`update`] may do with the file it finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Change an existing, readable file only; a missing one is left missing.
+    Existing,
+    /// Start from a fresh file when there is none.
+    CreateMissing,
+    /// Replace even an unreadable or newer-schema file (`vapor telemetry reset --force`).
+    Force,
 }
 
-/// `vapor telemetry disable`: off, file kept.
+/// The error [`update`] returns for a file it will not overwrite.
+pub fn refused(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "`{}` cannot be read by this version of Vapor, so telemetry is off and the file is left as it is; run `vapor telemetry reset --force` to replace it",
+            path.display()
+        ),
+    )
+}
+
+/// Under the consent lock: reads the file, lets `change` edit it, and writes it back
+/// in one step when `change` returns true. Returns the file as it stands afterwards
+/// (`None` when it is missing and `mode` is [`Mode::Existing`]). An unreadable or
+/// newer-schema file is never rewritten except with [`Mode::Force`].
+pub fn update(
+    path: &Path,
+    mode: Mode,
+    change: impl FnOnce(&mut Consent) -> bool,
+) -> io::Result<Option<Consent>> {
+    let _lock = lock(path)?;
+    let mut consent = match load(path) {
+        Loaded::Found(c) if c.schema <= SCHEMA || mode == Mode::Force => c,
+        Loaded::Missing if mode == Mode::Existing => return Ok(None),
+        Loaded::Missing => Consent::fresh(true),
+        Loaded::Unreadable | Loaded::Found(_) if mode == Mode::Force => Consent::fresh(true),
+        Loaded::Unreadable | Loaded::Found(_) => return Err(refused(path)),
+    };
+    if mode == Mode::Force {
+        consent.schema = SCHEMA;
+    }
+    if change(&mut consent) {
+        save(path, &mut consent)?;
+    }
+    Ok(Some(consent))
+}
+
+fn written(result: io::Result<Option<Consent>>) -> io::Result<Consent> {
+    result?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+}
+
+/// `vapor telemetry disable`: off, identity kept.
 pub fn disable(path: &Path) -> io::Result<Consent> {
-    update(path, |c| c.enabled = false)
+    written(update(path, Mode::CreateMissing, |c| {
+        c.enabled = false;
+        true
+    }))
 }
 
 /// `vapor telemetry enable`: on, with a new install id and salt.
 pub fn enable(path: &Path) -> io::Result<Consent> {
-    update(path, |c| {
+    written(update(path, Mode::CreateMissing, |c| {
         c.enabled = true;
         c.rotate();
-    })
+        true
+    }))
 }
 
-/// `vapor telemetry reset`: a new install id and salt.
-pub fn reset(path: &Path) -> io::Result<Consent> {
-    update(path, Consent::rotate)
+/// `vapor telemetry reset`: a new install id and salt. With `force`, an unreadable or
+/// newer-schema file is replaced by a fresh one.
+pub fn reset(path: &Path, force: bool) -> io::Result<Consent> {
+    let mode = if force {
+        Mode::Force
+    } else {
+        Mode::CreateMissing
+    };
+    written(update(path, mode, |c| {
+        c.rotate();
+        true
+    }))
+}
+
+/// Marks the notice shown, only while the file still says enabled and unshown. Returns
+/// the file afterwards and whether this call marked it.
+pub fn mark_notice_shown(path: &Path) -> io::Result<(Option<Consent>, bool)> {
+    let mut marked = false;
+    let after = update(path, Mode::Existing, |c| {
+        if c.enabled && c.notice_shown_at.is_none() {
+            c.notice_shown_at = Some(time::rfc3339(time::now_secs()));
+            marked = true;
+        }
+        marked
+    })?;
+    Ok((after, marked))
+}
+
+/// A new install id after sign-out, only for an existing readable file.
+pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {
+    update(path, Mode::Existing, |c| {
+        c.rotate();
+        true
+    })
 }
 
 #[cfg(test)]
@@ -192,9 +283,27 @@ mod tests {
         assert!(on.enabled);
         assert_ne!(on.install_id, first.install_id);
         assert_ne!(on.salt, first.salt);
-        let reset = reset(&path).unwrap();
+        let reset = reset(&path, false).unwrap();
         assert!(reset.enabled);
         assert_ne!(reset.install_id, on.install_id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_notice_is_marked_only_while_enabled_and_unshown() {
+        let dir = temp("notice");
+        let path = dir.join("telemetry.json");
+        assert_eq!(mark_notice_shown(&path).unwrap(), (None, false));
+        assert!(!path.exists());
+        load_or_create(&path);
+        disable(&path).unwrap();
+        let (after, marked) = mark_notice_shown(&path).unwrap();
+        assert!(!marked);
+        let after = after.unwrap();
+        assert!(!after.enabled && after.notice_shown_at.is_none());
+        enable(&path).unwrap();
+        assert!(mark_notice_shown(&path).unwrap().1);
+        assert!(!mark_notice_shown(&path).unwrap().1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -212,6 +321,20 @@ mod tests {
         std::fs::write(&path, b"{not json").unwrap();
         assert_eq!(load_or_create(&path), Loaded::Unreadable);
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        for attempt in [disable(&path), enable(&path), reset(&path, false)] {
+            assert_eq!(attempt.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(mark_notice_shown(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        let replaced = reset(&path, true).unwrap();
+        assert!(replaced.enabled);
+        assert_eq!(load(&path), Loaded::Found(replaced));
+
+        let mut newer = Consent::fresh(true);
+        newer.schema = 2;
+        save(&path, &mut newer).unwrap();
+        assert!(matches!(load(&path), Loaded::Found(_)));
+        assert!(disable(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

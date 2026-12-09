@@ -243,7 +243,7 @@ vapor pool status
 
 ## Telemetry
 
-Release builds of `vapor` and `vapord` send usage counts and crash reports to vapor.town, so bugs get fixed and work goes to the commands people use. Nothing is sent before the CLI shows a one-time notice in your terminal, and debug, test, fork, and source builds never send.
+Release builds of `vapor` and `vapord` send usage counts and crash reports to vapor.town, so bugs get fixed and work goes to the commands people use. Nothing is sent before the CLI shows a one-time notice in your terminal, and debug, test, fork, and source builds never send. The release workflow marks its builds by compiling with `VAPOR_OFFICIAL_BUILD=1`; this is a build flag, not a secret, so a source build compiled with it sends like a release.
 
 ```console
 $ vapor telemetry status
@@ -257,12 +257,12 @@ Details: https://vapor.town/privacy
 
 Any one of these turns it off:
 
-- `vapor telemetry disable`, which sets `"enabled": false` in `~/.config/vapor/telemetry.json` (every Vapor app on the machine reads this file) and deletes events not yet sent.
-- `VAPOR_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` in the environment. `vapord` reads its own environment, so for the daemon use `vapor telemetry disable`.
+- `vapor telemetry disable`, which sets `"enabled": false` in `~/.config/vapor/telemetry.json` (every Vapor app on the machine reads this file) and deletes events not yet sent. This is the switch that reaches a daemon already running.
+- `VAPOR_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` in the environment. These only affect processes that inherit them; `vapor daemon install` and `vapor daemon start` copy them into the LaunchAgent when they are set.
 - `CI` set in the environment.
 - The macOS preference `DisableTelemetry` in the `town.vapor` domain, from a configuration profile or `defaults write town.vapor DisableTelemetry -bool true`.
 
-`vapor telemetry enable` turns it back on with a new install id, and `vapor telemetry reset` replaces the install id. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
+`vapor telemetry enable` turns it back on with a new install id, and `vapor telemetry reset` replaces the install id. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
 
 Every event carries the app (`vapor-cli` or `vapord`), its version, build, and channel, the OS with its major and minor version, the CPU architecture, and the install method. Events name a random install id, or your opaque vapor.town user id while you are signed in, never your email. These are all the events:
 
@@ -270,14 +270,14 @@ Every event carries the app (`vapor-cli` or `vapord`), its version, build, and c
 | --- | --- | --- |
 | `install_first_run` | The first-run notice is shown. | None |
 | `app_daily_active` | The CLI or the daemon first runs on a UTC day. | None |
-| `command_run` | A CLI command ends. | `command` (the subcommand's name, never its arguments), `exit_class` (`ok`, `user_error`, `error`, or `panic`), `duration_bucket` (`<1s`, `1-10s`, `10-60s`, or `>60s`) |
+| `command_run` | A CLI command ends, except `event`, `report`, `notification`, `ask`, and `land`, which sessions run for themselves. | `command` (the subcommand's name, never its arguments), `exit_class` (`ok`, `user_error`, `error`, or `panic`), `duration_bucket` (`<1s`, `1-10s`, `10-60s`, or `>60s`) |
 | `session_started` | `vapord` sees a session start. | `harness` (`claude`, `codex`, or `agy`) |
 | `rotation_performed` | A session moves to another harness at a limit. | `harness` |
 | `account_signed_in` · `account_signed_out` | `vapor login` or `vapor logout` succeeds. | None |
 | `$identify` | The first sign-in on this install. | The install id it links to the user id |
 | `update_checked` | An update check finishes. | `result` (`current`, `available`, `blocked`, or `error`) |
 | `update_applied` | An update is installed. | `from_version`, `to_version`, `method` (`auto`, `manual`, or `rollback`) |
-| `$exception` | `vapor` or `vapord` panics. | The panic message cut to 1 KB, and stack frames by module, function, source file within the repository, and line. Home folders, emails, bearer tokens, API keys, JWTs, AWS key ids, URL passwords, and `token=` or `password=` values are removed first. |
+| `$exception` | `vapor` or `vapord` panics. | The panic message only when it is a constant in the source (a composed message is sent as `panic (message withheld)`), cut to 1 KB, and stack frames by module, function, source file within the repository, and line. URLs, absolute paths, emails, bearer tokens, API keys, JWTs, AWS key ids, and `token=` or `password=` values are removed first. |
 
 Prompts, terminal output, file paths, repository, host, and branch names, command arguments, and emails are never sent. The CLI writes events to a local queue (`~/.local/state/vapor/telemetry/spool.jsonl`, at most 256 KB) and never waits on the network; `vapord` sends the queue to `https://vapor.town/t/batch` every 15 minutes and drops it when a send fails. vapor.town removes IP addresses before storing events, and can pause collection for every install through `https://vapor.town/t/config`, which `vapord` checks once a day. The privacy policy is at [vapor.town/privacy](https://vapor.town/privacy).
 
