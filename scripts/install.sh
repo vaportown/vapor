@@ -186,6 +186,58 @@ resolve_version() {
     esac
 }
 
+# Vapor's folder of kind $1 (".local/share" or ".config") with XDG variable $2, as vapord
+# finds it: the folder under HOME, or on Linux the XDG folder when the HOME one does not exist.
+vapor_folder() {
+    old="$HOME/$1/vapor"
+    eval "xdg=\${$2:-}"
+    if [ "$(uname -s)" = Linux ] && [ ! -e "$old" ]; then
+        case "$xdg" in
+            /*) printf '%s\n' "$xdg/vapor"; return ;;
+        esac
+    fi
+    printf '%s\n' "$old"
+}
+
+# Renames the link $1 over the link $2 even when $2 leads to a folder, which plain mv
+# would move $1 into: GNU and BusyBox mv take -T, BSD mv takes -h.
+replace_link() {
+    mv -Tf "$1" "$2" 2>/dev/null || mv -hf "$1" "$2" 2>/dev/null || \
+        perl -e 'rename($ARGV[0], $ARGV[1]) or die "$!\n"' "$1" "$2" 2>/dev/null || \
+        python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2" 2>/dev/null || \
+        { rm -f "$2" && mv -f "$1" "$2"; }
+}
+
+# Points `current` at the staged release (the `.current.<pid>` link made beside it).
+publish_current() {
+    # Set first: an interruption during the rename restores the earlier `current`, which
+    # is right whether or not the rename happened.
+    current_switched=true
+    replace_link "$data_dir/.current.$$" "$data_dir/current"
+}
+
+# Writes the install receipt that `vapor update` reads: how, where, and what was installed.
+write_receipt() {
+    config_dir="$(vapor_folder .config XDG_CONFIG_HOME)"
+    mkdir -p "$config_dir"
+    receipt_tmp="$config_dir/.install.json.$$"
+    json_dir="$(printf '%s' "$INSTALL_DIR" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf '{\n  "install_method": "script",\n  "install_dir": "%s",\n  "version": "%s",\n  "target": "%s",\n  "installed_at": "%s"\n}\n' \
+        "$json_dir" "${version#v}" "$target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$receipt_tmp"
+    mv -f "$receipt_tmp" "$config_dir/install.json"
+}
+
+# Says what a running vapord does after an upgrade: it restarts into the new release once
+# no session is running, and an older one needs `vapor daemon restart`.
+report_daemon() {
+    running="$(curl -fsS --max-time 2 http://127.0.0.1:7845/v1/health 2>/dev/null | \
+        sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || running=""
+    [ -n "$running" ] && [ "$running" != "${version#v}" ] || return 0
+    log ""
+    log "vapord ${running} is running. A vapord that has \`vapor update\` restarts into ${version#v} by itself"
+    log "once no session is running; run \`vapor daemon restart\` to restart it now."
+}
+
 sha256_file() {
     file="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -215,6 +267,10 @@ main() {
 
     tmpdir="$(mktemp -d)"
     stage_dir=""
+    version_stage=""
+    current_switched=false
+    previous_current=""
+    trail_name=""
     publishing=false
     cleanup() {
         status=$?
@@ -223,9 +279,19 @@ main() {
         restore_failed=false
         if [ "$publishing" = true ]; then
             # The destination lock is still held. A staged file disappears only
-            # after its atomic rename. Restore exactly the names already published.
+            # after its atomic rename. Restore exactly the names already published,
+            # and `current` as it was.
+            if [ "$current_switched" = true ]; then
+                if [ -n "$previous_current" ]; then
+                    ln -s "$previous_current" "$data_dir/.current.restore.$$" && \
+                        replace_link "$data_dir/.current.restore.$$" "$data_dir/current" || restore_failed=true
+                else
+                    rm -f "$data_dir/current" || restore_failed=true
+                fi
+            fi
             for name in vapord vapor vapor-plugin-host "$trail_name"; do
-                [ -n "$name" ] && [ ! -e "$stage_dir/$name" ] || continue
+                # Staged entries are links, which may lead nowhere yet.
+                [ -n "$name" ] && [ ! -e "$stage_dir/$name" ] && [ ! -L "$stage_dir/$name" ] || continue
                 if [ -e "$stage_dir/previous/$name" ] || [ -L "$stage_dir/previous/$name" ]; then
                     mv -f "$stage_dir/previous/$name" "$INSTALL_DIR/$name" || restore_failed=true
                 elif [ -f "$stage_dir/previous/absent-$name" ]; then
@@ -240,6 +306,8 @@ main() {
             # This private directory was created by this invocation on the destination filesystem.
             rm -rf "$stage_dir"
         fi
+        [ -z "$version_stage" ] || rm -rf "$version_stage"
+        [ -z "${data_dir:-}" ] || rm -f "$data_dir/.current.$$" "$data_dir/.current.restore.$$"
         rm -rf "$tmpdir"
         exit "$status"
     }
@@ -310,27 +378,41 @@ main() {
         esac
     fi
     mkdir -p "$INSTALL_DIR"
-    # Stage both verified binaries on the destination filesystem before publishing
-    # either path. Rename keeps a running executable's original inode intact.
+    # Each release lives in its own folder, `current` names the one in use, and the
+    # commands in INSTALL_DIR are links through `current`, so an upgrade switches every
+    # program in one rename and `vapor update` can roll back to a kept release.
+    data_dir="$(vapor_folder .local/share XDG_DATA_HOME)"
+    versions_dir="$data_dir/versions"
+    release_dir="$versions_dir/${version#v}"
+    mkdir -p "$versions_dir"
+    # Stage the verified programs on the destination filesystems before publishing any
+    # path. Rename keeps a running executable's original inode intact.
+    version_stage="$(mktemp -d "${versions_dir}/.vapor-install.XXXXXX")"
     stage_dir="$(mktemp -d "${INSTALL_DIR}/.vapor-install.XXXXXX")"
-    cp "$extract_dir/vapor" "$stage_dir/vapor"
+    cp "$extract_dir/vapor" "$version_stage/vapor"
     if [ "$shared_runtime" = true ]; then
-        ln "$stage_dir/vapor" "$stage_dir/vapord"
+        ln "$version_stage/vapor" "$version_stage/vapord"
     else
-        cp "$extract_dir/vapord" "$stage_dir/vapord"
+        cp "$extract_dir/vapord" "$version_stage/vapord"
     fi
-    chmod 755 "$stage_dir/vapor" "$stage_dir/vapord"
+    chmod 755 "$version_stage/vapor" "$version_stage/vapord"
     if [ -n "$trail_name" ]; then
-        cp "$extract_dir/$trail_name" "$stage_dir/$trail_name"
+        cp "$extract_dir/$trail_name" "$version_stage/$trail_name"
         case "$trail_name" in
-            *.pyz) chmod 644 "$stage_dir/$trail_name" ;;
-            *) chmod 755 "$stage_dir/$trail_name" ;;
+            *.pyz) chmod 644 "$version_stage/$trail_name" ;;
+            *) chmod 755 "$version_stage/$trail_name" ;;
         esac
     fi
     if [ -f "$extract_dir/vapor-plugin-host" ]; then
-        cp "$extract_dir/vapor-plugin-host" "$stage_dir/vapor-plugin-host"
-        chmod 755 "$stage_dir/vapor-plugin-host"
+        cp "$extract_dir/vapor-plugin-host" "$version_stage/vapor-plugin-host"
+        chmod 755 "$version_stage/vapor-plugin-host"
     fi
+    names=""
+    for name in vapor vapord vapor-plugin-host "$trail_name"; do
+        [ -n "$name" ] && [ -f "$version_stage/$name" ] || continue
+        names="$names $name"
+        ln -s "$data_dir/current/$name" "$stage_dir/$name"
+    done
     # All publishers lock the destination directory inode. Closing fd 9 releases
     # the kernel lock, including on interruption. No lockfile survives a crash.
     exec 9< "$INSTALL_DIR"
@@ -343,19 +425,14 @@ main() {
     else
         err "install requires flock, Perl, or Python 3 to coordinate concurrent upgrades"
     fi
-    for binary in vapor vapord vapor-plugin-host; do
-        if [ -d "${INSTALL_DIR}/${binary}" ]; then
-            err "install destination is a directory: ${INSTALL_DIR}/${binary}"
+    for name in $names; do
+        if [ -d "${INSTALL_DIR}/${name}" ]; then
+            err "install destination is a directory: ${INSTALL_DIR}/${name}"
         fi
     done
 
-    if [ -n "$trail_name" ] && [ -d "${INSTALL_DIR}/${trail_name}" ]; then
-        err "install destination is a directory: ${INSTALL_DIR}/${trail_name}"
-    fi
-
     mkdir "$stage_dir/previous"
-    for name in vapor vapord vapor-plugin-host "$trail_name"; do
-        [ -n "$name" ] && [ -f "$stage_dir/$name" ] || continue
+    for name in $names; do
         if [ -f "$INSTALL_DIR/$name" ] || [ -L "$INSTALL_DIR/$name" ]; then
             ln -P "$INSTALL_DIR/$name" "$stage_dir/previous/$name"
         elif [ -e "$INSTALL_DIR/$name" ]; then
@@ -364,20 +441,42 @@ main() {
             : > "$stage_dir/previous/absent-$name"
         fi
     done
+    # The release folder: a reinstall of the same version replaces it whole.
+    if [ -e "$release_dir" ]; then
+        old_release="$versions_dir/.vapor-replaced.${version#v}.$$"
+        mv "$release_dir" "$old_release"
+        mv "$version_stage" "$release_dir"
+        rm -rf "$old_release"
+    else
+        mv "$version_stage" "$release_dir"
+    fi
+    version_stage=""
+    previous_current="$(readlink "$data_dir/current" 2>/dev/null || true)"
     publishing=true
-    if [ -n "$trail_name" ]; then
-        mv -f "$stage_dir/$trail_name" "$INSTALL_DIR/$trail_name"
-    fi
-    if [ -f "$stage_dir/vapor-plugin-host" ]; then
-        mv -f "$stage_dir/vapor-plugin-host" "$INSTALL_DIR/vapor-plugin-host"
-    fi
+    ln -s "versions/${version#v}" "$data_dir/.current.$$"
+    # Renaming `current` is the switch. Links through an earlier `current` go first, so
+    # every program changes in that one rename; a first install or a plain-file one
+    # gets `current` first, so each link it publishes leads to a whole release.
+    [ -n "$previous_current" ] || publish_current
+    for name in $names; do
+        [ "$name" = vapor ] || [ "$name" = vapord ] || mv -f "$stage_dir/$name" "$INSTALL_DIR/$name"
+    done
     mv -f "$stage_dir/vapor" "$INSTALL_DIR/vapor"
     mv -f "$stage_dir/vapord" "$INSTALL_DIR/vapord"
+    [ -z "$previous_current" ] || publish_current
     publishing=false
+    # A companion an earlier release had and this one does not.
+    for link in "$INSTALL_DIR"/vapor-trail-*; do
+        [ -L "$link" ] || continue
+        case " $names " in *" ${link##*/} "*) continue ;; esac
+        [ "$(readlink "$link")" = "$data_dir/current/${link##*/}" ] && rm -f "$link"
+    done
     exec 9<&-
+    write_receipt
 
     log ""
-    log "Installed vapor and vapord to ${INSTALL_DIR}"
+    log "Installed vapor and vapord ${version#v} to ${INSTALL_DIR} (programs in ${release_dir})"
+    report_daemon
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
@@ -394,6 +493,8 @@ main() {
     log "  1. Add your signed-in harnesses:  vapor harness import"
     log "  2. Open the live pool TUI:        vapor"
     log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
+    log ""
+    log "Update later with: vapor update"
 }
 
 # The installer tests load the functions above from a copy without this last line.

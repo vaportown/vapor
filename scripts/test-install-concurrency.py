@@ -44,9 +44,12 @@ def fixture_command(name, args):
         return
     when = os.environ.get("TEST_PAUSE", "")
     marker = root / f"{run}.publishing"
-    if name == "mv" and source.name == "vapor" and dest == root / "bin/vapor" and when and not marker.exists():
+    # Publication is the rename of the release folder link `current`, which switches every
+    # program at once. The fixture renames it itself, whichever mv flag the installer tries.
+    switch = source.name.startswith(".current.") and dest == root / "home/.local/share/vapor/current"
+    if name == "mv" and switch and when and not marker.exists():
         if when == "after":
-            subprocess.run([real, *args], check=True)
+            os.replace(source, dest)
         marker.touch()
         deadline = time.monotonic() + 25
         while not (root / f"{run}.resume").exists():
@@ -106,7 +109,9 @@ def lock_available(directory):
 def assert_installed(directory, source, version, same_image=True):
     for name in ("vapor", "vapord", "vapor-plugin-host"):
         path = directory / name
-        assert path.resolve().name == name and not path.is_symlink(), path
+        # A link through `current` into the release's own folder.
+        assert path.resolve().name == name and path.is_symlink(), path
+        assert path.resolve().parent.name == version[1:], (path, path.resolve())
         assert path.read_bytes() == (source / name).read_bytes(), (version, name)
         if name != "vapor-plugin-host":
             actual = subprocess.check_output([str(path.resolve()), "--version"], text=True, timeout=5)

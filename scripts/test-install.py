@@ -122,7 +122,12 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
             packed.unlink()
         (payload / "SHA256SUMS").unlink(missing_ok=True)
 
-    environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+    home = root / "home"
+    home.mkdir()
+    # The installer keeps each release in the data folder under HOME and writes its
+    # receipt to the configuration folder: both stay inside this test's folder.
+    environment = dict({k: v for k, v in os.environ.items() if not k.startswith("XDG_")},
+                       HOME=str(home), PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                        VAPOR_VERSION=f"v{version}" if cli_binary else "v0.6.6", VAPOR_INSTALL_DIR=str(installed),
                        TEST_INSTALL_PAYLOAD=str(payload), TEST_INSTALL_TOOLS=str(tools),
                        VAPOR_TARGET={("Darwin", "arm64"): "aarch64-apple-darwin",
@@ -134,8 +139,7 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
         result = subprocess.run(["sh", str(installer)], env=env, capture_output=True, text=True, timeout=30)
         assert (result.returncode == 0) == expect_success, (result.stdout, result.stderr)
 
-    home = root / "home"
-    home.mkdir()
+    releases = home / ".local/share/vapor/versions"
     fixture_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root),
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
     plugins = root / "plugins"
@@ -178,8 +182,15 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                         assert (installed / name).stat().st_ino != before[name], (name, "inode overwritten")
                         assert digest(installed / name) == digest(payload / name)
                     assert (installed / "vapor").samefile(installed / "vapord") == bool(cli_binary)
+                    # Each command is a link through `current` into the release's folder.
+                    for name in ("vapor", "vapord"):
+                        assert os.readlink(installed / name) == str(home / ".local/share/vapor/current" / name)
+                    assert os.readlink(home / ".local/share/vapor/current") == f"versions/{environment['VAPOR_VERSION'][1:]}"
+                    receipt = json.loads((home / ".config/vapor/install.json").read_text())
+                    assert receipt["install_method"] == "script" and receipt["install_dir"] == str(installed), receipt
+                    assert receipt["version"] == environment["VAPOR_VERSION"][1:], receipt
+                    assert not [p for p in releases.iterdir() if p.name.startswith(".")], "staging left behind"
                     if cli_binary:
-                        assert not (installed / "vapord").is_symlink()
                         assert not (installed / "vapor").samefile(installed / "vapor-plugin-host")
                         for name in ("vapor", "vapord"):
                             observed = subprocess.check_output([str(installed / name), "--version"], env=fixture_env, text=True, timeout=10)
