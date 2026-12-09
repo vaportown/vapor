@@ -96,6 +96,8 @@ pub struct TuiState {
     pub daemon_label: String,
     pub status_message: Option<String>,
     pub should_quit: bool,
+    /// The run's `/voice` setting and the open recording, if any.
+    pub voice: crate::voice::Voice,
 }
 
 impl TuiState {
@@ -148,6 +150,7 @@ impl TuiState {
             daemon_label: daemon_label.into(),
             status_message: None,
             should_quit: false,
+            voice: Default::default(),
         }
     }
 
@@ -395,11 +398,21 @@ impl TuiState {
                         self.browser.set_query("");
                         self.present();
                     }
+                    if self.editor == InputMode::Composer {
+                        self.voice_closing();
+                    }
                     self.editor = InputMode::Normal;
                     self.draft.clear();
                 }
                 KeyIntent::Confirm => match self.editor {
                     InputMode::Search => self.editor = InputMode::Normal,
+                    // `/voice` is the one slash command the composer answers itself; any
+                    // other slash text goes to the session as typed.
+                    InputMode::Composer if crate::voice::parse_command(&self.draft).is_some() => {
+                        if let Some(command) = crate::voice::parse_command(&self.draft) {
+                            self.voice_command(command);
+                        }
+                    }
                     InputMode::Composer if !self.draft.trim().is_empty() => {
                         return Some(TuiAction::Dispatch(self.draft.trim().to_owned()));
                     }
@@ -423,7 +436,7 @@ impl TuiState {
                             Some("session.rename") => self.begin_rename(),
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
-                                self.draft.clear();
+                                self.draft = self.voice_reopen();
                             }
                             _ => {}
                         }
@@ -489,7 +502,7 @@ impl TuiState {
                 self.draft = if self.editor == InputMode::Search {
                     self.browser.query().to_string()
                 } else {
-                    String::new()
+                    self.voice_reopen()
                 };
                 return None;
             }

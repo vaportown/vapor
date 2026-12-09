@@ -7,6 +7,7 @@ pub mod graphics;
 mod pointer;
 pub mod surface_feed;
 pub mod ui;
+pub mod voice;
 mod workspace;
 
 use std::io::{self, Stdout, Write};
@@ -122,16 +123,102 @@ where
 }
 
 /// Paints already-received session events on each input tick; network I/O stays off the terminal thread.
+///
+/// SIGHUP and SIGTERM end the loop like a quit, so an open recording's helper is stopped
+/// before the process ends with the signal's usual result.
 pub fn run_tui_with_updates<F, U>(
     config: TuiConfig,
-    mut on_tick_or_action: F,
-    mut apply_updates: U,
+    on_tick_or_action: F,
+    apply_updates: U,
 ) -> io::Result<()>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
-    let reaper = dictation::RecorderReaper::new();
+    let signals = ExitSignals::watch()?;
+    let result = run_loop(config, on_tick_or_action, apply_updates, &signals);
+    // Everything the loop owned, the recorder's helper included, is gone by now.
+    if let Some(signal) = signals.received() {
+        drop(signals);
+        signal_hook::low_level::emulate_default_handler(signal)?;
+    }
+    result
+}
+
+/// SIGHUP (the terminal closed) and SIGTERM, recorded for the run loop to end on.
+pub(crate) struct ExitSignals {
+    received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+/// Whether the signals' default action (ending the process) runs, which is the case
+/// whenever no terminal interface is watching. signal-hook keeps its handler installed once
+/// registered, so the default comes back through this flag rather than through `SIG_DFL`.
+fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
+    static ARMED: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+        std::sync::OnceLock::new();
+    ARMED.get_or_init(|| {
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+            let _ = signal_hook::flag::register_conditional_default(signal, armed.clone());
+        }
+        armed
+    })
+}
+
+impl ExitSignals {
+    pub(crate) fn watch() -> io::Result<Self> {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+        default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for signal in [SIGHUP, SIGTERM] {
+            ids.push(signal_hook::flag::register_usize(
+                signal,
+                received.clone(),
+                signal as usize,
+            )?);
+        }
+        Ok(Self { received, ids })
+    }
+
+    pub(crate) fn received(&self) -> Option<i32> {
+        match self.received.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            signal => i32::try_from(signal).ok(),
+        }
+    }
+
+    /// Whether a SIGHUP or SIGTERM now ends the process, as it does once the interface
+    /// has returned.
+    #[cfg(test)]
+    pub(crate) fn default_restored() -> bool {
+        default_armed().load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// When the interface returns, both signals end the process again, so a hang in later
+/// shutdown code can still be ended by them.
+impl Drop for ExitSignals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+        default_armed().store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn run_loop<F, U>(
+    config: TuiConfig,
+    mut on_tick_or_action: F,
+    mut apply_updates: U,
+    signals: &ExitSignals,
+) -> io::Result<()>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
+{
+    let mut recorder = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -143,10 +230,11 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
-    let program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    state.voice.terminal_app = voice::terminal_app(&raw_program).map(str::to_owned);
+    let program = raw_program.to_ascii_lowercase();
     state.terminal_links = term != "dumb"
         && (state.graphics_mode == GraphicsMode::KittyGraphics
             || matches!(
@@ -159,16 +247,13 @@ where
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
     let mut previous_link = None;
-    let mut dictation: Option<dictation::Dictation> = None;
+    let releases = _guard.key_releases;
 
-    while !state.should_quit {
+    while !state.should_quit && signals.received().is_none() {
+        // Time the loop spends on other work is not time a held key could have repeated.
+        let busy = Instant::now();
         apply_updates(&mut state);
-        if dictation
-            .as_mut()
-            .is_some_and(|capture| capture.update(&mut state))
-        {
-            dictation = None;
-        }
+        state.voice_stall(busy.elapsed());
         render_synchronized_frame(
             &mut terminal,
             &state,
@@ -176,56 +261,33 @@ where
             &mut previous_link,
         )?;
 
-        if event::poll(config.tick_rate)? {
-            match event::read()? {
-                Event::Mouse(mouse) if dictation.is_none() => {
-                    if let Some(action) = state.handle_mouse(mouse) {
-                        on_tick_or_action(Some(action), &mut state);
-                    }
-                }
-                Event::Paste(text)
-                    if dictation.is_none()
-                        && state.editor == vapor_app_core::InputMode::Composer =>
-                {
-                    state.paste_draft(&text);
-                }
-                Event::Key(key) => {
-                    if key.code == KeyCode::F(2)
-                        && state.editor == vapor_app_core::InputMode::Composer
-                    {
-                        if let Some(capture) = dictation.as_mut() {
-                            if key.kind == KeyEventKind::Release
-                                || (!_guard.key_releases && key.kind == KeyEventKind::Press)
-                            {
-                                capture.finish();
-                            }
-                        } else if key.kind == KeyEventKind::Press {
-                            match dictation::Dictation::start(&mut state, &reaper) {
-                                Ok(capture) => dictation = Some(capture),
-                                Err(error) => state.status_message = Some(error),
-                            }
-                        }
-                    } else if key.kind != KeyEventKind::Press {
-                        continue;
-                    } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('c')
-                    {
-                        state.should_quit = true;
-                    } else if let Some(capture) = dictation.as_mut() {
-                        if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
-                            capture.finish();
-                        }
-                    } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers)
-                    {
-                        on_tick_or_action(Some(action), &mut state);
-                    }
-                }
-
-                _ => {}
+        // Hold detection without release events needs to wake between ticks.
+        let wait = state.voice.deadline().map_or(config.tick_rate, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(config.tick_rate)
+        });
+        let mut ready = event::poll(wait)?;
+        while ready && !state.should_quit {
+            let event = event::read()?;
+            let busy = Instant::now();
+            for action in handle_event(&mut state, &mut recorder, event, releases) {
+                on_tick_or_action(Some(action), &mut state);
             }
+            state.voice_stall(busy.elapsed());
+            ready = event::poll(Duration::ZERO)?;
         }
+        // Voice decides that a hold ended only after every pending key was read.
+        let busy = Instant::now();
+        for action in recorder.poll(&mut state, Instant::now()) {
+            on_tick_or_action(Some(action), &mut state);
+        }
+        state.voice_stall(busy.elapsed());
 
-        if !state.should_quit && last_refresh.elapsed() >= config.refresh_interval {
+        // The refresh blocks on the daemon, so it waits while a recording is open.
+        if !state.should_quit
+            && !state.voice.recording()
+            && last_refresh.elapsed() >= config.refresh_interval
+        {
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
@@ -254,7 +316,61 @@ where
         }
     }
 
+    // A quit or a signal: the helper's last words go into the draft, never out.
+    recorder.close(&mut state, Instant::now());
     Ok(())
+}
+
+/// One terminal event, voice first in the composer. Returns the actions for the caller.
+fn handle_event(
+    state: &mut TuiState,
+    recorder: &mut dictation::VoiceDriver,
+    event: Event,
+    releases: bool,
+) -> Vec<TuiAction> {
+    let composer = state.editor == vapor_app_core::InputMode::Composer;
+    match event {
+        Event::Mouse(mouse) if !state.voice.recording() => {
+            state.handle_mouse(mouse).into_iter().collect()
+        }
+        Event::Paste(text) if composer => match state.voice_paste(&text) {
+            Some(outs) => recorder.run(state, outs),
+            None => {
+                state.paste_draft(&text);
+                vec![]
+            }
+        },
+        Event::Key(key) => {
+            if composer
+                && key.code == KeyCode::Enter
+                && voice::parse_command(&state.draft).is_some()
+            {
+                state.voice.host = recorder.check();
+            }
+            let step = if composer {
+                state.voice_key(key, Instant::now(), releases)
+            } else {
+                voice::VoiceStep::Pass
+            };
+            if let voice::VoiceStep::Took(outs) = step {
+                return recorder.run(state, outs);
+            }
+            if key.kind != KeyEventKind::Press {
+                // Only voice reads key repeats and releases.
+                return vec![];
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
+                return vec![];
+            }
+            let action = state.handle_modified_key(key.code, key.modifiers);
+            if matches!(action, Some(TuiAction::Dispatch(_))) {
+                state.voice_sent();
+            }
+            action.into_iter().collect()
+        }
+        _ => vec![],
+    }
 }
 
 fn render_synchronized_frame(
