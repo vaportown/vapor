@@ -599,6 +599,12 @@ impl VaporStore {
         })
     }
 
+    /// The unresolved record with `key`, if there is one.
+    pub fn unresolved_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unresolved(&guard.conn, key)
+    }
+
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

@@ -1015,6 +1015,19 @@ pub struct ClaimResetResponse {
     pub source: String,
 }
 
+/// Response returned by `POST /v1/accounts/{id}/renew-sign-in`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewSignInResponse {
+    pub account_id: AccountId,
+    pub renewed: bool,
+    /// When the sign-in expires, in Unix seconds, as last read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_secs: Option<u64>,
+    /// Why the renewal did not happen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Stdin JSON payload sent by `vapord` to a capability plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
