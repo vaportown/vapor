@@ -2178,9 +2178,12 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     let settled = state.session_approvals("sess-term-1").unwrap();
     assert_eq!(settled[0].state, ApprovalState::Withdrawn);
     assert!(settled[0].decided_at_secs.is_some());
-    // A late report that it is under review does not reopen it.
+    // A late report that it is under review does not reopen it, and is not broadcast.
     state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-1")));
-    assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     let settled = state.session_approvals("sess-term-1").unwrap();
     assert_eq!(settled[0].state, ApprovalState::Withdrawn);
 

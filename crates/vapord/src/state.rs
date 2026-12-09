@@ -1094,10 +1094,12 @@ impl DaemonState {
             self.observe_terminal_title(session_id, title);
         }
         if let PoolEvent::ApprovalUpdated(approval) = &event {
-            // A report that would reopen a settled request is not kept, nor sent to Trail.
-            if self.inner.runtime.approvals.record(approval)
-                && tokio::runtime::Handle::try_current().is_ok()
-            {
+            // A report that would reopen a settled request is not kept, sent to Trail,
+            // logged, or broadcast.
+            if !self.inner.runtime.approvals.record(approval) {
+                return (None, None);
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
