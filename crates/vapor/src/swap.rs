@@ -2938,8 +2938,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
         {
-            extra.push("--".to_string());
-            extra.push(prompt.to_string());
+            extra.extend(adapter.first_prompt_args(prompt));
         }
         if include_initial_prompt && let Some(resume) = &self.config.resume {
             self.place_resumed_conversation(resume, account)?;
@@ -4904,6 +4903,46 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
             Some((0, Some(rollout_file.to_string_lossy().into_owned())))
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_antigravity_session_gets_its_first_prompt_from_the_interactive_option() {
+        // `agy` refuses a bare prompt argument and exits with status 2.
+        let dir = unique_temp_dir("agy-first-prompt");
+        let script = dir.join("agy.sh");
+        write_script(&script, "#!/bin/sh\nexit 0\n");
+        let program = script.to_string_lossy().into_owned();
+        let store = LocalPoolStore::in_memory();
+        let mut account = codex_account("agy:a", "Antigravity A", &dir.join("a"), false);
+        account.provider = ProviderKind::Antigravity;
+        store.upsert_account(account).unwrap();
+
+        let prompt = "--flag-like prompt\n\nAttached files:\n- /tmp/a b.png";
+        let mut config =
+            RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
+        config.initial_prompt = Some(prompt.to_string());
+        config.pace = Pace::default().faster(10);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_cb = Arc::clone(&seen);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                seen_cb.lock().unwrap().clone_from(&spec.argv);
+                spec.program = program.clone();
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(BufWriter::default(), None)
+            .expect("session runs");
+        assert_eq!(outcome.exit_code, 0);
+
+        let argv = seen.lock().unwrap().clone();
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some(format!("--prompt-interactive={prompt}").as_str()),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a == "--" || a == prompt), "{argv:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
