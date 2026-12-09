@@ -154,8 +154,39 @@ pub fn plugin_name(
     db: &VaporStore,
     context: Value,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let value = invoke(db, RenderAction::Name { context })?;
+    let (value, stderr) = invoke_reporting(db, RenderAction::Name { context })?;
+    for line in name_failures(&stderr) {
+        warn_once(line);
+    }
     name_answer(value)
+}
+
+/// How the helper starts each line about a `name_task` plugin it could not run.
+pub const NAME_FAILURE_PREFIX: &str = "name_task plugin ";
+
+/// The daemon's warnings for the helper's lines about `name_task` plugins it could not
+/// run: the plugin and the limit that stopped it.
+fn name_failures(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with(NAME_FAILURE_PREFIX))
+        .map(|line| format!("vapord: warning: {line}"))
+        .collect()
+}
+
+/// Prints `line` to stderr the first time this process sees it, and says whether it did.
+/// A warning about a cause that repeats on every rename is printed once.
+pub(crate) fn warn_once(line: String) -> bool {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(line.clone());
+    if first {
+        eprintln!("{line}");
+    }
+    first
 }
 
 /// A naming plugin's answer, less any facet in the daemon's own `vapor.` namespace
@@ -207,6 +238,11 @@ pub(crate) fn generate_procedural_art(
 }
 
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
+    invoke_reporting(db, action).map(|(value, _)| value)
+}
+
+/// [`invoke`], with what the helper wrote to stderr.
+fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, String), String> {
     let background = matches!(
         &action,
         RenderAction::Name { .. } | RenderAction::Icon { .. }
@@ -249,9 +285,13 @@ fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
             } else {
                 UI_HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?
             };
-            run_helper(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
+            run_helper_reporting(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
         })?;
-    serde_json::from_str(&stdout).map_err(|e| e.to_string())
+    let (stdout, stderr) = stdout;
+    Ok((
+        serde_json::from_str(&stdout).map_err(|e| e.to_string())?,
+        stderr,
+    ))
 }
 
 pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
@@ -276,6 +316,18 @@ pub(crate) async fn run_helper(
     timeout: Duration,
     local_sources: Option<&std::path::PathBuf>,
 ) -> Result<String, String> {
+    run_helper_reporting(mode, input, timeout, local_sources)
+        .await
+        .map(|(stdout, _)| stdout)
+}
+
+/// [`run_helper`], with what the helper wrote to stderr.
+pub(crate) async fn run_helper_reporting(
+    mode: Option<&str>,
+    input: &str,
+    timeout: Duration,
+    local_sources: Option<&std::path::PathBuf>,
+) -> Result<(String, String), String> {
     let mut cmd = helper_command()?;
     if let Some(dir) = local_sources {
         cmd.env("VAPOR_LOCAL_PLUGIN_DIR", dir);
@@ -301,12 +353,31 @@ pub(crate) async fn run_helper(
     if !output.status.success() {
         return Err("workspace helper exited unsuccessfully".into());
     }
-    Ok(output.stdout)
+    Ok((output.stdout, output.stderr))
 }
 
 #[cfg(test)]
 mod art_tests {
     use super::*;
+
+    // A namer the helper could not run is logged once per plugin and cause, naming the
+    // limit, so a fallback to the built-in title shows up in a failure log.
+    #[test]
+    fn a_namer_the_helper_could_not_run_is_logged_once() {
+        let stderr = format!(
+            "{NAME_FAILURE_PREFIX}local/test-namer stopped by the step or CPU-time budget\nother output\n"
+        );
+        let lines = name_failures(&stderr);
+        assert_eq!(
+            lines,
+            vec![
+                "vapord: warning: name_task plugin local/test-namer stopped by the step or CPU-time budget"
+                    .to_string()
+            ]
+        );
+        assert!(warn_once(lines[0].clone()), "the first time is printed");
+        assert!(!warn_once(lines[0].clone()), "a repeat is not");
+    }
 
     #[test]
     fn refreshing_art_metadata_reuses_the_tasks_existing_blob_reference() {

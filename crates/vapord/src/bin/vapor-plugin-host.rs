@@ -106,7 +106,19 @@ fn main() -> Result<(), String> {
             serde_json::to_value(result)
         }
         RenderAction::Name { context } => {
-            serde_json::to_value(engine.evaluate_name_task(&context)?)
+            let mut failed = Vec::new();
+            let answer = engine.evaluate_name_task_reporting(&context, &mut failed)?;
+            // The daemon logs these lines; they name the plugin and the limit, nothing
+            // from its source or its input.
+            for failure in failed {
+                eprintln!(
+                    "{}{} stopped by {}",
+                    vapord::plugin_host::NAME_FAILURE_PREFIX,
+                    failure.plugin,
+                    failure.cause
+                );
+            }
+            serde_json::to_value(answer)
         }
         RenderAction::Page { page, state } => {
             serde_json::to_value(engine.evaluate_page(&page, &state)?)
