@@ -28,19 +28,20 @@ jobs:
       tag: ${{ inputs.tag }}
 
   # vapor-release.json lists each archive's target, URL, size, and SHA-256, signed with
-  # Ed25519 so `vapor update` installs only what this workflow built. The private seed is
-  # the `release` environment's VAPOR_RELEASE_SIGNING_KEY; without it the release ships
-  # no manifest and installed copies do not update themselves to it.
+  # Ed25519 so `vapor update` installs only what this workflow built. Writing it runs
+  # repository code and sees no key; signing runs in its own job, in the `release`
+  # environment, with no checkout and nothing but inline commands. Without the key the
+  # release ships no manifest and installed copies do not update themselves to it.
   manifest:
-    if: github.event_name != 'pull_request'
-    name: Sign the release manifest
+    name: Write the release manifest
     # The build call succeeds only when every build and install test in it passed.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: release
     permissions:
       contents: read
+    outputs:
+      keys: ${{ steps.keys.outputs.value }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -68,49 +69,84 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # Repository code runs in this step, which never sees the signing key.
       - name: Write vapor-release.json
         env:
           TAG: ${{ steps.tag.outputs.value }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
-        run: python3 -I scripts/release-manifest.py "$TAG" "$REPOSITORY" dist
+        run: |
+          python3 -I scripts/release-manifest.py "$TAG" "$REPOSITORY" dist
+          mkdir unsigned
+          mv dist/vapor-release.json unsigned/vapor-release.unsigned.json
 
-      # Only this step gets VAPOR_RELEASE_SIGNING_KEY, and it runs nothing from the
-      # repository. The `release` environment holds the key; restrict its deployment
-      # branches and tags to protected `v*` tags so no other ref can reach it.
+      # The public keys this release's programs trust, for the signing job to compare.
+      - name: Read the release key ring
+        id: keys
+        shell: bash
+        run: |
+          keys="$(grep -oE '"[A-Za-z0-9+/]{43}="' crates/vapor-update/src/keys.rs | tr -d '"' | tr '\n' ' ' || true)"
+          echo "value=$keys" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the unsigned manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-manifest
+          path: unsigned/vapor-release.unsigned.json
+          if-no-files-found: error
+
+  sign:
+    name: Sign the release manifest
+    needs: manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The `release` environment holds VAPOR_RELEASE_SIGNING_KEY. Restrict its deployment
+    # branches and tags to protected `v*` tags so no other ref can reach it.
+    environment: release
+    permissions: {}
+    steps:
+      - name: Download the unsigned manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-manifest
+          path: manifest
+
       - name: Sign vapor-release.json
         id: sign
         env:
           VAPOR_RELEASE_SIGNING_KEY: ${{ secrets.VAPOR_RELEASE_SIGNING_KEY }}
+          TRUSTED_KEYS: ${{ needs.manifest.outputs.keys }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "${VAPOR_RELEASE_SIGNING_KEY:-}" ]]; then
             echo "::warning title=No signed manifest::VAPOR_RELEASE_SIGNING_KEY is not set in the release environment. This release publishes no vapor-release.json, so vapor update does not install it."
-            rm -f dist/vapor-release.json
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          cd manifest
+          mv vapor-release.unsigned.json vapor-release.json
           umask 077
           key="$RUNNER_TEMP/release-signing"
-          # An Ed25519 PKCS#8 private key is a fixed 16-byte header and the 32-byte seed.
-          python3 -I -c 'import base64, os, sys
-          seed = base64.b64decode(os.environ["VAPOR_RELEASE_SIGNING_KEY"], validate=True)
-          if len(seed) != 32: sys.exit("VAPOR_RELEASE_SIGNING_KEY must be a base64 32-byte Ed25519 seed")
-          sys.stdout.buffer.write(bytes.fromhex("302e020100300506032b657004220420") + seed)' > "$key.der"
           trap 'rm -f "$key.der" "$key.pem"' EXIT
+          # An Ed25519 PKCS#8 private key is a fixed 16-byte header and the 32-byte seed.
+          printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20' > "$key.der"
+          printf '%s' "$VAPOR_RELEASE_SIGNING_KEY" | base64 -d >> "$key.der"
+          if [[ "$(wc -c < "$key.der")" -ne 48 ]]; then
+            echo "VAPOR_RELEASE_SIGNING_KEY must be a base64 32-byte Ed25519 seed" >&2
+            exit 1
+          fi
           openssl pkey -inform DER -in "$key.der" -out "$key.pem"
-          openssl pkeyutl -sign -inkey "$key.pem" -rawin -in dist/vapor-release.json -out "$key.sig"
+          openssl pkeyutl -sign -inkey "$key.pem" -rawin -in vapor-release.json -out "$key.sig"
           openssl pkey -in "$key.pem" -pubout -out "$key.pub"
-          openssl pkeyutl -verify -pubin -inkey "$key.pub" -rawin -in dist/vapor-release.json -sigfile "$key.sig"
-          base64 -w0 "$key.sig" > dist/vapor-release.json.sig
-          echo >> dist/vapor-release.json.sig
+          openssl pkeyutl -verify -pubin -inkey "$key.pub" -rawin -in vapor-release.json -sigfile "$key.sig"
+          base64 -w0 "$key.sig" > vapor-release.json.sig
+          echo >> vapor-release.json.sig
           public="$(openssl pkey -pubin -in "$key.pub" -outform DER | tail -c 32 | base64 -w0)"
           echo "Signed vapor-release.json with Ed25519 public key $public"
-          if ! grep -qF "\"$public\"" crates/vapor-update/src/keys.rs; then
-            echo "::warning title=Signing key not in the key ring::Add $public to RELEASE_KEYS in crates/vapor-update/src/keys.rs; until a release carries it, installed copies refuse this manifest."
-          fi
+          case " $TRUSTED_KEYS " in
+            *" $public "*) ;;
+            *) echo "::warning title=Signing key not in the key ring::Add $public to RELEASE_KEYS in crates/vapor-update/src/keys.rs; until a release carries it, installed copies refuse this manifest." ;;
+          esac
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload the signed manifest
@@ -119,14 +155,14 @@ jobs:
         with:
           name: release-manifest
           path: |
-            dist/vapor-release.json
-            dist/vapor-release.json.sig
+            manifest/vapor-release.json
+            manifest/vapor-release.json.sig
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     # The call succeeds only when every build and install test in it passed.
-    needs: [build, manifest]
+    needs: [build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

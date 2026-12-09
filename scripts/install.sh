@@ -208,17 +208,29 @@ replace_link() {
         { rm -f "$2" && mv -f "$1" "$2"; }
 }
 
-# Takes an exclusive lock on descriptor $1, with flock, Perl, or Python 3.
+# Takes an exclusive lock on descriptor $1, with flock, Perl, or Python 3. When another
+# install or `vapor update` holds it, says so once and waits.
 lock_fd() {
     if command -v flock >/dev/null 2>&1; then
+        flock -n -x "$1" 2>/dev/null && return 0
+        lock_waiting
         flock -x "$1"
     elif command -v perl >/dev/null 2>&1; then
+        perl -e 'open(my $fd, "<&=", $ARGV[0]) or die $!; flock($fd, 6) or exit 1' "$1" 2>/dev/null && return 0
+        lock_waiting
         perl -e 'open(my $fd, "<&=", $ARGV[0]) or die $!; flock($fd, 2) or die $!' "$1"
     elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$1" 2>/dev/null && return 0
+        lock_waiting
         python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$1"
     else
         err "install requires flock, Perl, or Python 3 to coordinate concurrent upgrades"
     fi
+}
+
+lock_waiting() {
+    [ "${lock_waited:-false}" = true ] || log "Waiting for another Vapor update to finish..."
+    lock_waited=true
 }
 
 # Points `current` at the staged release (the `.current.<pid>` link made beside it).
@@ -501,9 +513,11 @@ main() {
             [ "$(readlink "$link")" = "$data_dir/current/${link##*/}" ] && rm -f "$link"
         done
     fi
+    # The receipt is written before the locks are released, so the next update reads
+    # the install this one made.
+    write_receipt
     exec 9<&-
     [ "$layout" = plain ] || exec 8>&-
-    write_receipt
 
     log ""
     if [ "$layout" = linked ]; then

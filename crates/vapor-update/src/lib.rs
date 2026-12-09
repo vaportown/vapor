@@ -389,17 +389,65 @@ impl Updater<'_> {
     }
 }
 
+/// How a check ended, for usage telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Current,
+    Available,
+    Blocked,
+    Error,
+}
+
+impl CheckOutcome {
+    pub fn of(result: &Result<Checked, UpdateError>) -> Self {
+        match result {
+            Err(_) => Self::Error,
+            Ok(c) => match c.decision {
+                Decision::Current | Decision::Waiting { .. } => Self::Current,
+                Decision::Available { .. } => Self::Available,
+                Decision::LatestBlocked { .. } | Decision::RollBack => Self::Blocked,
+            },
+        }
+    }
+}
+
+/// A release switch: from, to, and whether it was a rollback from a blocked release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Switch {
+    pub from: Version,
+    pub to: Version,
+    pub rollback: bool,
+}
+
+/// What one background check did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Background {
+    /// A line for the daemon's log, when something happened worth saying.
+    pub line: Option<String>,
+    /// How the check ended; `None` when no check ran.
+    pub checked: Option<CheckOutcome>,
+    /// The switch it made, if any.
+    pub switched: Option<Switch>,
+}
+
 /// One background check, as `vapord` runs it: records what it found for the command
 /// line, and in `auto` mode installs a newer release (or rolls back from a blocked one)
-/// for an installer copy. Returns a line for the daemon's log when something happened.
-pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Option<String> {
+/// for an installer copy with release folders. A release it may not install is logged
+/// once per release.
+pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Background {
     if !ctx.settings.background_checks() {
-        return None;
+        return Background::default();
     }
     let updater = Updater { ctx, fetch, keys };
     let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;
     let mut state = UpdateState::load(&ctx.state_dir);
-    let line = match updater.check(ctx.settings.channel) {
+    let result = updater.check(ctx.settings.channel);
+    let mut out = Background {
+        checked: Some(CheckOutcome::of(&result)),
+        ..Background::default()
+    };
+    let installed_before = ctx.installed();
+    out.line = match result {
         Err(e) => {
             state.last_result = Some(format!("check failed: {e}"));
             None
@@ -410,25 +458,37 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
                 manifest_url,
                 ..
             } => {
-                let installed = auto.then(|| {
+                let attempt = (auto && !ctx.plain).then(|| {
                     updater
                         .manifest(&manifest_url)
                         .and_then(|m| updater.install(&m, &checked.blocked))
                 });
-                match installed {
+                let attempt = match attempt {
+                    None if auto => Some(Err(UpdateError::PlainLayout(ctx.layout.bin_dir.clone()))),
+                    other => other,
+                };
+                match attempt {
                     Some(Ok(v)) => {
                         state.available = None;
+                        state.noted = None;
                         state.installed = Some(v.to_string());
                         state.last_result = Some(format!("installed {v}"));
+                        out.switched = Some(Switch {
+                            from: installed_before.clone(),
+                            to: v.clone(),
+                            rollback: false,
+                        });
                         Some(format!("installed Vapor {v}"))
                     }
                     Some(Err(e)) => {
                         state.available = Some(version.to_string());
                         state.last_result =
                             Some(format!("{version} available; not installed: {e}"));
-                        Some(format!(
-                            "Vapor {version} is available but was not installed: {e}"
-                        ))
+                        let first = state.noted.as_deref() != Some(version.to_string().as_str());
+                        state.noted = Some(version.to_string());
+                        first.then(|| {
+                            format!("Vapor {version} is available but was not installed: {e}")
+                        })
                     }
                     None => {
                         state.available = Some(version.to_string());
@@ -437,11 +497,17 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
                     }
                 }
             }
-            Decision::RollBack if auto => match updater.rollback(&checked.blocked) {
+            Decision::RollBack if auto && !ctx.plain => match updater.rollback(&checked.blocked) {
                 Ok((from, to)) => {
                     state.installed = Some(to.to_string());
                     state.last_result = Some(format!("rolled back from withdrawn {from} to {to}"));
-                    Some(format!("Vapor {from} was withdrawn; rolled back to {to}"))
+                    let line = format!("Vapor {from} was withdrawn; rolled back to {to}");
+                    out.switched = Some(Switch {
+                        from,
+                        to,
+                        rollback: true,
+                    });
+                    Some(line)
                 }
                 Err(e) => {
                     state.last_result = Some(format!("withdrawn release; rollback failed: {e}"));
@@ -463,7 +529,7 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
     };
     state.last_check_secs = now_secs();
     let _ = state.save(&ctx.state_dir);
-    line
+    out
 }
 
 /// Only one update changes the folders at a time: an exclusive `flock` on the data
@@ -839,7 +905,7 @@ mod tests {
         let keys = [public.as_str()];
         let mut ctx = context(&root, "0.7.0");
         ctx.settings.mode = settings::Mode::Notify;
-        assert_eq!(background_check(&ctx, &fake, &keys), None);
+        assert_eq!(background_check(&ctx, &fake, &keys).line, None);
         assert_eq!(
             UpdateState::load(&ctx.state_dir).available.as_deref(),
             Some("0.8.0")
@@ -849,13 +915,21 @@ mod tests {
         ctx.settings.mode = settings::Mode::Auto;
         assert!(
             background_check(&ctx, &fake, &[])
+                .line
                 .unwrap()
                 .contains("not yet provisioned")
         );
         assert!(ctx.layout.kept().is_empty());
+        let done = background_check(&ctx, &fake, &keys);
+        assert_eq!(done.line.as_deref(), Some("installed Vapor 0.8.0"));
+        assert_eq!(done.checked, Some(CheckOutcome::Available));
         assert_eq!(
-            background_check(&ctx, &fake, &keys).as_deref(),
-            Some("installed Vapor 0.8.0")
+            done.switched,
+            Some(Switch {
+                from: v("0.7.0"),
+                to: v("0.8.0"),
+                rollback: false
+            })
         );
         let state = UpdateState::load(&ctx.state_dir);
         assert_eq!(
@@ -864,7 +938,7 @@ mod tests {
         );
         ctx.settings.background_disabled = true;
         let requests = fake.requests.lock().unwrap().len();
-        assert_eq!(background_check(&ctx, &fake, &keys), None);
+        assert_eq!(background_check(&ctx, &fake, &keys).line, None);
         assert_eq!(fake.requests.lock().unwrap().len(), requests);
     }
 
@@ -936,6 +1010,33 @@ mod tests {
             Err(UpdateError::PlainLayout(_))
         ));
         assert!(ctx.layout.kept().is_empty());
+    }
+
+    #[test]
+    fn a_plain_file_install_logs_an_available_release_once() {
+        let root = temp("plain-note");
+        let (pair, public) = key(11);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        let (os, arch) = check::platform();
+        fake.bodies.insert(
+            format!("https://vapor.town/api/update/check?product=vapor&version=0.7.0&channel=stable&os={os}&arch={arch}&install=script"),
+            format!(r#"{{"latest":{{"version":"0.8.0","manifestUrl":"{MANIFEST_URL}"}}}}"#).into_bytes(),
+        );
+        let keys = [public.as_str()];
+        let mut ctx = context(&root, "0.7.0");
+        ctx.plain = true;
+        ctx.settings.mode = settings::Mode::Auto;
+        let first = background_check(&ctx, &fake, &keys);
+        assert!(first.line.unwrap().contains("was not installed"));
+        assert_eq!(first.checked, Some(CheckOutcome::Available));
+        assert_eq!(first.switched, None);
+        assert_eq!(background_check(&ctx, &fake, &keys).line, None);
+        assert!(ctx.layout.kept().is_empty());
+        assert_eq!(
+            UpdateState::load(&ctx.state_dir).available.as_deref(),
+            Some("0.8.0")
+        );
     }
 
     #[test]

@@ -50,13 +50,21 @@ almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6
 alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc=x86_64-unknown-linux-musl
 ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391=x86_64-unknown-linux-musl
 ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391+sqlite=x86_64-unknown-linux-gnu
+alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc+linked=x86_64-unknown-linux-musl
+debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e+linked=x86_64-unknown-linux-musl
 "
+# The cases above install into /tmp/bin, outside HOME, so they get plain files. A +linked
+# case installs into ~/.local/bin as the same unprivileged user, which gets the release
+# folders and the `current` link, then installs again so `current` is swapped: BusyBox on
+# Alpine and coreutils on Debian each take their own way to rename a link over a link.
 for case in $cases; do
   image=${case%=*}
   expected=${case##*=}
   echo "== $image"
   add_sqlite=false
+  bin=/tmp/bin
   case $image in *+sqlite) add_sqlite=true; image=${image%+sqlite} ;; esac
+  case $image in *+linked) bin=/tmp/u/.local/bin; image=${image%+linked} ;; esac
   reference=$(sh "$here/pull-image.sh" "$image")
   if [ "$add_sqlite" = true ]; then
     # The glibc build loads the system's SQLite library, which the base image lacks.
@@ -71,7 +79,7 @@ for case in $cases; do
   fi
   docker run --rm --network none --read-only --tmpfs /tmp:exec \
     --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
-    --env HOME=/tmp/home --env VAPOR_VERSION="$tag" --env VAPOR_INSTALL_DIR=/tmp/bin \
+    --env HOME=/tmp/u --env VAPOR_VERSION="$tag" --env VAPOR_INSTALL_DIR="$bin" --env BIN="$bin" \
     --env EXPECTED="$expected" --env TAG="$tag" \
     --volume "$release:/release:ro" --volume "$tools:/tools:ro" "$reference" /bin/sh -eu -c '
       if [ -e /etc/alpine-release ]; then
@@ -79,16 +87,33 @@ for case in $cases; do
       else
         echo "C library: $(getconf GNU_LIBC_VERSION)"
       fi
-      mkdir -p /tmp/home /tmp/plugins
+      mkdir -p /tmp/u /tmp/plugins
       PATH="/tools:$PATH" sh /tools/install.sh > /tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
       grep "^Installing vapor" /tmp/install.log
       grep -q "^Installing vapor $TAG for $EXPECTED: " /tmp/install.log
-      test "$(/tmp/bin/vapor --version)" = "vapor ${TAG#v}"
-      test "$(/tmp/bin/vapord --version)" = "vapord ${TAG#v}"
+      if [ "$BIN" = /tmp/bin ]; then
+        test -f /tmp/bin/vapor && test ! -L /tmp/bin/vapor
+        grep -q "\"layout\": \"plain\"" /tmp/u/.config/vapor/install.json
+      else
+        data=/tmp/u/.local/share/vapor
+        test "$(readlink "$BIN/vapor")" = "$data/current/vapor"
+        first=$(readlink "$data/current")
+        test "$first" = "versions/${TAG#v}"
+        grep -q "\"layout\": \"linked\"" /tmp/u/.config/vapor/install.json
+        # Installing the same release again makes a new folder and swaps `current` to it.
+        PATH="/tools:$PATH" sh /tools/install.sh > /tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
+        second=$(readlink "$data/current")
+        test "$second" != "$first" && test -d "$data/$second" && test -d "$data/$first"
+        ! ls -A "$data" | grep -q "^\.current\."
+        echo "linked layout: current $first -> $second"
+      fi
+      cd /tmp
+      test "$($BIN/vapor --version)" = "vapor ${TAG#v}"
+      test "$($BIN/vapord --version)" = "vapord ${TAG#v}"
       echo "vapor --version and vapord --version: ${TAG#v}"
-      echo "vapor trail --version: $(/tmp/bin/vapor trail --version)"
-      /tmp/bin/vapor trail --db /tmp/trail.sqlite3 baseline > /dev/null
-      /tmp/bin/vapord --socket /tmp/vapor.sock --state /tmp/pool.json --plugins-dir /tmp/plugins \
+      echo "vapor trail --version: $($BIN/vapor trail --version)"
+      $BIN/vapor trail --db /tmp/trail.sqlite3 baseline > /dev/null
+      $BIN/vapord --socket /tmp/vapor.sock --state /tmp/pool.json --plugins-dir /tmp/plugins \
         --probe-interval-secs 0 2> /tmp/vapord.log &
       daemon=$!
       for _ in $(seq 50); do
@@ -96,7 +121,7 @@ for case in $cases; do
         sleep 0.2
       done
       # The CLI connects to the daemon through its socket and reads its health.
-      status=$(VAPOR_DAEMON_URL=unix:///tmp/vapor.sock /tmp/bin/vapor daemon status 2>&1) || true
+      status=$(VAPOR_DAEMON_URL=unix:///tmp/vapor.sock $BIN/vapor daemon status 2>&1) || true
       kill "$daemon" 2> /dev/null || true
       echo "vapor daemon status: $(printf "%s\n" "$status" | grep "^HTTP /v1/health:" || true)"
       printf "%s\n" "$status" | grep -q "^HTTP /v1/health: .*(vapord ${TAG#v})$" || {
