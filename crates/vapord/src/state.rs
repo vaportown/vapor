@@ -1099,6 +1099,9 @@ impl DaemonState {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
+        if let PoolEvent::SessionEnded { session_id, .. } = &event {
+            self.settle_open_approvals(&session_id.0);
+        }
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
         let record = updated_task
@@ -4356,6 +4359,17 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// Marks the requests still under review in a session that ended, or whose process is
+    /// gone, as withdrawn, and hands each change to Trail: no one will answer them there.
+    fn settle_open_approvals(&self, session_id: &str) {
+        let approvals = &self.inner.runtime.approvals;
+        for record in approvals.settle_open(session_id, Self::now_secs()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                approvals.send_to_trail(record);
+            }
+        }
+    }
+
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
@@ -4454,6 +4468,7 @@ impl DaemonState {
                 .flatten()
                 .map(|age| now.saturating_sub(age))
         };
+        let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
@@ -4477,6 +4492,9 @@ impl DaemonState {
                         .as_ref()
                         .is_some_and(|b| closed_panes.contains(b))
                         && !lost_in_restart(current.updated_at_secs, booted_at);
+                    if let Some(session) = &current.session_id {
+                        ended_sessions.push(session.0.clone());
+                    }
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
                     } else {
@@ -4490,6 +4508,9 @@ impl DaemonState {
                 })
                 .collect()
         };
+        for session in &ended_sessions {
+            self.settle_open_approvals(session);
+        }
         if settled.is_empty() {
             return Ok(0);
         }

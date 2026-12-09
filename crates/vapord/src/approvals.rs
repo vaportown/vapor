@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use vapor_proto::ApprovalRecord;
+use vapor_proto::{ApprovalRecord, ApprovalState};
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -111,6 +111,28 @@ impl ApprovalHistory {
                 list.pop_front();
             }
         }
+    }
+
+    /// Marks the requests of the session a wrapper ran as `session_id` that are still
+    /// being reviewed as withdrawn at `now_secs`, for a session that ended or whose
+    /// process is gone: no one will answer them in that client. Returns the records it
+    /// changed. Final records and escalated ones are left as they are, and a later report
+    /// of the same request from a live wrapper replaces the withdrawn copy.
+    pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ApprovalRecord> {
+        let Ok(mut history) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let Some(list) = history.sessions.get_mut(session_id) else {
+            return Vec::new();
+        };
+        list.iter_mut()
+            .filter(|r| r.state == ApprovalState::Reviewing)
+            .map(|r| {
+                r.state = ApprovalState::Withdrawn;
+                r.decided_at_secs = Some(now_secs);
+                r.clone()
+            })
+            .collect()
     }
 
     /// The requests of the session a wrapper ran as `session_id`, oldest first.
@@ -248,6 +270,39 @@ mod tests {
         assert_eq!(list[0].state, ApprovalState::Approved);
         assert_eq!(list[1].approval_id, "s/2");
         assert!(history.for_session("other").is_empty());
+    }
+
+    #[test]
+    fn an_ended_sessions_open_requests_are_withdrawn_and_a_later_report_wins() {
+        let history = ApprovalHistory::default();
+        history.record(&record("s", 1, ApprovalState::Reviewing));
+        history.record(&record("s", 2, ApprovalState::Approved));
+        history.record(&record("s", 3, ApprovalState::Escalated));
+        history.record(&record("other", 1, ApprovalState::Reviewing));
+        let changed = history.settle_open("s", 50);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].approval_id, "s/1");
+        assert_eq!(changed[0].state, ApprovalState::Withdrawn);
+        assert_eq!(changed[0].decided_at_secs, Some(50));
+        let states: Vec<_> = history.for_session("s").iter().map(|r| r.state).collect();
+        assert_eq!(
+            states,
+            [
+                ApprovalState::Withdrawn,
+                ApprovalState::Approved,
+                ApprovalState::Escalated
+            ]
+        );
+        assert_eq!(
+            history.for_session("other")[0].state,
+            ApprovalState::Reviewing
+        );
+        // Settling again changes nothing, and an unknown session has nothing to settle.
+        assert!(history.settle_open("s", 60).is_empty());
+        assert!(history.settle_open("gone", 60).is_empty());
+        // A live wrapper's later report of the same request replaces the withdrawn copy.
+        history.record(&record("s", 1, ApprovalState::Approved));
+        assert_eq!(history.for_session("s")[0].state, ApprovalState::Approved);
     }
 
     // Regression: every approval was handed to a Trail without the command, which refused
