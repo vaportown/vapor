@@ -468,23 +468,25 @@ pub fn remove_unused_copy(
             path.display()
         ));
     }
-    // The copy is the original's: the original's last record, by its id, is in it.
-    let last = fs::read_to_string(conversation_path(profile, cwd, original))
-        .ok()
-        .and_then(|text| {
-            let line = text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())?
-                .to_owned();
-            let record: Value = serde_json::from_str(&line).ok()?;
-            record["uuid"].as_str().map(str::to_owned)
-        })
-        .ok_or_else(|| format!("{original} has no record to match its copy by"))?;
+    // The copy is the original's: Claude Code keeps the ids (`uuid`) of the records it
+    // copies, though it may leave out a few, and adds records without one. Nearly all
+    // of the original's ids must be in the copy.
+    let ids = |text: &str| -> std::collections::BTreeSet<String> {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|record| record["uuid"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let theirs = fs::read_to_string(conversation_path(profile, cwd, original))
+        .map(|text| ids(&text))
+        .unwrap_or_default();
+    if theirs.is_empty() {
+        return Err(format!("{original} has no record to match its copy by"));
+    }
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !text.lines().skip(1).any(|line| {
-        serde_json::from_str::<Value>(line).is_ok_and(|record| record["uuid"] == last.as_str())
-    }) {
+    let body = text.split_once('\n').map_or("", |(_, rest)| rest);
+    let kept = ids(body).intersection(&theirs).count();
+    if kept * 10 < theirs.len() * 9 {
         return Err(format!("{} is not a copy of {original}", path.display()));
     }
     remove_if_unchanged(&path, &stamp)
@@ -1234,8 +1236,12 @@ mod tests {
         );
         let owner =
             format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\n");
-        let body =
-            "{\"type\":\"user\",\"uuid\":\"m-1\"}\n{\"type\":\"assistant\",\"uuid\":\"m-2\"}\n";
+        // As Claude Code writes them: records with ids, and others without, last of all.
+        let body: String = (1..=20)
+            .map(|n| format!("{{\"type\":\"user\",\"uuid\":\"m-{n}\"}}\n"))
+            .chain(["{\"type\":\"cost-state\"}\n".to_owned()])
+            .collect();
+        let body = body.as_str();
         write_at(&conversation_path(&root, cwd, original), body, 1_000);
         let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let copy_path = conversation_path(&root, cwd, copy);
@@ -1254,6 +1260,27 @@ mod tests {
         // The owner line alone does not make it the original's.
         write_at(&copy_path, &owner.replace(copy, "m-2"), 2_000);
         assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        // Too few of the original's records: kept.
+        let some: String = body.lines().take(17).map(|l| format!("{l}\n")).collect();
+        write_at(&copy_path, &format!("{owner}{some}"), 2_000);
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        // A few left out, and records of its own added, as Claude Code copies: the
+        // original's.
+        let most: String = body
+            .lines()
+            .enumerate()
+            .filter(|(n, _)| *n != 7 && *n != 8)
+            .map(|(_, l)| format!("{l}\n"))
+            .collect();
+        write_at(
+            &copy_path,
+            &format!("{owner}{{\"type\":\"mode\"}}\n{most}"),
+            2_000,
+        );
+        assert_eq!(
+            remove_unused_copy(&root, cwd, original, copy, at(2_000)),
+            Ok(())
+        );
         // The original's, and untouched since its client stopped: removed.
         write_at(&copy_path, &format!("{owner}{body}"), 2_000);
         assert_eq!(
