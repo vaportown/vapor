@@ -106,6 +106,148 @@ pub fn named_conversation(args: &[String]) -> Option<String> {
     })
 }
 
+/// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
+/// `--resume=<id>` before `--`), with the index of the argument that holds the id. `None`
+/// for `--fork-session`, which continues under a new id, and for a resume without an id.
+pub fn resumed_conversation(args: &[String]) -> Option<(usize, String)> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let options = &args[..end];
+    if options.iter().any(|a| a == "--fork-session") {
+        return None;
+    }
+    options.iter().enumerate().find_map(|(i, arg)| {
+        let (at, value) = match arg.as_str() {
+            "--resume" | "-r" => (i + 1, options.get(i + 1)?.as_str()),
+            _ => (i, arg.strip_prefix("--resume=")?),
+        };
+        is_conversation_id(value).then(|| (at, value.to_string()))
+    })
+}
+
+/// Makes `args` resume conversation `id` instead of the one they name, in the same
+/// spelling. Returns whether they named one.
+pub fn resume_instead(args: &mut [String], id: &str) -> bool {
+    let Some((at, _)) = resumed_conversation(args) else {
+        return false;
+    };
+    args[at] = if args[at].starts_with("--resume=") {
+        format!("--resume={id}")
+    } else {
+        id.to_string()
+    };
+    true
+}
+
+/// The email address of the account a Claude profile is signed in to, as the client keeps
+/// it: `oauthAccount.emailAddress` in `<profile>/.claude.json` for a profile named by
+/// `CLAUDE_CONFIG_DIR`, or in `~/.claude.json` for the default one (`config_dir` `None`).
+/// `None` when the file, the field or a usable address is missing.
+pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option<String> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        #[serde(rename = "oauthAccount")]
+        account: Option<Account>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Account {
+        #[serde(rename = "emailAddress")]
+        email: Option<String>,
+    }
+    /// `.claude.json` keeps every project's history too; more than this is not one.
+    const MOST: u64 = 64 * 1024 * 1024;
+    let path = match config_dir {
+        Some(dir) => dir.join(".claude.json"),
+        None => home?.join(".claude.json"),
+    };
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MOST {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let profile: Profile =
+        serde_json::from_reader(std::io::BufReader::new(file.take(MOST))).ok()?;
+    let email = profile.account?.email?;
+    let email = email.trim();
+    (email.contains('@') && !email.chars().any(char::is_whitespace)).then(|| email.to_string())
+}
+
+/// The ids of the conversations `profile` keeps for a session in `cwd`.
+pub fn conversation_ids(profile: &Path, cwd: &str) -> std::collections::BTreeSet<String> {
+    let dir = profile.join("projects").join(slug_for_cwd(cwd));
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".jsonl")?;
+            is_conversation_id(id).then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// The conversation Claude Code made when it copied conversation `original` from another
+/// account into `profile`: a transcript under the session's project folder that is not one
+/// of `known` (the ids there before the client was asked), written since `since`, whose
+/// first record says the signed-in account owns it by login
+/// (`{"type":"session-owner","via":"login","sessionId":<its id>}`). An earlier copy keeps
+/// that record, so only a new id counts. `None` unless exactly one transcript qualifies:
+/// two copies in the same moment, by this session and another, cannot be told apart.
+pub fn find_copied_conversation(
+    profile: &Path,
+    cwd: &str,
+    original: &str,
+    known: &std::collections::BTreeSet<String>,
+    since: SystemTime,
+) -> Option<String> {
+    use std::io::{BufRead, Read};
+    /// The first record is short; a longer first line is not the owner record.
+    const FIRST_LINE: u64 = 64 * 1024;
+    let dir = profile.join("projects").join(slug_for_cwd(cwd));
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".jsonl"))
+            .filter(|id| *id != original && !known.contains(*id) && is_conversation_id(id))
+        else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.modified().map_or(true, |at| at < since) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut first = String::new();
+        if std::io::BufReader::new(file.take(FIRST_LINE))
+            .read_line(&mut first)
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(first.trim_end()) else {
+            continue;
+        };
+        if record["type"] == "session-owner"
+            && record["via"] == "login"
+            && record["sessionId"] == id
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(id.to_string());
+        }
+    }
+    found
+}
+
 /// Where one account keeps conversation `id` of a session in `cwd`.
 pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
     config_dir
@@ -500,6 +642,150 @@ mod tests {
         ] {
             assert_eq!(named_conversation(&args(line)), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_resumed_conversation_is_found_and_replaced_in_its_own_spelling() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let branch = "0f8e6c1a-9999-4222-8333-444455556666";
+        for (line, at) in [
+            (&["--resume", id][..], 1),
+            (&["--model", "opus", "-r", id], 3),
+            (&[&format!("--resume={id}"), "--", "hi"], 0),
+        ] {
+            let mut line = args(line);
+            assert_eq!(resumed_conversation(&line), Some((at, id.into())));
+            assert!(resume_instead(&mut line, branch));
+            assert_eq!(resumed_conversation(&line), Some((at, branch.into())));
+        }
+        for line in [
+            &["--session-id", id][..],
+            &["--resume", id, "--fork-session"],
+            &["--", "--resume", id],
+            &["--resume"],
+            &["--resume", "../x"],
+        ] {
+            let mut line = args(line);
+            assert_eq!(resumed_conversation(&line), None, "{line:?}");
+            let before = line.clone();
+            assert!(!resume_instead(&mut line, branch));
+            assert_eq!(line, before);
+        }
+    }
+
+    #[test]
+    fn the_signed_in_email_is_the_profiles_own() {
+        let root = unique_temp_dir("signed-in");
+        let (profile, home) = (root.join("profile"), root.join("home"));
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        assert_eq!(signed_in_email(Some(&profile), Some(&home)), None);
+        fs::write(
+            profile.join(".claude.json"),
+            r#"{"projects":{},"oauthAccount":{"emailAddress":" user@example.com ","accountUuid":"x"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"home@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            signed_in_email(Some(&profile), Some(&home)).as_deref(),
+            Some("user@example.com")
+        );
+        // The default profile keeps its file in the home folder.
+        assert_eq!(
+            signed_in_email(None, Some(&home)).as_deref(),
+            Some("home@example.com")
+        );
+        assert_eq!(signed_in_email(None, None), None);
+        for body in [
+            r#"{"oauthAccount":{}}"#,
+            r#"{"oauthAccount":{"emailAddress":"not an address"}}"#,
+            r#"{"email":"user@example.com"}"#,
+            "not json",
+        ] {
+            fs::write(profile.join(".claude.json"), body).unwrap();
+            assert_eq!(signed_in_email(Some(&profile), Some(&home)), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_copied_conversation_is_the_one_new_transcript_owned_by_login() {
+        let root = unique_temp_dir("copied");
+        let (cwd, original) = ("/w/p", "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab");
+        let branch = "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab";
+        let since = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5_000);
+        let owner = |id: &str, via: &str| {
+            format!(
+                r#"{{"type":"session-owner","accountUuid":"u","organizationUuid":"o"{via},"sessionId":"{id}"}}"#
+            ) + "\n{\"type\":\"user\"}\n"
+        };
+        let mut known = std::collections::BTreeSet::new();
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
+        // The original, owned by the account that started it, and older transcripts.
+        write_at(
+            &conversation_path(&root, cwd, original),
+            &owner(original, ""),
+            6_000,
+        );
+        let old = "0f8e6c1a-cccc-4bbb-8ccc-0123456789ab";
+        write_at(
+            &conversation_path(&root, cwd, old),
+            &owner(old, r#","via":"login""#),
+            4_000,
+        );
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
+        // The copy.
+        write_at(
+            &conversation_path(&root, cwd, branch),
+            &owner(branch, r#","via":"login""#),
+            6_000,
+        );
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
+            Some(branch)
+        );
+        // A record for another id, or a first record of another kind, is not a copy.
+        let other = "0f8e6c1a-dddd-4bbb-8ccc-0123456789ab";
+        write_at(
+            &conversation_path(&root, cwd, other),
+            &owner(branch, r#","via":"login""#),
+            6_000,
+        );
+        write_at(
+            &conversation_path(&root, cwd, "0f8e6c1a-eeee-4bbb-8ccc-0123456789ab"),
+            "{\"type\":\"user\",\"via\":\"login\"}\n",
+            6_000,
+        );
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
+            Some(branch)
+        );
+        // Two copies at once cannot be told apart.
+        write_at(
+            &conversation_path(&root, cwd, other),
+            &owner(other, r#","via":"login""#),
+            6_000,
+        );
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
+        // A copy that was there before the question, written to since, is not this one.
+        known.insert(other.to_string());
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
+            Some(branch)
+        );
+        assert_eq!(conversation_ids(&root, cwd).len(), 5);
     }
 
     fn write_at(path: &Path, body: &str, secs: u64) {

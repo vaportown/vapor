@@ -140,6 +140,16 @@ impl TitleWatch {
         self.last_report = Some(now);
         self.latest.clone()
     }
+
+    /// The title to report when the session ends, if it changed since the last report,
+    /// whatever the pause.
+    pub fn take_last(&mut self) -> Option<String> {
+        if self.latest == self.reported {
+            return None;
+        }
+        self.reported.clone_from(&self.latest);
+        self.latest.clone()
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +158,18 @@ mod tests {
 
     fn watch() -> TitleWatch {
         TitleWatch::new(Duration::from_secs(2))
+    }
+
+    #[test]
+    fn the_last_title_is_reported_at_the_end_inside_the_pause_and_only_once() {
+        let mut titles = watch();
+        let start = Instant::now();
+        titles.feed(b"\x1b]0;First\x07");
+        assert_eq!(titles.take_due(start).as_deref(), Some("First"));
+        titles.feed(b"\x1b]0;Second\x07\x1b]0;\x07");
+        assert_eq!(titles.take_due(start), None);
+        assert_eq!(titles.take_last().as_deref(), Some("Second"));
+        assert_eq!(titles.take_last(), None);
     }
 
     #[test]

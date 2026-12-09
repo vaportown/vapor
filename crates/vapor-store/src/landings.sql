@@ -52,3 +52,10 @@ CREATE TABLE IF NOT EXISTS session_inbox (
 );
 CREATE INDEX IF NOT EXISTS session_inbox_waiting ON session_inbox(wrapper_session, created)
     WHERE state IN ('queued', 'claimed');
+-- The wrapper sessions that asked for their messages at least once. A wrapper
+-- from before the inbox never asks, so a message for it would reach nobody.
+CREATE TABLE IF NOT EXISTS session_inbox_readers (
+    wrapper_session TEXT PRIMARY KEY,
+    -- When the daemon last recorded it, in seconds.
+    seen INTEGER NOT NULL
+) WITHOUT ROWID;

@@ -1,0 +1,724 @@
+//! Claude Code's questions when it resumes a conversation another account started.
+//!
+//! Claude Code records which account started a conversation. Resumed on a profile signed in
+//! to a different account, as it is after Vapor moves a session to another harness, the
+//! client asks two questions before it shows the conversation:
+//!
+//! ```text
+//! ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+//!   This session belongs to another account
+//!
+//!   Started as    another account
+//!   Logged in as  user@example.com
+//!
+//!   ❯ Exit Claude Code
+//!     Change login
+//!     Copy to user@example.com and continue
+//!
+//!
+//!   Enter to confirm · Esc to exit
+//! ```
+//!
+//! and, once the copy is chosen:
+//!
+//! ```text
+//! ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+//!   Copy this session to user@example.com?
+//!
+//!   Continuing this conversation in a new account shares its history, including the
+//!   files that Claude read, with that account.
+//!
+//!     Continue
+//!   ❯ Go Back
+//!
+//!
+//!   Enter to confirm · Esc to cancel
+//! ```
+//!
+//! Continuing copies the conversation to the signed-in account under a new conversation
+//! id; the original stays with the account that started it.
+//!
+//! A reading is structural, like the folder question's: the dialog is the last block on the
+//! screen, under a rule drawn across the terminal, with its key hint at the foot, exactly
+//! the client's own choices in their order, one pointer, and the same account named
+//! wherever the dialog names it. A dialog that is quoted in a conversation, cut off at the
+//! terminal's edge, worded differently or offering anything else reads as `None`.
+//!
+//! [`AccountCopyQuestion::next_step`] names one key at a time, as for the folder question:
+//! Enter only while the pointer is drawn on the copying choice, never on "Change login".
+//! Before answering, check [`AccountCopyQuestion::copies_to`] against the account the
+//! profile is signed in to.
+
+use crate::folder_question::FolderStep;
+use crate::rows::{indent, reach};
+use crate::screen::VtScreen;
+
+/// Which of the two questions is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountCopyStage {
+    /// "This session belongs to another account": exit, change login, or copy.
+    OtherAccount,
+    /// "Copy this session to …?": continue or go back.
+    ConfirmCopy,
+}
+
+/// One of Claude Code's questions about a conversation another account started, as
+/// currently displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCopyQuestion {
+    pub stage: AccountCopyStage,
+    /// The account the conversation would be copied to, as the dialog names it. On the
+    /// first question its "Logged in as" row and its copying choice name the same one.
+    pub login: String,
+    /// Index of the choice the pointer is on.
+    pub selected: usize,
+    /// Index of the choice that copies the conversation and continues.
+    pub accept: usize,
+    /// How many choices the question offers.
+    pub choice_count: usize,
+}
+
+impl AccountCopyQuestion {
+    /// The next key toward copying the conversation. One key at a time: read the redrawn
+    /// screen before asking again.
+    #[must_use]
+    pub fn next_step(&self) -> FolderStep {
+        match self.selected.cmp(&self.accept) {
+            std::cmp::Ordering::Equal => FolderStep::Confirm,
+            std::cmp::Ordering::Less => FolderStep::MoveDown,
+            std::cmp::Ordering::Greater => FolderStep::MoveUp,
+        }
+    }
+
+    /// Whether the account the dialog copies to is `login`, ignoring ASCII case. An empty
+    /// `login` is nobody.
+    #[must_use]
+    pub fn copies_to(&self, login: &str) -> bool {
+        let login = login.trim();
+        !login.is_empty() && self.login.eq_ignore_ascii_case(login)
+    }
+}
+
+/// The question `screen` is waiting on. `None` unless the screen ends in exactly one of
+/// the two dialogs, fully drawn, between frames ([`VtScreen::frame_complete`]) and drawn at
+/// its current width ([`VtScreen::drawn_since_resize`]).
+#[must_use]
+pub fn read_account_copy_question(screen: &VtScreen) -> Option<AccountCopyQuestion> {
+    if !screen.frame_complete() || !screen.drawn_since_resize() {
+        return None;
+    }
+    read(&screen.visible_lines(), Some(screen.cols()))
+}
+
+/// The question that `lines`, the whole of a terminal `cols` wide, are waiting on. A row
+/// that reaches the last column may have been cut off, and is not read.
+#[must_use]
+pub fn read_account_copy_question_lines(
+    lines: &[String],
+    cols: usize,
+) -> Option<AccountCopyQuestion> {
+    read(lines, Some(cols))
+}
+
+const OTHER_TITLE: &str = "This session belongs to another account";
+const OTHER_HINT: &str = "Enter to confirm · Esc to exit";
+const CONFIRM_HINT: &str = "Enter to confirm · Esc to cancel";
+const EXIT_LABEL: &str = "Exit Claude Code";
+const CHANGE_LABEL: &str = "Change login";
+const COPY_OPENS: &str = "Copy to";
+const COPY_ENDS: &str = "and continue";
+const LOGIN_LABEL: &str = "Logged in as";
+const CONFIRM_OPENS: &str = "Copy this session to";
+const CONTINUE_LABEL: &str = "Continue";
+const BACK_LABEL: &str = "Go Back";
+const POINTER: char = '❯';
+/// Rows searched above the choices for the dialog's rule.
+const RULE_REACH: usize = 40;
+/// A narrow terminal wraps the key hint. More rows than this is not the hint.
+const HINT_ROWS: usize = 3;
+/// A long account name wraps the copying choice. More rows than this is not one choice.
+const COPY_ROWS: usize = 6;
+/// Longest account name read, in bytes.
+const LOGIN_CHARS: usize = 320;
+
+/// `text` without any whitespace, so a row the client wrapped compares as the row it
+/// would have drawn on a wider terminal.
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A rule drawn across the terminal from its first column: one rule character repeated.
+fn is_full_rule(row: &str) -> bool {
+    let mut chars = row.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '▔' | '─') && row.chars().count() >= 8 && chars.all(|c| c == first)
+}
+
+/// A row drawn as a rule from any column, or a pointer: neither belongs inside the dialog's
+/// text.
+fn foreign_inside(row: &str) -> bool {
+    row.contains(POINTER) || row.chars().filter(|c| matches!(c, '▔' | '─')).count() >= 8
+}
+
+/// An account's email address as the dialog prints it: one `@` with a name on each side,
+/// in the characters an address is written with. Anything else, a question mark or a word
+/// run on from the next sentence included, is not read as an account.
+fn plausible_login(login: &str) -> bool {
+    login.len() <= LOGIN_CHARS
+        && login.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '+' | '-' | '%' | '\'')
+        })
+        && login
+            .split_once('@')
+            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'))
+}
+
+/// The rows of one block, `start..end`, joined without whitespace.
+fn compact_rows(rows: &[&str], start: usize, end: usize) -> String {
+    rows[start..end].iter().map(|row| compact(row)).collect()
+}
+
+pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCopyQuestion> {
+    // Most screens show no pointer at all. Those are left before anything is allocated.
+    if !lines.iter().any(|line| line.contains(POINTER)) {
+        return None;
+    }
+    let rows: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+    let blank = |row: usize| rows[row].trim().is_empty();
+    let last = (0..rows.len()).rev().find(|row| !blank(*row))?;
+
+    // The key hint is the last block, at most a few rows that a narrow terminal wrapped.
+    let hint_start = (0..last)
+        .rev()
+        .find(|row| blank(*row))
+        .map_or(0, |row| row + 1);
+    if last + 1 - hint_start > HINT_ROWS {
+        return None;
+    }
+    let hint = compact_rows(&rows, hint_start, last + 1);
+    let stage = if hint == compact(OTHER_HINT) {
+        AccountCopyStage::OtherAccount
+    } else if hint == compact(CONFIRM_HINT) {
+        AccountCopyStage::ConfirmCopy
+    } else {
+        return None;
+    };
+
+    // The choices are the block above the hint, after at least one blank row.
+    let choices_end = (0..hint_start).rev().find(|row| !blank(*row))?;
+    if choices_end + 1 == hint_start {
+        return None;
+    }
+    let choices_start = (0..choices_end)
+        .rev()
+        .find(|row| blank(*row))
+        .map_or(0, |row| row + 1);
+    let pointer_rows: Vec<usize> = (choices_start..=choices_end)
+        .filter(|row| rows[*row].contains(POINTER))
+        .collect();
+    let [pointer] = pointer_rows[..] else {
+        return None;
+    };
+    // The pointer and a space, then the label; every other row sets its text where the
+    // pointed label starts.
+    let pad = indent(rows[pointer]);
+    let pointed = rows[pointer][pad..]
+        .strip_prefix(POINTER)?
+        .strip_prefix(' ')?;
+    if pointed.starts_with(' ') {
+        return None;
+    }
+    let mut labels = Vec::with_capacity(choices_end + 1 - choices_start);
+    for (row, text) in rows
+        .iter()
+        .enumerate()
+        .take(choices_end + 1)
+        .skip(choices_start)
+    {
+        if row == pointer {
+            labels.push(pointed);
+        } else if indent(text) == pad + 2 {
+            labels.push(&text[pad + 2..]);
+        } else {
+            return None;
+        }
+    }
+    let selected_row = pointer - choices_start;
+    let (login_choice, selected, accept, choice_count) = match stage {
+        AccountCopyStage::OtherAccount => {
+            // Exit, change login, then the copy, which a long name can wrap.
+            let copy_rows = labels.len().checked_sub(2)?;
+            if !(1..=COPY_ROWS).contains(&copy_rows)
+                || labels[0] != EXIT_LABEL
+                || labels[1] != CHANGE_LABEL
+                || !labels[2].starts_with(COPY_OPENS)
+                || selected_row > 2
+            {
+                return None;
+            }
+            let copy: String = labels[2..].iter().map(|label| compact(label)).collect();
+            let login = copy
+                .strip_prefix(&compact(COPY_OPENS))?
+                .strip_suffix(&compact(COPY_ENDS))?
+                .to_owned();
+            (Some(login), selected_row, 2, 3)
+        }
+        AccountCopyStage::ConfirmCopy => {
+            if labels != [CONTINUE_LABEL, BACK_LABEL] {
+                return None;
+            }
+            (None, selected_row, 0, 2)
+        }
+    };
+
+    // The dialog's own rule, with nothing drawn as a rule or a pointer between it and the
+    // choices. The title sits right under it.
+    let rule = (choices_start.saturating_sub(RULE_REACH)..choices_start)
+        .rev()
+        .find(|row| foreign_inside(rows[*row]))
+        .filter(|row| is_full_rule(rows[*row]))?;
+    let title = rule + 1;
+    if title >= choices_start || blank(title) {
+        return None;
+    }
+    // Every row of the dialog's text is set in by its padding at least.
+    if (title..choices_start).any(|row| !blank(row) && indent(rows[row]) < pad) {
+        return None;
+    }
+    let title_end = (title..choices_start)
+        .find(|row| blank(*row))
+        .unwrap_or(choices_start);
+    if (title..title_end).any(|row| indent(rows[row]) != pad) {
+        return None;
+    }
+    let heading = compact_rows(&rows, title, title_end);
+    let login = match stage {
+        AccountCopyStage::OtherAccount => {
+            if heading != compact(OTHER_TITLE) {
+                return None;
+            }
+            // Exactly one "Logged in as" row, at the padding. Its value can wrap onto rows
+            // set in further, up to the next blank row or the next row at the padding.
+            let logged_in: Vec<usize> = (title_end..choices_start)
+                .filter(|row| {
+                    indent(rows[*row]) == pad
+                        && rows[*row][pad..]
+                            .strip_prefix(LOGIN_LABEL)
+                            .is_some_and(|rest| rest.starts_with(' '))
+                })
+                .collect();
+            let [at] = logged_in[..] else {
+                return None;
+            };
+            let value_end = (at + 1..choices_start)
+                .find(|row| blank(*row) || indent(rows[*row]) <= pad)
+                .unwrap_or(choices_start);
+            let mut login = compact(&rows[at][pad + LOGIN_LABEL.len()..]);
+            login.push_str(&compact_rows(&rows, at + 1, value_end));
+            if login_choice.as_deref() != Some(login.as_str()) {
+                return None;
+            }
+            login
+        }
+        AccountCopyStage::ConfirmCopy => heading
+            .strip_prefix(&compact(CONFIRM_OPENS))?
+            .strip_suffix('?')?
+            .to_owned(),
+    };
+    if !plausible_login(&login)
+        || (title..choices_start).any(|row| foreign_inside(rows[row]))
+        || columns.is_some_and(|width| (title..=last).any(|row| reach(rows[row]) >= width))
+    {
+        return None;
+    }
+    Some(AccountCopyQuestion {
+        stage,
+        login,
+        selected,
+        accept,
+        choice_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULE: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+    const LOGIN: &str = "user@example.com";
+
+    fn screen(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    /// The conversation a limit stopped, as it shows above the dialog, with the client's
+    /// own offer of paid usage in it.
+    const CONVERSATION: [&str; 6] = [
+        "✻ Baked for 17s · done 12:42 AM",
+        "",
+        "❯ is the app ready?",
+        "  ⎿  You've hit your weekly limit · resets Dec 14 at 1am",
+        "     /upgrade or /usage-credits to finish what you’re working on.",
+        "",
+    ];
+
+    /// The first question, as Claude Code drew it, with the pointer on `pointer`.
+    fn other_account(pointer: usize) -> Vec<String> {
+        let copy = format!("Copy to {LOGIN} and continue");
+        let logged_in = format!("  Logged in as  {LOGIN}");
+        let labels = [EXIT_LABEL, CHANGE_LABEL, copy.as_str()];
+        let choices: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if i == pointer {
+                    format!("  ❯ {label}")
+                } else {
+                    format!("    {label}")
+                }
+            })
+            .collect();
+        let mut rows = screen(&CONVERSATION[..5]);
+        rows.extend(screen(&[
+            RULE,
+            "  This session belongs to another account",
+            "",
+            "  Started as    another account",
+            &logged_in,
+            "",
+        ]));
+        rows.extend(choices);
+        rows.extend(screen(&[
+            "",
+            "",
+            "  Enter to confirm · Esc to exit",
+            "",
+            "",
+        ]));
+        rows
+    }
+
+    /// The second question, with the pointer on "Continue" or on "Go Back".
+    fn confirm_copy(on_continue: bool) -> Vec<String> {
+        let question = format!("  Copy this session to {LOGIN}?");
+        let (first, second) = if on_continue {
+            ("  ❯ Continue", "    Go Back")
+        } else {
+            ("    Continue", "  ❯ Go Back")
+        };
+        let mut rows = screen(&CONVERSATION[..5]);
+        rows.extend(screen(&[
+            RULE,
+            &question,
+            "",
+            "  Continuing this conversation in a new account shares its history, including the",
+            "  files that Claude read, with that account.",
+            "",
+            first,
+            second,
+            "",
+            "",
+            "  Enter to confirm · Esc to cancel",
+        ]));
+        rows
+    }
+
+    fn reading(rows: &[String]) -> Option<(AccountCopyStage, String, usize, usize, usize)> {
+        read(rows, Some(120)).map(|q| (q.stage, q.login, q.selected, q.accept, q.choice_count))
+    }
+
+    fn row_with(rows: &[String], text: &str) -> usize {
+        rows.iter()
+            .position(|row| row.contains(text))
+            .unwrap_or_else(|| panic!("no row has {text}"))
+    }
+
+    #[test]
+    fn both_questions_are_read_with_the_account_they_copy_to() {
+        let first = reading(&other_account(0)).unwrap();
+        assert_eq!(
+            first,
+            (AccountCopyStage::OtherAccount, LOGIN.to_string(), 0, 2, 3)
+        );
+        let second = reading(&confirm_copy(false)).unwrap();
+        assert_eq!(
+            second,
+            (AccountCopyStage::ConfirmCopy, LOGIN.to_string(), 1, 0, 2)
+        );
+        // Without the width nothing is known about the edge, and the reading is the same.
+        assert!(read(&other_account(0), None).is_some());
+    }
+
+    #[test]
+    fn the_keys_walk_to_the_copy_and_never_press_change_login() {
+        use FolderStep::{Confirm, MoveDown, MoveUp};
+        let step = |rows: Vec<String>| read(&rows, Some(120)).unwrap().next_step();
+        assert_eq!(step(other_account(0)), MoveDown);
+        // On "Change login" the next key moves on; Enter is never offered there.
+        assert_eq!(step(other_account(1)), MoveDown);
+        assert_eq!(step(other_account(2)), Confirm);
+        assert_eq!(step(confirm_copy(false)), MoveUp);
+        assert_eq!(step(confirm_copy(true)), Confirm);
+    }
+
+    #[test]
+    fn the_account_is_compared_without_case_and_never_empty() {
+        let question = read(&other_account(0), None).unwrap();
+        assert!(question.copies_to("User@Example.com"));
+        assert!(question.copies_to(" user@example.com "));
+        assert!(!question.copies_to("other@example.com"));
+        assert!(!question.copies_to(""));
+        assert!(!question.copies_to("user@example.co"));
+    }
+
+    #[test]
+    fn a_narrow_terminal_wraps_the_title_the_account_and_the_hint() {
+        let long = "someone.with.a.rather.long.name@example.com";
+        let rows = screen(&[
+            RULE,
+            "  This session belongs to another",
+            "  account",
+            "",
+            "  Started as    another account",
+            "  Logged in as  someone.with.a.rather.",
+            "                long.name@example.com",
+            "",
+            "  ❯ Exit Claude Code",
+            "    Change login",
+            "    Copy to someone.with.a.rather.",
+            "    long.name@example.com and",
+            "    continue",
+            "",
+            "",
+            "  Enter to confirm · Esc to",
+            "  exit",
+        ]);
+        let question = read(&rows, Some(40)).unwrap();
+        assert_eq!(question.login, long);
+        assert_eq!(question.selected, 0);
+
+        let rows = screen(&[
+            RULE,
+            "  Copy this session to",
+            "  someone.with.a.rather.long.name@example.com?",
+            "",
+            "  Continuing this conversation in a new",
+            "  account shares its history.",
+            "",
+            "    Continue",
+            "  ❯ Go Back",
+            "",
+            "",
+            "  Enter to confirm · Esc to",
+            "  cancel",
+        ]);
+        let question = read(&rows, Some(50)).unwrap();
+        assert_eq!(question.login, long);
+        assert_eq!(question.stage, AccountCopyStage::ConfirmCopy);
+    }
+
+    #[test]
+    fn the_first_question_names_one_account_or_none_is_read() {
+        let live = other_account(0);
+        let login = row_with(&live, "Logged in as");
+        let copy = row_with(&live, "Copy to");
+        for (row, text) in [
+            (login, "  Logged in as  other@example.com"),
+            (login, "  Logged in as"),
+            (login, "  Logged in as  user@example.com extra"),
+            (login, "  Signed in as  user@example.com"),
+            (copy, "    Copy to other@example.com and continue"),
+            (copy, "    Copy to user@example.com"),
+            (copy, "    Copy to  and continue"),
+            (copy, "    Copy to user@example.com and continue forever"),
+            (copy, "    Copy user@example.com and continue"),
+        ] {
+            let mut rows = live.clone();
+            rows[row] = text.into();
+            assert_eq!(reading(&rows), None, "{text}");
+        }
+        // Two rows that say who is logged in.
+        let mut twice = live.clone();
+        twice.insert(login, "  Logged in as  user@example.com".into());
+        assert_eq!(reading(&twice), None);
+    }
+
+    #[test]
+    fn exactly_the_clients_choices_in_their_order() {
+        let live = other_account(0);
+        let exit = row_with(&live, "Exit Claude Code");
+        for (row, text) in [
+            (exit, "  ❯ Exit"),
+            (exit + 1, "    Change account"),
+            (exit + 1, "    Log in again"),
+            (exit, "  ❯ 1. Exit Claude Code"),
+            (exit, "  > Exit Claude Code"),
+            (exit, "   ❯ Exit Claude Code"),
+            (exit + 1, "   Change login"),
+            (exit + 1, "     Change login"),
+        ] {
+            let mut rows = live.clone();
+            rows[row] = text.into();
+            assert_eq!(reading(&rows), None, "{text}");
+        }
+        // Swapped, missing or extra choices.
+        let mut swapped = live.clone();
+        swapped.swap(exit + 1, exit + 2);
+        assert_eq!(reading(&swapped), None);
+        let mut missing = live.clone();
+        missing.remove(exit + 1);
+        assert_eq!(reading(&missing), None);
+        let mut extra = live.clone();
+        extra.insert(exit + 3, "    Copy and bypass permissions".into());
+        assert_eq!(reading(&extra), None);
+        let mut above = live.clone();
+        above.insert(exit, "    Keep both accounts".into());
+        assert_eq!(reading(&above), None);
+        // Two pointers, or none.
+        let mut two = live.clone();
+        two[exit + 1] = "  ❯ Change login".into();
+        assert_eq!(reading(&two), None);
+        let mut none = live.clone();
+        none[exit] = "    Exit Claude Code".into();
+        assert_eq!(reading(&none), None);
+
+        let confirm = confirm_copy(false);
+        let first = confirm
+            .iter()
+            .position(|row| row.trim() == "Continue")
+            .unwrap();
+        for (row, text) in [
+            (first, "    Continue and share everything"),
+            (first, "    Yes"),
+            (first + 1, "  ❯ Back"),
+        ] {
+            let mut rows = confirm.clone();
+            rows[row] = text.into();
+            assert_eq!(reading(&rows), None, "{text}");
+        }
+        let mut swapped = confirm.clone();
+        swapped.swap(first, first + 1);
+        assert_eq!(reading(&swapped), None);
+    }
+
+    #[test]
+    fn the_dialog_is_the_last_block_under_its_own_rule() {
+        let live = other_account(0);
+        // Anything drawn under the hint: the dialog was answered, or is only quoted.
+        let mut quoted = live.clone();
+        quoted.extend(screen(&[
+            "",
+            "─────────────────",
+            "❯ ",
+            "─────────────────",
+        ]));
+        assert_eq!(reading(&quoted), None);
+        let mut prompt = live.clone();
+        prompt.push("me@host app %".into());
+        assert_eq!(reading(&prompt), None);
+        // No hint, another hint, or a hint right under the choices.
+        let hint = row_with(&live, "Enter to confirm");
+        let mut unhinted = live.clone();
+        unhinted.truncate(hint);
+        assert_eq!(reading(&unhinted), None);
+        let mut other = live.clone();
+        other[hint] = "  Enter to confirm · Esc to cancel".into();
+        assert_eq!(reading(&other), None);
+        let mut tight = live.clone();
+        tight.drain(hint - 2..hint);
+        assert_eq!(reading(&tight), None);
+
+        let rule = row_with(&live, "▔▔▔");
+        // A short terminal scrolled the rule away.
+        assert_eq!(reading(&live[rule + 1..]), None);
+        // Another rule or pointer between the rule and the choices.
+        for between in [
+            "  ────────────────────",
+            "  ❯ Something else",
+            "  ▔▔▔▔▔▔▔▔▔▔",
+        ] {
+            let mut rows = live.clone();
+            rows.insert(rule + 3, between.into());
+            assert_eq!(reading(&rows), None, "{between}");
+        }
+        // The title is right under the rule, at the padding, in the client's words.
+        let mut spaced = live.clone();
+        spaced.insert(rule + 1, String::new());
+        assert_eq!(reading(&spaced), None);
+        for title in [
+            "  This session belongs to another user",
+            "   This session belongs to another account",
+            "  This session belongs to another account!",
+        ] {
+            let mut rows = live.clone();
+            rows[rule + 1] = title.into();
+            assert_eq!(reading(&rows), None, "{title}");
+        }
+        // A rule set in from the edge is not the dialog's.
+        let mut inset = live.clone();
+        inset[rule] = format!("  {RULE}");
+        assert_eq!(reading(&inset), None);
+        // The rule the client draws for its folder question does as well.
+        let mut dashed = live.clone();
+        dashed[rule] = "─".repeat(60);
+        assert!(reading(&dashed).is_some());
+    }
+
+    #[test]
+    fn a_row_at_the_terminals_edge_may_have_been_cut_off() {
+        let live = other_account(2);
+        let widest = live
+            .iter()
+            .skip(row_with(&live, "▔▔▔") + 1)
+            .map(|row| reach(row.trim_end()))
+            .max()
+            .unwrap();
+        assert!(read(&live, Some(widest + 1)).is_some());
+        assert!(read(&live, Some(widest)).is_none());
+    }
+
+    #[test]
+    fn the_second_question_names_its_account_in_its_question() {
+        let live = confirm_copy(false);
+        let question = row_with(&live, "Copy this session");
+        for text in [
+            "  Copy this session to ?",
+            "  Copy this session to user@example.com",
+            "  Move this session to user@example.com?",
+            "  Copy this session to user@example.com? Or not?",
+        ] {
+            let mut rows = live.clone();
+            rows[question] = text.into();
+            assert_eq!(reading(&rows), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_read_from_rows_that_are_not_the_dialog() {
+        assert_eq!(read(&[], Some(80)), None);
+        assert_eq!(read(&screen(&["", "❯"]), Some(80)), None);
+        assert_eq!(read(&screen(&["❯ Exit Claude Code"]), Some(80)), None);
+        // The folder question has the same frame and hint, and is not this one.
+        assert_eq!(
+            read(
+                &screen(&[
+                    "────────────────────────────────────────",
+                    " Accessing workspace:",
+                    "",
+                    " /work/app",
+                    "",
+                    " Quick safety check: Is this a project you trust?",
+                    "",
+                    " ❯ No, exit",
+                    "   Yes, I trust this folder",
+                    "",
+                    " Enter to confirm · Esc to cancel",
+                ]),
+                Some(80),
+            ),
+            None
+        );
+    }
+}
