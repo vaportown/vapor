@@ -80,7 +80,7 @@ fn push_all(db: &VaporStore, capture: &Capture) {
 
 fn change(seq: i64, task: &TaskRecord, hlc: HlcStamp, fence: i64, cols: &[&str]) -> SyncChange {
     let mut envelope = serde_json::to_value(task).unwrap();
-    scrub::blank_task_envelope(&mut envelope, Some("laptop"));
+    scrub::blank_task_envelope(&mut envelope);
     SyncChange {
         server_seq: seq,
         namespace: "core".into(),
@@ -117,7 +117,7 @@ fn released_task_record_decodes_blanked_envelope() {
     let db = VaporStore::open_in_memory("phone").unwrap();
     for (seq, case) in fixture["cases"].as_array().unwrap().iter().enumerate() {
         let mut sent = case["record"].clone();
-        scrub::blank_task_envelope(&mut sent, case["host_name"].as_str());
+        scrub::blank_task_envelope(&mut sent);
         assert_eq!(sent, case["sent"], "{}", case["name"]);
         for key in required("task") {
             assert!(sent.get(&key).is_some_and(|v| !v.is_null()), "{key}");
@@ -149,7 +149,6 @@ fn released_task_record_decodes_blanked_envelope() {
 #[test]
 fn wire_capture_sends_no_prompt_folder_or_question() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
-    db.set_host_display_name("studio").unwrap();
     let capture = Capture::default();
 
     // An outbox row queued by a build that sent the record readable.
@@ -191,10 +190,34 @@ fn wire_capture_sends_no_prompt_folder_or_question() {
     assert_eq!(bodies.len(), 4);
     for body in bodies.iter() {
         assert_eq!(readable(body), None);
-        assert!(String::from_utf8_lossy(body).contains("Session on studio"));
+        assert!(String::from_utf8_lossy(body).contains(scrub::UNKNOWN_HOST_TITLE));
     }
     // The host keeps its own record readable.
     assert_eq!(db.get_task("new").unwrap().unwrap(), task);
+}
+
+#[test]
+fn queued_outbox_bytes_hold_no_session_text() {
+    // What waits in the outbox is blanked when it is written, not only when it is sent.
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    let mut task = marked_task("queued", "mac-a");
+    task.attention = Some(TaskAttention {
+        kind: AttentionKind::Question,
+        message: "mark-question".into(),
+        since_secs: 1,
+    });
+    db.upsert_task(&task).unwrap();
+    let inner = db.inner.lock().unwrap();
+    for sql in [
+        "SELECT envelope_json FROM _vapor_outbox",
+        "SELECT envelope_json FROM core_tasks",
+    ] {
+        let rows = inner.conn.query(sql, &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        let bytes = rows[0].get_string(0);
+        assert_eq!(readable(bytes.as_bytes()), None, "{sql}: {bytes}");
+        assert!(bytes.contains(scrub::UNKNOWN_HOST_TITLE));
+    }
 }
 
 #[test]
@@ -212,12 +235,11 @@ fn outbox_written_by_older_build_is_blanked_at_send() {
             )
             .unwrap();
     }
-    db.set_host_display_name("studio").unwrap();
     let op = db.pending_outbox_ops(1).unwrap().remove(0);
     assert_eq!(op.envelope["prompt"], "");
-    assert_eq!(op.envelope["title"], "Session on studio");
+    assert_eq!(op.envelope["title"], scrub::UNKNOWN_HOST_TITLE);
     assert_eq!(op.changed_cols["prompt"], "");
-    assert_eq!(op.changed_cols["title"], "Session on studio");
+    assert_eq!(op.changed_cols["title"], scrub::UNKNOWN_HOST_TITLE);
     assert_eq!(readable(&serde_json::to_vec(&op).unwrap()), None);
 }
 
@@ -226,7 +248,6 @@ fn foreign_record_written_here_sends_no_readable_copy() {
     // A readable copy of another host's session, pulled before this change or from a
     // host on an older build, then renamed and archived on this device.
     let db = VaporStore::open_in_memory("mac-a").unwrap();
-    db.set_host_display_name("studio").unwrap();
     let mut foreign = marked_task("foreign", "mac-b");
     let stamp = HlcStamp::format(1_000, 0, &hlc::normalize_device_hex16("mac-b"));
     let mut copy = change(1, &foreign, stamp, 0, &[]);
@@ -245,7 +266,6 @@ fn foreign_record_written_here_sends_no_readable_copy() {
     let bodies = capture.bodies.lock().unwrap();
     assert_eq!(readable(&bodies[0]), None);
     let sent: vapor_proto::SyncPushRequest = serde_json::from_slice(&bodies[0]).unwrap();
-    // This device cannot name the host the session ran on.
     assert_eq!(sent.ops[0].envelope["title"], scrub::UNKNOWN_HOST_TITLE);
     assert_eq!(sent.ops[0].envelope["state"], "exited");
 }
@@ -284,21 +304,27 @@ fn large_prompt_blob_is_never_uploaded() {
 }
 
 #[test]
-fn unknown_host_sends_session_on_another_computer() {
+fn unpinned_title_is_sent_as_session_on_another_computer() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
     db.upsert_task(&marked_task("t", "mac-a")).unwrap();
-    let op = db.pending_outbox_ops(1).unwrap().remove(0);
-    assert_eq!(op.envelope["title"], "Session on another computer");
-    assert_eq!(
-        scrub::neutral_task_title(Some("  ")),
-        scrub::UNKNOWN_HOST_TITLE
-    );
+    let mut pinned = marked_task("p", "mac-a");
+    pinned.title = "Typed".into();
+    pinned.title_pinned = true;
+    db.upsert_task(&pinned).unwrap();
+    let ops = db.pending_outbox_ops(2).unwrap();
+    assert_eq!(ops[0].envelope["title"], "Session on another computer");
+    assert_eq!(ops[1].envelope["title"], "Typed");
 }
 
 #[test]
 fn own_record_ignores_relay_blank_at_any_stamp() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
-    let owned = marked_task("owned", "mac-a");
+    let mut owned = marked_task("owned", "mac-a");
+    owned.attention = Some(TaskAttention {
+        kind: AttentionKind::Question,
+        message: "mark-question".into(),
+        since_secs: 1,
+    });
     let mut legacy = marked_task("legacy", "mac-a");
     legacy.host_id = None;
     db.upsert_task(&owned).unwrap();
@@ -325,6 +351,8 @@ fn own_record_ignores_relay_blank_at_any_stamp() {
                     "rex_session",
                     "rex_window",
                     "rex_block",
+                    "headline",
+                    "attention",
                 ][..],
             ] {
                 // A blank, and a changed value, from another device.
@@ -332,6 +360,8 @@ fn own_record_ignores_relay_blank_at_any_stamp() {
                 changed.prompt = "another prompt".into();
                 changed.cwd = "/srv/elsewhere".into();
                 changed.title = "another title".into();
+                changed.headline = "another headline".into();
+                changed.attention = None;
                 for (incoming, blank) in [(local, true), (&changed, true), (&changed, false)] {
                     seq += 1;
                     let mut ch = change(seq, incoming, stamp.clone(), fence, cols);
@@ -347,6 +377,10 @@ fn own_record_ignores_relay_blank_at_any_stamp() {
                     assert_eq!(
                         (&kept.rex_session, &kept.rex_window, &kept.rex_block),
                         (&local.rex_session, &local.rex_window, &local.rex_block)
+                    );
+                    assert_eq!(
+                        (&kept.headline, &kept.attention),
+                        (&local.headline, &local.attention)
                     );
                 }
             }
@@ -389,11 +423,150 @@ fn foreign_record_takes_blanks() {
         assert_eq!(held.project, "");
         assert_eq!(held.rex_session, "");
         assert_eq!((held.rex_window, held.rex_block), (None, None));
-        assert_eq!(held.title, "Session on laptop");
+        assert_eq!(held.title, scrub::UNKNOWN_HOST_TITLE);
+        assert_eq!(held.headline, "");
     }
 }
 
-fn any_task() -> impl Strategy<Value = (TaskRecord, Option<String>)> {
+/// What another device sends for `task` after writing it there, as the relay delivers it.
+fn written_elsewhere(other: &VaporStore, task: &TaskRecord, seq: i64) -> SyncChange {
+    other.upsert_task(task).unwrap();
+    let op = other.pending_outbox_ops(1).unwrap().remove(0);
+    other.ack_pushed_ops(op.local_seq).unwrap();
+    let mut envelope = op.envelope;
+    let col_hlcs = serde_json::from_value(envelope["_col_hlcs"].take()).unwrap();
+    SyncChange {
+        server_seq: seq,
+        namespace: op.namespace,
+        table: op.table,
+        pk: op.pk,
+        op: op.op,
+        hlc: op.hlc,
+        fence: op.fence,
+        changed_cols: op.changed_cols.into_keys().collect(),
+        col_hlcs,
+        envelope,
+        device_id: None,
+    }
+}
+
+#[test]
+fn own_headline_and_question_survive_a_resume_settled_elsewhere() {
+    // A legacy record (no host id) of this host. Another device that resumed it settles
+    // it there, writing headline, state, and attention at newer stamps.
+    let host = VaporStore::open_in_memory("mac-a").unwrap();
+    let elsewhere = VaporStore::open_in_memory("mac-b").unwrap();
+    let mut task = marked_task("legacy", "mac-a");
+    task.host_id = None;
+    task.state = TaskState::Waiting;
+    task.attention = Some(TaskAttention {
+        kind: AttentionKind::Question,
+        message: "mark-question".into(),
+        since_secs: 1,
+    });
+    host.upsert_task(&task).unwrap();
+    let first = host.pending_outbox_ops(1).unwrap().remove(0);
+    let mut seq = 1;
+    elsewhere
+        .apply_remote_changes(
+            &[SyncChange {
+                server_seq: seq,
+                namespace: first.namespace,
+                table: first.table,
+                pk: first.pk,
+                op: first.op,
+                hlc: first.hlc,
+                fence: first.fence,
+                changed_cols: vec![],
+                col_hlcs: serde_json::from_value(first.envelope["_col_hlcs"].clone()).unwrap(),
+                envelope: first.envelope,
+                device_id: None,
+            }],
+            0,
+        )
+        .unwrap();
+    let mut settled = elsewhere.get_task("legacy").unwrap().unwrap();
+    settled.headline = "Resumed as another session".into();
+    settled.state = TaskState::Exited;
+    settled.attention = None;
+    settled.updated_at_secs += 1;
+    seq += 1;
+    let change = written_elsewhere(&elsewhere, &settled, seq);
+    host.apply_remote_changes(&[change], 0).unwrap();
+    let kept = host.get_task("legacy").unwrap().unwrap();
+    assert_eq!(kept.state, TaskState::Exited);
+    assert_eq!(
+        (kept.headline, kept.attention),
+        (task.headline, task.attention)
+    );
+}
+
+#[test]
+fn own_title_ignores_the_neutral_title_even_pinned() {
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    let owned = marked_task("owned", "mac-a");
+    db.upsert_task(&owned).unwrap();
+    let other = hlc::normalize_device_hex16("mac-b");
+    let mut pinned = owned.clone();
+    pinned.title = scrub::UNKNOWN_HOST_TITLE.into();
+    pinned.title_pinned = true;
+    for (seq, cols) in [(1, &[][..]), (2, &["title", "title_pinned"][..])] {
+        let stamp = HlcStamp::format(9_000_000_000_000 + seq as u64, 0, &other);
+        db.apply_remote_changes(&[change(seq, &pinned, stamp, 0, cols)], 0)
+            .unwrap();
+        let kept = db.get_task("owned").unwrap().unwrap();
+        assert_eq!(
+            (kept.title.as_str(), kept.title_pinned),
+            ("mark-title", false)
+        );
+    }
+    // A title a person pinned elsewhere is taken.
+    pinned.title = "Typed elsewhere".into();
+    let stamp = HlcStamp::format(9_100_000_000_000, 0, &other);
+    db.apply_remote_changes(&[change(3, &pinned, stamp, 0, &[])], 0)
+        .unwrap();
+    let kept = db.get_task("owned").unwrap().unwrap();
+    assert_eq!(
+        (kept.title.as_str(), kept.title_pinned),
+        ("Typed elsewhere", true)
+    );
+}
+
+#[test]
+fn deleted_own_record_written_again_elsewhere_keeps_its_text() {
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    let other = hlc::normalize_device_hex16("mac-b");
+    let mut owned = marked_task("owned", "mac-a");
+    owned.attention = Some(TaskAttention {
+        kind: AttentionKind::Question,
+        message: "mark-question".into(),
+        since_secs: 1,
+    });
+    let mut legacy = marked_task("legacy", "mac-a");
+    legacy.host_id = None;
+    for (seq, task) in [(1, &owned), (2, &legacy)] {
+        db.upsert_task(task).unwrap();
+        db.remove_task(&task.id, 20).unwrap();
+        let mut revived = task.clone();
+        revived.state = TaskState::Exited;
+        // Later than the removal, which follows the clock past each applied stamp.
+        let stamp = HlcStamp::format(9_000_000_000_000 + seq as u64 * 10_000_000_000, 0, &other);
+        db.apply_remote_changes(&[change(seq, &revived, stamp, 0, &[])], 0)
+            .unwrap();
+        let back = db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(back, revived);
+    }
+    // The revived legacy row stays this host's.
+    let stamp = HlcStamp::format(9_100_000_000_000, 0, &other);
+    db.apply_remote_changes(&[change(3, &legacy, stamp, 0, &[])], 0)
+        .unwrap();
+    assert_eq!(
+        db.get_task("legacy").unwrap().unwrap().prompt,
+        legacy.prompt
+    );
+}
+
+fn any_task() -> impl Strategy<Value = TaskRecord> {
     let text = || ".{0,24}";
     (
         (text(), text(), text(), text(), text(), text()),
@@ -402,14 +575,10 @@ fn any_task() -> impl Strategy<Value = (TaskRecord, Option<String>)> {
             proptest::option::of(text()),
             proptest::option::of(text()),
             any::<bool>(),
-            proptest::option::of(text()),
         ),
     )
         .prop_map(
-            |(
-                (prompt, title, cwd, project, rex, headline),
-                (window, block, question, pinned, host),
-            )| {
+            |((prompt, title, cwd, project, rex, headline), (window, block, question, pinned))| {
                 let mut task = sample_task("t", &title, 1);
                 (task.prompt, task.cwd, task.project) = (prompt, cwd, project);
                 (task.rex_session, task.headline) = (rex, headline);
@@ -419,7 +588,7 @@ fn any_task() -> impl Strategy<Value = (TaskRecord, Option<String>)> {
                     message,
                     since_secs: 1,
                 });
-                (task, host)
+                task
             },
         )
 }
@@ -427,12 +596,12 @@ fn any_task() -> impl Strategy<Value = (TaskRecord, Option<String>)> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
-    fn sent_envelope_keeps_every_required_key_and_blanks_text((task, host) in any_task()) {
+    fn sent_envelope_keeps_every_required_key_and_blanks_text(task in any_task()) {
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
         let mut scrubbed = serde_json::to_value(&task).unwrap();
         scrub_secrets(&mut scrubbed);
         let mut sent = scrubbed.clone();
-        scrub::blank_task_envelope(&mut sent, host.as_deref());
+        scrub::blank_task_envelope(&mut sent);
         for key in fixture["required"]["task"].as_array().unwrap() {
             prop_assert!(sent.get(key.as_str().unwrap()).is_some_and(|v| !v.is_null()));
         }
@@ -446,7 +615,7 @@ proptest! {
         let title = if task.title_pinned {
             scrubbed["title"].clone()
         } else {
-            json!(scrub::neutral_task_title(host.as_deref()))
+            json!(scrub::UNKNOWN_HOST_TITLE)
         };
         prop_assert_eq!(&sent["title"], &title);
         let decoded: TaskRecord = serde_json::from_value(sent).unwrap();

@@ -66,27 +66,17 @@ const TOKEN_PREFIXES: &[&str] = &[
     "AIzaSy",
 ];
 
-/// Title a session record carries off its host when no person chose one, if the host's
-/// name is unknown.
+/// Title a session record carries off its host when no person chose one.
 pub const UNKNOWN_HOST_TITLE: &str = "Session on another computer";
 
 /// Session record fields that hold a person's words or a path and leave the host empty.
 pub const UNSENT_TASK_TEXT: &[&str] = &["prompt", "cwd", "project", "headline", "rex_session"];
 
-/// The title another device shows for a session from `host_name`.
-#[must_use]
-pub fn neutral_task_title(host_name: Option<&str>) -> String {
-    match host_name.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => format!("Session on {name}"),
-        None => UNKNOWN_HOST_TITLE.to_owned(),
-    }
-}
-
 /// Empties the prompt, folder, automatic title, project, headline, terminal session
 /// names, and attention message of a `core_tasks` envelope in place, leaving every key
 /// where it was: released decoders require them. A title a person pinned is kept. Apply
 /// it to what leaves the device, never to the local record.
-pub fn blank_task_envelope(envelope: &mut Value, host_name: Option<&str>) {
+pub fn blank_task_envelope(envelope: &mut Value) {
     let Some(fields) = envelope.as_object_mut() else {
         return;
     };
@@ -103,7 +93,7 @@ pub fn blank_task_envelope(envelope: &mut Value, host_name: Option<&str>) {
     if fields.get("title_pinned") != Some(&Value::Bool(true))
         && let Some(title) = fields.get_mut("title")
     {
-        *title = Value::String(neutral_task_title(host_name));
+        *title = Value::String(UNKNOWN_HOST_TITLE.to_owned());
     }
     if let Some(message) = fields
         .get_mut("attention")

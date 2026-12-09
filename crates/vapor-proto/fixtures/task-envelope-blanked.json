@@ -1,5 +1,5 @@
 {
-  "about": "Session records as they leave a host: the prompt, folder, automatic title, project, headline, terminal session names, and attention message are empty, and every key a released decoder requires is present. `required` lists the keys the released Rust TaskRecord (no serde default) and the released Swift TaskRecord and TaskAttention (decode, not decodeIfPresent) require. `record` is the envelope a host builds from its own record; `sent` is what leaves the host.",
+  "about": "Session records as they leave a host: the prompt, folder, automatic title, project, headline, terminal session names, and attention message are empty, and every key a released decoder requires is present. `required` lists the keys the released Rust TaskRecord (no serde default) and the released Swift TaskRecord and TaskAttention (decode, not decodeIfPresent) require. `record` is the envelope a host builds from its own record; `sent` is what leaves the host. An unpinned title is always sent as \"Session on another computer\".",
   "required": {
     "task": ["id", "prompt", "title", "provider", "cwd", "project", "rex_session", "state", "headline", "created_at_secs", "updated_at_secs"],
     "attention": ["kind", "message", "since_secs"]
@@ -7,7 +7,6 @@
   "cases": [
     {
       "name": "automatic title, attention, and terminal names",
-      "host_name": "studio",
       "record": {
         "id": "task-auto",
         "prompt": "fix the flaky login test",
@@ -33,7 +32,7 @@
       "sent": {
         "id": "task-auto",
         "prompt": "",
-        "title": "Session on studio",
+        "title": "Session on another computer",
         "provider": "claude",
         "cwd": "",
         "project": "",
@@ -55,7 +54,6 @@
     },
     {
       "name": "pinned title and no terminal window",
-      "host_name": "studio",
       "record": {
         "id": "task-pinned",
         "prompt": "write the release notes",
@@ -100,8 +98,7 @@
       }
     },
     {
-      "name": "host name unknown",
-      "host_name": null,
+      "name": "terminal session",
       "record": {
         "id": "task-unnamed",
         "prompt": "rename the module",

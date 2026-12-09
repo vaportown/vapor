@@ -24,10 +24,6 @@ pub async fn run(
         return;
     };
     let Ok(db) = state.vapor_store() else { return };
-    // The name `host_hello` sends; other devices title this host's sessions with it.
-    if let Err(err) = db.set_host_display_name(&config.host_name) {
-        eprintln!("vapord: sync could not record the host name: {err}");
-    }
     let mut job = Job {
         origin: config.relay_url,
         token: config.token,
