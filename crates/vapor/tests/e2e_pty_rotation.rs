@@ -2760,11 +2760,8 @@ mod unix_e2e {
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
             fs::create_dir_all(cfg).unwrap();
         }
-        fs::write(
-            cfg_b.join(".claude.json"),
-            r#"{"oauthAccount":{"emailAddress":"User@Example.com"}}"#,
-        )
-        .unwrap();
+        // B's profile keeps no record of its login: the client names it, a second after
+        // it is asked, while the replacement waits to be admitted.
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
@@ -2802,6 +2799,7 @@ mod unix_e2e {
             &script_b,
             &format!(
                 "#!/bin/sh\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
@@ -2870,6 +2868,7 @@ mod unix_e2e {
         ];
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
+        let (events, sink) = event_log();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2880,6 +2879,7 @@ mod unix_e2e {
                     .unwrap();
                 spec
             })
+            .with_event_callback(sink)
             .with_spawn_callback(move |_, _, account, native| {
                 // The session found the copy: the mock on B reaches its limit only then.
                 if native == Some(copy) {
@@ -2920,27 +2920,62 @@ mod unix_e2e {
         );
         // The original stays where it was.
         assert!(projects_a.join(format!("{original}.jsonl")).is_file());
+        // The copy is recorded for the session's activity and the event log.
+        let copies: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].session_id, SessionId("e2e-account-copy".into()));
+        assert_eq!(copies[0].account_id, AccountId("claude:b".into()));
+        assert_eq!(copies[0].from_id, original);
+        assert_eq!(copies[0].to_id.as_deref(), Some(copy));
+        assert_eq!(
+            copies[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::Continued
+        );
+        assert!(copies[0].copied_at_secs > 0);
     }
 
     /// The first launch of `vapor claude --resume <id>` copies the conversation only to
     /// the account the profile is signed in to. Signed in to another account, or with no
     /// account on record, the question is left for the person and the session says so.
+    /// The login is read from the profile's `.claude.json` and from `claude auth status`:
+    /// either alone will do, and when they disagree nothing is answered.
     fn real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account() {
-        // The three launches run at once: two of them wait out the mock's read.
-        let runs: Vec<_> = [Some("user@example.com"), Some("other@example.com"), None]
-            .into_iter()
-            .map(|signed_in| std::thread::spawn(move || check_launch_copy(signed_in)))
-            .collect();
+        // The launches run at once: those left to the person wait out the mock's read.
+        let user = Some("user@example.com");
+        let other = Some("other@example.com");
+        let runs: Vec<_> = [
+            (user, None, true),
+            (other, None, false),
+            (None, None, false),
+            (None, user, true),
+            (user, user, true),
+            (user, other, false),
+        ]
+        .into_iter()
+        .map(|(file, client, answers)| {
+            std::thread::spawn(move || check_launch_copy(file, client, answers))
+        })
+        .collect();
         for run in runs {
             run.join().expect("launch copy case");
         }
     }
 
-    fn check_launch_copy(signed_in: Option<&'static str>) {
+    /// `file` is the login `.claude.json` names, `client` the one `claude auth status`
+    /// reports (with none, the command fails), and `answers` whether the copy is answered.
+    fn check_launch_copy(file: Option<&'static str>, client: Option<&'static str>, answers: bool) {
         let dir = unique_temp_dir("launch-copy");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        if let Some(login) = signed_in {
+        if let Some(login) = file {
             fs::write(
                 cfg.join(".claude.json"),
                 format!(r#"{{"oauthAccount":{{"emailAddress":"{login}"}}}}"#),
@@ -2956,11 +2991,18 @@ mod unix_e2e {
         let question = frame_file(&dir, "question", &account_copy_frame(false, 0));
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let script = dir.join("mock_claude.sh");
+        let status = match client {
+            Some(login) => format!(
+                "printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"{login}\",\"configDirectory\":\"%s\"}}\\n' \"$CLAUDE_CONFIG_DIR\"; exit 0"
+            ),
+            None => "exit 1".to_string(),
+        };
         // The first key, or none within a second and a half.
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
+                     [ \"$*\" = 'auth status --json' ] && {{ {status}; }}\n\
                      {WATCHDOG}\n\
                      stty -icanon -echo min 0 time 15\n\
                      cat '{question}'\n\
@@ -2994,7 +3036,7 @@ mod unix_e2e {
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         let needs_you = needs_you_kinds(&events.lock().unwrap());
-        if signed_in == Some("user@example.com") {
+        if answers {
             assert!(
                 captured.contains("FIRST_KEY=1b5b42."),
                 "captured:\n{captured}"
@@ -3003,12 +3045,12 @@ mod unix_e2e {
         } else {
             assert!(
                 captured.contains("FIRST_KEY=."),
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
             assert_eq!(
                 needs_you,
                 vec![AttentionKind::Permission],
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
         }
     }

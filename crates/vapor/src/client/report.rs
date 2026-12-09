@@ -93,6 +93,7 @@ pub(crate) fn reported(event: &PoolEvent) -> bool {
             | PoolEvent::SessionTitle { .. }
             | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
+            | PoolEvent::NativeSessionCopied(_)
     )
 }
 
@@ -120,6 +121,9 @@ struct State {
     told: Vec<String>,
     /// Until when a timed-out `/v2/meta` probe is not repeated.
     quiet_until: Option<tokio::time::Instant>,
+    /// The event types the daemon's `/v2/meta` lists, when it lists them. A report of a
+    /// type a daemon does not know is dropped: it would refuse it, and its v1 route too.
+    types: Option<Vec<String>>,
 }
 
 /// The wrapper's side of the report route. One per client; clones share it.
@@ -195,6 +199,7 @@ impl Reports {
                 wrapper: None,
                 told: Vec::new(),
                 quiet_until: None,
+                types: None,
             }),
             token_file,
             in_session,
@@ -319,6 +324,12 @@ impl Reports {
                             .iter()
                             .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
                     });
+                    state.types = meta["event_types"].as_array().map(|types| {
+                        types
+                            .iter()
+                            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                            .collect()
+                    });
                     if serves { Route::Reports } else { Route::V1 }
                 }
                 // An older daemon: everything goes through v1, as it always has.
@@ -344,6 +355,15 @@ impl Reports {
         }
         if state.route == Route::V1 {
             return Sent::UseV1;
+        }
+        // A daemon from before this event's type was added refuses the report, and its v1
+        // route cannot read the event either.
+        if state
+            .types
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|t| t == event_type))
+        {
+            return Sent::Done;
         }
         let id = format!(
             "{}-{}",
@@ -898,5 +918,50 @@ mod tests {
             4,
             "the probe, the report, and two retries"
         );
+    }
+
+    // A daemon that lists its event types and not a report's type would refuse it, and
+    // its v1 route cannot read it: the report is dropped without a word. A daemon that
+    // lists the type takes it.
+    #[tokio::test]
+    async fn a_report_of_a_type_the_daemon_does_not_list_is_dropped() {
+        let copied = PoolEvent::NativeSessionCopied(vapor_proto::NativeSessionCopy {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
+            to_id: None,
+            copied_at_secs: 1,
+            outcome: vapor_proto::NativeSessionCopyOutcome::Continued,
+        });
+        for (listed, sent) in [
+            (vec!["session.started"], 2),
+            (vec!["session.started", "session.native.copied"], 3),
+        ] {
+            let (ep, seen) = mock(Arc::new(move |seen: &Seen| {
+                if seen.line.starts_with("GET /v2/meta ") {
+                    let types: Vec<_> = listed.iter().map(|t| json!({"name": t})).collect();
+                    return (
+                        200,
+                        json!({"features": [{"name": "reports"}], "event_types": types}),
+                    );
+                }
+                (200, json!({"wrapper_token": "w-1"}))
+            }))
+            .await;
+            let screen = Screen::default();
+            let reports = Reports::new(
+                Some(token_file("types", "local-secret")),
+                false,
+                None,
+                vec![],
+            )
+            .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+            assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+            assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+            assert_eq!(lines(&seen).len(), sent, "{:?}", lines(&seen));
+            assert!(reports.told().await.is_empty());
+            assert!(screen.0.lock().unwrap().is_empty());
+        }
     }
 }
