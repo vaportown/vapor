@@ -128,6 +128,34 @@ A child's grants are the meet of its own version with its parent's at every use,
 
 Not modelled: liveness (every entry eventually consumed), mailbox lanes and bounds, keeping a session as a mission (it changes no parent), and the program's confinement.
 
+### 6. One running host for a kept mission (`MissionClaimLease.tla`, `MissionClaimChain.tla`)
+
+These models check that a kept mission runs unattended on one host at a time. Each module states the assumptions it relies on in its header; the checks do not prove them.
+
+`MissionClaimLease.tla`: host A holds the mission's claim and the person may force it to host B once. Time is integer ticks of real time. A has a continuous clock that counts sleep and a calendar clock; A's continuous clock may run slow and B's may run fast by a bounded drift, and the relay's two servers may disagree by one tick. A asks the relay to confirm its claim; each request carries both clocks' readings at the send, the lease it asks for, and A's park epoch. The relay answers in any order and records the largest lease end it has granted. A commits an unattended step only if its claim is held and its lease is valid at the commit. A lease is valid only while both clocks show less than the lease since the send and their two elapsed times agree within the drift. An outside effect reaches the outside within the act bound of a lease check. On the will-sleep notice A voids its claim and raises its park epoch in one transaction, then sends a park message. A force makes the relay stamp a delay that covers every lease it granted plus the act bound, or no delay if A parked; B waits the delay on its own clock before it acts. Bounds: six ticks, leases of one and three ticks, two requests, one sleep.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `OneHolder` | A never acts after B has started, unless the person chose "start now" | no lock delay; the park sent before the void; the relay withholds the force and keeps confirming A; both clocks stop with no notice; the calendar clock is corrected but the lease reads only the continuous clock |
+| `DelayCoversEveryLease` | A force's delay covers every lease the relay granted, plus the act bound | the relay keeps the last lease end, not the largest |
+| `ConfirmAfterVoid` | No answer to a request sent before the latest void makes the claim held again | an old answer accepted |
+| `NoStaleStep` | No unattended step commits while the lease is not valid | the lease checked when the step is computed |
+
+`MissionClaimLeaseTwoClockCorrected.cfg` stops both of A's clocks during a suspend with no notice, with the lease capped at the act bound; the calendar clock is corrected after the resume, before A acts, and the two-clock check voids the lease, so `OneHolder` holds. `MissionClaimLeaseAssumesA2b.cfg` is the same trace with no correction. It must fail: no lease protects against every clock stopping without a notice, so that is an assumption (A2b), and the overlap it leaves is the lease remaining after the resume, at most the act bound on a host that is not suspend-safe.
+
+`MissionClaimChain.tla`: the claim chain at the relay. Hosts A (where the mission was made), B, and X, and the person's phone, which holds the app keys. Each version is a conditional append on the head it names. The relay checks the signer and the kind: the first version is signed by A; a release by the holder, caused by the person's "move now" or by a move request; a claim by the host the release names or the releaser; a force only by the person. A move request names a target and the chain length the person saw, and the holder uses it only at that length, before it is cancelled or expires, and only once. The person may remove a host, after which the relay accepts nothing from it. A requirement a session wrote never causes a move. Bounds: four versions, one move request.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `ChainOrder` | Each version number is taken once | an append not conditional on the head |
+| `CreateByOrigin` | The first version is signed by the host where the mission was made | any host may create |
+| `ForceOnlyByPerson` | Every force is signed by the person | a host may sign a force |
+| `RequestOnce` | A move request causes at most one release, only at the length it names, and never after a cancel or its expiry | the length not checked; a cancelled or expired request used |
+| `NoSelfMove` | No move is caused by a requirement a session wrote | a session's requirement moves the mission |
+| `RemovedHoldsNothing` | The relay accepts no owned row from a removed host | rows accepted from a removed host |
+
+Not modelled: other suspicions that void a lease (a late tick, a wake notice, a network change), effects carried across a forced move (an imported unknown outcome, a result written after the move), a host's return after a force, restoring a store from a backup, and liveness.
+
 ## Running locally
 
 ### Trace validator
