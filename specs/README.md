@@ -35,26 +35,26 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 Reports open or update notification records by key while surfaces answer, acknowledge, and resolve them in any order. TLC checks that a key names at most one unresolved record, that a record takes at most one answer, that an answer naming a version applies only to that version, and that a resolved record never changes. The `vapor-notify` property tests drive the same rules through the state machine, and the `vapor-store` tests through the table's unique index.
 
-### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`, `MissionActorDefinition.tla`, `MissionActorMove.tla`, `MissionActorEffects.tla`, `MissionActorDecide.tla`)
+### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`, `MissionActorDefinition.tla`, `MissionActorMove.tla`, `MissionActorEffects.tla`, `MissionActorDecide.tla`, `MissionActorCommit.tla`)
 
 A mission is a supervised actor: it takes one event from its mailbox at a time, commits a new state and the effects it asks for in one transaction, and the daemon carries out each effect and records its result. These models check the rules of that actor while its design is written, before the code exists.
 
 Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpose; `specs/check.sh` fails unless TLC reports the invariant the liar names. Every invariant below has at least one liar, so each is shown to catch something. `TypeOK` in each model is a type check and has none.
 
-`MissionActorStep.tla`: the step and the journal. The daemon can crash between any two durable writes, and a target can carry out a request it received before the crash. At restart, a request its target finished gives that result, a queued request is cancelled and recorded failed, and a request already claimed is recorded unknown with an outcome Decision. A target carries out each claimed request once. One external event, two effects per step, one retry per effect, two crashes.
+`MissionActorStep.tla`: the step and the journal. The daemon can crash between any two durable writes, and a target can carry out a request it received before the crash. At restart, a request its target finished gives that result, a queued request is cancelled and recorded failed, and a request already claimed is recorded unknown with an outcome Decision. A later exact observation of what the target did resolves an unknown result; no observation records failed for a request the target may yet carry out. Retrying is the person's answer, which records that the effect did not happen and carries out the same command under a new key. A result is accepted only for a started row. A target carries out each claimed request once. One external event, two effects per step, one retry per effect, two crashes.
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
-| `OperationOnce` | No operation is carried out twice across crashes and retries, unless the person said it did not happen and was wrong | restart records failed for a request its target has not finished; a rule answers "it did not happen" |
+| `OperationOnce` | No operation is carried out twice across crashes and retries, unless the person said it did not happen and was wrong | restart records failed for a request its target has not finished; a rule answers "it did not happen"; a rule answers "retry" |
 | `IntentBeforeEffect` | Nothing reaches a target before its row is durably started | a request sent before its row is started |
-| `FailedIsFinal` | A failed result the daemon writes means the request was not carried out and can no longer be | the queued request is not cancelled when failed is written |
+| `FailedIsFinal` | A failed result the daemon writes means the request was not carried out and can no longer be | the queued request is not cancelled when failed is written; a later observation records failed for a request the target may yet carry out |
 | `RetryOnlyAfterKnownFailure` | An unknown result never turns into a retry without the person | a step retries on an unknown result |
 | `DecisionOnlyForUnknown` | An outcome Decision is open only while its effect is unknown | an answer leaves its Decision open |
 | `EventsHandledOnce` | Every mailbox event is handled once and in order | the cursor written after the step |
 | `StateIsJournal` | The state after a restart is the state the journal implies | the snapshot written after the journal |
 | `StepAllOrNothing` | A step's effects exist exactly when its state change does | the effects written after the state |
 
-`MissionActorSupervision.tla`: a mission with a session and a child mission that has its own session, under the daemon as root. Exits, stalls, and sessions lost at a daemon restart arrive as entries. A start, first or restart, is planned by the parent's step and carried out later by the executor, so the parent can begin to end in between: beginning the end fails planned starts, and the executor checks that the parent is active. A lost session is restarted only when its old process is observed gone (the process ended, or its wrapper acknowledged the stop); fencing the old generation does not count. The model treats "observed gone" as exact. Two sessions, a restart limit of one, three units of fuel.
+`MissionActorSupervision.tla`: a mission with a session and a child mission that has its own session, under the daemon as root. Exits, stalls, and sessions lost at a daemon restart arrive as entries. A start, first or restart, is planned by the parent's step and carried out later by the executor, so the parent can begin to end in between: beginning the end fails planned starts, and the executor checks that the parent is active. A lost session is restarted only when its old process is observed gone (the process ended, or its wrapper acknowledged the stop); fencing the old generation does not count. The model treats "observed gone" as exact. Only a kept mission restarts a child: the outer mission is kept and the inner one is not. A lost session not observed gone within 120 seconds is handed to the root, in an active mission as well as at the end. A mission ends only when no entry about its children is pending; the hand-over at the end takes children with pending entries, and their entries, to the root. Two sessions, a restart limit of one, three units of fuel (two in the fuel liar, since only one session can restart).
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
@@ -63,6 +63,8 @@ Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpo
 | `RestartBound` | Restarts stay within the limit and fuel is never overdrawn | no restart limit; no fuel check |
 | `NoStartWhileEnding` | No session is started or restarted once its parent has begun to end | a restart planned while ending; a first start planned while ending; a start planned before the end and carried out after it |
 | `ExitOnce` | Each exit or loss is delivered once per generation | a generation reported lost twice |
+| `NoRestartUnlessKept` | A mission that is not kept never restarts a child | a mission that is not kept restarts its session |
+| `NoPendingAfterEnd` | No entry about a child waits for a mission that has ended | a mission that ends with entries about its children pending |
 
 `MissionActorDecision.tla`: one Decision through the stages rules, program, manager, and person, with late answers from stages that timed out, a person answering from two surfaces, a deadline, and the asking mission ending at any moment.
 
@@ -85,7 +87,7 @@ Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpo
 
 A child's grants are the meet of its own version with its parent's at every use, so a check at save time against the parent is not represented: an agent's change to a child checked only against the child's own pin cannot widen what the child holds here.
 
-`MissionActorMove.tla`: a session moved from its ephemeral mission to kept missions, with moves racing. The router follows the event log behind its cursor and routes each event about the session by the stay that covered it; the old mission hears that the session left when the router reaches the move's own event. A move fails the old parent's planned effects on the session and moves the session's fuel reservation (an ephemeral mission holds none); the executor checks, when it starts an effect, that the mission is the session's parent at that moment. Three events, two moves, two fuel units.
+`MissionActorMove.tla`: a session moved from its ephemeral mission to any mission that has not ended, kept or not, with moves racing. The router follows the event log behind its cursor and routes each event about the session by the stay that covered it; the old mission hears that the session left when the router reaches the move's own event. A move fails the old parent's planned effects on the session and moves the session's fuel reservation (an ephemeral mission holds none); the executor checks, when it starts an effect, that the mission is the session's parent at that moment. Three events, two moves, two fuel units.
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
@@ -114,6 +116,15 @@ A child's grants are the meet of its own version with its parent's at every use,
 | `DecideWithinParent` | The kinds a child is taken to hold are contained in its parent's | a child's kinds stored at its save |
 | `SelfNeverAddsDecide` | A self-change never adds a kind any mission holds | a self-change listing kinds its mission does not hold |
 | `ApprovalCarriedUnchanged` | A grant to answer approvals is always the person's, with the rules the person last wrote | an agent's proposal to add it, applied by the person; a self-change that changes its rules; a self-change that writes it as the agent's |
+
+`MissionActorCommit.tla`: a step's prepare and commit, with every other transaction between them. Two missions each have a revision and one pending entry about a session that starts under the first. A step prepares outside any transaction, reading its mission's revision and the session's row (parent, generation, status, and the wrapper's report-owned process id), and computes the change its entry makes: a lost entry marks a starting or running row of its generation lost, a resumed entry marks a lost row running. The commit is one transaction, conditional on the revision being the one the step read; it writes only the columns it changes and raises the revision. On a mismatch it writes nothing and the step is prepared again. Between prepare and commit the person moves the session to the other mission, the person answers the fence (the generation rises and the row waits for the old process to be observed gone), the restart is planned and the executor starts it, the wrapper writes its process id (which raises no revision), the other mission steps, and the daemon may crash. A move raises both missions' revisions; every other kernel write raises its mission's. One move, one fence answer, one start, one report, one crash.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `OneParent` | The session has a child row in exactly one mission | the commit checks only that its entry is pending; a move that raises no revision |
+| `GenerationMonotonic` | A commit never lowers a generation, so a fence is never undone | the commit checks only its entry and writes back every column it read |
+| `NoStaleWriteBack` | A commit never writes a column that changed since its step read it | the executor's start raises no revision; the commit writes back every column it read, including the process id |
+| `FenceRestartHappens` | Once the fence is answered, the session runs only as a generation started after it | the fence answer raises no revision |
 
 Not modelled: liveness (every entry eventually consumed), mailbox lanes and bounds, keeping a session as a mission (it changes no parent), and the program's confinement.
 
