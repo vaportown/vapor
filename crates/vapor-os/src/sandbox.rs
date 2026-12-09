@@ -49,6 +49,8 @@ pub struct Confinement<'a> {
 
 /// Confines this process as `confinement` says and replaces it with `program` and
 /// `args`. Returns only when that failed, with the reason; the program has not run.
+// Inlined so a caller that names one profile carries no code for the other.
+#[inline(always)]
 pub fn exec_confined(
     confinement: &Confinement<'_>,
     program: &str,
@@ -146,6 +148,7 @@ mod platform {
     use super::{Confinement, Infallible, Profile};
     use std::path::Path;
 
+    #[inline(always)]
     pub(super) fn exec(
         confinement: &Confinement<'_>,
         program: &str,
@@ -253,6 +256,7 @@ mod platform {
 
         /// The system calls a helper under `profile` may make, with the rules that narrow
         /// some of them. Every other call fails with `EPERM`.
+        #[inline(always)]
         pub(crate) fn allowed(profile: Profile) -> Result<BTreeMap<i64, Vec<SeccompRule>>, String> {
             // Positive list for ordinary dynamically linked compute/file helpers. Network, process tracing,
             // signal delivery to peers, session escape and new kernel interfaces stay closed.
@@ -360,28 +364,12 @@ mod platform {
                 #[cfg(target_arch = "x86_64")]
                 SYS_rename,
             ];
-            let mut allowed: BTreeMap<i64, Vec<SeccompRule>> =
-                calls.into_iter().map(|n| (n, vec![])).collect();
-            let equals = |index, value| {
-                SeccompCondition::new(index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, value)
-                    .map_err(|e| e.to_string())
-            };
-            // libc uses prlimit64 to read its own process limits. Restrict both the target PID
-            // and the optional update pointer so a helper cannot change any process's limits.
-            let own_limits =
-                SeccompRule::new(vec![equals(0, 0)?, equals(2, 0)?]).map_err(|e| e.to_string())?;
-            allowed.insert(SYS_prlimit64, vec![own_limits]);
-            if profile == Profile::NetworkClient {
-                // Sockets for IPv4 and IPv6 only, connected out. bind, listen, and accept
-                // stay closed.
-                let families = [AF_INET, AF_INET6]
-                    .into_iter()
-                    .map(|family| {
-                        SeccompRule::new(vec![equals(0, family as u64)?]).map_err(|e| e.to_string())
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                allowed.insert(SYS_socket, families);
-                for call in [
+            // Sockets for IPv4 and IPv6 only (narrowed below), connected out. bind, listen,
+            // and accept stay closed.
+            let client: &[i64] = match profile {
+                Profile::NoNetwork => &[],
+                Profile::NetworkClient => &[
+                    SYS_socket,
                     SYS_connect,
                     SYS_sendto,
                     SYS_recvfrom,
@@ -392,13 +380,34 @@ mod platform {
                     SYS_getsockname,
                     SYS_getpeername,
                     SYS_shutdown,
-                ] {
-                    allowed.insert(call, vec![]);
+                ],
+            };
+            let mut allowed: BTreeMap<i64, Vec<SeccompRule>> = calls
+                .into_iter()
+                .chain(client.iter().copied())
+                .map(|n| (n, vec![]))
+                .collect();
+            let equals = |index, value| {
+                SeccompCondition::new(index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, value)
+                    .map_err(|e| e.to_string())
+            };
+            // libc uses prlimit64 to read its own process limits. Restrict both the target PID
+            // and the optional update pointer so a helper cannot change any process's limits.
+            let own_limits =
+                SeccompRule::new(vec![equals(0, 0)?, equals(2, 0)?]).map_err(|e| e.to_string())?;
+            allowed.insert(SYS_prlimit64, vec![own_limits]);
+            if let Some(rules) = allowed.get_mut(&SYS_socket) {
+                for family in [AF_INET, AF_INET6] {
+                    rules.push(
+                        SeccompRule::new(vec![equals(0, family as u64)?])
+                            .map_err(|e| e.to_string())?,
+                    );
                 }
             }
             Ok(allowed)
         }
 
+        #[inline(always)]
         pub(super) fn restrict(profile: Profile) -> Result<(), String> {
             let target = std::env::consts::ARCH
                 .try_into()
