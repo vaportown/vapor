@@ -8,12 +8,15 @@ members = [
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
+    "crates/vapor-search",
     "crates/vapor-app-core",
     "crates/vapor-tui",
     "crates/vapord",
     "crates/vapor",
     "crates/vapor-sim",
     "crates/vapor-runtime",
+    "crates/vapor-view",
+    "crates/vapor-view-peers",
 ]
 
 [workspace.package]
@@ -29,8 +32,10 @@ vapor-core = { version = "0.7.7", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.7", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.7", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.7", path = "crates/vapor-store" }
+vapor-search = { version = "0.7.7", path = "crates/vapor-search" }
 vapor-app-core = { version = "0.7.7", path = "crates/vapor-app-core" }
 vapor-tui = { version = "0.7.7", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.7", path = "crates/vapor-view" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

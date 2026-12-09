@@ -8,6 +8,9 @@ license.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [features]
+# The remote view transport for viewers. Off by default and in every shipped build
+# until the viewer slices use it.
+view = ["dep:vapor-view"]
 native-session = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:webpki-roots"]
 
 [dependencies]
@@ -23,6 +26,7 @@ webpki-roots = { workspace = true, optional = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-store = { workspace = true }
+vapor-view = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
