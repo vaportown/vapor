@@ -8,8 +8,9 @@ use tokio::sync::Notify;
 use vapor_store::VaporStore;
 
 use vapor_proto::{
-    AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, NATIVE_SESSION_FACET,
-    PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin, TaskRecord, TaskState,
+    AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
+    NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
+    TaskRecord, TaskState,
 };
 
 /// The facet a session record a trigger started carries: the trigger, the firing,
@@ -34,6 +35,8 @@ fn note_conversation(
     account: &AccountId,
     id: Option<&str>,
 ) {
+    // A wrapper that registers is running: whatever was lost has come back.
+    task.facets.remove(LOST_FACET);
     match id {
         Some(id) => {
             task.facets.insert(
@@ -369,7 +372,8 @@ impl TaskStore {
     /// Settles the task of a session whose wrapper vanished without reporting an exit
     /// (its lease expired, or the machine went down). It is marked failed so it does not
     /// show as working forever, and says how to resume it when it can be. A terminal
-    /// session that cannot be resumed is forgotten. Returns the affected task.
+    /// session is forgotten unless it ran in Rex and can be resumed. Returns the affected
+    /// task.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         let id = self
             .tasks
@@ -382,6 +386,8 @@ impl TaskStore {
         let task = self.tasks.get_mut(&id)?;
         task.state = TaskState::Failed;
         task.attention = None;
+        task.facets
+            .insert(LOST_FACET.to_owned(), serde_json::json!({"at": now_secs}));
         task.headline = lost_headline(task);
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
@@ -392,7 +398,15 @@ impl TaskStore {
             Some(&*task),
         );
         let task = task.clone();
-        if task.origin == TaskOrigin::Terminal && task.resumable_conversation().is_none() {
+        // A terminal session outside Rex also ends this way when its tab is closed, so
+        // only one Rex hosted (whose closed pane says so instead) is kept to be resumed.
+        let hosted = task
+            .rex_block
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty());
+        if task.origin == TaskOrigin::Terminal
+            && !(hosted && task.resumable_conversation().is_some())
+        {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -1072,6 +1086,18 @@ mod tests {
         assert_eq!(lost.origin, TaskOrigin::Terminal);
         assert_eq!(lost.resumable_conversation(), Some(conversation));
         assert_eq!(store.list().len(), 1);
+        // It came back: no longer lost.
+        let back = store.adopt(&adopt, Some(this_host()), None, 300);
+        assert_eq!(back.resumable_conversation(), None);
+
+        // Outside Rex the same end means its tab was closed: it is forgotten.
+        let mut store = TaskStore::new();
+        let mut adopt = adopt_request("sess-3", "claude:a");
+        adopt.native_session_id = Some(conversation.into());
+        adopt.rex_block = None;
+        store.adopt(&adopt, Some(this_host()), None, 100);
+        store.session_lost(&SessionId("sess-3".into()), 200);
+        assert!(store.list().is_empty());
     }
 
     fn attached_store() -> TaskStore {

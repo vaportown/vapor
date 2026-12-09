@@ -1864,7 +1864,7 @@ async fn run_provider(
                     .map_err(|_| "Unknown work class in dispatched session")?,
             );
         }
-        match resume_from(&task) {
+        match resume_from(&task)? {
             Some(resume) => {
                 // Resuming keeps the conversation on Claude, whichever account leases.
                 config.allow_cross_provider = false;
@@ -2047,16 +2047,30 @@ async fn run_provider(
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
-fn resume_from(task: &vapor_proto::TaskRecord) -> Option<crate::swap::ResumeConversation> {
-    let facet = task.facets.get(vapor_proto::RESUME_FACET)?;
-    let id = facet.get("id")?.as_str()?;
-    let account = facet.get("account_id")?.as_str()?;
-    (task.provider == ProviderKind::Claude && vapor_providers::claude::is_conversation_id(id)).then(
-        || crate::swap::ResumeConversation {
-            id: id.to_owned(),
-            account: vapor_proto::AccountId(account.to_owned()),
-        },
-    )
+/// A record meant to resume that names none usable is refused rather than started on its
+/// placeholder prompt.
+fn resume_from(
+    task: &vapor_proto::TaskRecord,
+) -> Result<Option<crate::swap::ResumeConversation>, String> {
+    let Some(facet) = task.facets.get(vapor_proto::RESUME_FACET) else {
+        return Ok(None);
+    };
+    let id = facet.get("id").and_then(|v| v.as_str());
+    let account = facet.get("account_id").and_then(|v| v.as_str());
+    match (id, account) {
+        (Some(id), Some(account))
+            if task.provider == ProviderKind::Claude && vapor_proto::is_conversation_id(id) =>
+        {
+            Ok(Some(crate::swap::ResumeConversation {
+                id: id.to_owned(),
+                account: vapor_proto::AccountId(account.to_owned()),
+            }))
+        }
+        _ => Err(format!(
+            "Session `{}` was opened to resume a Claude conversation it does not name",
+            task.id
+        )),
+    }
 }
 
 /// One thing a running session tells the daemon.

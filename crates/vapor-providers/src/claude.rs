@@ -81,11 +81,7 @@ pub fn find_latest_transcript(config_dir: &Path, cwd: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// Whether `id` can name a Claude conversation: a short run of ASCII letters, digits and
-/// `-`, as Claude's UUIDs are. Anything else could step out of the projects directory.
-pub fn is_conversation_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
+pub use vapor_proto::is_conversation_id;
 
 /// The conversation a Claude command line continues or names, if any: the value of
 /// `--resume`/`-r` or `--session-id` before `--`. `--fork-session` starts a new one,
@@ -498,6 +494,8 @@ mod tests {
             &["--resume", id, "--fork-session"],
             &["--", "--resume", id],
             &["--resume", "../../etc/passwd"],
+            &["--resume", "fix-it"],
+            &["-r", "--model", "opus"],
             &["--continue"],
         ] {
             assert_eq!(named_conversation(&args(line)), None, "{line:?}");
@@ -519,7 +517,12 @@ mod tests {
     #[test]
     fn placing_a_conversation_copies_it_to_the_leased_account() {
         let root = unique_temp_dir("place-copy");
-        let (src, dst, cwd, id) = (root.join("a"), root.join("b"), "/w/p", "abc-123");
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
         write_at(&conversation_path(&src, cwd, id), "a\n", 2_000);
         let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap();
         assert_eq!(placed, conversation_path(&dst, cwd, id));
@@ -534,7 +537,12 @@ mod tests {
     #[test]
     fn placing_a_conversation_never_loses_a_copy_the_target_already_has() {
         let root = unique_temp_dir("place-keep");
-        let (src, dst, cwd, id) = (root.join("a"), root.join("b"), "/w/p", "abc-123");
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
         // A newer copy on the target stays as it is.
         write_at(&conversation_path(&src, cwd, id), "old\n", 1_000);
         write_at(&conversation_path(&dst, cwd, id), "newer\n", 2_000);
@@ -552,7 +560,8 @@ mod tests {
     fn placing_a_conversation_refuses_unknown_and_unsafe_ids() {
         let root = unique_temp_dir("place-refuse");
         let (src, dst) = (root.join("a"), root.join("b"));
-        assert!(place_conversation(&src, &dst, "/w/p", "missing", 1).is_err());
+        let missing = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        assert!(place_conversation(&src, &dst, "/w/p", missing, 1).is_err());
         assert!(place_conversation(&src, &dst, "/w/p", "../x", 1).is_err());
         assert!(!dst.exists());
     }

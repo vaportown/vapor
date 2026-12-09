@@ -1546,6 +1546,7 @@ impl DaemonState {
             "depth": fired_depth + 1,
         });
         let keyed = crate::state::Keyed {
+            fixed_route: false,
             id: session.clone(),
             facets: [(crate::tasks::TRIGGER_FACET.to_owned(), facet)].into(),
             record,
@@ -3586,6 +3587,7 @@ mod tests {
             })
         };
         let keyed = crate::state::Keyed {
+            fixed_route: false,
             id: format!("{SESSION_PREFIX}blocking"),
             facets: Default::default(),
             record,

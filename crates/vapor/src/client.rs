@@ -1820,8 +1820,6 @@ impl VaporClient {
             .map_err(|e| format!("invalid session JSON from vapord: {e}"))
     }
 
-    /// Pins `title` as a task's name, or with `None` returns it to its automatic name
-    /// (`POST /v1/tasks/{id}/rename`).
     /// Opens a new session that resumes the conversation a lost session was running
     /// (`POST /v1/tasks/{id}/resume`).
     pub async fn resume_task(&self, id: &str) -> Result<TaskRecord, String> {
@@ -1845,6 +1843,8 @@ impl VaporClient {
             .map_err(|e| format!("invalid resume response from vapord: {e}"))
     }
 
+    /// Pins `title` as a task's name, or with `None` returns it to its automatic name
+    /// (`POST /v1/tasks/{id}/rename`).
     pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {
         self.rename_task_on_host(id, title, None).await
     }
