@@ -93,6 +93,26 @@ for line in sys.stdin:
             def trail(*args):
                 return json.loads(subprocess.check_output([str(vapor), "trail", *args], env=env, timeout=15))
 
+            # vapord keeps approvals in memory only when the bundled Trail fails this probe.
+            bundled, = directory.resolve().glob("vapor-trail-*")
+            subprocess.run([str(bundled), "record-approvals", "--help"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, env=env, check=True, timeout=5)
+            # Two states of one request, shaped as vapord serializes an ApprovalRecord.
+            asked = dict(approval_id="fixture-session/1", session_id="fixture-session", provider="claude",
+                         account_id="claude:a", kind="command", summary="cargo test", cwd="/w",
+                         state="reviewing", requested_at_secs=epoch)
+            approved = dict(asked, state="approved", decided_at_secs=epoch + 1, rationale="Runs the tests.",
+                            judge=dict(provider="codex", model="gpt-5.4", account_id="codex:one"))
+            for expected in ({"recorded": 2, "unchanged": 0}, {"recorded": 0, "unchanged": 2}):
+                stored = subprocess.check_output([str(vapor), "trail", "record-approvals", "--include-text"],
+                                                 input=json.dumps([asked, approved]).encode(), env=env, timeout=15)
+                assert json.loads(stored) == expected, stored
+            events = trail("approvals", "--session", "fixture-session", "--all")
+            assert [(e["event"], e["state"], e["summary"]) for e in events] == [
+                ("vapor.approval", "reviewing", "cargo test"), ("vapor.approval", "approved", "cargo test")], events
+            latest, = trail("approvals", "--session", "fixture-session")
+            assert (latest["state"], latest["judge"]["model"]) == ("approved", "gpt-5.4"), latest
+
             forecast = trail("forecast", "--account", key, "--fuel", "1")
             meter, = forecast["buckets"]
             assert (meter["plan"], meter["used_percent"], meter["bucket"]) == ("pro", 25, "primary")

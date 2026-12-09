@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::{ProjectInfo, TaskRecord, TaskState, ViewportClass};
+use vapor_proto::{LandingPhase, ProjectInfo, TaskRecord, TaskState, ViewportClass};
 
 /// Top-level workspace navigation tab shared across TUI, Mac, and iOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,7 +78,8 @@ impl SessionBucket {
         } else if matches!(
             task.state,
             TaskState::Launching | TaskState::Working | TaskState::Waiting
-        ) {
+        ) || (task.state == TaskState::Idle && lands(task))
+        {
             Self::Working
         } else if task.state == TaskState::Idle {
             Self::Ready
@@ -86,6 +87,18 @@ impl SessionBucket {
             Self::Recent
         }
     }
+}
+
+/// Whether `vapord` lands the session's pull request and has work left on it:
+/// the checks run, one failed and the session is asked to fix it, or the merge
+/// is queued. Such a session waits on the landing, not on the person.
+fn lands(task: &TaskRecord) -> bool {
+    task.landing().is_some_and(|landing| {
+        matches!(
+            landing.phase,
+            LandingPhase::Checking | LandingPhase::Failed | LandingPhase::Merging
+        )
+    })
 }
 
 /// Presented session row with stable visual metadata.

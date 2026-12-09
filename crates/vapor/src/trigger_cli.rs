@@ -216,7 +216,7 @@ fn write_token(
         })
 }
 
-fn token(client: &VaporClient) -> Result<String, String> {
+pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
     let local = client.endpoint().is_some_and(|e| e.is_local());
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     write_token(

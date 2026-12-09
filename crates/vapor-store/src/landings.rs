@@ -39,7 +39,7 @@ pub struct LandingRow {
     pub repo: String,
     pub pr: u64,
     pub url: String,
-    /// Whether to queue the merge. The newest registration decides.
+    /// Whether to queue the merge. `false` once any registration asked to only watch.
     pub merge: bool,
     /// The wire name of the phase.
     pub phase: String,
@@ -196,8 +196,10 @@ impl VaporStore {
     /// landing with whether it was created.
     ///
     /// A pull request that is being landed keeps its landing: the session joins it,
-    /// the newest `merge` choice applies, and it is due at once. A landing that is
-    /// over is replaced by a new one under `new.id`, with only this session.
+    /// and it is due at once. It queues the merge only while every registration
+    /// asked for that: one that asks to only watch makes it watch only for good.
+    /// A landing that is over is replaced by a new one under `new.id`, with only
+    /// this session.
     pub fn landing_register(
         &self,
         new: &NewLanding<'_>,
@@ -216,7 +218,8 @@ impl VaporStore {
                 Some(row) => {
                     let id = row.get_string(0);
                     conn.execute(
-                        "UPDATE landings SET merge = ?2, updated = ?3, next_poll = ?3 WHERE id = ?1",
+                        "UPDATE landings SET merge = MIN(merge, ?2), updated = ?3, next_poll = ?3 \
+                         WHERE id = ?1",
                         &[id.as_str().into(), new.merge.into(), now.into()],
                     )?;
                     (id, false)
@@ -314,14 +317,40 @@ impl VaporStore {
         Ok(rows.first().and_then(|row| opt_u64(row, 0)))
     }
 
-    /// Every landing of `host`, running or over, the newest first.
-    pub fn landings(&self, host: &str) -> Result<Vec<LandingRow>, String> {
+    /// The landings of `host`, running or over, the newest first, at most `limit`.
+    pub fn landings(&self, host: &str, limit: usize) -> Result<Vec<LandingRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         landing_rows(
             &guard.conn,
-            "WHERE host = ?1 ORDER BY created DESC, id",
-            &[host.into()],
+            "WHERE host = ?1 ORDER BY created DESC, id LIMIT ?2",
+            &[host.into(), (limit as u64).into()],
         )
+    }
+
+    /// Deletes the landings of `host` that were over before `before`, with their
+    /// registrations, and returns their ids. A running landing is never deleted.
+    pub fn landing_prune(&self, host: &str, before: u64) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let over: [SqlVal; 2] = [host.into(), before.into()];
+            let ids: Vec<String> = conn
+                .query(
+                    "SELECT id FROM landings \
+                     WHERE host = ?1 AND next_poll IS NULL AND updated < ?2 ORDER BY id",
+                    &over,
+                )?
+                .iter()
+                .map(|row| row.get_string(0))
+                .collect();
+            for id in &ids {
+                conn.execute(
+                    "DELETE FROM landing_sessions WHERE landing_id = ?1",
+                    &[id.as_str().into()],
+                )?;
+                conn.execute("DELETE FROM landings WHERE id = ?1", &[id.as_str().into()])?;
+            }
+            Ok(ids)
+        })
     }
 
     /// One landing by id.
@@ -544,6 +573,8 @@ mod tests {
             .unwrap();
         let sessions: Vec<&str> = row.sessions.iter().map(|s| s.session.as_str()).collect();
         assert_eq!(sessions, ["record-2", "record-1"]);
+        // That registration asked to merge: a landing that only watches stays so.
+        assert!(!row.merge);
 
         // Another pull request, and the same one on another host, are their own.
         assert!(
@@ -557,8 +588,8 @@ mod tests {
             ..new("l3", 84, "record-9")
         };
         assert!(store.landing_register(&elsewhere, 150).unwrap().1);
-        assert_eq!(store.landings(HOST).unwrap().len(), 2);
-        assert_eq!(store.landings("other").unwrap().len(), 1);
+        assert_eq!(store.landings(HOST, 10).unwrap().len(), 2);
+        assert_eq!(store.landings("other", 10).unwrap().len(), 1);
 
         // Once over, the next registration starts a new landing under a new id.
         assert!(
@@ -624,7 +655,22 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.landing_next_due(HOST).unwrap(), Some(300));
-        assert_eq!(store.landings(HOST).unwrap().len(), 3);
+        assert_eq!(store.landings(HOST, 10).unwrap().len(), 3);
+        assert_eq!(store.landings(HOST, 2).unwrap().len(), 2);
+
+        // Only landings that ended before the horizon are pruned, on their host.
+        assert!(store.landing_prune(HOST, 100).unwrap().is_empty());
+        assert!(store.landing_prune("other", 5_000).unwrap().is_empty());
+        assert_eq!(store.landing_prune(HOST, 101).unwrap(), ["c"]);
+        assert!(store.landing("c").unwrap().is_none());
+        let left: Vec<String> = store
+            .landings(HOST, 10)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&"a".to_owned()) && left.contains(&"d".to_owned()));
     }
 
     #[test]
