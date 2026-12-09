@@ -15,10 +15,10 @@
  * member whose keys a thief holds; it may add puppets (`Puppets`), before or
  * after a proposal, and sign anything a member key signs. The person holds
  * the recovery key K0 (and K1 after an immediate change); the thief never
- * holds a recovery key the person made. The thief proposes its own key KT,
- * and once KT is current it holds that key's powers: it co-signs an
- * immediate change to KT2 and signs re-foundings with KT (keeping KT, or
- * naming KT2), which drop P.
+ * holds a recovery key the person made. The thief proposes its own key KT
+ * and signs with every key it made current: once KT is current it co-signs
+ * an immediate change to KT2, and it signs re-foundings that drop P with KT
+ * and, once KT2 is current, with KT2 (keeping the key, or naming KT2).
  *
  * Kinds: propose (a members-only recovery_set, valid only while nothing is
  * pending or held), confirm (by a member added before the proposal, appended
