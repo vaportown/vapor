@@ -192,7 +192,7 @@ enum Phase {
     Judging,
     /// The judge approved; moving the pointer and pressing Enter.
     Approving,
-    /// Enter was pressed at this instant.
+    /// Enter was written to the client, whole, at this instant.
     Pressed(Instant),
     /// Left to the person.
     Escalated,
@@ -212,6 +212,18 @@ struct Pending {
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
     moves: u32,
+    /// The keys last handed to the caller are the Enter that answers the request. It
+    /// counts as pressed only once the caller reports them written ([`Approver::key_written`]).
+    enter_handed: bool,
+}
+
+/// What the client's last screen showed when it exited.
+#[derive(Debug, Clone, Copy)]
+pub enum LastScreen<'a> {
+    /// The last screen was read whole: the request it shows, if any.
+    Read(Option<&'a ApprovalRequest>),
+    /// The last screen could not be read, or was not complete: it may show the request.
+    Unread,
 }
 
 /// Facts about the session a judge is told.
@@ -326,17 +338,34 @@ impl Approver {
         })
     }
 
-    /// Settles the request on screen when the client exits, as its leaving the screen
-    /// would: approved only if Vapor's key was written before the exit, withdrawn if Vapor
-    /// was still deciding. It writes no key.
-    pub fn client_exited(&mut self, now_secs: u64) -> Option<ApprovalRecord> {
+    /// The caller wrote the keys of the last step to the client, whole. Only then does an
+    /// Enter that answers the request count as pressed; keys that were withheld or failed
+    /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
+    pub fn key_written(&mut self, now: Instant) {
+        if let Some(pending) = self.current.as_mut()
+            && std::mem::take(&mut pending.enter_handed)
+            && pending.phase == Phase::Approving
+        {
+            pending.phase = Phase::Pressed(now);
+        }
+    }
+
+    /// Settles the request on screen when the client exits. It is settled as its leaving
+    /// the screen would settle it only when `last` was read whole and does not show it:
+    /// approved only if Vapor's Enter was written and the request then left the screen.
+    /// In every other case it is withdrawn. It writes no key.
+    pub fn client_exited(&mut self, now_secs: u64, last: LastScreen<'_>) -> Option<ApprovalRecord> {
         let done = self.current.take()?;
-        Some(settled(
-            done.record,
-            settled_state(done.phase),
-            None,
-            now_secs,
-        ))
+        let gone = match last {
+            LastScreen::Read(shown) => shown.is_none_or(|r| !done.request.same_request(r)),
+            LastScreen::Unread => false,
+        };
+        let state = if gone {
+            settled_state(done.phase)
+        } else {
+            ApprovalState::Withdrawn
+        };
+        Some(settled(done.record, state, None, now_secs))
     }
 
     /// The record of the request currently on screen, if any.
@@ -466,9 +495,9 @@ impl Approver {
                         return step;
                     }
                 }
-                if key == FolderStep::Confirm {
-                    pending.phase = Phase::Pressed(now);
-                } else {
+                // Enter counts as pressed only once the caller has written it.
+                pending.enter_handed = key == FolderStep::Confirm;
+                if key != FolderStep::Confirm {
                     if pending.moves >= MAX_MOVES {
                         pending.phase = Phase::Escalated;
                         pending.record = settled(
@@ -629,6 +658,7 @@ impl Approver {
                 acted_on: None,
                 last_sent: None,
                 moves: 0,
+                enter_handed: false,
             },
             judge,
         )
@@ -726,6 +756,21 @@ mod tests {
         }
 
         fn at(
+            &mut self,
+            ms: u64,
+            reading: Option<&ApprovalRequest>,
+            typed_ms_ago: Option<u64>,
+        ) -> ApproverStep {
+            let step = self.unwritten_at(ms, reading, typed_ms_ago);
+            if step.keys.is_some() {
+                self.approver
+                    .key_written(self.start + Duration::from_millis(ms));
+            }
+            step
+        }
+
+        /// [`Self::at`], with the step's keys never written to the client.
+        fn unwritten_at(
             &mut self,
             ms: u64,
             reading: Option<&ApprovalRequest>,
@@ -937,39 +982,100 @@ mod tests {
         assert!(rig.approver.judged(id, verdict, 1_001).is_none());
     }
 
-    #[test]
-    fn a_request_pressed_before_the_client_exits_is_settled_approved_at_the_exit() {
+    /// A rig whose request the judge approved, with the request on screen.
+    fn approved_rig() -> (Rig, ApprovalRequest) {
         let mut rig = Rig::new(ApprovalMode::Auto);
         let r = request("cargo test", 0);
         let id = rig.at(0, Some(&r), None).judge.unwrap().0;
         approve(&mut rig, &id);
-        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
-        // The client exits with the request on its last screen.
-        let done = rig.approver.client_exited(1_002).expect("settled");
-        assert_eq!(done.state, ApprovalState::Approved);
-        assert_eq!(done.rationale.as_deref(), Some("Tests."));
-        assert_eq!(done.decided_at_secs, Some(1_002));
-        assert_eq!(rig.approver.client_exited(1_003), None);
+        (rig, r)
     }
 
     #[test]
-    fn a_request_whose_key_was_never_written_is_withdrawn_at_the_exit() {
+    fn a_request_pressed_and_gone_from_the_last_screen_is_settled_approved_at_the_exit() {
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // The client took the Enter, cleared the request, and exited.
+        let done = rig
+            .approver
+            .client_exited(1_002, LastScreen::Read(None))
+            .expect("settled");
+        assert_eq!(done.state, ApprovalState::Approved);
+        assert_eq!(done.rationale.as_deref(), Some("Tests."));
+        assert_eq!(done.decided_at_secs, Some(1_002));
+        assert_eq!(
+            rig.approver.client_exited(1_003, LastScreen::Read(None)),
+            None
+        );
+        // Another request on the last screen means the pressed one left it.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        let other = request("cargo build", 0);
+        let done = rig
+            .approver
+            .client_exited(1_002, LastScreen::Read(Some(&other)));
+        assert_eq!(done.unwrap().state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn a_pressed_request_still_on_the_last_screen_is_withdrawn_at_the_exit() {
+        // The Enter was written, but the client exited without showing it took it.
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        let done = rig
+            .approver
+            .client_exited(1_002, LastScreen::Read(Some(&r)));
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // A last screen that could not be read whole proves nothing either.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        let done = rig.approver.client_exited(1_002, LastScreen::Unread);
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn an_enter_that_was_withheld_or_failed_is_not_pressed() {
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // Without the write the request is not pressed: Vapor is not counted as having
+        // answered it, and it is not escalated as an answer the client ignored.
+        assert!(rig.approver.engaged());
+        assert!(rig.at(5_000, Some(&r), None).records.is_empty());
+        // It is withdrawn at the exit even when the last screen does not show it.
+        let done = rig.approver.client_exited(1_005, LastScreen::Read(None));
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // And it is withdrawn if it leaves the screen while the client runs.
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        let left = rig.at(600, None, None).records;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn a_request_whose_key_was_never_handed_out_is_withdrawn_at_the_exit() {
         // Still with the judge.
         let mut rig = Rig::new(ApprovalMode::Auto);
         let r = request("cargo test", 0);
         rig.at(0, Some(&r), None);
-        let done = rig.approver.client_exited(1_001).unwrap();
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Read(None))
+            .unwrap();
         assert_eq!(done.state, ApprovalState::Withdrawn);
         // Approved, but the client exited before the screen settled for the key.
-        let mut rig = Rig::new(ApprovalMode::Auto);
-        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
-        approve(&mut rig, &id);
+        let (mut rig, r) = approved_rig();
         assert_eq!(rig.at(100, Some(&r), None).keys, None);
-        let done = rig.approver.client_exited(1_001).unwrap();
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Read(None))
+            .unwrap();
         assert_eq!(done.state, ApprovalState::Withdrawn);
         // Nothing on screen, nothing to settle.
         assert_eq!(
-            Rig::new(ApprovalMode::Auto).approver.client_exited(1_001),
+            Rig::new(ApprovalMode::Auto)
+                .approver
+                .client_exited(1_001, LastScreen::Read(None)),
             None
         );
     }

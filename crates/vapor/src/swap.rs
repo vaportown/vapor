@@ -34,7 +34,7 @@ use vapor_vt::{
     read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
 };
 
-use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
+use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
     Pace, Status, StatusTracker, TermModes,
@@ -917,6 +917,11 @@ impl LivePty {
     /// Keys sent here never count as submitting a turn: answers to a folder question or an
     /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
+        #[cfg(all(test, unix))]
+        if let Some(failed) = tests::KEYS_FAIL.with(|path| path.borrow().clone()) {
+            let _ = std::fs::write(failed, b"");
+            return Err(io::Error::other("the test fails every key write"));
+        }
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
             || offers_paid_usage(&self.screen)
@@ -938,10 +943,6 @@ impl LivePty {
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(all(test, unix))]
-        if tests::EXITED.with(std::cell::Cell::get) {
-            tests::WRITTEN_AFTER_EXIT.with(|n| n.set(n.get() + bytes.len()));
-        }
         let mut writer = self
             .writer
             .lock()
@@ -1213,6 +1214,38 @@ struct InboxLink {
 /// client exiting or by an error such as the person's terminal closing, the daemon
 /// hears what became of every message still in hand, so none it counts as handed
 /// over is left without an outcome.
+/// The session's approver, which settles the request on screen when the session is over,
+/// however the run is left: an early error return or a panic reports it withdrawn, since
+/// the last screen was never read. The normal end settles it first, from the last screen.
+struct ApproverAtExit {
+    approver: Approver,
+    on_event: Option<EventCallback>,
+}
+
+impl std::ops::Deref for ApproverAtExit {
+    type Target = Approver;
+
+    fn deref(&self) -> &Approver {
+        &self.approver
+    }
+}
+
+impl std::ops::DerefMut for ApproverAtExit {
+    fn deref_mut(&mut self) -> &mut Approver {
+        &mut self.approver
+    }
+}
+
+impl Drop for ApproverAtExit {
+    fn drop(&mut self) {
+        if let Some(record) = self.approver.client_exited(now_secs(), LastScreen::Unread)
+            && let Some(cb) = &self.on_event
+        {
+            cb(PoolEvent::ApprovalUpdated(record));
+        }
+    }
+}
+
 struct InboxAtExit<'a> {
     inbox: Inbox,
     link: Option<&'a InboxLink>,
@@ -1580,12 +1613,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let judge_deadline = judges.timeout
             * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
             + Duration::from_secs(15);
-        let mut approver = Approver::new(
-            self.config.approvals.mode,
-            self.config.session_id.clone(),
-            self.config.pace,
-        )
-        .with_judge_deadline(judge_deadline);
+        // Dropped when the session is over, however this function is left.
+        let mut approver = ApproverAtExit {
+            approver: Approver::new(
+                self.config.approvals.mode,
+                self.config.session_id.clone(),
+                self.config.pace,
+            )
+            .with_judge_deadline(judge_deadline),
+            on_event: self.on_event.clone(),
+        };
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
             cwd: self.config.cwd.clone(),
@@ -1822,8 +1859,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 Ok(PtyEvent::Eof) => {
-                    #[cfg(all(test, unix))]
-                    tests::EXITED.with(|exited| exited.set(true));
                     let code = active
                         .child
                         .wait()
@@ -1834,8 +1869,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Check if the child exited without closing yet.
                     if let Ok(Some(status)) = active.child.try_wait() {
-                        #[cfg(all(test, unix))]
-                        tests::EXITED.with(|exited| exited.set(true));
                         // The reader may not have read the client's last output yet, so
                         // wait for it to reach the end of the terminal's output. What it
                         // delivers goes where the live output goes, in the same order.
@@ -1860,8 +1893,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    #[cfg(all(test, unix))]
-                    tests::EXITED.with(|exited| exited.set(true));
                     let code = active
                         .child
                         .wait()
@@ -1926,8 +1957,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &tail,
                     &active.modes,
                 );
-                if let Some(key) = step.keys {
-                    let _ = active.send_keys(key);
+                // An Enter counts as pressed only once it is written whole: one the screen
+                // withheld or the write lost is not an answer the client could have taken.
+                if let Some(key) = step.keys
+                    && let Ok(true) = active.send_keys(key)
+                {
+                    approver.key_written(now);
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
@@ -2130,34 +2165,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
-        // The client has exited: no key is written from here on. Its last screen is read
-        // as the loop reads one, so a request it shows gone settles as it would have
-        // mid-session; a request it still shows is settled by how far Vapor got with it.
+        // The client has exited, and Vapor has seen it exit: no key is written from here
+        // on. The request on its last screen is settled by what that screen shows.
         let last = ScreenView::read(&active);
-        if last.approval.is_none()
-            && last.folder_question.is_none()
-            && active.blocked_handoff.is_none()
-            && active.screen.frame_complete()
-            && active.screen.drawn_since_resize()
-        {
-            let now = Instant::now();
-            let step = approver.observe(
-                now,
-                now_secs(),
-                None,
-                now.duration_since(active.last_change),
-                router.since_last_typed(),
-                active.provider,
-                &active.account.id,
-                &facts,
-                &active.screen.tail_text(40),
-                &active.modes,
-            );
-            for record in step.records {
-                let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
-            }
-        }
-        if let Some(record) = approver.client_exited(now_secs()) {
+        let last_screen = if active.screen.frame_complete() && active.screen.drawn_since_resize() {
+            LastScreen::Read(last.approval.as_ref())
+        } else {
+            LastScreen::Unread
+        };
+        if let Some(record) = approver.client_exited(now_secs(), last_screen) {
+            // The daemon hears of it even if the host terminal is gone.
             let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
         }
         // A title the client set shortly before it exited is its last name.
@@ -2760,6 +2777,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
     ) -> Result<(), String> {
+        // The daemon is told first: a host terminal that is gone must not keep the record
+        // from it.
+        self.emit_event(PoolEvent::ApprovalUpdated(record.clone()));
         if !active.native_status {
             let summary: String = record.summary.chars().take(120).collect();
             match record.state {
@@ -2778,7 +2798,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 _ => {}
             }
         }
-        self.emit_event(PoolEvent::ApprovalUpdated(record));
         Ok(())
     }
 
@@ -3566,7 +3585,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3854,14 +3873,13 @@ mod tests {
         /// until the gate lets it through.
         pub(super) static READER_GATE: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
             const { std::cell::RefCell::new(None) };
-        /// Set once a session on this thread has seen its client exit.
-        pub(super) static EXITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// Bytes written to a client after its session saw it exit.
-        pub(super) static WRITTEN_AFTER_EXIT: std::cell::Cell<usize> =
-            const { std::cell::Cell::new(0) };
         /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
         pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
+        /// When set, every key write of a session on this thread fails, after creating
+        /// this file.
+        pub(super) static KEYS_FAIL: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[test]
@@ -3968,10 +3986,25 @@ mod tests {
         assert_eq!(titles, ["Last topic"]);
     }
 
-    /// Runs a session in automatic approval mode whose client is `body` (which can `cat`
-    /// `$QUESTION`, a command approval), with `judge` deciding. Returns the approval states
-    /// the session reported, in order.
-    fn run_approval_session<F>(label: &str, body: &str, judge: F) -> Vec<ApprovalState>
+    /// The sh lines that wait for a file to exist.
+    fn wait_for(file: &str) -> String {
+        format!("while [ ! -f '{file}' ]; do sleep 0.01; done\n")
+    }
+
+    /// Clears the screen, as a client does when it takes an answer and moves on.
+    const CLEAR: &str = "printf '\\033[H\\033[2J> '\n";
+
+    /// A session in automatic approval mode whose client runs `body`, with `judge`
+    /// deciding and `host` as the host terminal. In `body`, `$QUESTION` is a file holding a
+    /// command approval, `$JUDGED` a file created when the judge is called, and `$DIR` a
+    /// folder for the test's own files. Returns the approval states the session reported,
+    /// in order, and how the run ended.
+    fn run_approval_with<F>(
+        label: &str,
+        body: &str,
+        judge: F,
+        host: impl Write,
+    ) -> (Vec<ApprovalState>, Result<SessionOutcome, String>)
     where
         F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
     {
@@ -3985,8 +4018,15 @@ mod tests {
             ))
             .unwrap();
         let question = frame_file(&dir, "question", vapor_vt::samples::CLAUDE_COMMAND_APPROVAL);
+        let judged = dir.join("judged");
         let script = dir.join("client.sh");
-        write_script(&script, &body.replace("$QUESTION", &question));
+        write_script(
+            &script,
+            &body
+                .replace("$QUESTION", &question)
+                .replace("$JUDGED", &judged.to_string_lossy())
+                .replace("$DIR", &dir.to_string_lossy()),
+        );
         let program = script.to_string_lossy().into_owned();
         let states: Arc<Mutex<Vec<ApprovalState>>> = Arc::default();
         let seen = Arc::clone(&states);
@@ -3994,24 +4034,37 @@ mod tests {
         config.cols = 200;
         config.pace = Pace::default().faster(10);
         config.approvals.mode = crate::approvals::ApprovalMode::Auto;
-        let outcome = PtySessionRunner::new(config, store)
+        let result = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = program.clone();
                 spec.argv.clear();
                 spec.env.clear();
                 spec
             })
-            .with_judge(judge)
+            .with_judge(move |prompt| {
+                fs::write(&judged, b"").unwrap();
+                judge(prompt)
+            })
             .with_event_callback(move |event| {
                 if let PoolEvent::ApprovalUpdated(record) = event {
                     seen.lock().unwrap().push(record.state);
                 }
             })
-            .run_with_writer(BufWriter::default(), None)
-            .expect("session runs");
-        assert_eq!(outcome.exit_code, 0);
+            .run_with_writer(host, None);
         let _ = fs::remove_dir_all(&dir);
-        states.lock().unwrap().clone()
+        let states = states.lock().unwrap().clone();
+        (states, result)
+    }
+
+    /// [`run_approval_with`] with a host terminal that takes everything, for a run that
+    /// ends with the client.
+    fn run_approval_session<F>(label: &str, body: &str, judge: F) -> Vec<ApprovalState>
+    where
+        F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
+    {
+        let (states, result) = run_approval_with(label, body, judge, BufWriter::default());
+        assert_eq!(result.expect("session runs").exit_code, 0);
+        states
     }
 
     fn approves(_: &str) -> JudgeResult {
@@ -4027,27 +4080,95 @@ mod tests {
         ))
     }
 
+    /// A host terminal whose writes fail once `fails` says so for the bytes written.
+    struct FailingHost<F: FnMut(&[u8]) -> bool>(F);
+
+    impl<F: FnMut(&[u8]) -> bool> Write for FailingHost<F> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if (self.0)(buf) {
+                return Err(io::Error::other("the host terminal is gone"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_request_answered_just_before_the_client_exits_is_reported_approved() {
-        // The client takes Vapor's Enter and exits with the request on its last screen.
+        // The client takes Vapor's Enter, clears the request, and exits at once.
         let states = run_approval_session(
             "approved-at-exit",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+                 dd bs=1 count=1 >/dev/null 2>&1\n{CLEAR}exit 0\n"
+            ),
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
+    }
+
+    #[test]
+    fn a_request_still_on_the_last_screen_is_withdrawn_though_its_enter_was_written() {
+        // The client reads Vapor's Enter, then exits without showing it took it.
+        let states = run_approval_session(
+            "shown-at-exit",
             "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
              dd bs=1 count=1 >/dev/null 2>&1\nexit 0\n",
             approves,
         );
-        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
-        assert_eq!(WRITTEN_AFTER_EXIT.with(std::cell::Cell::get), 0);
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
     }
 
     #[test]
-    fn a_request_still_with_the_judge_at_the_exit_is_withdrawn_and_gets_no_key() {
-        // The judge answers only after the session has ended.
+    fn a_client_that_never_reads_its_input_is_not_reported_approved() {
+        // The client never reads, so the Enter Vapor writes sits unread in the terminal.
+        // The pause after the judge is called gives Vapor time to write it; the result is
+        // the same if it has not.
+        let states = run_approval_session(
+            "never-reads",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}sleep 0.2\nexit 0\n",
+                wait_for("$JUDGED")
+            ),
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn an_enter_whose_write_failed_is_not_reported_approved() {
+        // Every key write fails. The client clears the request once Vapor tried to press
+        // it, so only the failed write stands between the request and Approved.
+        let dir = unique_temp_dir("key-write-failed");
+        let failed = dir.join("failed");
+        KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
+        let states = run_approval_session(
+            "key-write-failed-run",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}{CLEAR}exit 0\n",
+                wait_for(&failed.to_string_lossy())
+            ),
+            approves,
+        );
+        KEYS_FAIL.with(|path| *path.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_request_still_with_the_judge_at_the_exit_is_withdrawn() {
+        // The judge answers only after the session has ended; the client exits once the
+        // judge has been called.
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let done_rx = Mutex::new(done_rx);
         let states = run_approval_session(
             "withdrawn-at-exit",
-            "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\nsleep 0.2\nexit 0\n",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}exit 0\n",
+                wait_for("$JUDGED")
+            ),
             move |prompt| {
                 let _ = done_rx.lock().unwrap().recv();
                 approves(prompt)
@@ -4055,7 +4176,52 @@ mod tests {
         );
         drop(done_tx);
         assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
-        assert_eq!(WRITTEN_AFTER_EXIT.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn a_request_open_when_the_session_ends_on_an_error_is_withdrawn() {
+        // Once the judge is called the host terminal fails, so the session ends on the
+        // error from forwarding the client's next output, with the request open.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        let gone = Arc::new(AtomicBool::new(false));
+        let judge_gone = Arc::clone(&gone);
+        let (states, result) = run_approval_with(
+            "error-return",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}printf more\nsleep 1\n",
+                wait_for("$JUDGED")
+            ),
+            move |prompt| {
+                judge_gone.store(true, Ordering::SeqCst);
+                let _ = done_rx.lock().unwrap().recv();
+                approves(prompt)
+            },
+            FailingHost(move |_: &[u8]| gone.load(Ordering::SeqCst)),
+        );
+        drop(done_tx);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_settled_request_reaches_the_daemon_though_its_status_line_cannot_be_written() {
+        // The client takes Vapor's Enter and clears the request while it runs on; the
+        // status line "Vapor approved" fails to reach the host terminal.
+        let (states, result) = run_approval_with(
+            "status-line-fails",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+                 dd bs=1 count=1 >/dev/null 2>&1\n{CLEAR}sleep 1\n"
+            ),
+            approves,
+            // The status line's message is base64: this is "Vapor approved:".
+            FailingHost(|buf: &[u8]| {
+                String::from_utf8_lossy(buf).contains(":msg=VmFwb3IgYXBwcm92ZWQ6")
+            }),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
     }
 
     #[test]
