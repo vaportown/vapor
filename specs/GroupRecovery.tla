@@ -681,13 +681,17 @@ PersonAdd ==
     /\ UNCHANGED <<T, pos, acc, stopped, off, rrep, seen, prevs, rw, acted,
                    prevRefused, sight0, accAt, allRows, barred, late, ahead, out, handed>>
 
-ShownRow(q, i) ==
-    /\ q.conf \in 1..i /\ ch[q.conf].kind = "confirm"
+\* A row the chain N takes shows: its confirmation is a version N accepts
+\* (the adder's accepted versions, which N verifies the same way) stating
+\* the key, and no accepted re-founding after it cancels or ends it.
+ShownRow(q, i, A) ==
+    /\ q.conf \in A /\ q.conf <= i /\ ch[q.conf].kind = "confirm"
     /\ St(q.conf).rprev.key = q.key
-    /\ ~\E j \in (q.conf + 1)..i :
+    /\ ~\E j \in A :
+          /\ q.conf < j /\ j <= i
           /\ ch[j].kind = "refound"
           /\ ch[j].arg \in {q.key} \cup {St(c).rprev.key :
-                                          c \in {c \in 1..(q.conf - 1) : ch[c].kind = "confirm"}}
+                                          c \in {c \in A : c < q.conf /\ ch[c].kind = "confirm"}}
 
 \* A row as N holds it: the same key and confirmation, with e of its count
 \* already elapsed.
@@ -702,7 +706,7 @@ Join ==
          /\ LET fromP == {RowAt(q.key, q.conf, ElapsedOf("P", q)) :
                             q \in {q \in prevs["P"] : ElapsedOf("P", q) < W}}
                 rule(S) == IF "handover_any" \in Mutant THEN S
-                           ELSE {q \in S : ShownRow(q, h)}
+                           ELSE {q \in S : ShownRow(q, h, acc["P"])}
             IN \E given \in (IF ch[i].sg = "P" THEN {fromP}
                              ELSE {{}} \cup {{RowAt(k, c, 0)} :
                                     k \in {"K0", "KT", "KT2"}, c \in 1..h}) :

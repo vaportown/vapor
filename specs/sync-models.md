@@ -147,7 +147,7 @@ States are distinct states; times are CI wall times.
 | `GroupRecoveryLiarTimed` | `recovery-timed` | Lying relay, time rule on, `PreviousKeyHonoured` under `PKHWindow`, 5 versions | 18,310,517 | 51 min |
 | `GroupRecoveryLiarTimedSecond` | `recovery-timed-second` | As `GroupRecoveryLiarTimed` at 6 versions with the thief limited to changes | measured in CI | |
 | `GroupRecoveryLiarOrder` | `recovery-order` | Lying relay, 8 versions, `FrozenClocks`, time rule off, `order_only` | measured in CI | |
-| `GroupRecoveryJoin` | `recovery-join` | Lying relay, `Joiner`, `FrozenClocks`, time rule off, up to 6 versions | measured in CI | |
+| `GroupRecoveryJoin` | `recovery-join` | Lying relay, `Joiner`, `FrozenClocks`, time rule off, up to 6 versions | 3,045,221 | 7 min |
 | `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | 15,042,521 | 9 min |
 | `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | 11,897,120 | 28 min, with RemovalRejudge and the three RemovalKeep0 counterexamples |
 | `RemovalKeep0` | `removal-keep0` | As `RemovalKept` with a keep of none and the comparison | measured in CI | |
