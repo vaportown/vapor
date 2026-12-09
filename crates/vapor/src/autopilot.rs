@@ -479,6 +479,12 @@ impl AccountCopier {
             .or(self.other.left_to_person())
     }
 
+    /// Whether this copier answers at all.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.other.enabled
+    }
+
     /// When Enter confirmed the copy, if it did.
     #[must_use]
     pub fn copied_at(&self) -> Option<SystemTime> {

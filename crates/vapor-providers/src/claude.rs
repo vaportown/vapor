@@ -172,15 +172,33 @@ pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option
     (email.contains('@') && !email.chars().any(char::is_whitespace)).then(|| email.to_string())
 }
 
+/// The ids of the conversations `profile` keeps for a session in `cwd`.
+pub fn conversation_ids(profile: &Path, cwd: &str) -> std::collections::BTreeSet<String> {
+    let dir = profile.join("projects").join(slug_for_cwd(cwd));
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".jsonl")?;
+            is_conversation_id(id).then(|| id.to_string())
+        })
+        .collect()
+}
+
 /// The conversation Claude Code made when it copied conversation `original` from another
-/// account into `profile`: a transcript under the session's project folder, written since
-/// `since`, whose first record says the signed-in account owns it by login
-/// (`{"type":"session-owner","via":"login","sessionId":<its id>}`). `None` unless exactly
-/// one transcript says so: two copies in the same moment cannot be told apart.
+/// account into `profile`: a transcript under the session's project folder that is not one
+/// of `known` (the ids there before the client was asked), written since `since`, whose
+/// first record says the signed-in account owns it by login
+/// (`{"type":"session-owner","via":"login","sessionId":<its id>}`). An earlier copy keeps
+/// that record, so only a new id counts. `None` unless exactly one transcript qualifies:
+/// two copies in the same moment, by this session and another, cannot be told apart.
 pub fn find_copied_conversation(
     profile: &Path,
     cwd: &str,
     original: &str,
+    known: &std::collections::BTreeSet<String>,
     since: SystemTime,
 ) -> Option<String> {
     use std::io::{BufRead, Read};
@@ -194,7 +212,7 @@ pub fn find_copied_conversation(
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix(".jsonl"))
-            .filter(|id| *id != original && is_conversation_id(id))
+            .filter(|id| *id != original && !known.contains(*id) && is_conversation_id(id))
         else {
             continue;
         };
@@ -704,7 +722,11 @@ mod tests {
                 r#"{{"type":"session-owner","accountUuid":"u","organizationUuid":"o"{via},"sessionId":"{id}"}}"#
             ) + "\n{\"type\":\"user\"}\n"
         };
-        assert_eq!(find_copied_conversation(&root, cwd, original, since), None);
+        let mut known = std::collections::BTreeSet::new();
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
         // The original, owned by the account that started it, and older transcripts.
         write_at(
             &conversation_path(&root, cwd, original),
@@ -717,7 +739,10 @@ mod tests {
             &owner(old, r#","via":"login""#),
             4_000,
         );
-        assert_eq!(find_copied_conversation(&root, cwd, original, since), None);
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
         // The copy.
         write_at(
             &conversation_path(&root, cwd, branch),
@@ -725,7 +750,7 @@ mod tests {
             6_000,
         );
         assert_eq!(
-            find_copied_conversation(&root, cwd, original, since).as_deref(),
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
             Some(branch)
         );
         // A record for another id, or a first record of another kind, is not a copy.
@@ -741,7 +766,7 @@ mod tests {
             6_000,
         );
         assert_eq!(
-            find_copied_conversation(&root, cwd, original, since).as_deref(),
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
             Some(branch)
         );
         // Two copies at once cannot be told apart.
@@ -750,7 +775,17 @@ mod tests {
             &owner(other, r#","via":"login""#),
             6_000,
         );
-        assert_eq!(find_copied_conversation(&root, cwd, original, since), None);
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since),
+            None
+        );
+        // A copy that was there before the question, written to since, is not this one.
+        known.insert(other.to_string());
+        assert_eq!(
+            find_copied_conversation(&root, cwd, original, &known, since).as_deref(),
+            Some(branch)
+        );
+        assert_eq!(conversation_ids(&root, cwd).len(), 5);
     }
 
     fn write_at(path: &Path, body: &str, secs: u64) {

@@ -499,6 +499,9 @@ struct LivePty {
     copier: AccountCopier,
     /// Looks for the conversation the client made when it copied one to this account.
     copy_watch: Option<CopyWatch>,
+    /// The conversations the profile held for this folder at launch, for a launch that
+    /// resumes one: the copy is the one that was not there.
+    known_conversations: Option<std::collections::BTreeSet<String>>,
 }
 
 /// How long after the copy its new conversation is looked for, and how often.
@@ -510,6 +513,7 @@ const COPY_WATCH_EVERY: Duration = Duration::from_millis(500);
 struct CopyWatch {
     profile: PathBuf,
     original: String,
+    known: std::collections::BTreeSet<String>,
     since: SystemTime,
     until: Instant,
     next: Instant,
@@ -660,6 +664,7 @@ impl LivePty {
             blocked_handoff: None,
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
+            known_conversations: None,
         })
     }
 
@@ -689,10 +694,12 @@ impl LivePty {
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.native_id.clone()
             && let Some(profile) = provider_config_dir(&self.account, ProviderKind::Claude)
+            && let Some(known) = self.known_conversations.take()
         {
             self.copy_watch = Some(CopyWatch {
                 profile,
                 original,
+                known,
                 // A file system that keeps whole seconds can date the copy before Enter.
                 since: at.checked_sub(Duration::from_secs(2)).unwrap_or(at),
                 until: now + COPY_WATCH_FOR,
@@ -705,8 +712,13 @@ impl LivePty {
             return None;
         }
         watch.next = now + COPY_WATCH_EVERY;
-        let copy =
-            claude::find_copied_conversation(&watch.profile, cwd, &watch.original, watch.since)?;
+        let copy = claude::find_copied_conversation(
+            &watch.profile,
+            cwd,
+            &watch.original,
+            &watch.known,
+            watch.since,
+        )?;
         watch.found = true;
         self.native_id = Some(copy.clone());
         Some(copy)
@@ -2511,10 +2523,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
-        let login = (lease.provider == ProviderKind::Claude
-            && claude::resumed_conversation(&spec.argv).is_some())
-        .then(|| claude_login(&account))
-        .flatten();
+        let resumes = lease.provider == ProviderKind::Claude
+            && claude::resumed_conversation(&spec.argv).is_some();
+        let login = resumes.then(|| claude_login(&account)).flatten();
+        // Taken before the client starts, so a copy made by this launch is the one id the
+        // profile did not hold.
+        let known = resumes
+            .then(|| provider_config_dir(&account, ProviderKind::Claude))
+            .flatten()
+            .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
         let mut pty = LivePty::spawn(
             &spec,
             account,
@@ -2532,6 +2549,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             pty.started,
             self.config.pace,
         );
+        pty.known_conversations = known;
         Ok(pty)
     }
 
@@ -2744,7 +2762,7 @@ fn wait_for_replacement_admission(
         rep.answer_copy(now, view.account_copy.as_ref(), false);
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
-            if rep.copier.left_to_person().is_some() {
+            if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
                 return AdmissionResult::TimedOut;
             }
             continue;

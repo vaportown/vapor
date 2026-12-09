@@ -2490,10 +2490,6 @@ mod unix_e2e {
         );
     }
 
-    /// Every test in this file. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list. It starts the tests in this
-    /// order, so the list runs from slowest to fastest: a long test started last would
-    /// keep the binary running after the others finish.
     /// Claude Code's question about a conversation another account started, or its
     /// confirmation, with the pointer on choice `pointer`, under the end of a conversation a
     /// limit stopped. That end carries the client's offer of usage credits, as it did live.
@@ -2773,6 +2769,10 @@ mod unix_e2e {
         }
     }
 
+    /// Every test in this file. The harness at the top refuses to run while a
+    /// `real_pty_` function here is missing from this list. It starts the tests in this
+    /// order, so the list runs from slowest to fastest: a long test started last would
+    /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
