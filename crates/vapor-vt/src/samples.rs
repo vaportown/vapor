@@ -57,6 +57,18 @@ pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HRequesting permissi
 /// [`crate::read_approval_request`]. Allowing it once takes Enter.
 pub const CLAUDE_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Bash command\r\n Write a marker file\r\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n echo vapor-ok > /tmp/x\r\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and always allow access to /tmp\r\n   3. No\r\n Tab to amend · Esc to cancel";
 
+/// Claude Code asking about a resumed conversation another account started, signed in as
+/// [`LOGIN`], pointer on "Exit Claude Code": read by [`crate::read_account_copy_question`].
+/// Copying takes Down, Down, then Enter.
+pub const CLAUDE_ACCOUNT_COPY_QUESTION: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  This session belongs to another account\r\n\r\n  Started as    another account\r\n  Logged in as  user@example.com\r\n\r\n  ❯ Exit Claude Code\r\n    Change login\r\n    Copy to user@example.com and continue\r\n\r\n  Enter to confirm · Esc to exit";
+
+/// Claude Code asking to confirm the copy to [`LOGIN`], pointer on "Go Back": read by
+/// [`crate::read_account_copy_question`]. Continuing takes Up, then Enter.
+pub const CLAUDE_ACCOUNT_COPY_CONFIRM: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  Copy this session to user@example.com?\r\n\r\n  Continuing this conversation in a new account shares\r\n  its history, including the files that Claude read,\r\n  with that account.\r\n\r\n    Continue\r\n  ❯ Go Back\r\n\r\n  Enter to confirm · Esc to cancel";
+
+/// The account the account-copy samples are signed in to.
+pub const LOGIN: &str = "user@example.com";
+
 /// The command [`CLAUDE_COMMAND_APPROVAL`] asks to run.
 pub const APPROVAL_COMMAND: &str = "echo vapor-ok > /tmp/x";
 
@@ -193,6 +205,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_account_copy_samples_name_the_account_and_the_next_key() {
+        use crate::{AccountCopyStage, offers_paid_usage, read_account_copy_question};
+        for (frame, stage, step) in [
+            (
+                CLAUDE_ACCOUNT_COPY_QUESTION,
+                AccountCopyStage::OtherAccount,
+                FolderStep::MoveDown,
+            ),
+            (
+                CLAUDE_ACCOUNT_COPY_CONFIRM,
+                AccountCopyStage::ConfirmCopy,
+                FolderStep::MoveUp,
+            ),
+        ] {
+            let screen = shown(frame);
+            let question = read_account_copy_question(&screen).expect(frame);
+            assert_eq!(question.stage, stage);
+            assert!(question.copies_to(LOGIN));
+            assert_eq!(question.next_step(), step);
+            // Neither is another state, a folder question or a paid menu.
+            assert_eq!(
+                classify(ProviderKind::ClaudeCode, &screen),
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+            );
+            assert_eq!(
+                read_folder_question(ProviderKind::ClaudeCode, &screen),
+                None
+            );
+            assert!(!offers_paid_usage(&screen));
+        }
+        // No other sample is read as either question.
+        for (_, frame, _) in samples() {
+            assert_eq!(read_account_copy_question(&shown(frame)), None, "{frame}");
         }
     }
 

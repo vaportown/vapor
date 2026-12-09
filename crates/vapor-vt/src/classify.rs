@@ -129,6 +129,14 @@ pub fn offers_paid_usage(screen: &VtScreen) -> bool {
 /// [`offers_paid_usage`] for screen lines read directly.
 #[must_use]
 pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
+    // Claude Code's question about copying a conversation from another account is drawn
+    // under the conversation it resumes, which a usage limit often ended with the
+    // client's offer of credits. Its reader takes only its own three or two choices, none
+    // of them paid, as the last block on the screen: the rows above its rule are
+    // conversation, not choices.
+    if crate::account_copy::read(lines, None).is_some() {
+        return false;
+    }
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };

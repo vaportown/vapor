@@ -968,8 +968,11 @@ USAGE:
         [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
-      Neither happens in a client you have typed into. Switch them off with the flags
-      above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      A Claude conversation resumed on another harness is copied to it when Claude asks,
+      and only to the login that harness's profile is signed in to.
+      None of this happens in a client you have typed into. Switch the questions off with
+      --no-auto-approve or VAPOR_AUTO_APPROVE=0, and retries with --no-auto-continue or
+      VAPOR_AUTO_CONTINUE=0.
       When the client asks permission to run a command, edit a file or fetch a page,
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off

@@ -25,9 +25,13 @@ registered that way stays watch only until it is cancelled.
 
 Without a number or URL, the pull request is the one `gh pr view` finds for the
 branch in this folder. --list prints this host's landings. --cancel stops
-watching the landing this session registered, or the pull request it names.
-If this command fails, watch the checks with `gh pr checks --watch`.
-See docs/landing.md.";
+watching the landing this session registered, or the pull request it names,
+recalls the merge vapord queued for it, and prints what became of that merge.
+
+A session whose wrapper started before Vapor 0.7.8 receives no lines. The
+landing is registered and merges all the same, and this command says to watch
+the checks yourself. If this command fails, watch them with
+`gh pr checks --watch`. See docs/landing.md.";
 
 const USE: &str = "Run `vapor land --help` for the forms.";
 const FALLBACK: &str = "Watch the checks yourself with `gh pr checks --watch`.";
@@ -329,6 +333,12 @@ fn line(landing: &Value) -> String {
         out.push_str("  ");
         out.push_str(&detail);
     }
+    if landing["cancelling"] == true {
+        out.push_str("  cancelling");
+    }
+    if landing["cannot_message"] == true {
+        out.push_str("  cannot message its session");
+    }
     out
 }
 
@@ -370,23 +380,77 @@ fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String
     }
 }
 
-/// What a cancel prints: the landing as it is left, or, for a 202, that the
-/// read in flight ends it. A merge that read was already queueing is the
-/// forge's by then, so the sentence names the command that withdraws one.
-fn cancelled(status: u16, left: &Value) -> String {
-    if status == 202 || running(left) {
-        let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
-        let pr = left["pr"].as_u64().unwrap_or(0);
-        format!(
-            "vapord stops watching when the read in progress ends: {}\nA merge that was being queued at this moment cannot be recalled. To withdraw a queued merge, run `gh pr merge --disable-auto {pr} -R {repo}`.",
+/// How long a cancel waits for a landing the daemon could not end at once. The
+/// daemon ends it after the step in flight and the recall of its merge, which a
+/// forge that answers takes a few seconds. A forge that does not answer can
+/// hold it for seven `gh` calls of 20 seconds each: four reads, the call that
+/// queues the merge, and the two calls of the recall. The wait does not cover
+/// that: the daemon stores the cancel and carries it out without the command,
+/// which then prints what is left to happen.
+const CANCEL_WAIT: Duration = Duration::from_secs(45);
+const CANCEL_POLL: Duration = Duration::from_millis(500);
+
+/// The landing `id` once it is over, or as it stands when [`CANCEL_WAIT`] passed
+/// or the daemon stopped answering.
+async fn ended(client: &VaporClient, id: &str, mut left: Value) -> Value {
+    let until = tokio::time::Instant::now() + CANCEL_WAIT;
+    while running(&left) && tokio::time::Instant::now() < until {
+        tokio::time::sleep(CANCEL_POLL).await;
+        let Ok((_, list)) = exchange(client, "GET", "/v1/landings", None).await else {
+            break;
+        };
+        let found = list
+            .as_array()
+            .and_then(|list| list.iter().find(|l| l["id"] == id));
+        match found {
+            Some(found) => left = found.clone(),
+            None => break,
+        }
+    }
+    left
+}
+
+/// What a cancel prints: the landing as it is left, and what became of a merge
+/// queued for it. `merging` says the landing showed a queued merge before the
+/// cancel. A daemon that recalled nothing leaves that merge on the forge, so the
+/// sentence names the command that withdraws it.
+fn cancelled(left: &Value, merging: bool) -> String {
+    let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
+    let pr = left["pr"].as_u64().unwrap_or(0);
+    let by_hand = format!("`gh pr merge --disable-auto {pr} -R {repo}`");
+    if running(left) {
+        // Only a daemon that says it stored the cancel is said to have: one
+        // from before that keeps it in memory and recalls no merge.
+        let how = if left["cancelling"] == true {
+            "The cancel is stored. vapord ends the landing when its call to the forge ends, or when it next starts, and recalls a merge it queued."
+        } else {
+            "vapord ends the landing when its call to the forge ends."
+        };
+        return format!(
+            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
             line(left)
-        )
-    } else {
-        format!("Stopped watching: {}", line(left))
+        );
+    }
+    let stopped = format!("Stopped watching: {}", line(left));
+    match left["merge_recall"].as_str() {
+        Some("recalled") => format!(
+            "{stopped}\nThe merge vapord queued is recalled. The pull request does not merge on its own."
+        ),
+        Some("merged") => {
+            format!("{stopped}\nThe pull request merged before the queued merge could be recalled.")
+        }
+        Some(_) => format!(
+            "{stopped}\nvapord could not recall the merge it queued, so the pull request can merge when its checks pass. To withdraw the merge, run {by_hand}."
+        ),
+        None if merging => format!(
+            "{stopped}\nA queued merge may remain on the pull request. To withdraw it, run {by_hand}."
+        ),
+        None => stopped,
     }
 }
 
-/// What a registration prints.
+/// What a registration prints. A landing whose session cannot be messaged is
+/// registered all the same, and the second line says to watch the checks.
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
     let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
@@ -395,9 +459,22 @@ fn registered(reply: &Value) -> String {
     } else {
         format!("vapord is watching {url} and queues the merge when the required checks pass.")
     };
+    if landing["cannot_message"] == true {
+        let repo = terminal_safe(landing["repo"].as_str().unwrap_or(""));
+        let pr = landing["pr"].as_u64().unwrap_or(0);
+        return format!(
+            "{first}\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`. A session started again receives the lines."
+        );
+    }
     format!(
         "{first}\nEnd your turn. A line arrives in this session if a check fails and when the pull request merges."
     )
+}
+
+/// Whether this session's wrapper said it types the lines the daemon holds for
+/// the session. A wrapper from before the marker leaves it unset.
+fn types_lines(marker: Option<String>) -> bool {
+    marker.is_some_and(|value| !value.trim().is_empty())
 }
 
 /// Runs `vapor land ...` and returns the exit code.
@@ -423,10 +500,15 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             };
             let client = VaporClient::from_env()?;
             let (_, list) = exchange(&client, "GET", &list, None).await?;
-            let id = pick(list.as_array().map_or(&[], Vec::as_slice), target.as_ref())?;
+            let list = list.as_array().map_or(&[][..], Vec::as_slice);
+            let id = pick(list, target.as_ref())?;
+            let merging = list
+                .iter()
+                .any(|l| l["id"] == id.as_str() && l["phase"] == "merging");
             let path = format!("/v1/landings/{id}");
-            let (status, left) = exchange(&client, "DELETE", &path, None).await?;
-            println!("{}", cancelled(status, &left));
+            let (_, left) = exchange(&client, "DELETE", &path, None).await?;
+            let left = ended(&client, &id, left).await;
+            println!("{}", cancelled(&left, merging));
         }
         Plan::Land {
             target,
@@ -447,6 +529,9 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if let Some(record) = record {
                 body["task_id"] = record.into();
+            }
+            if types_lines(std::env::var(crate::swap::SESSION_LINES_ENV).ok()) {
+                body["types_lines"] = true.into();
             }
             let client = VaporClient::from_env().map_err(failed)?;
             let (_, reply) = exchange(&client, "POST", "/v1/landings", Some(&body))
@@ -619,13 +704,8 @@ mod tests {
 
         let left = json!({"repo": "a/b", "pr": 1, "phase": "abandoned", "detail": "cancelled"});
         assert_eq!(
-            cancelled(200, &left),
+            cancelled(&left, false),
             "Stopped watching: a/b#1  abandoned  0/0 checks  cancelled"
-        );
-        let busy = json!({"repo": "a/b", "pr": 1, "phase": "checking"});
-        assert_eq!(
-            cancelled(202, &busy),
-            "vapord stops watching when the read in progress ends: a/b#1  checking  0/0 checks\nA merge that was being queued at this moment cannot be recalled. To withdraw a queued merge, run `gh pr merge --disable-auto 1 -R a/b`."
         );
         // The guard's refusals are JSON; older answers are text.
         assert_eq!(
@@ -633,6 +713,94 @@ mod tests {
             "send the local token"
         );
         assert_eq!(reason(" plain text\n"), "plain text");
+    }
+
+    #[test]
+    fn a_cancel_says_what_became_of_the_queued_merge() {
+        let left = |recall: Option<&str>, detail: &str| {
+            let mut left = json!({"repo": "a/b", "pr": 1, "phase": "abandoned", "detail": detail});
+            if let Some(recall) = recall {
+                left["merge_recall"] = recall.into();
+            }
+            left
+        };
+        let stopped = "Stopped watching: a/b#1  abandoned  0/0 checks  cancelled";
+        let by_hand = "run `gh pr merge --disable-auto 1 -R a/b`.";
+        assert_eq!(
+            cancelled(&left(Some("recalled"), "cancelled; merge recalled"), true),
+            format!(
+                "{stopped}; merge recalled\nThe merge vapord queued is recalled. The pull request does not merge on its own."
+            )
+        );
+        assert_eq!(
+            cancelled(
+                &left(Some("merged"), "cancelled; the pull request merged first"),
+                true
+            ),
+            format!(
+                "{stopped}; the pull request merged first\nThe pull request merged before the queued merge could be recalled."
+            )
+        );
+        // A recall that failed, and an outcome a later daemon adds, name the command.
+        for recall in ["failed", "unknown"] {
+            let said = cancelled(&left(Some(recall), "cancelled"), false);
+            assert!(
+                said.contains("could not recall") && said.ends_with(by_hand),
+                "{said}"
+            );
+        }
+        // A merge the landing did not queue, or a daemon from before the recall.
+        let theirs = cancelled(&left(None, "cancelled"), true);
+        assert_eq!(
+            theirs,
+            format!(
+                "{stopped}\nA queued merge may remain on the pull request. To withdraw it, {by_hand}"
+            )
+        );
+        // The daemon did not end the landing within the wait.
+        let busy = json!({"repo": "a/b", "pr": 1, "phase": "merging", "cancelling": true});
+        let said = cancelled(&busy, true);
+        assert!(
+            said.starts_with(
+                "vapord has not finished cancelling: a/b#1  merging  0/0 checks  cancelling\nThe cancel is stored."
+            ),
+            "{said}"
+        );
+        assert!(said.ends_with(by_hand), "{said}");
+        // A daemon from before the stored cancel is not said to have stored it.
+        let older = json!({"repo": "a/b", "pr": 1, "phase": "merging"});
+        let said = cancelled(&older, true);
+        assert!(
+            said.starts_with(
+                "vapord has not finished cancelling: a/b#1  merging  0/0 checks\nvapord ends the landing when its call to the forge ends. `vapor land --list`"
+            ),
+            "{said}"
+        );
+        assert!(
+            !said.contains("stored") && said.ends_with(by_hand),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_messaged_is_told_to_watch_the_checks() {
+        let reply = json!({"created": true, "landing": {
+            "url": "https://github.com/a/b/pull/7", "repo": "a/b", "pr": 7, "merge": true,
+            "cannot_message": true,
+        }});
+        assert_eq!(
+            registered(&reply),
+            "vapord is watching https://github.com/a/b/pull/7 and queues the merge when the required checks pass.\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks 7 -R a/b --watch --required --fail-fast`. A session started again receives the lines."
+        );
+        let listed = json!({"repo": "a/b", "pr": 7, "phase": "checking", "cannot_message": true});
+        assert_eq!(
+            line(&listed),
+            "a/b#7  checking  0/0 checks  cannot message its session"
+        );
+        // The wrapper's marker: set and not empty.
+        assert!(types_lines(Some("1".into())));
+        assert!(!types_lines(None) && !types_lines(Some(String::new())));
+        assert!(!types_lines(Some(" ".into())));
     }
 
     #[test]
