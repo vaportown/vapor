@@ -1424,20 +1424,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rex_binary_is_the_first_executable_candidate_path_before_the_app_bundle() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("vapor-rex-select-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (first, second) = (dir.join("a"), dir.join("b"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         // The first PATH entry holds a `rex` that is not executable; the second a real one.
-        std::fs::write(first.join("rex"), "not a program").unwrap();
-        std::fs::set_permissions(first.join("rex"), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        std::fs::write(second.join("rex"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(second.join("rex"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        vapor_test_support::write_executable(first.join("rex"), "not a program", 0o644);
+        vapor_test_support::write_executable(second.join("rex"), "#!/bin/sh\n", 0o755);
 
         let path_var = std::env::join_paths([&first, &second]).unwrap();
         let candidates = rex_binary_candidates(Some(&path_var));
@@ -1547,8 +1541,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cli_rex_client_list_sessions_inspects_and_focus_skips_cli_clients() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir =
             std::env::temp_dir().join(format!("vapor-rex-client-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1585,8 +1577,7 @@ esac
 "#,
             log = log_file.display()
         );
-        std::fs::write(&fake_rex, script).unwrap();
-        std::fs::set_permissions(&fake_rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        vapor_test_support::write_executable(&fake_rex, script, 0o755);
 
         let client = CliRexClient::with_binary(fake_rex);
         let sessions = client.list_sessions().expect("list_sessions");
@@ -1626,7 +1617,6 @@ esac
     }
     #[cfg(unix)]
     fn fake_rex(label: &str, script: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
@@ -1634,8 +1624,11 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("rex");
-        std::fs::write(&bin, script.replace("{dir}", &dir.to_string_lossy())).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        vapor_test_support::write_executable(
+            &bin,
+            script.replace("{dir}", &dir.to_string_lossy()),
+            0o755,
+        );
         (dir, bin)
     }
 

@@ -36,6 +36,7 @@ serde_json = { workspace = true }
 nix = { version = "0.28", features = ["signal", "process"] }
 
 [dev-dependencies]
+vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
 vapor-store = { workspace = true, features = ["test-template"] }

@@ -1418,13 +1418,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
-        fs::write(&path, body).expect("write mock codex script");
-        let mut perms = fs::metadata(&path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod +x");
+        vapor_test_support::write_executable(&path, body, 0o755);
         path
     }
 

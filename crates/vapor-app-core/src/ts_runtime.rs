@@ -1,4 +1,27 @@
 //! Isolated QuickJS-NG interpreters for user-authored TypeScript presentations.
+//!
+//! Every evaluation runs in a fresh runtime on the calling thread, under these limits:
+//! - Steps: QuickJS calls the interrupt handler every 10,000 interpreter steps, and the
+//!   evaluation stops at its `max_fuel / 10,000`-th call (40,000 steps by default).
+//! - Time: at each of those calls it also stops once the evaluating thread has spent
+//!   50 ms of CPU time (`DEFAULT_SLOT_TIMEOUT`), or 1 s of wall time has passed
+//!   (`WALL_BACKSTOP`), whichever comes first. Where the thread's CPU time cannot be read
+//!   (another platform, or a failed clock call), the 50 ms counts wall time instead.
+//!   Both are read only at those calls, so an evaluation can pass either limit by one
+//!   stretch of up to 10,000 steps and the builtins and host calls they make. That
+//!   overrun is bounded in work, not in time: on a thread that gets little CPU it can
+//!   take longer than the limit itself.
+//! - Memory: 64 MB of heap per runtime (`DEFAULT_MAX_MEMORY_BYTES`).
+//! - Blocking: none is possible. There is no I/O or timer, `Atomics.wait` is refused, and
+//!   promise jobs left by the evaluated expression are never run (tests pin both).
+//!
+//! The limits apply to each plugin evaluation, not to a call into the app core. A call
+//! that evaluates several plugins (a slot, a registration) holds the `CoreInner` lock
+//! while it evaluates them one after another: at worst, the number of plugins times
+//! (1 s + the overrun above).
+//!
+//! In `vapord` each evaluation also runs in the `vapor-plugin-host` helper, which the
+//! daemon stops after 3 s for rendering and naming.
 use crate::{
     icons::generate_procedural_icon_png, ts_strip::strip_typescript,
     wasm_compute::WasmComputeInstance,
@@ -11,9 +34,10 @@ use vapor_proto::{
     NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode, WorkspacePage, valid_workspace_page_id,
 };
 
-/// Default instruction-fuel cap per UI slot evaluation (`<= 50 ms`).
+/// Default step cap per UI slot evaluation: 40,000 interpreter steps.
 pub const DEFAULT_SLOT_FUEL: u64 = 40_000;
-/// Default wall-clock deadline per UI slot evaluation (`50 ms`).
+/// Default time budget per UI slot evaluation (`50 ms`), counted in the CPU time of the
+/// thread that evaluates the plugin (see [`Budget`]).
 pub const DEFAULT_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
 /// Default heap memory cap per isolate (`64 MB`).
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -223,6 +247,119 @@ globalThis.WebAssembly = Object.freeze({instantiate(bytes) {
 }});
 "#;
 
+/// Wall time after which an evaluation stops however little CPU it has used, so a
+/// starved evaluation in the app's process does not hold the core's lock for long.
+pub const WALL_BACKSTOP: Duration = Duration::from_secs(1);
+
+/// Which time limit stopped an evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The step or CPU-time budget.
+    Budget,
+    /// The wall-clock backstop.
+    Wall,
+}
+
+/// The clocks a [`Budget`] reads: the evaluating thread's CPU time, if the platform
+/// reports it, and wall time since an arbitrary origin.
+#[derive(Clone, Copy)]
+struct Clocks {
+    cpu: fn() -> Option<Duration>,
+    wall: fn() -> Duration,
+}
+
+impl Clocks {
+    const SYSTEM: Self = Self {
+        cpu: thread_cpu_time,
+        wall: wall_time,
+    };
+}
+
+/// The time a plugin evaluation has spent, counted in its thread's CPU time where the
+/// platform reports it. A plugin cannot wait or block (no I/O, no timers, and
+/// `Atomics.wait` is refused), so its wall time beyond that CPU time is only the system
+/// running other work; counting wall time failed plugins on a loaded machine that had
+/// done less than their budget. Where thread CPU time is unavailable, wall time is used.
+/// Past [`WALL_BACKSTOP`] of wall time it is spent whatever the CPU time.
+struct Budget {
+    limit: Duration,
+    clocks: Clocks,
+    cpu: Option<Duration>,
+    wall: Duration,
+}
+
+impl Budget {
+    fn start(limit: Duration, clocks: Clocks) -> Self {
+        Self {
+            limit,
+            clocks,
+            cpu: (clocks.cpu)(),
+            wall: (clocks.wall)(),
+        }
+    }
+
+    fn spent(&self) -> Option<Cut> {
+        let wall = (self.clocks.wall)().saturating_sub(self.wall);
+        if wall >= WALL_BACKSTOP {
+            return Some(Cut::Wall);
+        }
+        let used = match (self.cpu, (self.clocks.cpu)()) {
+            (Some(start), Some(now)) => now.saturating_sub(start),
+            _ => wall,
+        };
+        (used >= self.limit).then_some(Cut::Budget)
+    }
+}
+
+fn wall_time() -> Duration {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed()
+}
+
+#[cfg(unix)]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    (rc == 0).then(|| Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// A plugin evaluation that failed: which plugin, and what stopped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginFailure {
+    pub plugin: String,
+    pub cause: &'static str,
+}
+
+impl PluginFailure {
+    /// The kind of limit or error in an evaluation's error, without its details, which
+    /// can hold text from the plugin or its input.
+    pub fn cause_of(error: &str) -> &'static str {
+        if error == BUDGET_EXCEEDED {
+            "the step or CPU-time budget"
+        } else if error == WALL_BACKSTOP_EXCEEDED {
+            "the wall-clock backstop"
+        } else if error.contains("memory limit") {
+            "the memory cap"
+        } else {
+            "a script error"
+        }
+    }
+}
+
+/// The message for an evaluation the backstop stopped.
+pub const WALL_BACKSTOP_EXCEEDED: &str = "plugin wall-clock backstop exceeded";
+/// The message for an evaluation the step or CPU-time budget stopped.
+pub const BUDGET_EXCEEDED: &str = "plugin fuel limit or deadline exceeded";
+
 fn run(
     limits: TsSandboxLimits,
     plugin: Option<&str>,
@@ -230,20 +367,37 @@ fn run(
     arg: &Value,
     key: &str,
 ) -> Result<Value, String> {
+    run_with(limits, plugin, expression, arg, key, Clocks::SYSTEM)
+}
+
+fn run_with(
+    limits: TsSandboxLimits,
+    plugin: Option<&str>,
+    expression: &str,
+    arg: &Value,
+    key: &str,
+    clocks: Clocks,
+) -> Result<Value, String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(limits.max_memory_bytes.min(DEFAULT_MAX_MEMORY_BYTES));
     rt.set_max_stack_size(256 * 1024);
-    let until = Instant::now() + limits.timeout.min(DEFAULT_SLOT_TIMEOUT);
+    let budget = Budget::start(limits.timeout.min(DEFAULT_SLOT_TIMEOUT), clocks);
     let mut interrupts = limits.max_fuel.div_ceil(10_000).max(1);
-    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 0: running; 1: the step or CPU budget stopped it; 2: the wall backstop did.
+    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let hit = exhausted.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
         interrupts = interrupts.saturating_sub(1);
-        let stop = interrupts == 0 || Instant::now() >= until;
-        if stop {
-            hit.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cut = if interrupts == 0 {
+            Some(Cut::Budget)
+        } else {
+            budget.spent()
+        };
+        if let Some(cut) = cut {
+            let code = if cut == Cut::Wall { 2 } else { 1 };
+            hit.store(code, std::sync::atomic::Ordering::Relaxed);
         }
-        stop
+        cut.is_some()
     })));
     let ctx = Context::full(&rt).map_err(|_| "QuickJS memory limit exceeded".to_owned())?;
     let result = ctx.with(|ctx| -> rquickjs::Result<String> {
@@ -282,8 +436,10 @@ fn run(
     });
     result
         .map_err(|e| {
-            if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
-                return "plugin fuel limit or deadline exceeded".into();
+            match exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                1 => return BUDGET_EXCEEDED.into(),
+                2 => return WALL_BACKSTOP_EXCEEDED.into(),
+                _ => {}
             }
             let reason = ctx.with(|ctx| {
                 if e.is_exception() {
@@ -421,15 +577,32 @@ impl TsPluginEngine {
         run(limits, None, &strip_typescript(src)?, &Value::Null, "")
     }
     pub fn evaluate_name_task(&self, arg: &Value) -> Result<Option<NameTaskOutput>, String> {
+        self.evaluate_name_task_reporting(arg, &mut Vec::new())
+    }
+
+    /// [`Self::evaluate_name_task`], adding to `failed` each plugin that could not run and
+    /// the kind of limit or error that stopped it (never its source or its input).
+    pub fn evaluate_name_task_reporting(
+        &self,
+        arg: &Value,
+        failed: &mut Vec<PluginFailure>,
+    ) -> Result<Option<NameTaskOutput>, String> {
         for p in self.plugins.iter().rev().filter(|p| p.permits("name_task")) {
-            let Ok(out) = run(
+            let out = match run(
                 p.limits,
                 Some(&p.js),
                 "__plugin.nameTask?.(__arg)",
                 &p.input(arg),
                 "",
-            ) else {
-                continue;
+            ) {
+                Ok(out) => out,
+                Err(error) => {
+                    failed.push(PluginFailure {
+                        plugin: p.id.clone(),
+                        cause: PluginFailure::cause_of(&error),
+                    });
+                    continue;
+                }
             };
             if out.is_null() {
                 continue;
@@ -575,6 +748,147 @@ impl TsPluginEngine {
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CPU: Cell<Option<Duration>> = const { Cell::new(Some(Duration::ZERO)) };
+        static WALL: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        // Wall time added at every read, to drive a running evaluation's clock.
+        static WALL_STEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    fn fake_cpu() -> Option<Duration> {
+        CPU.get()
+    }
+    fn fake_wall() -> Duration {
+        WALL.set(WALL.get() + WALL_STEP.get());
+        WALL.get()
+    }
+    const FAKE: Clocks = Clocks {
+        cpu: fake_cpu,
+        wall: fake_wall,
+    };
+    fn set(cpu: Option<Duration>, wall: Duration) {
+        CPU.set(cpu);
+        WALL.set(wall);
+    }
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    // The budget counts the plugin's own work: time its thread spends paused by the
+    // system, as on a loaded machine, does not spend it, and work does.
+    #[test]
+    fn a_pause_does_not_spend_the_budget_and_work_does() {
+        set(Some(ms(7)), ms(100));
+        let budget = Budget::start(ms(50), FAKE);
+        set(Some(ms(7)), ms(100) + ms(900));
+        assert_eq!(budget.spent(), None, "900 ms paused spent a 50 ms budget");
+        set(Some(ms(56)), ms(100) + ms(900));
+        assert_eq!(budget.spent(), None);
+        set(Some(ms(57)), ms(100) + ms(900));
+        assert_eq!(budget.spent(), Some(Cut::Budget));
+    }
+
+    // However little CPU it gets, an evaluation stops at the wall backstop, and the
+    // reason says which limit stopped it.
+    #[test]
+    fn the_wall_backstop_stops_an_evaluation_that_gets_no_cpu() {
+        set(Some(Duration::ZERO), Duration::ZERO);
+        let budget = Budget::start(ms(50), FAKE);
+        set(Some(Duration::ZERO), WALL_BACKSTOP - ms(1));
+        assert_eq!(budget.spent(), None);
+        set(Some(Duration::ZERO), WALL_BACKSTOP);
+        assert_eq!(budget.spent(), Some(Cut::Wall));
+
+        set(Some(Duration::ZERO), Duration::ZERO);
+        WALL_STEP.set(ms(600));
+        let limits = TsSandboxLimits::default();
+        let stopped = run_with(limits, None, "while (true) {}", &Value::Null, "", FAKE);
+        WALL_STEP.set(Duration::ZERO);
+        assert_eq!(stopped.unwrap_err(), WALL_BACKSTOP_EXCEEDED);
+
+        set(Some(Duration::ZERO), Duration::ZERO);
+        let stopped = run_with(limits, None, "while (true) {}", &Value::Null, "", FAKE);
+        assert_eq!(stopped.unwrap_err(), BUDGET_EXCEEDED, "the step limit");
+    }
+
+    // Without the thread's CPU time, the budget counts wall time, as it did before.
+    #[test]
+    fn a_failed_cpu_clock_counts_wall_time() {
+        set(None, Duration::ZERO);
+        let budget = Budget::start(ms(50), FAKE);
+        set(None, ms(49));
+        assert_eq!(budget.spent(), None);
+        set(None, ms(50));
+        assert_eq!(budget.spent(), Some(Cut::Budget));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_thread_cpu_clock_reads_and_never_goes_back() {
+        let first = thread_cpu_time().expect("thread CPU time");
+        let second = thread_cpu_time().expect("thread CPU time");
+        assert!(second >= first);
+    }
+
+    // The CPU budget is sound only while a plugin cannot wait without using CPU. Both
+    // rest on the engine's defaults, so an engine upgrade must not change them silently.
+    // A namer stopped by a limit is reported by plugin and kind of limit, so the daemon
+    // can say why it used its built-in title.
+    #[test]
+    fn a_namer_stopped_by_a_limit_is_reported() {
+        let mut engine = TsPluginEngine::new();
+        engine
+            .register_ts_plugin(
+                "local/loop",
+                r#"export default definePlugin({id:"local/loop", nameTask(){ for (;;) {} }});"#,
+            )
+            .unwrap();
+        let mut failed = Vec::new();
+        let answer = engine.evaluate_name_task_reporting(&json!({}), &mut failed);
+        assert_eq!(answer, Ok(None));
+        assert_eq!(
+            failed,
+            vec![PluginFailure {
+                plugin: "local/loop".into(),
+                cause: "the step or CPU-time budget",
+            }]
+        );
+    }
+
+    #[test]
+    fn atomics_wait_is_refused() {
+        let waited = TsPluginEngine::eval_ts_to_json(
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)",
+            TsSandboxLimits::default(),
+        );
+        assert!(
+            waited
+                .as_ref()
+                .is_err_and(|e| e.contains("cannot block in this thread")),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_promise_job_left_by_the_expression_never_runs() {
+        set(Some(Duration::ZERO), Duration::ZERO);
+        let left = run_with(
+            TsSandboxLimits::default(),
+            None,
+            "globalThis.ran = false; Promise.resolve().then(() => { globalThis.ran = true; for (;;) {} }); globalThis.ran",
+            &Value::Null,
+            "",
+            FAKE,
+        );
+        assert_eq!(left, Ok(Value::Bool(false)));
     }
 }
 

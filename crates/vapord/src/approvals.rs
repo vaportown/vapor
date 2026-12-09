@@ -259,16 +259,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let old = dir.join("old-trail");
         let new = dir.join("new-trail");
-        std::fs::write(&old, "#!/bin/sh\nexit 2\n").unwrap();
-        std::fs::write(
+        vapor_test_support::write_executable(&old, "#!/bin/sh\nexit 2\n", 0o755);
+        vapor_test_support::write_executable(
             &new,
             "#!/bin/sh\n[ \"$1\" = record-approvals ] && exit 0\nexit 2\n",
-        )
-        .unwrap();
-        for path in [&old, &new] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            0o755,
+        );
         assert_eq!(has_record_approvals(&old).await, Probe::Lacks);
         assert_eq!(has_record_approvals(&new).await, Probe::Has);
         let _ = std::fs::remove_dir_all(&dir);

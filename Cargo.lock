@@ -4149,6 +4149,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-test-support",
  "vapor-tui",
  "vapor-vt",
 ]
@@ -4163,6 +4164,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "oxc_allocator",
  "oxc_codegen",
  "oxc_parser",
@@ -4252,6 +4254,7 @@ dependencies = [
  "vapor-core",
  "vapor-os",
  "vapor-proto",
+ "vapor-test-support",
 ]
 
 [[package]]
@@ -4308,6 +4311,13 @@ dependencies = [
  "vapor-events",
  "vapor-notify",
  "vapor-proto",
+]
+
+[[package]]
+name = "vapor-test-support"
+version = "0.7.8"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -4412,6 +4422,7 @@ dependencies = [
  "vapor-providers",
  "vapor-search",
  "vapor-store",
+ "vapor-test-support",
  "vapor-triggers",
  "webpki-roots 0.26.11",
 ]

@@ -46,6 +46,9 @@ oxc_codegen = "0.150"
 oxc_transformer = "0.150"
 unicode-normalization = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 # QuickJS ships generated headers for desktop targets. Generate bindings against
 # the selected Xcode SDK for both physical iPhones and the iOS Simulator.
 [target.'cfg(target_os = "ios")'.dependencies]

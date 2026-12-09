@@ -1384,7 +1384,11 @@ impl DaemonState {
                 Ok::<_, String>(answer)
             })
             .await;
-            if let Ok(Ok(mut answer)) = result {
+            let result = result.map_err(|e| e.to_string()).and_then(|r| r);
+            if let Err(cause) = &result {
+                crate::plugin_host::warn_name_fallback(cause);
+            }
+            if let Ok(mut answer) = result {
                 if answer.use_local_title
                     && !signals.prompt.trim().is_empty()
                     && builtin_session_name(&signals).is_none()

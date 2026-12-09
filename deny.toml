@@ -40,6 +40,7 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor-view" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-view-peers" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-os" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-test-support" },
 ]
 
 [bans]
