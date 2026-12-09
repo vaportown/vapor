@@ -167,6 +167,44 @@ pub fn rex_no_answer_error(err: &str) -> bool {
     err.contains(NO_ANSWER)
 }
 
+/// Whether `rex` said no server is running. With `--autostart=false` it starts none, so
+/// nothing is open in Rex.
+pub fn rex_not_running_error(err: &str) -> bool {
+    err.contains("no Rex server is running")
+}
+
+/// Shows a session in Rex in one `rex do` call: finds where its pane is now, focuses it,
+/// and asks the Rex app to show its session and tab. See the script for the steps.
+const FOCUS_SCRIPT: &str = include_str!("rex_focus.lua");
+
+/// What [`FOCUS_SCRIPT`] prints.
+#[derive(Debug, Default, serde::Deserialize)]
+struct FocusScriptAnswer {
+    /// Marks the answer as the script's own, whatever else a `rex` prints.
+    #[serde(default)]
+    vapor_focus: u8,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    session_label: Option<String>,
+    #[serde(default)]
+    window_id: Option<String>,
+    #[serde(default)]
+    block_id: Option<String>,
+    #[serde(default)]
+    focused_block: bool,
+    /// A Rex app showed the session.
+    #[serde(default)]
+    selected: bool,
+}
+
+/// Reads the script's answer. `None` when the output is not the script's, as from a
+/// `rex` that ran something else.
+fn parse_focus_script_answer(raw: &str) -> Option<FocusScriptAnswer> {
+    let answer: FocusScriptAnswer = serde_json::from_str(raw.trim()).ok()?;
+    (answer.vapor_focus == 1).then_some(answer)
+}
+
 impl CliRexClient {
     /// Creates a `CliRexClient` that discovers `rex` via `PATH` or `Rex.app`.
     pub fn new() -> Self {
@@ -500,10 +538,90 @@ impl RexClient for CliRexClient {
         rex_window: Option<&str>,
         rex_block: Option<&str>,
     ) -> Result<FocusTaskResponse, String> {
+        match self.focus_in_one_call(rex_session, rex_window, rex_block) {
+            Ok(Some(resp)) => Ok(resp),
+            // This `rex` could not run the script. Its commands still work.
+            Ok(None) => self.focus_by_steps(rex_session, rex_window, rex_block),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl CliRexClient {
+    /// The whole of [`RexClient::focus_block`] in one `rex` process. The steps it replaces
+    /// start five or more, one after another, and on a busy Mac each start can take
+    /// seconds.
+    ///
+    /// `Ok(None)` when this `rex` cannot run the script, so the caller goes step by step.
+    /// A `rex` that ran out of time is an error: more calls would run out of time too,
+    /// and saying the session is closed would be a guess.
+    fn focus_in_one_call(
+        &self,
+        rex_session: &str,
+        rex_window: Option<&str>,
+        rex_block: Option<&str>,
+    ) -> Result<Option<FocusTaskResponse>, String> {
+        let args = serde_json::json!({
+            "session": rex_session.trim(),
+            "window": rex_window.map(str::trim).unwrap_or_default(),
+            "block": rex_block.map(str::trim).unwrap_or_default(),
+        })
+        .to_string();
+        let raw = match self.query_rex(&["do", "-e", FOCUS_SCRIPT, "--args", &args]) {
+            Ok(raw) => raw,
+            Err(err) if rex_no_answer_error(&err) => {
+                return Err("Rex did not answer in time. Try again.".into());
+            }
+            // Nothing is open in a Rex that is not running.
+            Err(err) if rex_not_running_error(&err) => {
+                return Ok(Some(FocusTaskResponse {
+                    focused_block: false,
+                    needs_app_activate: true,
+                    rex_session: String::new(),
+                    rex_window: rex_window.map(ToString::to_string),
+                    rex_block: rex_block.map(ToString::to_string),
+                    rex_session_label: None,
+                }));
+            }
+            Err(_) => return Ok(None),
+        };
+        let Some(answer) = parse_focus_script_answer(&raw) else {
+            return Ok(None);
+        };
+        Ok(Some(FocusTaskResponse {
+            focused_block: answer.focused_block,
+            // The app shows the session only with Remote Control on in its settings.
+            // Otherwise the caller has to bring it forward.
+            needs_app_activate: !answer.selected,
+            rex_session: answer.session_id.unwrap_or_default(),
+            rex_window: answer
+                .window_id
+                .or_else(|| rex_window.map(ToString::to_string)),
+            rex_block: answer
+                .block_id
+                .or_else(|| rex_block.map(ToString::to_string)),
+            rex_session_label: answer.session_label,
+        }))
+    }
+
+    /// [`RexClient::focus_block`] with one `rex` command per step, for a `rex` that cannot
+    /// run [`FOCUS_SCRIPT`].
+    fn focus_by_steps(
+        &self,
+        rex_session: &str,
+        rex_window: Option<&str>,
+        rex_block: Option<&str>,
+    ) -> Result<FocusTaskResponse, String> {
         // What the task recorded can be stale (a label from before the session existed, a
         // closed block) or partial (a session started by hand only knows its block), so go
         // by what Rex has now.
-        let sessions = self.list_sessions().unwrap_or_default();
+        let sessions = match self.list_sessions() {
+            Ok(sessions) => sessions,
+            Err(err) if rex_no_answer_error(&err) => {
+                return Err("Rex did not answer in time. Try again.".into());
+            }
+            Err(_) => Vec::new(),
+        };
         let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
         let session_id = target.session_id.clone().unwrap_or_default();
 
@@ -564,7 +682,9 @@ pub struct FocusTarget {
 
 /// Finds a task in the live Rex sessions. The block is the most exact thing a task knows,
 /// so the session and window holding it win over what the task recorded; without it the
-/// session is matched by id, then by label, and the window by id, then by label.
+/// session is matched by id, then by label, and the window by id, then by label. A label
+/// counts only when one session, or one window of the session, has it: Rex allows two
+/// sessions with the same label, and the first of them is as likely the wrong one.
 pub fn locate_focus_target(
     sessions: &[RexSessionInfo],
     rex_session: &str,
@@ -594,20 +714,28 @@ pub fn locate_focus_target(
             }
         }
     }
+    /// The one item `matches` picks, or none when it picks several.
+    fn only<'a, T>(
+        items: impl Iterator<Item = &'a T>,
+        matches: impl Fn(&T) -> bool,
+    ) -> Option<&'a T> {
+        let mut found = items.filter(|item| matches(item));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
     let Some(sess) = session.and_then(|wanted| {
         sessions
             .iter()
             .find(|s| s.id == wanted)
-            .or_else(|| sessions.iter().find(|s| s.label == wanted))
+            .or_else(|| only(sessions.iter(), |s| s.label == wanted))
     }) else {
         return FocusTarget::default();
     };
     let win = window.and_then(|wanted| {
-        sess.windows.iter().find(|w| w.id == wanted).or_else(|| {
-            sess.windows
-                .iter()
-                .find(|w| w.label.as_deref() == Some(wanted))
-        })
+        sess.windows
+            .iter()
+            .find(|w| w.id == wanted)
+            .or_else(|| only(sess.windows.iter(), |w| w.label.as_deref() == Some(wanted)))
     });
     FocusTarget {
         session_id: Some(sess.id.clone()),
@@ -1096,7 +1224,9 @@ fn is_cli_client(item: &Value) -> bool {
     false
 }
 
-/// Parses `rex client ls --json` output and returns non-CLI (GUI/app) client IDs in order.
+/// Parses `rex client ls --json` output and returns non-CLI (GUI/app) client IDs. An app
+/// on this machine (a Unix socket peer) comes before an app on another device, which
+/// would switch a screen nobody here is looking at; otherwise the order is Rex's.
 pub fn parse_gui_client_ids(raw: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
         return Vec::new();
@@ -1108,6 +1238,7 @@ pub fn parse_gui_client_ids(raw: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut ids = Vec::new();
+    let mut elsewhere = Vec::new();
     for item in arr {
         // Current Rex describes a client under `info`; a connection without one is not a
         // window anyone looks at.
@@ -1118,15 +1249,24 @@ pub fn parse_gui_client_ids(raw: &str) -> Vec<String> {
         } else if item.get("principal").is_some() || is_cli_client(item) {
             continue;
         }
-        if let Some(id) = item
+        let Some(id) = item
             .get("client_id")
             .or_else(|| item.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-        {
-            ids.push(id.to_string());
+        else {
+            continue;
+        };
+        let transport = item
+            .get("principal")
+            .and_then(|principal| principal.get("transport"))
+            .and_then(Value::as_str);
+        match transport {
+            Some(transport) if transport != "unix" => elsewhere.push(id.to_string()),
+            _ => ids.push(id.to_string()),
         }
     }
+    ids.extend(elsewhere);
     ids
 }
 
@@ -1392,6 +1532,77 @@ mod tests {
         );
     }
 
+    /// Rex allows two sessions with one label, and Vapor labels a session after its
+    /// project. The first of them is as likely the wrong one, so a label that two share
+    /// finds neither; the pane still finds its own.
+    #[test]
+    fn a_label_two_sessions_share_finds_neither() {
+        let window = |id: &str, label: &str, block: &str| RexWindowInfo {
+            id: id.into(),
+            label: Some(label.into()),
+            block_ids: vec![block.into()],
+            slots: Vec::new(),
+        };
+        let session = |id: &str, windows: Vec<RexWindowInfo>| RexSessionInfo {
+            id: id.into(),
+            label: "vapor".into(),
+            cwd: None,
+            windows,
+        };
+        let sessions = vec![
+            session("session:one", vec![window("window:a", "main", "block:a")]),
+            session(
+                "session:two",
+                vec![
+                    window("window:b", "main", "block:b"),
+                    window("window:c", "main", "block:c"),
+                ],
+            ),
+        ];
+        assert_eq!(
+            locate_focus_target(&sessions, "vapor", Some("main"), None),
+            FocusTarget::default()
+        );
+        let by_block = locate_focus_target(&sessions, "vapor", Some("main"), Some("block:c"));
+        assert_eq!(by_block.session_id.as_deref(), Some("session:two"));
+        assert_eq!(by_block.window_id.as_deref(), Some("window:c"));
+
+        // By id the session is found; of its two tabs labelled alike, neither is picked.
+        let by_id = locate_focus_target(&sessions, "session:two", Some("main"), None);
+        assert_eq!(by_id.session_id.as_deref(), Some("session:two"));
+        assert_eq!(by_id.window_id, None);
+    }
+
+    #[test]
+    fn a_rex_app_on_this_machine_is_asked_before_one_elsewhere() {
+        let raw = r#"{"clients":[
+            {"client_id":"client:phone","info":{"kind":"app","platform":"ios"},
+             "principal":{"kind":"user","transport":"tailnet"}},
+            {"client_id":"client:cli","info":{"kind":"cli"},
+             "principal":{"kind":"peer","transport":"unix"}},
+            {"client_id":"client:mac","info":{"kind":"app","platform":"macos"},
+             "principal":{"kind":"peer","transport":"unix"}}
+        ]}"#;
+        assert_eq!(
+            parse_gui_client_ids(raw),
+            vec!["client:mac".to_string(), "client:phone".to_string()]
+        );
+    }
+
+    #[test]
+    fn only_the_focus_scripts_own_answer_is_read() {
+        let answer = parse_focus_script_answer(
+            r#"{"vapor_focus":1,"session_id":"session:1","selected":true,"app_clients":1}"#,
+        )
+        .expect("the script's answer");
+        assert_eq!(answer.session_id.as_deref(), Some("session:1"));
+        assert!(answer.selected);
+        assert!(!answer.focused_block);
+        assert!(parse_focus_script_answer(r#"{"session_id":"session:1"}"#).is_none());
+        assert!(parse_focus_script_answer("null").is_none());
+        assert!(parse_focus_script_answer("").is_none());
+    }
+
     #[test]
     fn only_a_not_found_answer_means_the_block_is_gone() {
         assert!(block_missing_error(
@@ -1606,6 +1817,8 @@ esac
         assert_eq!(missing.rex_session_label, None);
 
         let log = std::fs::read_to_string(&log_file).unwrap();
+        // This fake `rex` cannot run the focus script, so each step ran as a command.
+        assert!(log.contains("do -e "));
         assert!(log.contains("session ls --json --autostart=false --timeout=2s"));
         assert!(log.contains("session inspect sess:1 --json --autostart=false --timeout=2s"));
         assert!(log.contains("focus -s sess:1 blk:1 --autostart=false --timeout=2s"));
@@ -1755,5 +1968,266 @@ esac
             assert!(!alive, "rex process {pid} outlived its deadline");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake `rex` that answers the focus script with `answer` and writes down how it
+    /// was called: one line per start in `calls`, the script in `script`, and its
+    /// arguments in `args`.
+    #[cfg(unix)]
+    fn focus_script_rex(label: &str, answer: &str) -> (PathBuf, PathBuf) {
+        fake_rex(
+            label,
+            &r#"#!/bin/sh
+echo "$1 $2" >> "{dir}/calls"
+case "$1 $2" in
+  "do -e")
+    printf '%s' "$3" > "{dir}/script"
+    shift 3
+    echo "$*" > "{dir}/args"
+    ANSWER
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+            .replace("ANSWER", answer),
+        )
+    }
+
+    /// Showing a session is one `rex` process: the script finds the pane where it is now,
+    /// focuses it, and asks the app to show it. The steps it replaces started five or
+    /// more, one after another.
+    #[cfg(unix)]
+    #[test]
+    fn focus_is_one_rex_call() {
+        let (dir, bin) = focus_script_rex(
+            "focus-one-call",
+            r#"echo '{"vapor_focus":1,"session_id":"session:now","session_label":"vapor","window_id":"window:now","block_id":"block:1","focused_block":true,"selected":true,"app_clients":1}'"#,
+        );
+        let client = CliRexClient::with_binary(bin);
+        let focus = client
+            .focus_block("session:recorded", Some("window:recorded"), Some("block:1"))
+            .expect("focus_block");
+        // The pane had moved: the answer carries where Rex has it now.
+        assert_eq!(
+            focus,
+            FocusTaskResponse {
+                focused_block: true,
+                needs_app_activate: false,
+                rex_session: "session:now".into(),
+                rex_window: Some("window:now".into()),
+                rex_block: Some("block:1".into()),
+                rex_session_label: Some("vapor".into()),
+            }
+        );
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("calls"), "do -e\n");
+        assert_eq!(read("script"), FOCUS_SCRIPT);
+        let args = read("args");
+        let (flag_and_json, rest) = args.trim_end().split_at(args.find('}').unwrap() + 1);
+        let json: Value = serde_json::from_str(flag_and_json.strip_prefix("--args ").unwrap())
+            .expect("script arguments");
+        assert_eq!(json["session"], "session:recorded");
+        assert_eq!(json["window"], "window:recorded");
+        assert_eq!(json["block"], "block:1");
+        assert_eq!(rest, " --autostart=false --timeout=2s");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The script found the session and the app refused to show it (Remote Control is
+    /// off): the caller is told to bring Rex forward. With the pane gone, the answer
+    /// keeps the recorded one so the caller can say which pane closed.
+    #[cfg(unix)]
+    #[test]
+    fn focus_reports_an_app_that_did_not_switch_and_a_closed_session() {
+        let (dir, bin) = focus_script_rex(
+            "focus-refused",
+            r#"echo '{"vapor_focus":1,"session_id":"session:1","session_label":"vapor","window_id":"window:1","focused_block":false,"selected":false,"app_clients":1,"select_error":"Remote Control is off"}'"#,
+        );
+        let focus = CliRexClient::with_binary(bin)
+            .focus_block("session:1", Some("window:1"), Some("block:gone"))
+            .expect("focus_block");
+        assert!(!focus.focused_block);
+        assert!(focus.needs_app_activate);
+        assert_eq!(focus.rex_session, "session:1");
+        assert_eq!(focus.rex_window.as_deref(), Some("window:1"));
+        assert_eq!(focus.rex_block.as_deref(), Some("block:gone"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, bin) = focus_script_rex(
+            "focus-closed",
+            r#"echo '{"vapor_focus":1,"focused_block":false,"selected":false,"app_clients":0}'"#,
+        );
+        let closed = CliRexClient::with_binary(bin)
+            .focus_block("session:closed", None, Some("block:gone"))
+            .expect("focus_block");
+        assert_eq!(closed.rex_session, "");
+        assert_eq!(closed.rex_session_label, None);
+        assert!(closed.needs_app_activate);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calls")).unwrap(),
+            "do -e\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no Rex server running, nothing is open in Rex, and one call says so.
+    #[cfg(unix)]
+    #[test]
+    fn focus_with_no_rex_server_finds_no_session() {
+        let (dir, bin) = focus_script_rex(
+            "focus-no-server",
+            "echo 'Error: REX_SERVER: no Rex server is running at /tmp/rex.sock, and autostart is disabled' >&2; exit 4",
+        );
+        let focus = CliRexClient::with_binary(bin)
+            .focus_block("session:1", None, Some("block:1"))
+            .expect("focus_block");
+        assert_eq!(focus.rex_session, "");
+        assert!(!focus.focused_block);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calls")).unwrap(),
+            "do -e\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `rex` that runs out of time is not Rex saying the session closed. The request
+    /// fails with that reason, and no further `rex` is started to run out of time too.
+    #[cfg(unix)]
+    #[test]
+    fn focus_that_gets_no_answer_fails_and_starts_nothing_more() {
+        let (dir, bin) = fake_rex(
+            "focus-hung",
+            r#"#!/bin/sh
+echo "$1 $2" >> "{dir}/calls"
+: > "{dir}/started"
+exec sleep 30
+"#,
+        );
+        let client = CliRexClient::with_binary(bin)
+            .with_query_deadline(QueryDeadline::WhenExists(dir.join("started")));
+        let err = client
+            .focus_block("session:1", None, Some("block:1"))
+            .expect_err("a hung focus fails");
+        assert_eq!(err, "Rex did not answer in time. Try again.");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calls")).unwrap(),
+            "do -e\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The focus script against a Rex server of its own, with no app attached. CI has no
+    /// Rex, so this runs by hand: `VAPOR_TEST_REX=/path/to/rex cargo test -p vapord
+    /// focus_script_on_a_rex_server -- --ignored`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs a Rex install; set VAPOR_TEST_REX"]
+    fn focus_script_on_a_rex_server() {
+        let rex = std::env::var_os("VAPOR_TEST_REX")
+            .map(PathBuf::from)
+            .or_else(find_rex_binary)
+            .expect("a rex binary");
+        // A Unix socket path has to stay short.
+        let dir = PathBuf::from(format!("/tmp/vapor-rex-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::write(dir.join("init.lua"), "").unwrap();
+        let server_url = format!("unix://{}", dir.join("s.sock").display());
+        let mut server = Command::new(&rex)
+            .args(["server", "run", "--restore=false", "--listen", &server_url])
+            .arg("--state-dir")
+            .arg(dir.join("state"))
+            .arg("--config")
+            .arg(dir.join("init.lua"))
+            .env_remove("REX_SERVER")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start a rex server");
+        let started = Instant::now();
+        while !dir.join("s.sock").exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Every `rex` the client starts talks to this server and no other.
+        let wrapper = dir.join("rex");
+        vapor_test_support::write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nREX_SERVER='{server_url}' exec '{}' \"$@\"\n",
+                rex.display()
+            ),
+            0o755,
+        );
+        let client = CliRexClient::with_binary(wrapper);
+        let new_session = |label: &str| -> (String, String, String) {
+            let raw = client
+                .run_rex(
+                    &[
+                        "new", label, "-c", "/tmp", "--window", "main", "--json", "--", "sleep",
+                        "600",
+                    ]
+                    .map(String::from),
+                )
+                .expect("rex new");
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            let window = &value["initial_windows"][0];
+            (
+                value["session_id"].as_str().unwrap().to_string(),
+                window["window_id"].as_str().unwrap().to_string(),
+                window["block_ids"][0].as_str().unwrap().to_string(),
+            )
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (first, first_window, _) = new_session("vapor");
+            let (second, second_window, second_block) = new_session("vapor");
+            let (only, only_window, _) = new_session("docs");
+
+            // The record names the wrong session and tab: the pane wins.
+            let moved = client
+                .focus_block(&first, Some(&first_window), Some(&second_block))
+                .expect("focus by pane");
+            assert!(moved.focused_block);
+            assert_eq!(moved.rex_session, second);
+            assert_eq!(moved.rex_window.as_deref(), Some(second_window.as_str()));
+            assert_eq!(moved.rex_session_label.as_deref(), Some("vapor"));
+            // No app is attached, so the caller is told to bring Rex forward.
+            assert!(moved.needs_app_activate);
+
+            // The pane is gone: the recorded session and tab are shown.
+            let closed_pane = client
+                .focus_block(
+                    &first,
+                    Some("main"),
+                    Some("block:01a25af8-0000-7000-8000-000000000000"),
+                )
+                .expect("focus by session");
+            assert!(!closed_pane.focused_block);
+            assert_eq!(closed_pane.rex_session, first);
+            assert_eq!(
+                closed_pane.rex_window.as_deref(),
+                Some(first_window.as_str())
+            );
+
+            // Two sessions are labelled "vapor": the label finds neither.
+            let shared = client.focus_block("vapor", Some("main"), None).unwrap();
+            assert_eq!(shared.rex_session, "");
+            // One is labelled "docs".
+            let by_label = client.focus_block("docs", Some("main"), None).unwrap();
+            assert_eq!(by_label.rex_session, only);
+            assert_eq!(by_label.rex_window.as_deref(), Some(only_window.as_str()));
+
+            let gone = client
+                .focus_block("session:01a25af8-0000-7000-8000-000000000000", None, None)
+                .unwrap();
+            assert_eq!(gone.rex_session, "");
+        }));
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
