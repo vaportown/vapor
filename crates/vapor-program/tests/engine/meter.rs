@@ -61,26 +61,33 @@ fn the_review_loop_stops_one_poll_past_the_limit_every_time() {
     }
 }
 
+/// Recurses until the C stack limit, catches the overflow, and returns how deep it got.
+const NEAR_STACK: &str = "let depth = 0;\nfunction down(n) { depth = n; return down(n + 1) + 1; }\n\
+    function step(s) { try { down(0); } catch (e) {} return { state: { depth }, effects: [] }; }";
+
 #[test]
 fn a_second_run_after_many_kept_runtimes_reads_like_the_first() {
     let mut engine = Engine::new(Limits::SCALED);
-    let first = reading(&engine.run_once(&request(NEAR_HEAP)));
-    assert_eq!(first.0, RunKind::Ok);
+    let heap_first = reading(&engine.run_once(&request(NEAR_HEAP)));
+    let stack_first = reading(&engine.run_once(&request(NEAR_STACK)));
+    assert_eq!((heap_first.0, stack_first.0), (RunKind::Ok, RunKind::Ok));
     for _ in 0..40 {
         engine.run_once(&request(
             "function step(s) { return { state: s, effects: [] }; }",
         ));
     }
     let kept = engine.retained();
-    assert_eq!(kept.runtimes, 41);
-    // Forty runtimes hold more than the heap limit between them, so a shared counter
-    // would have refused this run.
-    assert!(kept.bytes > Limits::SCALED.heap_bytes as u64, "{kept:?}");
-    let later = engine.run_step(&request(NEAR_HEAP));
-    assert_eq!(later.kind, StepKind::Run(RunKind::Ok));
-    assert_eq!(reading(&later.runs[0]), first);
-    assert_eq!(reading(&later.runs[1]), first);
-    assert_eq!(engine.retained().runtimes, 43);
+    assert_eq!(kept.runtimes, 42);
+    // About as much as a worker keeps before it exits (8 MiB), and more than the heap
+    // limit: a counter shared across runtimes would have refused the runs below.
+    assert!(kept.bytes > 6 * 1024 * 1024, "{kept:?}");
+    for (source, first) in [(NEAR_HEAP, &heap_first), (NEAR_STACK, &stack_first)] {
+        let later = engine.run_step(&request(source));
+        assert_eq!(later.kind, StepKind::Run(RunKind::Ok));
+        assert_eq!(&reading(&later.runs[0]), first);
+        assert_eq!(&reading(&later.runs[1]), first);
+    }
+    assert_eq!(engine.retained().runtimes, 46);
 }
 
 #[test]

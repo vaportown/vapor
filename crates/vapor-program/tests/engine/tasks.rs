@@ -447,7 +447,10 @@ fn the_documented_example_runs_as_written() {
     scenario(
         source,
         &[
-            (entry("session.started", "session/a", 1, json!({})), json!([])),
+            (
+                entry("session.started", "session/a", 1, json!({})),
+                json!([]),
+            ),
             (
                 entry("session.ended", "session/a", 2, json!({"exit_code": 0})),
                 json!([notify("Sessions ended so far: 1.")]),
