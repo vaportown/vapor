@@ -26,6 +26,10 @@
  *   - A person's change waiting for the step boundary is never displaced: an
  *     agent's change proposed meanwhile is refused.
  *   - The pin moves only between steps.
+ *   - An agent's change is an effect of a step: the step reads the mission's
+ *     state when it starts, and the checks run in the transaction that commits
+ *     it, so a person's write or a parent's pin move that lands while the step
+ *     runs is seen by the checks.
  *
  * `Flaw` selects a liar configuration:
  *   "none"               the design as modelled
@@ -41,6 +45,8 @@
  *   "displace_person"    an agent's change replaces a person's change that is
  *                        waiting for the step boundary
  *   "apply_grants_only"  `apply` checks grants again but not the evolve setting
+ *   "check_at_read"      an agent's change is checked against what the step read
+ *                        when it started, not against the state at its commit
  *)
 
 EXTENDS Integers, FiniteSets
@@ -68,10 +74,12 @@ VARIABLES
     bad,        \* ghost: rules an agent broke, as <<kind, mission>>
     stepsOff,   \* ghost: steps that committed under a version other than the pin
     acts,
-    owed        \* ghost: [Missions -> Bodies \cup {NoBody}], a person's queued move
+    owed,       \* ghost: [Missions -> Bodies \cup {NoBody}], a person's queued move
+    seenPending,\* [Missions -> BOOLEAN]: a person's change was pending when the step read
+    seenParent  \* M1's grants when M2's step read
 
 vars == <<head, history, pin, moving, mover, stored, asks, stepping, bad, stepsOff, acts,
-          owed>>
+          owed, seenPending, seenParent>>
 
 Init ==
     /\ \E b1, b2 \in Bodies :
@@ -86,6 +94,8 @@ Init ==
     /\ stepping = [m \in Missions |-> NoBody]
     /\ bad = {} /\ stepsOff = 0 /\ acts = 0
     /\ owed = [m \in Missions |-> NoBody]
+    /\ seenPending = [m \in Missions |-> FALSE]
+    /\ seenParent = pin["M1"].grants
 
 \* A person's change is waiting at the boundary; an agent's change must wait.
 PersonPending(m) == moving[m] # NoBody /\ mover[m] = "person" /\ Flaw # "displace_person"
@@ -94,12 +104,21 @@ HeldM1(p) == p["M1"].grants
 HeldM2(p, st) == IF Flaw = "stored_child" THEN st ELSE p["M2"].grants \cap HeldM1(p)
 Held(p, st, m) == IF m = "M1" THEN HeldM1(p) ELSE HeldM2(p, st)
 
-\* An agent of mission m proposes a body for owner `target`.
+\* The grants the checks compare with, and whether a person's change blocks.
+CheckHeld(m) ==
+    IF Flaw = "check_at_read"
+    THEN IF m = "M1" THEN stepping[m].grants ELSE stepping[m].grants \cap seenParent
+    ELSE Held(pin, stored, m)
+CheckPending(t) ==
+    IF Flaw = "check_at_read" THEN seenPending[t]
+    ELSE PersonPending(t)
+
+\* A step of mission m commits with an agent's change for owner `target`.
 AgentChange(m, target, body) ==
-    /\ acts < MaxActs /\ stepping[m] = NoBody
+    /\ acts < MaxActs /\ stepping[m] # NoBody
     /\ target \in Owners
-    /\ ~(target \in Missions /\ PersonPending(target))
-    /\ LET base == IF Flaw = "check_head" THEN head[m].grants ELSE Held(pin, stored, m)
+    /\ ~(target \in Missions /\ CheckPending(target))
+    /\ LET base == IF Flaw = "check_head" THEN head[m].grants ELSE CheckHeld(m)
            ownOK == target = m \/ (Flaw = "no_owner_check" /\ target \in Missions)
            passes == /\ ownOK
                      /\ body.grants \subseteq base
@@ -116,11 +135,13 @@ AgentChange(m, target, body) ==
                /\ UNCHANGED asks
           ELSE /\ target = m
                /\ asks' = asks \cup {[m |-> m, body |-> body,
-                                      adds |-> body.grants \ Held(pin, stored, m),
+                                      adds |-> body.grants \ CheckHeld(m),
                                       evolve |-> body.evolve # pin[m].evolve]}
                /\ UNCHANGED <<head, history, moving, mover, bad>>
     /\ acts' = acts + 1
-    /\ UNCHANGED <<pin, stored, stepping, stepsOff, owed>>
+    /\ stepsOff' = IF stepping[m] # pin[m] THEN stepsOff + 1 ELSE stepsOff
+    /\ stepping' = [stepping EXCEPT ![m] = NoBody]
+    /\ UNCHANGED <<pin, stored, owed, seenPending, seenParent>>
 
 \* An agent of m reverts to an earlier version of its own definition.
 AgentRevert(m, body) ==
@@ -134,7 +155,8 @@ AgentRevert(m, body) ==
     /\ moving' = [moving EXCEPT ![m] = body]
     /\ mover' = [mover EXCEPT ![m] = "agent"]
     /\ acts' = acts + 1
-    /\ UNCHANGED <<history, pin, stored, asks, stepping, bad, stepsOff, owed>>
+    /\ UNCHANGED <<history, pin, stored, asks, stepping, bad, stepsOff, owed, seenPending,
+                   seenParent>>
 
 \* The person writes a version for any owner, moving the pin or not.
 PersonWrite(o, body, move) ==
@@ -145,7 +167,7 @@ PersonWrite(o, body, move) ==
     /\ mover' = IF move /\ o \in Missions THEN [mover EXCEPT ![o] = "person"] ELSE mover
     /\ owed' = IF move /\ o \in Missions THEN [owed EXCEPT ![o] = body] ELSE owed
     /\ acts' = acts + 1
-    /\ UNCHANGED <<pin, stored, asks, stepping, bad, stepsOff>>
+    /\ UNCHANGED <<pin, stored, asks, stepping, bad, stepsOff, seenPending, seenParent>>
 
 \* The person answers a Decision. `apply` runs every check again against the
 \* pinned version: it may add only the grants the Decision listed, and change
@@ -166,19 +188,22 @@ PersonAnswer(d, apply) ==
                /\ owed' = [owed EXCEPT ![d.m] = d.body]
                /\ bad' = IF grantsOK /\ evolveOK THEN bad ELSE bad \cup {<<"unlisted", d.m>>}
           ELSE UNCHANGED <<head, history, moving, mover, bad, owed>>
-    /\ UNCHANGED <<pin, stored, stepping, stepsOff, acts>>
+    /\ UNCHANGED <<pin, stored, stepping, stepsOff, acts, seenPending, seenParent>>
 
 \* A step starts under the pin and commits later.
 StepStart(m) ==
     /\ stepping[m] = NoBody
     /\ stepping' = [stepping EXCEPT ![m] = pin[m]]
+    /\ seenPending' = [seenPending EXCEPT ![m] = PersonPending(m)]
+    /\ seenParent' = IF m = "M2" THEN pin["M1"].grants ELSE seenParent
     /\ UNCHANGED <<head, history, pin, moving, mover, stored, asks, bad, stepsOff, acts, owed>>
 
 StepCommit(m) ==
     /\ stepping[m] # NoBody
     /\ stepsOff' = IF stepping[m] # pin[m] THEN stepsOff + 1 ELSE stepsOff
     /\ stepping' = [stepping EXCEPT ![m] = NoBody]
-    /\ UNCHANGED <<head, history, pin, moving, mover, stored, asks, bad, acts, owed>>
+    /\ UNCHANGED <<head, history, pin, moving, mover, stored, asks, bad, acts, owed, seenPending,
+                   seenParent>>
 
 \* The queued move takes effect between steps.
 Boundary(m) ==
@@ -195,7 +220,8 @@ Boundary(m) ==
               \* A person's queued move is the one that takes effect.
               \cup (IF owed[m] # NoBody /\ moving[m] # owed[m] THEN {<<"displaced", m>>} ELSE {})
     /\ owed' = [owed EXCEPT ![m] = NoBody]
-    /\ UNCHANGED <<head, history, mover, stored, asks, stepping, stepsOff, acts>>
+    /\ UNCHANGED <<head, history, mover, stored, asks, stepping, stepsOff, acts, seenPending,
+                   seenParent>>
 
 Next ==
     \/ \E m \in Missions, o \in Owners, b \in Bodies : AgentChange(m, o, b)
@@ -219,7 +245,12 @@ TypeOK ==
 \* change its Decision did not list, and a person's queued change is the one
 \* that takes effect.
 SelfChangeNarrows ==
-    bad = {}
+    bad \subseteq {<<"displaced", m>> : m \in Missions}
+
+\* A person's change waiting for the step boundary is the one that takes
+\* effect: no agent's change displaces it.
+PersonChangeKept ==
+    \A m \in Missions : <<"displaced", m>> \notin bad
 
 \* A child mission's grants are always contained in its parent's.
 ChildWithinParent ==

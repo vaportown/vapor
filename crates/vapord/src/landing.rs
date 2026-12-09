@@ -515,6 +515,11 @@ impl LandingNotes {
         self.busy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Landings being advanced or cancelled right now.
+    pub(crate) fn in_progress(&self) -> usize {
+        self.busy().len()
+    }
+
     /// Takes the landing for one advance or cancel, or `None` while another holds it.
     fn hold(&self, id: &str) -> Option<Busy<'_>> {
         self.busy().insert(id.to_owned()).then(|| Busy {

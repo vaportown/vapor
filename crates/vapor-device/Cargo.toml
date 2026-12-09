@@ -1,0 +1,14 @@
+[package]
+name = "vapor-device"
+description = "The device group's signed chain of versions: record types, canonical encoding, and the checks one version allows."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No binary links this crate yet. It does no I/O and reads no clock.
+[dependencies]
+ring = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }

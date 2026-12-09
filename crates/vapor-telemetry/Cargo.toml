@@ -1,0 +1,16 @@
+[package]
+name = "vapor-telemetry"
+description = "Vapor's opt-out usage telemetry: the shared consent file, the event allowlist, the scrubber, and the local spool the daemon sends from."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The consent file, spool, and state files are local I/O; sending happens in vapord.
+[dependencies]
+vapor-os = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

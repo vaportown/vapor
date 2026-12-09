@@ -42,6 +42,10 @@ pub struct CloudConfig {
     pub host_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// The opaque vapor.town user id, kept for telemetry's identity (C2). Files written
+    /// before it was stored have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
 }
 
 impl std::fmt::Debug for CloudConfig {
@@ -279,7 +283,20 @@ struct DevicePollDevice {
 
 #[derive(Debug, Deserialize)]
 struct DevicePollUser {
+    #[serde(default)]
+    id: Option<String>,
     email: Option<String>,
+}
+
+/// The user id worth storing: short, and made of identifier characters only.
+fn opaque_user_id(user: Option<&DevicePollUser>) -> Option<String> {
+    let id = user?.id.as_deref()?;
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'));
+    ok.then(|| id.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -462,6 +479,7 @@ pub async fn link_cloud_with_options(
         token: input.token,
         device_id: current.device.id,
         host_id,
+        user_id: opaque_user_id(current.user.as_ref()),
         email: current.user.and_then(|user| user.email),
     };
     save_cloud_config_atomic(&cloud_config_path(home), &config)?;
@@ -671,6 +689,7 @@ where
                     token,
                     device_id,
                     host_id: approved_host_id,
+                    user_id: opaque_user_id(parsed.user.as_ref()),
                     email: parsed.user.and_then(|u| u.email).or(parsed.email),
                 };
                 save_cloud_config_atomic(&cloud_config_path(home), &cfg)?;
@@ -951,6 +970,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn files_from_before_the_user_id_was_stored_still_load() {
+        let home = temp_home("old-file");
+        let path = cloud_config_path(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            br#"{"relay_url":"https://vapor.town","token":"t","device_id":"d","host_id":"h"}"#,
+        )
+        .unwrap();
+        let cfg = load_cloud_config(&home).unwrap();
+        assert_eq!(cfg.user_id, None);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("user_id"), "{json}");
+        let user = DevicePollUser {
+            id: Some("alice@example.com".into()),
+            email: None,
+        };
+        assert_eq!(opaque_user_id(Some(&user)), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn saves_cloud_config_with_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let home = temp_home("perms");
@@ -961,6 +1002,7 @@ mod tests {
             device_id: "dev-1".to_string(),
             host_id: "mac-1".to_string(),
             email: Some("dev@vapor.town".to_string()),
+            user_id: None,
         };
         save_cloud_config_atomic(&path, &cfg).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -992,6 +1034,7 @@ mod tests {
             device_id: "dev-1".to_string(),
             host_id: "host-1".to_string(),
             email: None,
+            user_id: None,
         };
         save_cloud_config_atomic(&cloud_config_path(&home), &cfg).unwrap();
         assert!(logout_cloud_in_home(&home).await.is_err());
@@ -1010,6 +1053,7 @@ mod tests {
             device_id: "dev-native".to_string(),
             host_id: "host-1".to_string(),
             email: None,
+            user_id: None,
         };
         save_cloud_config_atomic(&path, &config).unwrap();
         assert!(!unlink_cloud_in_home(&home, "other-token").unwrap());
@@ -1044,6 +1088,7 @@ mod tests {
             device_id: "revoked-device".to_string(),
             host_id: "host-1".to_string(),
             email: None,
+            user_id: None,
         };
         save_cloud_config_atomic(&cloud_config_path(&home), &config).unwrap();
         assert_eq!(logout_cloud_in_home(&home).await.unwrap(), 0);
@@ -1303,7 +1348,7 @@ mod tests {
                     } else {
                         (
                             "200 OK",
-                            r#"{"status":"approved","token":"cloud-tok-99","device":{"id":"dev-42","hostId":"mac-test"},"user":{"email":"alice@vapor.town"},"subscription":{"active":true,"plan":"pro","status":"active"}}"#.to_string(),
+                            r#"{"status":"approved","token":"cloud-tok-99","device":{"id":"dev-42","hostId":"mac-test"},"user":{"id":"usr_42","email":"alice@vapor.town"},"subscription":{"active":true,"plan":"pro","status":"active"}}"#.to_string(),
                         )
                     }
                 } else if first_line.starts_with("GET /api/billing/status ") {
@@ -1350,6 +1395,11 @@ mod tests {
         assert_eq!(cfg.email.as_deref(), Some("alice@vapor.town"));
         assert_eq!(sub_active, Some(true));
         assert!(cloud_config_path(&home).is_file());
+        assert_eq!(cfg.user_id.as_deref(), Some("usr_42"));
+        assert_eq!(
+            load_cloud_config(&home).and_then(|c| c.user_id).as_deref(),
+            Some("usr_42")
+        );
 
         let status_out = fetch_cloud_status_in_home(&home).await.unwrap();
         assert!(status_out.contains("alice@vapor.town"));

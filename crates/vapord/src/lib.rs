@@ -30,10 +30,12 @@ pub mod rex_client;
 pub mod state;
 pub mod sync;
 pub mod tasks;
+mod telemetry;
 mod tokens;
 mod trail;
 mod trigger_runs;
 mod triggers_v2;
+pub mod update;
 mod workspace_http;
 #[cfg(target_os = "macos")]
 pub use workspace_http::index_local_embeddings;
