@@ -19,5 +19,10 @@ rusqlite = { version = "0.41", features = ["blob"] }
 [target.'cfg(target_env = "musl")'.dependencies]
 rusqlite = { version = "0.41", features = ["bundled"] }
 
+[features]
+# Test builds only: every new store is a copy of one migrated database (see `template`).
+test-template = ["rusqlite/backup"]
+
 [dev-dependencies]
 proptest = { workspace = true }
+rusqlite = { version = "0.41", features = ["backup"] }

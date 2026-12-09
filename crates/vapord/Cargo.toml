@@ -42,6 +42,7 @@ libc.workspace = true
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = "3"
+vapor-store = { workspace = true, features = ["test-template"] }
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }
 
