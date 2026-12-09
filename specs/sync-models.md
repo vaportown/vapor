@@ -16,7 +16,7 @@ bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux 
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs the TLA+ models in thirteen jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `group-puppet-wait`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). Each heavy configuration has a job of its own, or shares one with configurations that together fit; a heavy job may run 90 minutes, since `GroupChainPuppets` and `RemovalLiarSafe` each pass 25 minutes on one runner and a single configuration cannot be split. The bounds below are the ones that show each property, not ones shrunk to fit a job.
+CI runs the TLA+ models in thirteen jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `group-puppet-wait`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). Each heavy configuration has a job of its own, or shares one with configurations that together fit; a heavy job may run 90 minutes, since `GroupChainPuppetRecoveryWait` and `RemovalLiarSafe` each take about an hour on one runner and a single configuration cannot be split. The bounds below are the ones that show each property, not ones shrunk to fit a job.
 
 ## What a failing configuration means
 
@@ -115,8 +115,8 @@ States are distinct states; times are CI wall times.
 | --- | --- | --- | --- | --- |
 | `GroupChain` | `group` | Scenario `R`, rule-following relay, up to 5 versions, start included | 22,833,638 | 15 min |
 | `GroupChainAR` | `group-ar` | Scenario `AR`, up to 4 versions | 20,234,704 | 18.5 min |
-| `GroupChainPuppets` | `group-puppets` | Scenario `R`, puppets X and Y (a two-level cascade below R), up to 4 versions | pending | pending |
-| `GroupChainPuppetRecoveryWait` | `group-puppet-wait` | Scenario `R`, puppet X, up to 5 versions, `AlwaysRecoverable` and `RecoveryKeyKept` | pending | pending |
+| `GroupChainPuppets` | `group-puppets` | Scenario `R`, puppets X and Y (a two-level cascade below R), up to 4 versions | 4,812,450 | 3 min |
+| `GroupChainPuppetRecoveryWait` | `group-puppet-wait` | Scenario `R`, puppet X, up to 5 versions, `AlwaysRecoverable` and `RecoveryKeyKept` | 106,772,436 | 60 min |
 | `GroupChainLiar` | `liar` | Lying relay, scenario `R`, up to 4 versions | 14,957,120 | 10 min |
 | `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | 7,953,340 | 7.5 min |
 | `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | 24,184,216 | 10 min |
@@ -128,7 +128,7 @@ States are distinct states; times are CI wall times.
 | `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | 15,042,521 | 11.5 min |
 | `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | 9,304,587 | 6.5 min |
 | `RemovalRejudge` | `removal-kept` | Field `x`, no thief, kept store | 1,808,613 | 1 min |
-| `RemovalLiarSafe` | `removal-liar` | As `Removal` with the lying relay and its link check off | pending | pending |
+| `RemovalLiarSafe` | `removal-liar` | As `Removal` with the lying relay and its link check off | 50,740,907 | 56 min |
 | `ClockSkew` | `main` | 2 ms of relay time, bound 1 ms, 2 stamps per ms, 3 writes | 1,416,012 | under 1 min |
 | `ClockRepair`, `ClockRepairEdge1` | `main` | Replicas a and b, `R` 2, bound 1, rule `max` | 1,664 each | seconds |
 | `SyncMerge`, `OwnRecord`, `OwnRecordNewBuild`, `ClockSkewAllNew`, `NotificationRecord` | `main` | As in their files | 1,408; 2; 5; 58,084; 350,641 | seconds |
