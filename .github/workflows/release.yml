@@ -19,6 +19,7 @@ on:
       - "scripts/test-release-archive.py"
       - "scripts/test-install*.py"
       - "scripts/test-runtime-footprint.py"
+      - "scripts/test-trail.py"
       - "scripts/runtime-footprint-child.c"
   workflow_dispatch:
     inputs:
