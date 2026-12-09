@@ -26,6 +26,15 @@ pub const CLAUDE_LIMIT_MENU: &str = "\x1b[2J\x1b[H You've hit your limit for thi
 /// `ClaudeCodeState::FolderTrustDialog`. Accepting takes Down, then Enter.
 pub const CLAUDE_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Accessing workspace:\r\n\r\n /tmp/vapor-fixture/project\r\n\r\n Quick safety check: Is this a project you trust?\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n\r\n Enter to confirm · Esc to cancel";
 
+/// Claude Code asking about resuming a conversation another account started, pointer on
+/// "Exit Claude Code": read by [`crate::read_account_question`]. Copying takes Down twice,
+/// then Enter.
+pub const CLAUDE_ACCOUNT_QUESTION: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  This session belongs to another account\r\n\r\n  Started as    another account\r\n  Logged in as  someone@example.com\r\n\r\n  ❯ Exit Claude Code\r\n    Change login\r\n    Copy to someone@example.com and continue\r\n\r\n\r\n  Enter to confirm · Esc to exit";
+
+/// Claude Code confirming the copy [`CLAUDE_ACCOUNT_QUESTION`] chose, pointer on "Go Back":
+/// read by [`crate::read_account_question`]. Continuing takes Up, then Enter.
+pub const CLAUDE_ACCOUNT_CONFIRM: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  Copy this session to someone@example.com?\r\n\r\n  Continuing this conversation in a new account\r\n  shares its history, including the files that\r\n  Claude read, with that account.\r\n   \r\n    Continue\r\n  ❯ Go Back\r\n\r\n\r\n  Enter to confirm · Esc to cancel";
+
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
@@ -86,7 +95,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 13] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 15] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
@@ -113,6 +122,16 @@ mod tests {
                 ProviderKind::ClaudeCode,
                 CLAUDE_FOLDER_QUESTION,
                 ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+            ),
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_ACCOUNT_QUESTION,
+                ClaudeCode(ClaudeCodeState::Unknown),
+            ),
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_ACCOUNT_CONFIRM,
+                ClaudeCode(ClaudeCodeState::Unknown),
             ),
             (
                 ProviderKind::Codex,

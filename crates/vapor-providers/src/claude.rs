@@ -84,23 +84,45 @@ pub fn find_latest_transcript(config_dir: &Path, cwd: &str) -> Option<PathBuf> {
 pub use vapor_proto::is_conversation_id;
 
 /// The conversation a Claude command line continues or names, if any: the value of
-/// `--resume`/`-r` or `--session-id` before `--`. `--fork-session` starts a new one,
-/// so it names none.
+/// `--resume`/`-r` or `--session-id` before `--`. `--fork-session` writes a new one: the
+/// line names it only with `--session-id`, and otherwise names none.
 pub fn named_conversation(args: &[String]) -> Option<String> {
     let options: Vec<&str> = args
         .iter()
         .map(String::as_str)
         .take_while(|a| *a != "--")
         .collect();
+    let value_of = |names: &[&str], prefixes: &[&str]| {
+        options.iter().enumerate().find_map(|(i, arg)| {
+            let value = if names.contains(arg) {
+                options.get(i + 1).copied()
+            } else {
+                prefixes.iter().find_map(|prefix| arg.strip_prefix(prefix))
+            }?;
+            is_conversation_id(value).then(|| value.to_string())
+        })
+    };
     if options.contains(&"--fork-session") {
-        return None;
+        return value_of(&["--session-id"], &["--session-id="]);
     }
+    value_of(
+        &["--resume", "-r", "--session-id"],
+        &["--resume=", "--session-id="],
+    )
+}
+
+/// The conversation a Claude command line resumes, if it names one: the value of
+/// `--resume`/`-r` before `--`, whether or not it forks.
+pub fn resumed_conversation(args: &[String]) -> Option<String> {
+    let options: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| *a != "--")
+        .collect();
     options.iter().enumerate().find_map(|(i, arg)| {
         let value = match *arg {
-            "--resume" | "-r" | "--session-id" => options.get(i + 1).copied(),
-            _ => arg
-                .strip_prefix("--resume=")
-                .or_else(|| arg.strip_prefix("--session-id=")),
+            "--resume" | "-r" => options.get(i + 1).copied(),
+            _ => arg.strip_prefix("--resume="),
         }?;
         is_conversation_id(value).then(|| value.to_string())
     })
@@ -488,6 +510,25 @@ mod tests {
         ] {
             assert_eq!(named_conversation(&args(line)), Some(id.into()), "{line:?}");
         }
+        // A fork is named by the id it is given, not the one it copies.
+        let fork = "1a2b3c4d-5555-4666-8777-888899990000";
+        for line in [
+            &["--resume", id, "--fork-session", "--session-id", fork][..],
+            &["--fork-session", &format!("--session-id={fork}"), "-r", id],
+        ] {
+            assert_eq!(
+                named_conversation(&args(line)),
+                Some(fork.into()),
+                "{line:?}"
+            );
+            assert_eq!(
+                resumed_conversation(&args(line)),
+                Some(id.into()),
+                "{line:?}"
+            );
+        }
+        assert_eq!(resumed_conversation(&args(&["--session-id", id])), None);
+        assert_eq!(resumed_conversation(&args(&["--", "--resume", id])), None);
         for line in [
             &[][..],
             &["--resume"],

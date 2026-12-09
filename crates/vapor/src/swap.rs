@@ -28,16 +28,16 @@ use vapor_providers::interrupted::{
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
-    AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState, CodexState,
-    FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame, VtScreen,
-    classify, claude_limited_model, encode_osc_7501, offers_paid_usage, read_approval_request,
-    read_folder_question, shows_draft,
+    AccountQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
+    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
+    VtScreen, classify, claude_limited_model, encode_osc_7501, offers_paid_usage,
+    read_account_question, read_approval_request, read_folder_question, shows_draft,
 };
 
 use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
 use crate::autopilot::{
-    Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed, Pace, Status,
-    StatusTracker, TermModes,
+    AccountAnswerer, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
+    Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
@@ -997,6 +997,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
+    /// Set when the first launch resumed a conversation another account last wrote, as a
+    /// fork: Claude Code then asks before it copies the conversation over.
+    resume_forked: Cell<bool>,
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
@@ -1021,6 +1024,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             session_token: None,
             size_source: None,
             size: Cell::new(size),
+            resume_forked: Cell::new(false),
         }
     }
 
@@ -1282,6 +1286,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             active.started,
             self.config.pace,
         );
+        let mut account_answerer = AccountAnswerer::new(
+            self.config.auto_approve_folder && self.resume_forked.get(),
+            active.started,
+            self.config.pace,
+        );
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -1486,6 +1495,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reset_redeemed_active = false;
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
+                            account_answerer =
+                                AccountAnswerer::new(false, Instant::now(), self.config.pace);
                             continuation.client_replaced(unix_ms(active.started_at));
                             inbox.client_replaced();
                             failures = FailureReader::new(&active, &self.config.cwd);
@@ -1557,6 +1568,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ) {
                 let _ = active.send_keys(key);
             }
+            if let Some(key) = account_answerer.observe(
+                now,
+                view.account_question.as_ref(),
+                now.duration_since(active.last_output),
+                typed_ago.is_some(),
+                &active.modes,
+            ) {
+                let _ = active.send_keys(key);
+            }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((approval_id, result)) = judged_rx.try_recv() {
@@ -1566,6 +1586,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             if active.blocked_handoff.is_none()
                 && view.folder_question.is_none()
+                && view.account_question.is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
@@ -1610,7 +1631,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
                 }
             }
-            let answering = answerer.answering(now) || approver.engaged();
+            let answering =
+                answerer.answering(now) || account_answerer.answering(now) || approver.engaged();
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if let Some(status) = active.supervision_status(&view) {
@@ -2442,8 +2464,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         if include_initial_prompt && let Some(resume) = &self.config.resume {
             self.place_resumed_conversation(resume, account)?;
+            let mut options = vec!["--resume".to_string(), resume.id.clone()];
+            if account.id != resume.account {
+                // Claude Code continues a conversation another account started only as a
+                // copy with a new id. Naming that id lets the session report it, so the
+                // next resume opens the copy that goes on rather than the original.
+                let fork = vapor_providers::trail::new_claude_id(&[])
+                    .ok_or("Cannot choose an id for the resumed conversation")?;
+                options.extend([
+                    "--fork-session".to_string(),
+                    "--session-id".to_string(),
+                    fork,
+                ]);
+                self.resume_forked.set(true);
+            }
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
-            extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
+            extra.splice(end..end, options);
         }
         let mut spec = adapter.build_spawn_spec(
             account,
@@ -2527,6 +2563,8 @@ struct ScreenView {
     classification: ScreenClassification,
     /// The folder question the client is waiting on, read structurally.
     folder_question: Option<FolderQuestion>,
+    /// Claude Code's question about resuming another account's conversation.
+    account_question: Option<AccountQuestion>,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
     at_empty_prompt: bool,
@@ -2537,6 +2575,7 @@ impl Default for ScreenView {
         Self {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
+            account_question: None,
             approval: None,
             at_empty_prompt: false,
         }
@@ -2550,6 +2589,9 @@ impl ScreenView {
         Self {
             classification,
             folder_question: read_folder_question(provider, &pty.screen),
+            account_question: (pty.provider == ProviderKind::Claude)
+                .then(|| read_account_question(&pty.screen))
+                .flatten(),
             approval: read_approval_request(provider, &pty.screen),
             at_empty_prompt: is_admitted_state(classification),
         }
@@ -3242,11 +3284,46 @@ mod tests {
         });
         let (printed, told) = run_printing_claude(&dir, store, config);
         assert!(printed.contains(&format!("--resume {id}")), "{printed}");
-        assert!(!printed.contains("--session-id"), "{printed}");
-        assert_eq!(told.as_deref(), Some(id), "the same conversation goes on");
+        // Claude Code continues another account's conversation only as a copy with a new
+        // id: the wrapper names that id, and reports it as the conversation that goes on.
+        let fork = told.expect("the wrapper knows the copy's id");
+        assert!(vapor_providers::claude::is_conversation_id(&fork));
+        assert_ne!(fork, id);
+        assert!(
+            printed.contains(&format!("--fork-session --session-id {fork}")),
+            "{printed}"
+        );
+        assert_eq!(printed.matches("--session-id").count(), 1, "{printed}");
         let placed = vapor_providers::claude::conversation_path(&cfg_b, &cwd, id);
         assert_eq!(fs::read_to_string(placed).unwrap(), "{\"type\":\"user\"}\n");
         assert!(source.exists(), "the original stays where it was");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_on_the_account_that_wrote_the_conversation_goes_on_with_its_id() {
+        let dir = unique_temp_dir("claude-resume-same");
+        let cfg = dir.join("a");
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let source = vapor_providers::claude::conversation_path(&cfg, &cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account("claude:a", &cfg, AccountReadiness::Ready))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_str());
+        config.allow_cross_provider = false;
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: AccountId("claude:a".into()),
+        });
+        let (printed, told) = run_printing_claude(&dir, store, config);
+        assert!(printed.contains(&format!("--resume {id}")), "{printed}");
+        assert!(!printed.contains("--fork-session"), "{printed}");
+        assert!(!printed.contains("--session-id"), "{printed}");
+        assert_eq!(told.as_deref(), Some(id), "the same conversation goes on");
         let _ = fs::remove_dir_all(&dir);
     }
 

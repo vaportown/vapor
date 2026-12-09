@@ -1889,6 +1889,22 @@ async fn run_provider(
             }
             None => config.initial_prompt = Some(task.prompt),
         }
+    } else if provider == ProviderKind::Claude
+        && let Some(id) = resumed_by_hand(&extra_args)
+    {
+        let client = client.clone();
+        let accounts = tokio::task::spawn_blocking(move || {
+            vapor_core::contracts::PoolTransport::list_accounts(&client)
+        })
+        .await
+        .map_err(|e| format!("listing harnesses panicked: {e}"))?
+        .unwrap_or_default();
+        if let Some(resume) = conversation_holder(&accounts, &cwd.to_string_lossy(), &id) {
+            // Opened on whichever Claude harness leases, copied from the one that holds it.
+            config.allow_cross_provider = false;
+            config.resume = Some(resume);
+            extra_args = without_resume(extra_args);
+        }
     }
     let cwd = cwd.to_string_lossy().into_owned();
     config.extra_args = extra_args;
@@ -2067,6 +2083,62 @@ async fn run_provider(
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
     Ok(outcome?.exit_code)
+}
+
+/// The conversation `vapor claude --resume <id>` asks for: one a person resumes by hand,
+/// not a fork or a pinned id, which stay as typed.
+fn resumed_by_hand(args: &[String]) -> Option<String> {
+    let options = || args.iter().take_while(|a| *a != "--");
+    if options().any(|a| a == "--fork-session" || a.starts_with("--session-id")) {
+        return None;
+    }
+    vapor_providers::claude::resumed_conversation(args)
+}
+
+/// The Claude harness whose profile holds conversation `id` of a session in `cwd`: the one
+/// that wrote it last, when several hold a copy.
+fn conversation_holder(
+    accounts: &[vapor_proto::AccountRecord],
+    cwd: &str,
+    id: &str,
+) -> Option<crate::swap::ResumeConversation> {
+    accounts
+        .iter()
+        .filter(|a| a.provider == ProviderKind::Claude)
+        .filter_map(|account| {
+            let dir = account.config_dir.as_deref().filter(|d| !d.is_empty())?;
+            let path = vapor_providers::claude::conversation_path(Path::new(dir), cwd, id);
+            let meta = std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?;
+            Some((meta.modified().ok(), account))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, account)| crate::swap::ResumeConversation {
+            id: id.to_owned(),
+            account: account.id.clone(),
+        })
+}
+
+/// `args` without the `--resume` option the wrapper adds again itself.
+fn without_resume(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg);
+            out.extend(iter);
+            break;
+        }
+        match arg.as_str() {
+            "--resume" | "-r" => {
+                iter.next();
+            }
+            a if a.starts_with("--resume=") => {}
+            _ => out.push(arg),
+        }
+    }
+    out
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
@@ -2920,6 +2992,87 @@ mod tests {
         assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());
         assert!(parse_args(vec_s(&["login", "--unknown"])).is_err());
         assert!(parse_args(vec_s(&["logout", "extra"])).is_err());
+    }
+
+    #[test]
+    fn a_conversation_resumed_by_hand_is_found_in_the_profile_that_wrote_it_last() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-holder-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cwd = "/work/app";
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let account = |name: &str, provider: ProviderKind| vapor_proto::AccountRecord {
+            facets: Default::default(),
+            id: vapor_proto::AccountId(name.into()),
+            label: name.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(dir.join(name).to_string_lossy().into_owned()),
+            readiness: vapor_proto::AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let accounts = [
+            account("claude:empty", ProviderKind::Claude),
+            account("claude:old", ProviderKind::Claude),
+            account("claude:new", ProviderKind::Claude),
+            account("codex:same-dir", ProviderKind::Codex),
+        ];
+        assert_eq!(conversation_holder(&accounts, cwd, id), None);
+        for (name, secs) in [
+            ("claude:old", 100),
+            ("claude:new", 200),
+            ("codex:same-dir", 300),
+        ] {
+            let path = vapor_providers::claude::conversation_path(&dir.join(name), cwd, id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        }
+        let found = conversation_holder(&accounts, cwd, id).expect("a holder");
+        assert_eq!(found.id, id);
+        assert_eq!(found.account.0, "claude:new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_plain_resume_typed_by_hand_is_taken_over() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(resumed_by_hand(&args(&["--resume", id])), Some(id.into()));
+        assert_eq!(
+            resumed_by_hand(&args(&["--model", "opus", "-r", id])),
+            Some(id.into())
+        );
+        for kept in [
+            &["--resume", id, "--fork-session"][..],
+            &["--resume", id, "--session-id", id],
+            &["--", "--resume", id],
+            &[],
+        ] {
+            assert_eq!(resumed_by_hand(&args(kept)), None, "{kept:?}");
+        }
+        assert_eq!(
+            without_resume(args(&["--model", "opus", "--resume", id, "--", "-r", "x"])),
+            args(&["--model", "opus", "--", "-r", "x"])
+        );
+        assert_eq!(
+            without_resume(args(&[&format!("--resume={id}")])),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

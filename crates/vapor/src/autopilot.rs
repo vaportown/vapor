@@ -3,7 +3,9 @@
 //! Three small state machines, each a pure function of what the session loop observed and
 //! the time it observed it, so every rule is unit-tested without a terminal:
 //!
-//! - [`FolderAnswerer`] answers the folder question a client asks at launch.
+//! - [`FolderAnswerer`] answers the folder question a client asks at launch, and
+//!   [`AccountAnswerer`] the questions Claude Code asks before it resumes a conversation
+//!   another account started.
 //! - [`StatusTracker`] turns the client's own status reports (or, without them, the screen)
 //!   into `SessionStatus` events, so "needs you" means a person really is being waited on.
 //! - [`Continuation`] retypes a turn that died of a transient failure.
@@ -23,7 +25,10 @@ use vapor_proto::{
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
-use vapor_vt::{BlockedKind, FolderQuestion, FolderStep, ProgramStatus, StatusReport};
+use vapor_vt::{
+    AccountQuestion, AccountStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
+    StatusReport,
+};
 
 // ---------------------------------------------------------------------------
 // Pace
@@ -341,6 +346,142 @@ impl FolderAnswerer {
         } else {
             if self.moves >= MAX_MOVES {
                 self.left = Some(LeftToPerson::Stuck);
+                return None;
+            }
+            self.moves += 1;
+        }
+        self.acted_on = Some(question.clone());
+        self.last_sent = Some(now);
+        Some(modes.key_for(step))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resuming another account's conversation
+// ---------------------------------------------------------------------------
+
+/// Copies a resumed conversation to the account the session leased, through Claude Code's
+/// two questions about it ([`AccountQuestion`]): one key at a time, Enter once per question
+/// and only while the pointer is drawn on the choice that copies and goes on.
+///
+/// It acts only for a conversation the wrapper itself launched to resume on another
+/// account, and never after a person has typed.
+#[derive(Debug)]
+pub struct AccountAnswerer {
+    enabled: bool,
+    pace: Pace,
+    started: Instant,
+    first_seen: Option<(AccountStage, Instant)>,
+    reading: Option<AccountQuestion>,
+    reading_since: Instant,
+    acted_on: Option<AccountQuestion>,
+    last_sent: Option<Instant>,
+    moves: u32,
+    confirmed: Vec<AccountStage>,
+    left: bool,
+}
+
+impl AccountAnswerer {
+    #[must_use]
+    pub fn new(enabled: bool, started: Instant, pace: Pace) -> Self {
+        Self {
+            enabled,
+            pace,
+            started,
+            first_seen: None,
+            reading: None,
+            reading_since: started,
+            acted_on: None,
+            last_sent: None,
+            moves: 0,
+            confirmed: Vec::new(),
+            left: false,
+        }
+    }
+
+    /// Whether a question is on screen that this answerer is still going to answer.
+    #[must_use]
+    pub fn engaged(&self) -> bool {
+        self.enabled
+            && !self.left
+            && self
+                .reading
+                .as_ref()
+                .is_some_and(|q| !self.confirmed.contains(&q.stage))
+    }
+
+    /// Whether the wrapper is dealing with a question itself: still answering it, or it
+    /// just pressed Enter and the client has not redrawn yet.
+    #[must_use]
+    pub fn answering(&self, now: Instant) -> bool {
+        self.engaged()
+            || (!self.left
+                && !self.confirmed.is_empty()
+                && self
+                    .last_sent
+                    .is_some_and(|sent| now.duration_since(sent) < self.pace.answer_grace))
+    }
+
+    /// The key to send now, if any. Call whenever the screen was read and on every idle
+    /// tick, like [`FolderAnswerer::observe`].
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        question: Option<&AccountQuestion>,
+        quiet_for: Duration,
+        person_typed: bool,
+        modes: &TermModes,
+    ) -> Option<&'static [u8]> {
+        if !self.enabled || self.left {
+            return None;
+        }
+        if person_typed {
+            self.left = true;
+            return None;
+        }
+        if self.reading.as_ref() != question {
+            self.reading = question.cloned();
+            self.reading_since = now;
+        }
+        let question = question?;
+        if self.confirmed.contains(&question.stage) {
+            return None;
+        }
+        if now.duration_since(self.started) > STARTUP_WINDOW {
+            self.left = true;
+            return None;
+        }
+        let first_seen = match self.first_seen {
+            Some((stage, at)) if stage == question.stage => at,
+            _ => {
+                self.first_seen = Some((question.stage, now));
+                self.moves = 0;
+                now
+            }
+        };
+        if now.duration_since(first_seen) > self.pace.deadline {
+            self.left = true;
+            return None;
+        }
+        let pace = self.pace;
+        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
+            return None;
+        }
+        let step = question.next_step();
+        if self.acted_on.as_ref() == Some(question) {
+            let waited = self
+                .last_sent
+                .is_some_and(|sent| now.duration_since(sent) >= pace.resend_after);
+            if step == FolderStep::Confirm || !waited {
+                return None;
+            }
+        }
+        if step == FolderStep::Confirm {
+            self.confirmed.push(question.stage);
+        } else {
+            if self.moves >= MAX_MOVES {
+                self.left = true;
                 return None;
             }
             self.moves += 1;
@@ -1161,6 +1302,106 @@ mod tests {
         assert!(!modes.bracketed_paste && !modes.app_cursor);
         assert_eq!(modes.key_for(FolderStep::MoveUp), b"\x1b[A");
         assert_eq!(modes.typed_text("go"), b"go".to_vec());
+    }
+
+    fn account(stage: AccountStage, selected: usize) -> AccountQuestion {
+        let (accept, choice_count) = match stage {
+            AccountStage::Owner => (2, 3),
+            AccountStage::Copy => (0, 2),
+        };
+        AccountQuestion {
+            stage,
+            selected,
+            accept,
+            choice_count,
+        }
+    }
+
+    /// Drives `a` through `screens`, a second apart on a quiet client, reading each one
+    /// when it appears and again once it has settled, and returns the keys it sent.
+    fn drive(
+        a: &mut AccountAnswerer,
+        start: Instant,
+        screens: &[Option<AccountQuestion>],
+    ) -> Vec<&'static [u8]> {
+        let modes = TermModes::default();
+        let mut keys = Vec::new();
+        for (i, screen) in screens.iter().enumerate() {
+            let shown = start + Duration::from_secs(1) * u32::try_from(i + 1).unwrap();
+            for at in [shown, shown + Duration::from_millis(900)] {
+                if let Some(key) = a.observe(at, screen.as_ref(), QUIET, false, &modes) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn a_resumed_conversation_is_copied_through_both_questions() {
+        let start = Instant::now();
+        let mut a = AccountAnswerer::new(true, start, Pace::default());
+        let keys = drive(
+            &mut a,
+            start,
+            &[
+                Some(account(AccountStage::Owner, 0)),
+                Some(account(AccountStage::Owner, 1)),
+                Some(account(AccountStage::Owner, 2)),
+                // The answered question stays drawn a moment: nothing more is sent.
+                Some(account(AccountStage::Owner, 2)),
+                Some(account(AccountStage::Copy, 1)),
+                Some(account(AccountStage::Copy, 0)),
+                Some(account(AccountStage::Copy, 0)),
+                None,
+            ],
+        );
+        let (down, up, enter): (&[u8], &[u8], &[u8]) = (b"\x1b[B", b"\x1b[A", b"\r");
+        assert_eq!(keys, vec![down, down, enter, up, enter]);
+        assert!(!a.engaged());
+    }
+
+    #[test]
+    fn a_person_typing_leaves_the_account_question_to_them() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let mut a = AccountAnswerer::new(true, start, Pace::default());
+        let owner = account(AccountStage::Owner, 0);
+        let at = start + Duration::from_secs(1);
+        assert_eq!(a.observe(at, Some(&owner), QUIET, true, &modes), None);
+        assert_eq!(
+            a.observe(at + QUIET, Some(&owner), QUIET, false, &modes),
+            None
+        );
+        assert!(!a.engaged());
+    }
+
+    #[test]
+    fn an_answerer_not_launched_for_a_resume_never_answers() {
+        let start = Instant::now();
+        let mut a = AccountAnswerer::new(false, start, Pace::default());
+        let keys = drive(
+            &mut a,
+            start,
+            &vec![Some(account(AccountStage::Owner, 0)); 4],
+        );
+        assert!(keys.is_empty());
+        assert!(!a.engaged());
+    }
+
+    #[test]
+    fn a_pointer_that_never_moves_is_left_to_the_person() {
+        let start = Instant::now();
+        let mut a = AccountAnswerer::new(true, start, Pace::default());
+        // The client ignores the arrows: a few resends, then the answerer gives up.
+        let keys = drive(
+            &mut a,
+            start,
+            &vec![Some(account(AccountStage::Owner, 0)); 12],
+        );
+        assert!(keys.len() <= usize::try_from(MAX_MOVES).unwrap());
+        assert!(keys.iter().all(|key| *key != b"\r"));
+        assert!(!a.engaged());
     }
 
     #[test]

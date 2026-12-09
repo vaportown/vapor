@@ -1673,6 +1673,126 @@ mod unix_e2e {
         assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
     }
 
+    fn real_pty_copies_a_conversation_another_account_started_through_both_questions() {
+        let dir = unique_temp_dir("account-question");
+        let (cfg_a, cfg_b) = (dir.join("cfg-a"), dir.join("cfg-b"));
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let source = vapor_providers::claude::conversation_path(&cfg_a, &cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+
+        // The real client's two questions, the pointer moving only when an arrow arrives.
+        let owner = |on: usize| {
+            let rows = [
+                "Exit Claude Code",
+                "Change login",
+                "Copy to someone@example.com and continue",
+            ];
+            let mut frame = samples::CLAUDE_ACCOUNT_QUESTION.to_string();
+            for (i, row) in rows.iter().enumerate() {
+                let pointer = if i == on { "  ❯ " } else { "    " };
+                for drawn in [format!("  ❯ {row}"), format!("    {row}")] {
+                    frame = frame.replace(&format!("{drawn}\r\n"), &format!("{pointer}{row}\r\n"));
+                }
+            }
+            frame
+        };
+        let copy_on_continue = samples::CLAUDE_ACCOUNT_CONFIRM
+            .replace("    Continue", "  ❯ Continue")
+            .replace("  ❯ Go Back", "    Go Back");
+        assert_ne!(copy_on_continue, samples::CLAUDE_ACCOUNT_CONFIRM);
+        let frames = [
+            frame_file(&dir, "owner-0", &owner(0)),
+            frame_file(&dir, "owner-1", &owner(1)),
+            frame_file(&dir, "owner-2", &owner(2)),
+            frame_file(&dir, "copy-back", samples::CLAUDE_ACCOUNT_CONFIRM),
+            frame_file(&dir, "copy-continue", &copy_on_continue),
+        ];
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo\n\
+                 key() {{ dd bs=1 count=$1 2>/dev/null | od -An -tx1 | tr -d ' \\n'; }}\n\
+                 cat '{}'; k1=$(key 3)\n\
+                 cat '{}'; k2=$(key 3)\n\
+                 cat '{}'; k3=$(key 1)\n\
+                 cat '{}'; k4=$(key 3)\n\
+                 cat '{}'; k5=$(key 1)\n\
+                 stty icanon\n\
+                 cat '{idle}'\n\
+                 printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s ARGS=%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\" \"$*\"\n\
+                 exit 0\n",
+                frames[0], frames[1], frames[2], frames[3], frames[4]
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        // The account that wrote the conversation is out of quota, so another one leases.
+        let mut wrote = make_claude_account("claude:a", "Account A", &cfg_a);
+        wrote.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "weekly".into(),
+        };
+        store.upsert_account(wrote).unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_str());
+        config.session_id = SessionId("e2e-account-1".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.allow_cross_provider = false;
+        config.resume = Some(vapor::swap::ResumeConversation {
+            id: id.into(),
+            account: AccountId("claude:a".into()),
+        });
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let told: Arc<Mutex<Option<String>>> = Arc::default();
+        let told_cb = Arc::clone(&told);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                *told_cb.lock().unwrap() = native.map(str::to_owned);
+            })
+            .with_event_callback(sink)
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        // Down, Down, Enter on the first question; Up, Enter on the confirmation.
+        assert!(
+            captured.contains("KEYS=1b5b42,1b5b42,0a,1b5b41,0a"),
+            "captured:\n{captured}"
+        );
+        let fork = told
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the copy's id is reported");
+        assert_ne!(fork, id);
+        assert!(
+            captured.contains(&format!("--resume {id} --fork-session --session-id {fork}")),
+            "captured:\n{captured}"
+        );
+        assert!(
+            !captured.contains("\x1b]7501;state=blocked"),
+            "captured:\n{captured}"
+        );
+        assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
+    }
+
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
         let dir = unique_temp_dir("window-title");
         let cfg = dir.join("cfg");
@@ -2516,6 +2636,7 @@ mod unix_e2e {
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_copies_a_conversation_another_account_started_through_both_questions,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,

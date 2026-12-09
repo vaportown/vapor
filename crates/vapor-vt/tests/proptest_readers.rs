@@ -4,8 +4,9 @@ use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_limited_model_lines, read_approval_request, read_approval_request_lines,
-    read_folder_question, read_folder_question_lines,
+    claude_limited_model_lines, read_account_question, read_account_question_lines,
+    read_approval_request, read_approval_request_lines, read_folder_question,
+    read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -393,6 +394,14 @@ proptest! {
             }
             None => {}
         }
+        if let Some(question) = read_account_question_lines(&lines, cols) {
+            prop_assert!(question.selected < question.choice_count);
+            prop_assert!(question.accept < question.choice_count);
+            let _ = question.next_step().key_bytes();
+            // Width only ever takes a reading away.
+            let wide = read_account_question_lines(&lines, usize::MAX);
+            prop_assert_eq!(wide.as_ref(), Some(&question));
+        }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
             if let Some(question) = read_folder_question_lines(provider, &lines, cols) {
@@ -427,6 +436,9 @@ proptest! {
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
+        }
+        if let Some(question) = read_account_question(&screen) {
+            prop_assert!(question.selected < question.choice_count);
         }
     }
 
@@ -465,6 +477,7 @@ proptest! {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
                 prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
             }
+            prop_assert_eq!(read_account_question_lines(&lines, 200), None);
 
             // The same rows drawn on a terminal, where long ones wrap.
             let mut screen = VtScreen::new(lines.len() + 8, 100, 0);
@@ -474,6 +487,7 @@ proptest! {
             prop_assert!(!(live == Live::Draft && empty), "{:?} drawn: {:#?}", provider, lines);
             prop_assert_eq!(read_folder_question(provider, &screen), None);
             prop_assert_eq!(read_approval_request(provider, &screen), None);
+            prop_assert_eq!(read_account_question(&screen), None);
             prop_assert_eq!(claude_limited_model_lines(&lines), None);
             let _ = classify(provider, &screen);
         }
