@@ -1,7 +1,9 @@
 //! A recorded sequence of local writes, pushes, and pulls, and a text dump of everything a
 //! sync peer or the person can observe after each step: the ops a push would send, the
 //! replicated rows, the parked rows, the clock, the watermark, and each step's report or
-//! error. `released-replay.txt` holds the dump the released code produced for it.
+//! error. `released-replay.txt` holds the dump the released code produced for it: to
+//! regenerate it, run this module's `replay` with `apply_remote_changes` as the pull step on a
+//! checkout of the released code and write the returned text to that file.
 use crate::tests::sample_task;
 use crate::{ApplySyncReport, VaporStore};
 use serde_json::json;
@@ -61,6 +63,14 @@ fn dump(store: &VaporStore, out: &mut String, step: &str, result: &str) {
         (
             "parked",
             "SELECT namespace || ' ' || table_name || ' ' || pk || ' seq=' || server_seq || ' ' || hlc || ' fence=' || fence || ' ' || op || ' ' || envelope_json || ' ' || col_hlcs FROM _vapor_sync_envelopes ORDER BY namespace, table_name, pk",
+        ),
+        (
+            "forum",
+            "SELECT id || ' ' || title || ' ' || status || ' ' || hlc || ' ' || envelope_json FROM plugin_forum__threads ORDER BY id",
+        ),
+        (
+            "forum-field",
+            "SELECT table_name || ' ' || pk || ' ' || field || ' ' || value_json || ' ' || stamp FROM _vapor_forum_fields ORDER BY table_name, pk, field",
         ),
         (
             "meta",
@@ -131,9 +141,32 @@ pub(crate) fn replay(apply: Apply<'_>) -> String {
         &show(&apply(&store, &page, T + 3_000)),
     );
 
+    // A Forum thread, and a delete of the parked row.
+    let page = [
+        serde_json::from_value(json!({
+            "serverSeq": 8, "namespace": "plugin:forum", "table": "threads", "pk": "th1",
+            "op": "upsert", "hlc": stamp(T + 3_500, 0), "fence": 0,
+            "envelope": {"id": "th1", "project": "demo", "title": "a thread", "status": "open",
+                "created_by": "agent", "created_at_secs": 1, "updated_at_secs": 2},
+            "colHlcs": {"title": stamp(T + 3_400, 0)},
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "serverSeq": 9, "namespace": "plugin:notes", "table": "notes", "pk": "n1",
+            "op": "delete", "hlc": stamp(T + 3_600, 0), "fence": 0, "envelope": {},
+        }))
+        .unwrap(),
+    ];
+    dump(
+        &store,
+        &mut out,
+        "pull 8-9",
+        &show(&apply(&store, &page, T + 3_700)),
+    );
+
     // A stamp at the packed maximum.
     let page = [task_change(
-        8,
+        10,
         "t4",
         "at maximum",
         &stamp(9_999_999_999_999, 9_999),
@@ -142,7 +175,7 @@ pub(crate) fn replay(apply: Apply<'_>) -> String {
     dump(
         &store,
         &mut out,
-        "pull 8",
+        "pull 10",
         &show(&apply(&store, &page, T + 4_000)),
     );
 
@@ -150,7 +183,7 @@ pub(crate) fn replay(apply: Apply<'_>) -> String {
     dump(&store, &mut out, "local write after maximum", &show(&local));
 
     let page = [task_change(
-        9,
+        11,
         "t5",
         "after maximum",
         &stamp(T + 5_500, 0),
@@ -159,7 +192,7 @@ pub(crate) fn replay(apply: Apply<'_>) -> String {
     dump(
         &store,
         &mut out,
-        "pull 9",
+        "pull 11",
         &show(&apply(&store, &page, T + 6_000)),
     );
     out

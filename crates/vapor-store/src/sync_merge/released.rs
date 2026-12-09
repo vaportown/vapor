@@ -4,7 +4,7 @@
 use super::*;
 use crate::VaporStore;
 use crate::tests::sample_task;
-use serde_json::json;
+use serde_json::{Value, json};
 use vapor_proto::SyncChange;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/sync-merge-v1.json");
@@ -57,16 +57,18 @@ fn run(changes: &[SyncChange]) -> (Option<Value>, String, i64, bool) {
 }
 
 fn cloud(name: &str) -> Value {
-    let fixture: Value = serde_json::from_slice(FIXTURE).unwrap();
-    let case = fixture["cases"]
-        .as_array()
-        .unwrap()
+    let fixture = Json::parse(std::str::from_utf8(FIXTURE).unwrap()).unwrap();
+    let key = |k: &str| Utf16::new(k);
+    let Some(Json::Array(cases)) = fixture.as_object().unwrap().get(&key("cases")) else {
+        panic!("cases")
+    };
+    let case = cases
         .iter()
-        .find(|c| c["name"] == name)
-        .unwrap_or_else(|| panic!("no case {name}"))
-        .clone();
-    assert!(case["releasedClient"].is_string(), "{name}");
-    case["expect"].clone()
+        .filter_map(Json::as_object)
+        .find(|c| c.get(&key("name")) == Some(&Json::String(Utf16::new(name))))
+        .unwrap_or_else(|| panic!("no case {name}"));
+    assert!(case.contains_key(&key("releasedClient")), "{name}");
+    serde_json::from_str(&case[&key("expect")].to_text()).unwrap()
 }
 
 #[test]
@@ -182,5 +184,72 @@ fn a_null_value_removes_the_field() {
     assert_eq!(
         cloud("values/null-is-stored")["state"]["envelope"]["title"],
         Value::Null
+    );
+}
+
+#[test]
+fn fields_starting_with_an_underscore_are_skipped() {
+    let (record, ..) = run(&[
+        upsert(1, 10, 1, |_| {}),
+        upsert(2, 30, 1, |e| e["_private"] = json!(1)),
+    ]);
+    assert!(record.unwrap().get("_private").is_none());
+    assert_eq!(
+        cloud("names/underscore-and-empty-field-names-merge")["state"]["envelope"]["_private"],
+        json!(1)
+    );
+}
+
+fn forum_task(seq: i64, ms: u64, fence: i64, title: &str, status: &str) -> SyncChange {
+    serde_json::from_value(json!({
+        "serverSeq": seq, "namespace": "plugin:forum", "table": "tasks", "pk": "row-1",
+        "op": "upsert", "hlc": s(ms), "fence": fence,
+        "envelope": {"id": "row-1", "project": "p", "title": title, "status": status,
+            "fence": fence, "updated_at_secs": 1},
+    }))
+    .unwrap()
+}
+
+fn run_forum(changes: &[SyncChange]) -> (String, String) {
+    let store = VaporStore::open_in_memory("host-a").unwrap();
+    store.apply_remote_changes(changes, 1).unwrap();
+    let guard = store.inner.lock().unwrap();
+    let rows = guard
+        .conn
+        .query(
+            "SELECT title, status FROM plugin_forum__tasks WHERE id='row-1'",
+            &[],
+        )
+        .unwrap();
+    let row = rows.first().unwrap();
+    (row.get_string(0), row.get_string(1))
+}
+
+#[test]
+fn a_forum_task_at_a_stale_fence_still_applies_its_later_title() {
+    assert_eq!(
+        run_forum(&[
+            forum_task(1, 20, 2, "a", "open"),
+            forum_task(2, 30, 1, "b", "done"),
+        ]),
+        ("b".into(), "open".into())
+    );
+    let cloud = cloud("forum/tasks-stale-fence-refused-whole");
+    assert_eq!(cloud["reason"], "stale_fence");
+    assert_eq!(cloud["state"]["envelope"]["title"], "a");
+}
+
+#[test]
+fn a_forum_tie_compares_utf8_bytes() {
+    assert_eq!(
+        run_forum(&[
+            forum_task(1, 10, 1, "a", "\u{FF61}"),
+            forum_task(2, 10, 1, "a", "\u{1F600}"),
+        ]),
+        ("a".into(), "\u{1F600}".into())
+    );
+    assert_eq!(
+        cloud("forum/equal-stamp-utf16-order")["state"]["envelope"]["status"],
+        "\u{FF61}"
     );
 }
