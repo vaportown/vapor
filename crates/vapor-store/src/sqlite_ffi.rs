@@ -135,6 +135,40 @@ impl ToSql for SqlVal {
     }
 }
 pub struct SqliteConn(Connection);
+
+/// Test builds run many stores on many threads in one process. SQLite's memory
+/// statistics take one process-wide lock on every allocation, which those threads then
+/// contend for; nothing in Vapor reads the statistics, so test builds turn them off
+/// before SQLite starts. Every connection a test build opens goes through this first:
+/// [`SqliteConn`]'s opens call it, and tests that need a raw second connection use
+/// [`open_raw_for_tests`] (`scripts/verify-repo.sh` fails on any other raw open). The
+/// `Once` makes a second thread wait until the switch is done, so it runs exactly once,
+/// before SQLite starts in this process; a refusal fails the test that opened.
+#[cfg(any(test, feature = "test-template"))]
+pub(crate) fn untracked_memory() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `sqlite3_config` must not run alongside any other SQLite call. It runs
+        // inside the `Once` above, before this process's first connection: every open
+        // in a test build passes through here first and waits for the `Once`, and no
+        // other SQLite call is made before an open.
+        let rc = unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
+        assert_eq!(
+            rc,
+            rusqlite::ffi::SQLITE_OK,
+            "SQLite started before its memory statistics could be turned off: a test opened a connection without vapor_store::sqlite_ffi::open_raw_for_tests"
+        );
+    });
+}
+
+/// Opens a raw second connection to a store's file, for a test that needs one (another
+/// process's lock, or a write the store's API refuses). Test builds only.
+#[cfg(any(test, feature = "test-template"))]
+pub fn open_raw_for_tests(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
+    untracked_memory();
+    Connection::open(path)
+}
+
 impl SqliteConn {
     pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>, String> {
         self.0.unchecked_transaction().map_err(|e| e.to_string())
@@ -152,6 +186,8 @@ impl SqliteConn {
     }
 
     pub fn open_file(path: &Path) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        untracked_memory();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
             let mut dirs = std::fs::DirBuilder::new();
@@ -187,7 +223,17 @@ impl SqliteConn {
         )
     }
     pub fn open_in_memory() -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        untracked_memory();
         Self::configure(Connection::open_in_memory().map_err(|e| e.to_string())?)
+    }
+    /// Replaces this database's contents with `source`'s, page by page.
+    #[cfg(any(test, feature = "test-template"))]
+    pub fn copy_from(mut self, source: &SqliteConn) -> Result<Self, String> {
+        rusqlite::backup::Backup::new(&source.0, &mut self.0)
+            .and_then(|backup| backup.run_to_completion(i32::MAX, std::time::Duration::ZERO, None))
+            .map_err(|e| e.to_string())?;
+        Ok(self)
     }
     fn configure(conn: Connection) -> Result<Self, String> {
         conn.busy_timeout(std::time::Duration::from_secs(5))
