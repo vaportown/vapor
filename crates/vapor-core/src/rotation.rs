@@ -169,7 +169,12 @@ impl InPlaceRotation {
                 }
             }
 
-            RotationInput::ReplacementLimited { .. } => {
+            // spec[impl session.rotation.at-limit]
+            // A replacement that is limited too, or that never reached its prompt, is retired
+            // and the next harness is tried. Each try adds its harness to `tried_accounts`,
+            // so the walk ends in `NoAccountAvailable` once the pool has no other.
+            RotationInput::ReplacementLimited { .. }
+            | RotationInput::ReplacementTimedOut { .. } => {
                 if matches!(
                     self.phase,
                     RotationPhase::StagingReplacement
@@ -182,31 +187,6 @@ impl InPlaceRotation {
                     self.phase = RotationPhase::LookingForAccount;
                     effects.push(RotationEffect::RequestReplacementLease {
                         exclude: self.tried_accounts.clone(),
-                    });
-                }
-            }
-
-            RotationInput::ReplacementTimedOut { .. } => {
-                if matches!(
-                    self.phase,
-                    RotationPhase::StagingReplacement
-                        | RotationPhase::AwaitingAdmission
-                        | RotationPhase::ConfirmingOriginal
-                ) {
-                    if let Some(cleanup) = self.take_pending_cleanup_effect() {
-                        effects.push(cleanup);
-                    }
-                    self.watermark = None;
-                    self.tried_accounts.clear();
-                    self.phase = RotationPhase::Running;
-
-                    effects.push(RotationEffect::EmitOsc7501 {
-                        status: OscStatus::Blocked,
-                        message: Some("Replacement admission timed out".to_string()),
-                    });
-                    effects.push(RotationEffect::ShowInlineNotice {
-                        text: "The harness switch timed out; staying on the current harness."
-                            .to_string(),
                     });
                 }
             }
@@ -576,6 +556,60 @@ mod tests {
         )));
     }
 
+    /// The incident of 2026-12-09: a Claude session met its Fable limit, the first
+    /// replacement never reached its prompt, and the rotation stopped there with two more
+    /// Claude harnesses ready. A replacement that does not start is passed over like one
+    /// that is limited.
+    #[test]
+    fn replacement_timeout_retries_excluding_the_harness_that_did_not_start() {
+        // spec[verify session.rotation.at-limit]
+        let mut sm = InPlaceRotation::new(Some(make_lease(1, "acc-a")));
+        let _ = sm.step(RotationInput::LimitDetected {
+            now_secs: 100,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let _ = sm.step(RotationInput::ReplacementLeased {
+            now_secs: 101,
+            lease: make_lease(2, "acc-b"),
+            handoff: make_handoff("h-1", "acc-a", "acc-b"),
+        });
+        let (eff, trace) = sm.step(RotationInput::ReplacementTimedOut { now_secs: 116 });
+
+        assert_eq!(trace.phase_after, RotationPhase::LookingForAccount);
+        assert_eq!(sm.pending_lease(), None);
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            RotationEffect::RetireUntypedReplacement {
+                lease_token: LeaseToken(2),
+                ..
+            }
+        )));
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            RotationEffect::RequestReplacementLease { exclude }
+                if exclude.contains(&AccountId("acc-a".into()))
+                    && exclude.contains(&AccountId("acc-b".into()))
+        )));
+
+        // The next harness starts, and the session moves there.
+        let _ = sm.step(RotationInput::ReplacementLeased {
+            now_secs: 117,
+            lease: make_lease(3, "acc-c"),
+            handoff: make_handoff("h-2", "acc-a", "acc-c"),
+        });
+        let _ = sm.step(RotationInput::ReplacementAdmitted { now_secs: 118 });
+        let (_, trace) = sm.step(RotationInput::OriginalCheckResult {
+            now_secs: 119,
+            still_limited: true,
+            transcript_advanced: false,
+            quota_renewed: false,
+        });
+        assert_eq!(trace.phase_after, RotationPhase::Running);
+        assert_eq!(sm.swap_epoch(), SwapEpoch(1));
+        assert_eq!(sm.active_lease().map(|l| l.token), Some(LeaseToken(3)));
+    }
+
     #[test]
     fn replacement_timeout_and_no_account_available_preserve_queued_prompts() {
         let mut sm = InPlaceRotation::new(Some(make_lease(1, "acc-a")));
@@ -627,7 +661,7 @@ mod tests {
         });
         let _ = sm.step(RotationInput::ReplacementUserTyped { now_secs: 105 });
         let (eff, trace) = sm.step(RotationInput::ReplacementTimedOut { now_secs: 106 });
-        assert_eq!(trace.phase_after, RotationPhase::Running);
+        assert_eq!(trace.phase_after, RotationPhase::LookingForAccount);
         assert_eq!(sm.queued_prompts().len(), 1);
         assert!(eff.iter().any(|e| matches!(
             e,
@@ -635,6 +669,12 @@ mod tests {
                 lease_token: LeaseToken(10)
             }
         )));
+        let (_, trace) = sm.step(RotationInput::NoAccountAvailable {
+            now_secs: 107,
+            reason: "pool empty".into(),
+        });
+        assert_eq!(trace.phase_after, RotationPhase::Running);
+        assert_eq!(sm.queued_prompts().len(), 1);
     }
 
     #[derive(Debug, Clone)]
