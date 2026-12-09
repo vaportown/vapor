@@ -11,6 +11,11 @@ python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
 python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
+# Platform conditionals live in crates/vapor-os; elsewhere their count only falls (scripts/platform-ledger.json).
+python3 -I "$ROOT_DIR/scripts/test-check-platform-cfg.py" >/dev/null || FAIL=1
+# In CI on a pull request, PLATFORM_LEDGER_BASE names the base commit: no count may rise
+# against the base's ledger either, so a count raised by hand in the same commit fails.
+python3 -I "$ROOT_DIR/scripts/check-platform-cfg.py" ${PLATFORM_LEDGER_BASE:+--base "$PLATFORM_LEDGER_BASE"} "$ROOT_DIR" || FAIL=1
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
 #    and every workflow must declare top-level `permissions:`.

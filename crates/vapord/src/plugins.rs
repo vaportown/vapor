@@ -1398,9 +1398,8 @@ async fn run_hook_process_with_timeout(
                 manifest.name
             ));
         }
-        let mut command = crate::plugin_host::helper_command()?;
+        let mut command = crate::plugin_host::native_helper_command()?;
         command
-            .arg("--native-helper")
             .arg(policy)
             .arg(resolve_program(program, Some(directory)));
         command.env("PATH", "/usr/bin:/bin");
