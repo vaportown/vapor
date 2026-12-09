@@ -356,6 +356,18 @@ fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
     }
 }
 
+/// Tells a client whether its wrapper types the lines the daemon holds for the
+/// session. `vapor land` reads it: a wrapper from before the session inbox sets
+/// nothing, and a landing registered under one would message nobody. A wrapper
+/// that types none sets it empty, in place of any it inherited.
+pub const SESSION_LINES_ENV: &str = "VAPOR_SESSION_LINES";
+
+fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
+    spec.env.retain(|(k, _)| k != SESSION_LINES_ENV);
+    let value = if types { "1" } else { "" };
+    spec.env.push((SESSION_LINES_ENV.into(), value.into()));
+}
+
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -2386,6 +2398,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &mut spec,
             self.session_token.as_ref().and_then(|token| token()),
         );
+        mark_session_lines(&mut spec, self.inbox.is_some());
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -3354,6 +3367,13 @@ mod tests {
             spec.env,
             [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
         );
+        // A wrapper that types the session's lines says so, and one that types
+        // none blanks a marker the client would inherit from an outer session.
+        spec.env = vec![(SESSION_LINES_ENV.into(), "1".into())];
+        mark_session_lines(&mut spec, false);
+        assert_eq!(spec.env, [(SESSION_LINES_ENV.into(), String::new())]);
+        mark_session_lines(&mut spec, true);
+        assert_eq!(spec.env, [(SESSION_LINES_ENV.into(), "1".into())]);
     }
 
     fn claude_account(id: &str, config_dir: &Path, readiness: AccountReadiness) -> AccountRecord {
