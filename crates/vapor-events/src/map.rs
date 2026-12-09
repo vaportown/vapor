@@ -136,6 +136,7 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         | PoolEvent::SessionTitle { session_id, .. } => Some(&session_id.0),
         PoolEvent::HandoffCommitted(receipt) => Some(&receipt.session_id.0),
         PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
+        PoolEvent::NativeSessionCopied(copy) => Some(&copy.session_id.0),
         _ => None,
     }
 }
@@ -384,6 +385,24 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                     "decided_at": approval.decided_at_secs,
                 }),
                 &approval.session_id.0,
+            ),
+        ),
+        // Native session ids, the harness, and what became of the copy; never the login
+        // the client named.
+        PoolEvent::NativeSessionCopied(copy) => draft(
+            "session.native.copied",
+            reported(&copy.session_id.0, record),
+            session_refs(Some(&copy.account_id.0)),
+            Some(Timestamp::from_secs(copy.copied_at_secs)),
+            with_wrapper(
+                json!({
+                    "provider": copy.provider.as_str(),
+                    "harness": copy.account_id.0,
+                    "from_id": copy.from_id,
+                    "to_id": copy.to_id,
+                    "outcome": snake(&copy.outcome),
+                }),
+                &copy.session_id.0,
             ),
         ),
     };

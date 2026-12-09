@@ -2870,6 +2870,7 @@ mod unix_e2e {
         ];
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
+        let (events, sink) = event_log();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2880,6 +2881,7 @@ mod unix_e2e {
                     .unwrap();
                 spec
             })
+            .with_event_callback(sink)
             .with_spawn_callback(move |_, _, account, native| {
                 // The session found the copy: the mock on B reaches its limit only then.
                 if native == Some(copy) {
@@ -2920,6 +2922,26 @@ mod unix_e2e {
         );
         // The original stays where it was.
         assert!(projects_a.join(format!("{original}.jsonl")).is_file());
+        // The copy is recorded for the session's activity and the event log.
+        let copies: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].session_id, SessionId("e2e-account-copy".into()));
+        assert_eq!(copies[0].account_id, AccountId("claude:b".into()));
+        assert_eq!(copies[0].from_id, original);
+        assert_eq!(copies[0].to_id.as_deref(), Some(copy));
+        assert_eq!(
+            copies[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::Continued
+        );
+        assert!(copies[0].copied_at_secs > 0);
     }
 
     /// The first launch of `vapor claude --resume <id>` copies the conversation only to

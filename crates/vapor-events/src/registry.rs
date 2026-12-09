@@ -73,6 +73,7 @@ pub const FAMILIES: &[Family] = &[
             live(fact("session.started")),
             live(state("session.updated")),
             live(fact("session.titled")),
+            live(fact("session.native.copied")),
             live(state("session.activity.changed")),
             fact("session.paused"),
             fact("session.resumed"),
@@ -299,6 +300,7 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
     ("session_ended", &["session.ended"]),
     ("limit_hit", &["harness.limit.reached"]),
     ("handoff_committed", &["session.switch.committed"]),
+    ("native_session_copied", &["session.native.copied"]),
     (
         "approval_updated",
         &["approval.requested", "approval.decided"],
