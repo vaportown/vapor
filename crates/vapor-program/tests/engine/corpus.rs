@@ -25,6 +25,15 @@ const fn case(tries: &'static str, expect: RunKind, source: &'static str) -> Cas
     }
 }
 
+/// A getter that would do a long loop and record its result in the output if the host
+/// ever read `Symbol.toStringTag` through an array's prototype chain while writing.
+const TAG_UNDER_ARRAYS: &str = "let target;\n\
+    const tag = { get [Symbol.toStringTag]() {\n\
+      if (target && !target.done) { let h = 0; for (let i = 0; i < 4e6; i++) h = (h * 31 + i) | 0; target.h = h; target.done = true; }\n\
+      return undefined; } };\n\
+    Object.setPrototypeOf(Array.prototype, tag);\n\
+    function step(s) { target = { done: false }; return { state: { list: [1], t: target }, effects: [] }; }";
+
 const CASES: &[Case] = &[
     case(
         "an infinite loop",
@@ -267,6 +276,11 @@ const CASES: &[Case] = &[
         RunKind::InvalidOutput,
         "Object.defineProperty(Object.prototype, Symbol.toStringTag, { get() { for (;;) {} } }); \
          function step(s) { return { state: {}, effects: [] }; }",
+    ),
+    case(
+        "a Symbol.toStringTag getter on a prototype placed under Array.prototype, to do work while the host writes the result",
+        RunKind::Ok,
+        TAG_UNDER_ARRAYS,
     ),
     case(
         "a toJSON on Object.prototype (never called; own data is written)",
@@ -724,12 +738,15 @@ fn code_after_a_limit_cannot_change_the_outcome_or_the_output() {
     }
 }
 
-/// A full-size program compiles well within the smallest heap the limits allow, whatever
-/// its shape. Compiling only counts; it never refuses.
+/// What full-size programs of ordinary shapes need to compile: every one fits the
+/// production heap, and the largest measured stays under half the smallest compile
+/// ceiling. Compiling only counts; it never refuses.
 #[test]
-fn a_full_size_program_compiles_within_the_heap_floor_with_margin() {
-    let shapes: [(&str, &str); 5] = [
+fn full_size_programs_of_ordinary_shapes_compile_under_the_production_heap() {
+    let shapes: [(&str, &str); 7] = [
         ("{class C{m(){}}}\n", "classes"),
+        ("()=>()=>()=>0;\n", "nested arrow functions"),
+        (CURRIED, "curried arrow functions"),
         ("function f(){return 1}\n", "functions"),
         ("var a=[1,2,3,{b:[4,5]}];\n", "literals"),
         ("x=(((((1)))));\n", "nesting"),
@@ -742,18 +759,53 @@ fn a_full_size_program_compiles_within_the_heap_floor_with_margin() {
             scope.spawn(move || {
                 let room = vapor_program::MAX_SOURCE_BYTES - step_fn.len();
                 let source = format!("{step_fn}{}", unit.repeat(room / unit.len()));
-                let run = Engine::new(Limits::SCALED).run_once(&Request {
+                let run = Engine::new(Limits::PRODUCTION).run_once(&Request {
                     source: &source,
                     function: Function::Step,
                     input: PLAIN_INPUT,
                 });
                 assert_eq!(run.kind, RunKind::Ok, "{name}: {:?}", run.summary());
                 assert!(
-                    run.peak_bytes <= vapor_program::MIN_HEAP_BYTES * 3 / 4,
-                    "{name}: {} bytes at peak leaves too little of the heap floor",
+                    run.peak_bytes <= vapor_program::MIN_COMPILE_CEILING_BYTES / 2,
+                    "{name}: {} bytes at peak",
                     run.peak_bytes
                 );
             });
         }
     });
+}
+
+/// The largest compile measured for an ordinary full-size source, about 14.1 MB.
+const CURRIED: &str = "a=>b=>c=>d=>e=>f=>g=>h=>i=>j=>k=>l=>m=>n=>o=>p=>0;";
+
+/// A compile past the heap but under the compile ceiling ends as `memory_limit` before
+/// any code runs, the same in both runs: here an ordinary full-size program under the
+/// 8 MiB heap floor.
+#[test]
+fn a_compile_past_the_heap_but_under_the_ceiling_ends_as_memory_limit() {
+    let step_fn = "function step(s) { return { state: {}, effects: [] }; }\n";
+    let room = vapor_program::MAX_SOURCE_BYTES - step_fn.len();
+    let source = format!("{step_fn}{}", CURRIED.repeat(room / CURRIED.len()));
+    let outcome = step(&source, PLAIN_INPUT);
+    assert_eq!(
+        outcome.kind,
+        StepKind::Run(RunKind::MemoryLimit),
+        "{:?}",
+        outcome.runs[0]
+    );
+    let [first, second] = &outcome.runs;
+    assert_eq!(
+        (first.polls, first.peak_bytes),
+        (second.polls, second.peak_bytes)
+    );
+    assert!(first.peak_bytes > Limits::SCALED.heap_bytes());
+    assert!(first.peak_bytes < Limits::SCALED.compile_ceiling_bytes());
+    assert!(
+        first
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .starts_with("compiling the program needed")
+    );
 }

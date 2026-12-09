@@ -101,7 +101,10 @@ impl Engine {
         }
         // Refusal stays unarmed until code runs: creating the runtime and context and
         // compiling only count.
-        let heap = HeapMeter::new(self.limits.heap_bytes());
+        let heap = HeapMeter::new(
+            self.limits.heap_bytes(),
+            self.limits.compile_ceiling_bytes(),
+        );
         let Ok(runtime) = Runtime::new_with_alloc(CountingAllocator::new(heap.clone())) else {
             return limit_run(
                 RunKind::MemoryLimit,
@@ -149,6 +152,27 @@ impl Engine {
         self.retained.runtimes += 1;
         self.retained.bytes += heap.live() as u64;
     }
+}
+
+/// A program that recurses until the stack overflows, catches it, and returns how deep
+/// it got.
+const DEPTH_PROBE: &str = "function step(s) {\n  let d = 0;\n  const down = () => { d++; down(); };\n  try { down(); } catch (e) {}\n  return { state: { d }, effects: [] };\n}";
+
+/// How deep [`DEPTH_PROBE`] gets under the production limits in this build: what the
+/// engine's optimisation level, its C compiler, and the Rust frames below the program
+/// decide together.
+pub(crate) fn caught_overflow_depth() -> u64 {
+    let limits = Limits::PRODUCTION.with_cpu_backstop(None);
+    let run = Engine::new(limits).run_once(&Request {
+        source: DEPTH_PROBE,
+        function: crate::Function::Step,
+        input: "[{},{},{}]",
+    });
+    run.output
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| value["state"]["d"].as_u64())
+        .unwrap_or_else(|| panic!("the depth probe returns its depth: {:?}", run.summary()))
 }
 
 /// Refusals that need no runtime: the source or input is past its limit or malformed.
@@ -455,7 +479,7 @@ fn bytecode_of(source: &str) -> Vec<u8> {
         Context::custom::<(Eval, Json, RegExpCompiler, RegExp, MapSet, Promise)>(&runtime)
             .expect("a scratch context starts");
     let bytes = context.with(|ctx| {
-        let heap = HeapMeter::new(usize::MAX);
+        let heap = HeapMeter::new(usize::MAX, usize::MAX);
         let Compiled::Ready(compiled) = compile(&ctx, source, PRELUDE_FILE, &heap) else {
             panic!("the prelude compiles");
         };
@@ -548,6 +572,7 @@ enum Compiled {
 
 /// Compiles a script without running it. The heap meter counts but never refuses here:
 /// the engine is not assumed memory-safe when an allocation is refused while compiling.
+/// Past the compile ceiling it ends the process instead.
 fn compile(ctx: &Ctx<'_>, source: &str, file: &str, heap: &HeapMeter) -> Compiled {
     heap.arm(false);
     let mut text = Vec::with_capacity(source.len() + 1);

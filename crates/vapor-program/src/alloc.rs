@@ -11,6 +11,10 @@
 //! there. Armed, a request that would take the live total past the limit returns null,
 //! which QuickJS raises as out of memory.
 //!
+//! Unarmed, a request that would take the live total past the compile ceiling ends the
+//! process: refusing it is unsafe, and granting it without bound lets a short source
+//! take far more memory than the heap limit. See [`past_compile_ceiling`].
+//!
 //! The counter belongs to one runtime. Runtimes are never freed (see the crate notes), so
 //! a counter shared across runtimes would let earlier runs eat a later run's headroom and
 //! turn the second run of a step into a different outcome.
@@ -32,14 +36,18 @@ pub(crate) struct HeapMeter {
     live: Cell<usize>,
     peak: Cell<usize>,
     limit: Cell<usize>,
+    ceiling: Cell<usize>,
     armed: Cell<bool>,
     refused: Cell<bool>,
 }
 
 impl HeapMeter {
-    pub(crate) fn new(limit: usize) -> Rc<Self> {
+    /// A meter that refuses past `limit` while armed and ends the process past
+    /// `ceiling` while not.
+    pub(crate) fn new(limit: usize, ceiling: usize) -> Rc<Self> {
         let meter = Self::default();
         meter.limit.set(limit);
+        meter.ceiling.set(ceiling);
         Rc::new(meter)
     }
 
@@ -51,8 +59,8 @@ impl HeapMeter {
         self.peak.get()
     }
 
-    /// Starts or stops refusing requests past the limit. Unarmed, every request the
-    /// system can meet is counted and granted.
+    /// Starts or stops refusing requests past the limit. Unarmed, every request up to the
+    /// compile ceiling is counted and granted.
     pub(crate) fn arm(&self, armed: bool) {
         self.armed.set(armed);
     }
@@ -75,11 +83,26 @@ impl HeapMeter {
             .get()
             .saturating_sub(released)
             .saturating_add(requested);
-        if self.armed.get() && after > self.limit.get() {
-            self.refused.set(true);
-            return false;
+        if self.armed.get() {
+            if after > self.limit.get() {
+                self.refused.set(true);
+                return false;
+            }
+        } else if after > self.ceiling.get() {
+            past_compile_ceiling(after, self.ceiling.get());
         }
         true
+    }
+
+    /// A request no allocator can meet: its size overflows, or the system refused it.
+    /// Armed, it is refused like one past the limit; unarmed, refusing is unsafe, so it
+    /// ends the process like one past the compile ceiling.
+    fn unmet(&self, requested: usize) -> *mut u8 {
+        if !self.armed.get() {
+            past_compile_ceiling(requested, self.ceiling.get());
+        }
+        self.refused.set(true);
+        ptr::null_mut()
     }
 
     fn record(&self, released: usize, requested: usize) {
@@ -89,6 +112,22 @@ impl HeapMeter {
             self.peak.set(live);
         }
     }
+}
+
+/// Ends the process when a request made while refusal is unarmed would take the live
+/// total past the compile ceiling. It never returns: the engine is not assumed
+/// memory-safe when an allocation is refused while compiling, so the only safe stop is
+/// the whole process, which its owner counts as a crash of the worker.
+#[cold]
+#[inline(never)]
+fn past_compile_ceiling(bytes: usize, ceiling: usize) -> ! {
+    use std::io::Write;
+    // Formatting integers into stderr allocates nothing.
+    let _ = writeln!(
+        std::io::stderr(),
+        "vapor-program: compiling needed {bytes} bytes, past the compile ceiling of {ceiling}; ending the process"
+    );
+    std::process::abort()
 }
 
 /// The allocator handed to `Runtime::new_with_alloc`.
@@ -126,10 +165,7 @@ unsafe impl Allocator for CountingAllocator {
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
         match count.checked_mul(size) {
             Some(total) => self.fresh(total, true),
-            None => {
-                self.meter.refused.set(true);
-                ptr::null_mut()
-            }
+            None => self.meter.unmet(usize::MAX),
         }
     }
 
@@ -157,8 +193,7 @@ unsafe impl Allocator for CountingAllocator {
         // SAFETY: the caller passes a block from this allocator.
         let old = unsafe { requested(block) };
         let Some(new_layout) = layout(new_size) else {
-            self.meter.refused.set(true);
-            return ptr::null_mut();
+            return self.meter.unmet(new_size);
         };
         if !self.meter.admit(old, new_size) {
             return ptr::null_mut();
@@ -167,7 +202,7 @@ unsafe impl Allocator for CountingAllocator {
         // SAFETY: the allocation starts `HEADER` bytes before the block, with `old_layout`.
         let base = unsafe { alloc::realloc(block.sub(HEADER), old_layout, new_layout.size()) };
         if base.is_null() {
-            return ptr::null_mut();
+            return self.meter.unmet(new_size);
         }
         self.meter.record(old, new_size);
         // SAFETY: `base` holds at least `HEADER + new_size` bytes.
@@ -186,8 +221,7 @@ unsafe impl Allocator for CountingAllocator {
 impl CountingAllocator {
     fn fresh(&mut self, size: usize, zeroed: bool) -> *mut u8 {
         let Some(layout) = layout(size) else {
-            self.meter.refused.set(true);
-            return ptr::null_mut();
+            return self.meter.unmet(size);
         };
         if !self.meter.admit(0, size) {
             return ptr::null_mut();
@@ -201,7 +235,7 @@ impl CountingAllocator {
             }
         };
         if base.is_null() {
-            return ptr::null_mut();
+            return self.meter.unmet(size);
         }
         self.meter.record(0, size);
         // SAFETY: `base` holds at least `HEADER + size` bytes.
@@ -218,7 +252,7 @@ mod tests {
 
     #[test]
     fn counts_requested_bytes_and_refuses_past_the_limit() {
-        let meter = HeapMeter::new(100);
+        let meter = HeapMeter::new(100, usize::MAX);
         meter.arm(true);
         let mut a = CountingAllocator::new(meter.clone());
         let p = a.alloc(30);
@@ -239,7 +273,7 @@ mod tests {
 
     #[test]
     fn unarmed_it_counts_past_the_limit_without_refusing() {
-        let meter = HeapMeter::new(100);
+        let meter = HeapMeter::new(100, usize::MAX);
         let mut a = CountingAllocator::new(meter.clone());
         let p = a.alloc(150);
         assert!(!p.is_null());
@@ -254,8 +288,8 @@ mod tests {
 
     #[test]
     fn each_meter_counts_only_its_own_runtime() {
-        let first = HeapMeter::new(64);
-        let second = HeapMeter::new(64);
+        let first = HeapMeter::new(64, usize::MAX);
+        let second = HeapMeter::new(64, usize::MAX);
         let mut a = CountingAllocator::new(first.clone());
         let mut b = CountingAllocator::new(second.clone());
         let kept = a.alloc(60);

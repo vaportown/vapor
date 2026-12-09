@@ -209,8 +209,73 @@ fn every_profile_builds_the_engine_at_the_level_the_build_id_names() {
             "{header} must set debug = false"
         );
     }
-    assert!(crate::build_id().ends_with(&format!("/opt-{}", crate::ENGINE_OPT_LEVEL)));
     assert!(crate::build_id().contains(std::env::consts::ARCH));
+}
+
+/// The build id names this crate's Rust profile as built, so a build with debug
+/// assertions (dev) and one without (release) never share an id; and it names the depth a
+/// caught overflow reaches, which is what a program observes.
+#[test]
+fn the_build_id_names_the_rust_profile_and_the_caught_overflow_depth() {
+    let id = crate::build_id();
+    let level = env!("VAPOR_PROGRAM_OPT_LEVEL");
+    let profile = if cfg!(debug_assertions) {
+        format!("/rust-opt-{level}-debug-assertions/")
+    } else {
+        format!("/rust-opt-{level}/")
+    };
+    assert!(id.contains(&profile), "{id}");
+
+    let source = "function step(s) {\n  let d = 0;\n  const down = () => { d++; down(); };\n  try { down(); } catch (e) {}\n  return { state: { d }, effects: [] };\n}";
+    let outcome =
+        Engine::new(Limits::PRODUCTION.with_cpu_backstop(None)).run_step(&request(source));
+    assert_eq!(outcome.build, id);
+    let depth: serde_json::Value = serde_json::from_str(outcome.output().unwrap()).unwrap();
+    let depth = depth["state"]["d"].as_u64().unwrap();
+    assert!(depth > 100, "{depth}");
+    assert!(
+        id.ends_with(&format!("/stack-{depth}")),
+        "{id} for depth {depth}"
+    );
+}
+
+/// Past the compile ceiling the process ends; it never refuses inside the compiler and
+/// never returns. Run in a child, which must abort before the run returns.
+#[test]
+fn a_compile_past_the_ceiling_ends_the_process() {
+    const CHILD: &str = "VAPOR_PROGRAM_COMPILE_CEILING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // Built directly, under the validated floor, so a program of an ordinary shape
+        // passes it quickly: nested arrow functions compile to about 8.3 MB here.
+        let limits = Limits {
+            compile_ceiling_bytes: 4 * 1024 * 1024,
+            ..Limits::SCALED
+        };
+        let unit = "()=>()=>()=>0;\n";
+        let source = unit.repeat(crate::MAX_SOURCE_BYTES / unit.len());
+        let run = Engine::new(limits).run_once(&request(&source));
+        // A code of its own, so a child that returned cannot pass.
+        eprintln!("returned {:?}", run.summary());
+        std::process::exit(42);
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::a_compile_past_the_ceiling_ends_the_process",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Ended by a signal (the abort), not by an exit code.
+    assert_eq!(out.status.code(), None, "{stderr}");
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("past the compile ceiling of 4194304; ending the process"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -229,6 +294,33 @@ fn limits_are_refused_below_their_floors_and_the_built_in_ones_obey_them() {
     assert_eq!(
         Limits::new(MIN_POLLS, MIN_HEAP_BYTES, MIN_STACK_BYTES - 1, None),
         Err(LimitsError::StackBytes)
+    );
+    assert_eq!(
+        Limits::SCALED.with_compile_ceiling_bytes(crate::MIN_COMPILE_CEILING_BYTES - 1),
+        Err(LimitsError::CompileCeiling)
+    );
+    let big = Limits::SCALED
+        .with_heap_bytes(crate::MAX_HEAP_BYTES)
+        .unwrap();
+    assert_eq!(
+        big.compile_ceiling_bytes(),
+        crate::MAX_COMPILE_CEILING_BYTES
+    );
+    assert_eq!(
+        big.with_compile_ceiling_bytes(crate::MAX_HEAP_BYTES),
+        Err(LimitsError::CompileCeiling)
+    );
+    assert_eq!(
+        Limits::PRODUCTION.compile_ceiling_bytes(),
+        crate::DEFAULT_COMPILE_CEILING_BYTES
+    );
+    let floor = Limits::PRODUCTION.worker_memory_floor(crate::Retained {
+        runtimes: 1,
+        bytes: 1000,
+    });
+    assert_eq!(
+        floor,
+        crate::DEFAULT_COMPILE_CEILING_BYTES as u64 + 1000 + crate::WORKER_RESERVE_BYTES
     );
     for limits in [Limits::PRODUCTION, Limits::SCALED] {
         assert_eq!(
@@ -253,7 +345,8 @@ const TRAPS: &str = "\
     Object.defineProperty(engineError, 'message', { get() { tick(); return 'm'; } });\n\
     Object.defineProperty(Error.prototype, 'name', { get() { tick(); return 'n'; } });\n\
     Promise.resolve().then(() => tick());\n\
-    Object.defineProperty(Object.prototype, 'value', { get() { tick(); return 'v'; } });\n";
+    Object.defineProperty(Object.prototype, 'value', { get() { tick(); return 'v'; } });\n\
+    Object.setPrototypeOf(Array.prototype, { get [Symbol.toStringTag]() { tick(); return undefined; } });\n";
 
 fn ticks_after(engine: &mut Engine, body: &str) -> (Run, u32) {
     engine.tick = true;
@@ -274,7 +367,7 @@ fn after_a_step_limit_or_a_backstop_these_traps_never_run() {
     let (run, ticks) = ticks_after(&mut Engine::new(Limits::SCALED), body);
     assert_eq!(run.kind, RunKind::StepLimit, "{run:?}");
     assert_eq!(ticks, 0);
-    assert_eq!(run.error.as_ref().unwrap().line, Some(8), "{run:?}");
+    assert_eq!(run.error.as_ref().unwrap().line, Some(9), "{run:?}");
 
     fn jumps() -> Option<std::time::Duration> {
         use std::sync::atomic::{AtomicU64, Ordering};

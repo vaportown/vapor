@@ -20,8 +20,8 @@ function step(state, entry, context) {
 
 - A script, at most 64 KiB, that declares `step(state, entry, context)` at the top level. It may also declare check functions that return `"allow"`, `"defer"`, or `"deny"`, and `migrate(state, from, to)`.
 - Its arguments arrive as JSON, and its result leaves as JSON: `{state, effects, note}`, with `state` an object and `effects` an array of objects.
-- The result is written exactly as it is or refused, never rewritten. It may hold plain objects (prototype `Object.prototype` or `null`), arrays (prototype `Array.prototype`), strings, finite numbers, booleans, and `null`, nested at most 64 levels, with no cycles. Refused, with a message naming the key: `undefined`, functions, symbols, `BigInt`, `NaN` and `Infinity`; a `Map`, `Set`, `RegExp`, `Error`, `Promise`, boxed value, or class instance; symbol-keyed, non-enumerable, or accessor (getter and setter) properties; sparse arrays and arrays with named properties; strings or keys with a lone surrogate. No getter or `toJSON` is ever called.
-- The language id `js1/quickjs-ng-0.18.0` names the contract (the script shape, the prelude the engine runs before it, and the JSON boundary) and the engine version. A test pins the prelude to it, so changing the prelude needs a new id. The build id adds the target and the engine's optimisation level: poll counts, peaks, and stack depth are compared only within one build.
+- The result is written exactly as it is or refused, never rewritten. It may hold plain objects (prototype `Object.prototype` or `null`), arrays (prototype `Array.prototype`), strings, finite numbers, booleans, and `null`, nested at most 64 levels, with no cycles. Refused, with a message naming the key: `undefined`, functions, symbols, `BigInt`, `NaN` and `Infinity`; a `Map`, `Set`, `RegExp`, `Error`, `Promise`, boxed value, or class instance; symbol-keyed, non-enumerable, or accessor (getter and setter) properties; sparse arrays and arrays with named properties; strings or keys with a lone surrogate. No getter or `toJSON` is ever called. A `Map`, `Set`, `Promise`, or similar object whose prototype the program swapped to `Object.prototype` or `null` is written as the plain object it now claims to be: its own enumerable data, usually `{}`. Its contents are never read, and each property still passes the same checks, so a nested `Map` is still refused.
+- The language id `js1/quickjs-ng-0.18.0` names the contract (the script shape, the prelude the engine runs before it, and the JSON boundary) and the engine version. A test pins the prelude to it, so changing the prelude needs a new id. The build id adds the target, the Rust optimisation level and debug-assertion setting of the engine's crate, and how deep a fixed recursion gets before its stack overflow is caught: poll counts, peaks, and stack depth are compared only within one build.
 
 ## What a program cannot do
 
@@ -47,6 +47,7 @@ The limits that decide a step's outcome count the engine's own work, so a busy m
 | --- | --- | --- |
 | Operations | 200 polls | QuickJS checks for an interrupt after roughly 10,000 steps of its own counter (backward jumps, calls, and some array built-ins), whatever each step costs. Regular expressions poll on their own counter |
 | Heap | 32 MiB | Bytes QuickJS requests, counted for that one run's runtime. Refused only while code runs: compiling counts without refusing, and a program whose compile leaves the count past the limit ends as `memory_limit` without running |
+| Compile ceiling | 64 MiB | The same count while compiling. Past it the engine ends the whole process (see below) |
 | Stack | 256 KiB | C stack, measured from the same native depth in every run |
 | CPU time | 500 ms | A backstop, read at each poll; not a bound (see below) |
 
@@ -61,7 +62,23 @@ Each step runs twice, each time in a fresh runtime. The two runs must agree on k
 - **Stack depth across builds.** A stack overflow is an ordinary `RangeError` that a program can catch, and how deep it got before the overflow depends on the build and the target. `stack_limit` names an uncaught error with the engine's overflow message, which a program can also throw itself, so it is treated like any exception.
 - **Length caps.** The engine's caps on string and `BigInt` size raise ordinary errors a program can catch; uncaught, they read as an `exception` like the program's own.
 
-The engine is not assumed memory-safe when an allocation is refused while compiling, so refusal is never armed there. It is meant to run only inside a confined helper process, and no other part of Vapor may depend on it.
+### Compiling
+
+The engine is not assumed memory-safe when an allocation is refused while compiling, so refusal is never armed there. Capping the source does not bound what compiling needs: regular expressions with a large compiled size, Unicode property classes above all, are compiled with the program, and a full-size source of them can need hundreds of megabytes. So compiling has a hard ceiling above the heap, 64 MiB by default. A request past it **ends the process**: the engine writes one line to stderr and aborts. A worker ended this way has crashed and is charged as a crash. The worker's operating-system memory limit must be at least the ceiling, plus what earlier runtimes retained, plus a 64 MiB reserve (`Limits::worker_memory_floor`), so the system never refuses an allocation inside the compiler before the ceiling ends the process.
+
+Ordinary programs need far less. Measured compile peaks for 64 KiB of one shape repeated:
+
+| Shape | Compile peak |
+| --- | --- |
+| Curried arrow functions, sixteen deep | 14.1 MB |
+| Nested arrow functions | 8.31 MB |
+| Classes with fields | 6.71 MB |
+| Classes with methods | 5.9 MB |
+| Functions, literals, blocks, plain regular expressions | 2 MB or less |
+
+Every one fits the 32 MiB heap. Under the smallest heap the limits allow (8 MiB), the largest of them end as `memory_limit` before running.
+
+The engine is meant to run only inside a confined helper process, and no other part of Vapor may depend on it.
 
 ## Outcomes
 

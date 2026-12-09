@@ -47,24 +47,37 @@
 //!
 //! # Determinism, and what depends on the build
 //!
-//! For one build ([`build_id`]: engine version, target, and the engine's optimisation
-//! level), the same program and input give the same poll count, peak bytes, kind, and
-//! output every time. Stack depth is per build and per target: the engine raises a stack
-//! overflow as an ordinary `RangeError`, so a program can catch it and observe how deep
-//! it got, and [`RunKind::StackLimit`] is only a classification of an uncaught error by
-//! its engine message, which a program can also throw itself. The workspace builds the
-//! engine at one pinned optimisation level ([`ENGINE_OPT_LEVEL`]) in every profile.
+//! For one build ([`build_id`]: engine version, target, this crate's Rust profile, and
+//! the depth a caught stack overflow reaches), the same program and input give the same
+//! poll count, peak bytes, kind, and output every time. Stack depth is per build and per
+//! target: the engine raises a stack overflow as an ordinary `RangeError`, so a program
+//! can catch it and observe how deep it got, and [`RunKind::StackLimit`] is only a
+//! classification of an uncaught error by its engine message, which a program can also
+//! throw itself. The workspace builds the engine at one pinned optimisation level
+//! ([`ENGINE_OPT_LEVEL`]) in every profile, but the id does not rely on that pin.
 //!
 //! # Where the engine may run
 //!
 //! The engine is not assumed memory-safe when an allocation is refused while compiling,
 //! so refusal is never armed there: the prelude and the program are compiled with the
-//! allocator counting but not refusing (the source is capped, so compiling is bounded),
-//! and a run whose count after compiling is past the heap limit ends as
-//! [`RunKind::MemoryLimit`] without running. Refusal is armed only while code runs.
-//! [`Limits`] are validated against floors that leave a full-size program room to
-//! compile. Even so, the engine is meant to run only inside the confined worker, never in
-//! the daemon; a repository check fails if any other crate depends on this one.
+//! allocator counting but not refusing, and a run whose count after compiling is past
+//! the heap limit ends as [`RunKind::MemoryLimit`] without running. Refusal is armed only
+//! while code runs.
+//!
+//! Capping the source does not bound what compiling needs: regular expressions with a
+//! large compiled size are compiled with the program, and a full-size source of them can
+//! need hundreds of megabytes. So compiling has a hard ceiling,
+//! [`Limits::compile_ceiling_bytes`], above the heap: a request past it **ends the
+//! process** (one line on stderr, then an abort), because refusing it is the unsafe case.
+//! A worker ended this way has crashed and is charged as a crash. The worker's
+//! operating-system memory limit must sit at or above [`Limits::worker_memory_floor`]
+//! (the ceiling, what runtimes already retained, and [`WORKER_RESERVE_BYTES`]), so the
+//! system never refuses an allocation inside the compiler first. Ordinary programs need
+//! far less: the largest compile measured for an ordinary 64 KiB source is about 14.1 MB
+//! (see [`MIN_COMPILE_CEILING_BYTES`]), well under the default ceiling of 64 MiB.
+//!
+//! The engine is meant to run only inside the confined worker, never in the daemon; a
+//! repository check fails if any other crate depends on this one.
 //!
 //! # Runtimes are never freed
 //!
@@ -91,23 +104,51 @@ pub const LANGUAGE_ID: &str = "js1/quickjs-ng-0.18.0";
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PRELUDES: &[(&str, &str)] = &[(
     LANGUAGE_ID,
-    "76b5f53192ab178ed20555f0c16e37d988b47ae9dcd70d4088775898b5f45d5b",
+    "7835f77ad65d9c6f5fd246069aaf7a2e4c9e2cf02c76950b1844db7544d2de94",
 )];
 
 /// The optimisation level the workspace builds the engine's C sources at, in every
-/// profile. Stack depth, and so where a deep recursion overflows, depends on it.
+/// profile. Stack depth, and so where a deep recursion overflows, depends on it. The
+/// build id does not trust this constant; see [`build_id`].
 pub const ENGINE_OPT_LEVEL: &str = "z";
 
-/// The build a run's numbers belong to: engine version, target, and the engine's
-/// optimisation level. Polls, peaks, and outputs are compared only within one build.
+/// The build a run's numbers belong to. Polls, peaks, and outputs are compared only
+/// within one build. It names:
+///
+/// - the engine version and the target;
+/// - this crate's Rust optimisation level, read from the build, and whether debug
+///   assertions are on: Rust frames of this crate and the engine's bindings sit between
+///   the stack top and the program, so they change how deep a program can go;
+/// - how deep a fixed recursion gets before its stack overflow is caught, under
+///   [`Limits::PRODUCTION`], measured once per process in this build. The engine's own
+///   optimisation level and its C compiler decide that depth, and no other crate's build
+///   can read them, so the id carries what they decide instead.
+///
+/// Two builds whose caught-overflow output differs at the production stack have
+/// different ids.
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         format!(
-            "quickjs-ng-0.18.0/{}/opt-{ENGINE_OPT_LEVEL}",
-            vapor_os::process::target()
+            "quickjs-ng-0.18.0/{}/{}/stack-{}",
+            vapor_os::process::target(),
+            rust_profile(),
+            engine::caught_overflow_depth()
         )
     })
+}
+
+/// This crate's Rust optimisation level and debug-assertion setting, as built.
+fn rust_profile() -> String {
+    format!(
+        "rust-opt-{}{}",
+        env!("VAPOR_PROGRAM_OPT_LEVEL"),
+        if cfg!(debug_assertions) {
+            "-debug-assertions"
+        } else {
+            ""
+        }
+    )
 }
 
 /// The largest program source, in bytes.
@@ -126,8 +167,11 @@ pub const HOST_POLLS: u32 = 1_000;
 pub const MIN_POLLS: u32 = 10;
 /// The largest meter [`Limits::new`] accepts.
 pub const MAX_POLLS: u32 = 100_000;
-/// The smallest heap [`Limits::new`] accepts: room for a full-size program to compile,
-/// with margin.
+/// The smallest heap [`Limits::new`] accepts. Most full-size programs compile well within
+/// it, but not every shape: the largest measured compile of an ordinary 64 KiB source is
+/// about 14.1 MB (see [`MIN_COMPILE_CEILING_BYTES`]), and such a program ends as
+/// [`RunKind::MemoryLimit`] under this floor. [`Limits::PRODUCTION`] holds every measured
+/// shape.
 pub const MIN_HEAP_BYTES: usize = 8 * 1024 * 1024;
 /// The largest heap [`Limits::new`] accepts.
 pub const MAX_HEAP_BYTES: usize = 1024 * 1024 * 1024;
@@ -137,12 +181,30 @@ pub const MIN_STACK_BYTES: usize = 64 * 1024;
 /// have this much stack, and more for its own frames.
 pub const MAX_STACK_BYTES: usize = 1024 * 1024;
 
+/// The smallest compile ceiling [`Limits::with_compile_ceiling_bytes`] accepts: more than
+/// twice the largest compile measured for an ordinary full-size source. Measured peaks for
+/// 64 KiB of one shape repeated: about 14.1 MB for curried arrow functions sixteen deep
+/// (`a=>b=>...=>0;`), 8.31 MB for nested arrow functions, 6.71 MB for classes with
+/// fields, 5.9 MB for classes with methods, and 2 MB or less for functions, literals,
+/// blocks, and plain regular expressions. Regular expressions with a large compiled size
+/// (Unicode property classes, above all properties of strings under the `v` flag) can
+/// need far more: tens to hundreds of megabytes for a full-size source of them.
+pub const MIN_COMPILE_CEILING_BYTES: usize = 32 * 1024 * 1024;
+/// The compile ceiling [`Limits::new`] sets: this, or twice the heap if that is larger.
+pub const DEFAULT_COMPILE_CEILING_BYTES: usize = 64 * 1024 * 1024;
+/// The largest compile ceiling accepted: twice [`MAX_HEAP_BYTES`].
+pub const MAX_COMPILE_CEILING_BYTES: usize = 2 * MAX_HEAP_BYTES;
+/// What the process that runs the engine needs beyond the engine's heaps: its own code,
+/// threads, and the allocator's overhead. See [`Limits::worker_memory_floor`].
+pub const WORKER_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The limits for one run, validated by [`Limits::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     polls: u32,
     heap_bytes: usize,
     stack_bytes: usize,
+    compile_ceiling_bytes: usize,
     cpu_backstop: Option<Duration>,
 }
 
@@ -155,6 +217,10 @@ pub enum LimitsError {
     HeapBytes,
     /// Stack outside [`MIN_STACK_BYTES`]..=[`MAX_STACK_BYTES`].
     StackBytes,
+    /// Compile ceiling outside
+    /// [`MIN_COMPILE_CEILING_BYTES`]..=[`MAX_COMPILE_CEILING_BYTES`], or not above the
+    /// heap.
+    CompileCeiling,
 }
 
 impl fmt::Display for LimitsError {
@@ -163,6 +229,9 @@ impl fmt::Display for LimitsError {
             Self::Polls => "the meter must be 10 to 100,000 polls",
             Self::HeapBytes => "the heap must be 8 MiB to 1 GiB",
             Self::StackBytes => "the stack must be 64 KiB to 1 MiB",
+            Self::CompileCeiling => {
+                "the compile ceiling must be 32 MiB to 2 GiB and above the heap"
+            }
         })
     }
 }
@@ -207,12 +276,35 @@ impl Limits {
         if stack_bytes < MIN_STACK_BYTES || stack_bytes > MAX_STACK_BYTES {
             return Err(LimitsError::StackBytes);
         }
+        let compile_ceiling_bytes = if heap_bytes > DEFAULT_COMPILE_CEILING_BYTES / 2 {
+            heap_bytes * 2
+        } else {
+            DEFAULT_COMPILE_CEILING_BYTES
+        };
         Ok(Self {
             polls,
             heap_bytes,
             stack_bytes,
+            compile_ceiling_bytes,
             cpu_backstop,
         })
+    }
+
+    /// The same limits with another compile ceiling: the most bytes the engine may hold
+    /// while refusal is unarmed (creating the runtime, loading the prelude, compiling).
+    /// Past it the process ends; see [`Limits::compile_ceiling_bytes`].
+    pub const fn with_compile_ceiling_bytes(
+        mut self,
+        compile_ceiling_bytes: usize,
+    ) -> Result<Self, LimitsError> {
+        if compile_ceiling_bytes < MIN_COMPILE_CEILING_BYTES
+            || compile_ceiling_bytes > MAX_COMPILE_CEILING_BYTES
+            || compile_ceiling_bytes <= self.heap_bytes
+        {
+            return Err(LimitsError::CompileCeiling);
+        }
+        self.compile_ceiling_bytes = compile_ceiling_bytes;
+        Ok(self)
     }
 
     /// The same limits with another meter.
@@ -220,7 +312,8 @@ impl Limits {
         Self::new(polls, self.heap_bytes, self.stack_bytes, self.cpu_backstop)
     }
 
-    /// The same limits with another heap.
+    /// The same limits with another heap, and the compile ceiling [`Limits::new`] sets
+    /// for it.
     pub const fn with_heap_bytes(self, heap_bytes: usize) -> Result<Self, LimitsError> {
         Self::new(self.polls, heap_bytes, self.stack_bytes, self.cpu_backstop)
     }
@@ -244,6 +337,23 @@ impl Limits {
     /// Bytes of C stack the engine may use.
     pub const fn stack_bytes(&self) -> usize {
         self.stack_bytes
+    }
+
+    /// Requested bytes the engine may hold while refusal is unarmed. Refusing an
+    /// allocation there is not safe, so a request past this ends the process: it writes
+    /// one line to stderr and aborts. A worker ended this way has crashed, and its owner
+    /// counts it as a crash.
+    pub const fn compile_ceiling_bytes(&self) -> usize {
+        self.compile_ceiling_bytes
+    }
+
+    /// The smallest operating-system memory limit the worker that runs the engine may
+    /// have: the compile ceiling, the bytes runtimes already retained, and
+    /// [`WORKER_RESERVE_BYTES`]. Below it the system could refuse an allocation inside
+    /// the compiler before the ceiling ends the process, which is the unsafe case the
+    /// ceiling exists to prevent.
+    pub const fn worker_memory_floor(&self, retained: Retained) -> u64 {
+        self.compile_ceiling_bytes as u64 + retained.bytes + WORKER_RESERVE_BYTES
     }
 
     /// Thread CPU time after which a run is stopped as [`RunKind::Backstop`]. Read only at

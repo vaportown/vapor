@@ -4,7 +4,9 @@
 //
 // The host's functions never call or coerce a program value. They read own data
 // properties only, through descriptors, and walk prototype chains themselves. There is
-// no Proxy in the context, so reading a descriptor runs no program code either.
+// no Proxy in the context, so reading a descriptor runs no program code either. The one
+// engine operation that looks up a prototype chain, the generic brand
+// (Object.prototype.toString), is used only on a chain no program can reach (see write).
 //
 // It evaluates to [invoke, serialize, describe, stackOf]; none is left on the global
 // object.
@@ -147,9 +149,12 @@
     for (let i = 0; i < count; i++) {
       if (typeof keys[i] === "symbol") fail(key, "has a symbol-keyed property, which JSON cannot carry");
     }
-    // With no own symbol keys, this brand check reads Symbol.toStringTag from the
-    // prototypes alone, which serialize has checked hold no such property.
-    if (apply(objectToString, value, []) !== (array ? "[object Array]" : "[object Object]")) {
+    // An array is recognised by the array test alone: the generic brand would read
+    // Symbol.toStringTag up Array.prototype's chain, which a program can change. A
+    // plain object's chain is the object itself, then Object.prototype (whose prototype
+    // cannot change) or nothing; it has no own symbol keys, and serialize has checked
+    // that Object.prototype has no tag, so the brand reads no accessor.
+    if (!array && apply(objectToString, value, []) !== "[object Object]") {
       fail(key, "is a boxed value, an error, or another engine object, not plain data");
     }
     const inner = { value, up: path };
@@ -181,9 +186,8 @@
   function serialize(result) {
     failure = undefined;
     out = "";
-    if (getOwnPropertyDescriptor(ObjectProto, toStringTag) !== undefined ||
-        getOwnPropertyDescriptor(ArrayProto, toStringTag) !== undefined) {
-      return ["the program gave Object.prototype or Array.prototype a Symbol.toStringTag property, so its result cannot be checked"];
+    if (getOwnPropertyDescriptor(ObjectProto, toStringTag) !== undefined) {
+      return ["the program gave Object.prototype a Symbol.toStringTag property, so its result cannot be checked"];
     }
     try {
       write(result, "", 1, undefined);
