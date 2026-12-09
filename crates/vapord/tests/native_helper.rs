@@ -10,6 +10,7 @@ fn probe(args: &[String]) {
     #[cfg(target_os = "linux")]
     {
         // A query with no result buffer has no effect. It must still be rejected for a peer.
+        use nix::libc;
         let denied = unsafe {
             libc::syscall(
                 libc::SYS_prlimit64,
@@ -116,8 +117,50 @@ fn main() {
         b"private state"
     );
     assert!(!root.join("outside").exists());
+    a_folder_the_daemon_protects_cannot_be_the_root(&package);
     #[cfg(target_os = "macos")]
     a_program_that_begins_with_a_dash_cannot_set_a_sandbox_parameter(&root, &package);
+}
+
+// The daemon names its folders with --protect before the policy; a package folder that is
+// one of them is refused before the program runs, whatever HOME says.
+#[cfg(unix)]
+fn a_folder_the_daemon_protects_cannot_be_the_root(package: &std::path::Path) {
+    let run = |protect: &[&std::path::Path]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"));
+        command
+            .env_clear()
+            .env("HOME", "/nonexistent")
+            .current_dir(package);
+        command.arg("--native-helper");
+        for folder in protect {
+            command.arg("--protect").arg(folder);
+        }
+        command
+            .args(["read-only", "/bin/sh", "-c", "echo ran"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let refused = run(&[package]);
+    assert!(!refused.status.success(), "{}", refused.status);
+    assert!(
+        refused.stdout.is_empty(),
+        "the program ran in a protected folder"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("holds the home or Vapor state folder"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    // A protected folder elsewhere leaves this package free to run.
+    let ran = run(&[std::path::Path::new("/nonexistent/vapor")]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(ran.stdout, b"ran\n");
 }
 
 // sandbox-exec must read a program that begins with `-` as the program, not as `-D PACKAGE=`.

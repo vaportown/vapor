@@ -1,9 +1,9 @@
 //! Private host files join a wrapper's verified transcript identity to one Mission pass.
 use serde::{Deserialize, Serialize};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use vapor_os::private_file::{self, Create};
 use vapor_proto::LeaseToken;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -27,9 +27,9 @@ pub fn run_dir(home: &Path, run: &str) -> io::Result<PathBuf> {
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
-    DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+    private_file::create_dir(path, true)?;
     let metadata = path.symlink_metadata()?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_dir() || private_file::is_private(&metadata) != Some(true) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Mission pass directory must be private",
@@ -44,11 +44,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("missing receipt directory"))?;
     let temporary = parent.join(format!(".write-{:032x}", rand::random::<u128>()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut file = private_file::open(&temporary, Create::New)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -76,7 +72,7 @@ pub fn prepare(home: &Path, run: &str) -> io::Result<()> {
 pub fn capability(home: &Path, run: &str) -> io::Result<String> {
     let path = run_dir(home, run)?.join("capability");
     let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.len() != 64 || meta.permissions().mode() & 0o077 != 0 {
+    if !meta.is_file() || meta.len() != 64 || private_file::is_private(&meta) != Some(true) {
         return Err(io::Error::other("invalid Mission pass capability file"));
     }
     fs::read_to_string(path)

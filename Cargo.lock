@@ -4225,6 +4225,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-os"
+version = "0.7.9"
+dependencies = [
+ "landlock",
+ "libc",
+ "seccompiler",
+]
+
+[[package]]
 name = "vapor-proto"
 version = "0.7.9"
 dependencies = [
@@ -4243,6 +4252,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "vapor-core",
+ "vapor-os",
  "vapor-proto",
  "vapor-test-support",
 ]
@@ -4391,13 +4401,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "landlock",
- "libc",
  "nix",
  "proptest",
  "rusqlite",
  "rustls",
- "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4410,6 +4417,7 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-notify",
+ "vapor-os",
  "vapor-proto",
  "vapor-providers",
  "vapor-search",

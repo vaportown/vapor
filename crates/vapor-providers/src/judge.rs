@@ -14,7 +14,6 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -220,20 +219,14 @@ fn inherited_config_dir(
 /// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
 /// it printed. When it runs past `timeout` the whole group is killed and the run fails.
 fn run_process(mut command: Command, prompt: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .process_group(0);
+    vapor_os::process::own_group(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
     let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start `{{program}}`: {e}"))?;
     let group = child.id();
     let kill_group = || {
-        // SAFETY: `killpg` takes plain integers and touches no memory of this process.
-        // The group is the child's own, made by `process_group(0)` above.
-        unsafe {
-            libc::killpg(group as libc::pid_t, libc::SIGKILL);
-        }
+        // The group is the child's own, made by `own_group` above.
+        let _ = vapor_os::process::kill_group(group);
     };
 
     // The prompt goes in on stdin, never in arguments other processes can read.
