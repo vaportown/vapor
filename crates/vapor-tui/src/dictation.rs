@@ -1,5 +1,7 @@
-//! Interactive terminal dictation. The child owns capture and never dispatches text.
+//! Interactive terminal dictation. The Mac app's helper owns the microphone and recognition;
+//! this side starts it, asks it to finish, and reads its words. Nothing here sends a prompt.
 use crate::TuiState;
+use crate::voice::{self, HostFacts, VoiceOut};
 use serde::Deserialize;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -9,41 +11,16 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use vapor_app_core::InputMode;
 
-/// One line of the native recorder protocol. Each preview replaces the previous partial.
-#[derive(Deserialize)]
+/// One line of the native recorder protocol. Each preview replaces the previous partial; a
+/// line of a kind this build does not know fails to parse and is skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "lowercase")]
 pub enum SpeechEvent {
     Recording(String),
     Preview(String),
     Final(String),
     Error(String),
-}
-
-impl SpeechEvent {
-    pub fn apply(self, state: &mut TuiState, before: &str) -> bool {
-        let done = matches!(self, Self::Final(_) | Self::Error(_));
-        match self {
-            Self::Recording(_) => {
-                state.status_message = Some("Listening · release or press F2 to finish".into())
-            }
-            Self::Preview(text) | Self::Final(text) => {
-                if state.editor == InputMode::Composer {
-                    state.draft = [before.trim_end(), text.trim()]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                }
-                if done {
-                    state.status_message = Some("Dictation finished · Enter to dispatch".into());
-                }
-            }
-            Self::Error(message) => state.status_message = Some(message),
-        }
-        done
-    }
 }
 
 /// The terminal guard is dropped before this owner joins. Slow or incompatible helpers
@@ -54,10 +31,13 @@ pub(crate) struct RecorderReaper {
 }
 impl RecorderReaper {
     pub(crate) fn new() -> Self {
+        Self::with_grace(Duration::from_millis(400))
+    }
+    fn with_grace(grace: Duration) -> Self {
         let (sender, retired) = channel();
         let worker = thread::spawn(move || {
             for child in retired {
-                reap(child, Duration::from_millis(400));
+                reap(child, grace);
             }
         });
         Self {
@@ -102,52 +82,26 @@ fn reap(mut child: Child, grace: Duration) {
     let _ = child.wait();
 }
 
+const CLOSED: &str = "The recorder closed before returning a transcript.";
+
 pub(crate) struct Dictation {
     child: Option<Child>,
     reaper: Sender<Child>,
     input: Option<ChildStdin>,
     events: Receiver<SpeechEvent>,
-    before: String,
 }
 
 impl Dictation {
-    pub(crate) fn start(state: &mut TuiState, reaper: &RecorderReaper) -> Result<Self, String> {
-        let binaries = std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Applications/Vapor.app/Contents/MacOS/Vapor"))
-            .into_iter()
-            .chain([PathBuf::from(
-                "/Applications/Vapor.app/Contents/MacOS/Vapor",
-            )]);
-        let binary = binaries
-            .into_iter()
-            .find(|path| path.is_file())
-            .ok_or("Install Vapor for Mac to dictate a prompt.")?;
-        let plist = binary
-            .parent()
-            .and_then(|macos| macos.parent())
-            .ok_or("Invalid Vapor.app layout")?
-            .join("Info.plist");
-        let version = Command::new("/usr/bin/plutil")
-            .args([
-                "-extract",
-                "VaporTerminalDictationProtocol",
-                "raw",
-                "-o",
-                "-",
-            ])
-            .arg(plist)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !version.status.success() || String::from_utf8_lossy(&version.stdout).trim() != "1" {
-            return Err("Update Vapor for Mac to enable terminal dictation.".into());
-        }
-        let mut child = Command::new(binary)
-            .arg("--dictate-prompt")
+    fn spawn(mut command: Command, reaper: &RecorderReaper) -> Result<Self, String> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => voice::NO_APP.to_owned(),
+                _ => format!("The recorder could not start: {e}"),
+            })?;
         let reader = BufReader::new(child.stdout.take().ok_or("Missing recorder output")?);
         let (send, events) = channel();
         std::thread::spawn(move || {
@@ -159,15 +113,11 @@ impl Dictation {
                 }
             }
         });
-        let input = child.stdin.take();
-        let before = state.draft.clone();
-        state.status_message = Some("Starting the microphone…".into());
         Ok(Self {
+            input: child.stdin.take(),
             child: Some(child),
             reaper: reaper.sender.as_ref().ok_or("Recorder shut down")?.clone(),
-            input,
             events,
-            before,
         })
     }
 
@@ -177,20 +127,27 @@ impl Dictation {
         }
     }
 
-    /// Returns true once the helper finishes; polling never waits for inference.
-    pub(crate) fn update(&mut self, state: &mut TuiState) -> bool {
+    /// Events received so far, and why the helper went away if it did. Never waits.
+    fn poll(&mut self) -> (Vec<SpeechEvent>, Option<String>) {
+        let mut events = Vec::new();
         loop {
             match self.events.try_recv() {
-                Ok(event) => {
-                    if event.apply(state, &self.before) {
-                        return true;
-                    }
-                }
-                Err(TryRecvError::Empty) => return false,
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty) => return (events, None),
                 Err(TryRecvError::Disconnected) => {
-                    state.status_message =
-                        Some("The recorder closed before returning a transcript.".into());
-                    return true;
+                    let code = self
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten())
+                        .and_then(|s| s.code())
+                        .filter(|c| *c != 0);
+                    let why = match code {
+                        Some(code) => format!(
+                            "The recorder stopped with code {code} before returning a transcript."
+                        ),
+                        None => CLOSED.to_owned(),
+                    };
+                    return (events, Some(why));
                 }
             }
         }
@@ -206,10 +163,140 @@ impl Drop for Dictation {
     }
 }
 
+type Launcher = Box<dyn Fn() -> Result<Command, String>>;
+
+/// Runs the voice machine's requests against the helper. Tests give it a fake helper.
+pub(crate) struct VoiceDriver {
+    reaper: RecorderReaper,
+    capture: Option<Dictation>,
+    launch: Launcher,
+}
+
+impl VoiceDriver {
+    pub(crate) fn new(launch: Launcher) -> Self {
+        Self {
+            reaper: RecorderReaper::new(),
+            capture: None,
+            launch,
+        }
+    }
+
+    /// Whether voice can work here, for `/voice`. Checks without starting anything.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        (self.launch)().map(drop)
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        state: &mut TuiState,
+        outs: Vec<VoiceOut>,
+    ) -> Vec<crate::TuiAction> {
+        let mut actions = Vec::new();
+        for out in outs {
+            match out {
+                VoiceOut::Start => {
+                    self.capture = None;
+                    match (self.launch)().and_then(|c| Dictation::spawn(c, &self.reaper)) {
+                        Ok(capture) => self.capture = Some(capture),
+                        Err(line) => state.voice_start_failed(line),
+                    }
+                }
+                VoiceOut::Finish => {
+                    if let Some(capture) = self.capture.as_mut() {
+                        capture.finish();
+                    }
+                }
+                VoiceOut::Cancel => self.capture = None,
+                VoiceOut::Action(action) => actions.push(*action),
+            }
+        }
+        actions
+    }
+
+    /// Reads the helper's lines and advances the clock. Never waits for inference.
+    pub(crate) fn poll(&mut self, state: &mut TuiState, now: Instant) -> Vec<crate::TuiAction> {
+        let mut actions = Vec::new();
+        if let Some(capture) = self.capture.as_mut() {
+            let (events, closed) = capture.poll();
+            let mut done = false;
+            for event in events {
+                done |= matches!(event, SpeechEvent::Final(_) | SpeechEvent::Error(_));
+                let outs = state.voice_event(event, now);
+                actions.extend(self.run(state, outs));
+                if done {
+                    break;
+                }
+            }
+            if done {
+                self.capture = None;
+            } else if let Some(why) = closed {
+                self.capture = None;
+                let outs = state.voice_fail(&why);
+                actions.extend(self.run(state, outs));
+            }
+        }
+        let outs = state.voice_tick(now);
+        actions.extend(self.run(state, outs));
+        actions
+    }
+}
+
+/// The Mac app's helper, after the checks that say why voice cannot work on this host.
+pub(crate) fn app_helper() -> Result<Command, String> {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let binary = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Applications/Vapor.app/Contents/MacOS/Vapor"))
+        .into_iter()
+        .chain([PathBuf::from(
+            "/Applications/Vapor.app/Contents/MacOS/Vapor",
+        )])
+        .find(|path| path.is_file());
+    let ssh = set("SSH_CONNECTION") || set("SSH_TTY");
+    let macos = cfg!(target_os = "macos");
+    let protocol_ok = || {
+        let Some(plist) = binary
+            .as_ref()
+            .and_then(|b| b.parent())
+            .and_then(|macos| macos.parent())
+            .map(|contents| contents.join("Info.plist"))
+        else {
+            return false;
+        };
+        Command::new("/usr/bin/plutil")
+            .args([
+                "-extract",
+                "VaporTerminalDictationProtocol",
+                "raw",
+                "-o",
+                "-",
+            ])
+            .arg(plist)
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "1"
+            })
+    };
+    let app = binary.is_some();
+    let facts = HostFacts {
+        ssh,
+        macos,
+        app,
+        protocol_ok: !ssh && macos && app && protocol_ok(),
+    };
+    voice::availability(&facts).map_err(str::to_owned)?;
+    let mut command = Command::new(binary.ok_or(voice::NO_APP)?);
+    command.arg("--dictate-prompt");
+    Ok(command)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::GraphicsMode;
+    use crate::voice::{FINISH_WAIT, PIECE_CAP, VoiceMode, VoicePhase, VoiceStep};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use vapor_app_core::InputMode;
+
     #[test]
     fn a_stuck_owned_helper_is_reaped_after_its_input_is_closed() {
         let child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
@@ -217,17 +304,8 @@ mod tests {
         reap(child, Duration::from_millis(10));
         assert!(start.elapsed() < Duration::from_secs(3));
     }
-    #[test]
-    fn a_preview_is_replaced_by_final_text_without_dispatch() {
-        let (send, events) = channel();
-        let reaper = RecorderReaper::new();
-        let mut capture = Dictation {
-            child: Some(Command::new("true").spawn().unwrap()),
-            reaper: reaper.sender.as_ref().unwrap().clone(),
-            input: None,
-            events,
-            before: "Please review".into(),
-        };
+
+    fn composer() -> TuiState {
         let mut state = TuiState::new(
             Default::default(),
             GraphicsMode::UnicodeTruecolor,
@@ -235,12 +313,170 @@ mod tests {
             String::new(),
         );
         state.editor = InputMode::Composer;
-        send.send(SpeechEvent::Preview("the chan".into())).unwrap();
-        assert!(!capture.update(&mut state));
-        assert_eq!(state.draft, "Please review the chan");
-        send.send(SpeechEvent::Final("the changes".into())).unwrap();
-        assert!(capture.update(&mut state));
-        assert_eq!(state.draft, "Please review the changes");
-        assert_eq!(state.editor, InputMode::Composer);
+        state
+    }
+
+    /// A driver whose helper is a shell script written for the test, never the app.
+    fn fake(script: &'static str) -> VoiceDriver {
+        VoiceDriver {
+            reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
+            capture: None,
+            launch: Box::new(move || {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", script]);
+                Ok(command)
+            }),
+        }
+    }
+
+    fn press(state: &mut TuiState, driver: &mut VoiceDriver, code: KeyCode, now: Instant) {
+        let key = KeyEvent::new(code, KeyModifiers::empty());
+        match state.voice_key(key, now, false) {
+            VoiceStep::Took(outs) => assert!(driver.run(state, outs).is_empty()),
+            VoiceStep::Pass => {
+                state.handle_modified_key(code, KeyModifiers::empty());
+            }
+        }
+    }
+
+    /// Polls with a frozen clock until the helper's output has been read.
+    fn settle(
+        state: &mut TuiState,
+        driver: &mut VoiceDriver,
+        now: Instant,
+        until: impl Fn(&TuiState) -> bool,
+    ) -> Vec<crate::TuiAction> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut actions = Vec::new();
+        while !until(state) {
+            assert!(
+                Instant::now() < deadline,
+                "helper never answered: {:?}",
+                state.voice.phase
+            );
+            actions.extend(driver.poll(state, now));
+            thread::sleep(Duration::from_millis(1));
+        }
+        actions
+    }
+
+    const WORDS: &str = r#"echo '{"kind":"recording","text":""}'
+echo '{"kind":"surprise","text":"skipped"}'
+echo '{"kind":"preview","text":"the bui"}'
+read line
+echo '{"kind":"final","text":"the build"}'"#;
+
+    #[test]
+    fn a_fake_helper_pauses_into_the_prompt_and_enter_sends_after_the_words() {
+        let t0 = Instant::now();
+        let mut state = composer();
+        let mut driver = fake(WORDS);
+        for c in "Check".chars() {
+            press(&mut state, &mut driver, KeyCode::Char(c), t0);
+        }
+        press(&mut state, &mut driver, KeyCode::F(2), t0);
+        settle(&mut state, &mut driver, t0, |s| s.voice.live == "the bui");
+        assert_eq!(state.voice.phase, VoicePhase::Listening);
+        assert_eq!(state.draft, "Check", "live words stay out of the draft");
+        let t1 = t0 + Duration::from_secs(3);
+        press(&mut state, &mut driver, KeyCode::F(2), t1);
+        settle(&mut state, &mut driver, t1, |s| {
+            s.voice.phase == VoicePhase::Paused
+        });
+        assert_eq!(state.draft, "Check the build");
+        assert_eq!(state.voice.elapsed(), Duration::from_secs(3));
+        // Resume is a new piece; Enter while listening finishes, inserts, and then sends.
+        let t2 = t1 + Duration::from_secs(1);
+        press(&mut state, &mut driver, KeyCode::F(2), t2);
+        settle(&mut state, &mut driver, t2, |s| {
+            s.voice.phase == VoicePhase::Listening
+        });
+        press(&mut state, &mut driver, KeyCode::Enter, t2);
+        let sent = settle(&mut state, &mut driver, t2, |s| {
+            s.voice.phase == VoicePhase::Idle
+        });
+        assert_eq!(
+            sent,
+            vec![crate::TuiAction::Dispatch(
+                "Check the build the build".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn each_helper_failure_keeps_the_words_and_says_why() {
+        let t0 = Instant::now();
+        for (script, line) in [
+            (
+                r#"echo '{"kind":"recording","text":""}'; echo '{"kind":"preview","text":"so far"}'; echo '{"kind":"error","text":"Microphone access is required for dictation."}'; exit 1"#,
+                voice::MIC_OFF,
+            ),
+            (
+                r#"echo '{"kind":"error","text":"Download the speech model in Vapor Settings before dictating."}'; exit 1"#,
+                "Download the speech model in Vapor Settings before dictating.",
+            ),
+            (
+                r#"echo '{"kind":"recording","text":""}'; echo '{"kind":"preview","text":"so far"}'; exit 3"#,
+                "before returning a transcript.",
+            ),
+        ] {
+            let mut state = composer();
+            state.voice.mode = VoiceMode::Hold;
+            let mut driver = fake(script);
+            press(&mut state, &mut driver, KeyCode::F(2), t0);
+            settle(&mut state, &mut driver, t0, |s| {
+                matches!(s.voice.phase, VoicePhase::Failed(_))
+            });
+            let notice = state.voice.notice.clone().unwrap();
+            assert!(notice.contains(line), "{notice}");
+            assert!(notice.ends_with("Voice is off; F2 tries again."));
+            assert_eq!(state.voice.mode, VoiceMode::Off, "Space types spaces again");
+            if script.contains("so far") {
+                assert_eq!(state.draft, "so far", "words heard before the failure stay");
+            }
+            press(&mut state, &mut driver, KeyCode::Char(' '), t0);
+            assert!(state.draft.ends_with(' '));
+        }
+    }
+
+    #[test]
+    fn an_absent_helper_says_why_and_starts_nothing() {
+        let t0 = Instant::now();
+        let mut state = composer();
+        let mut driver = VoiceDriver {
+            reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
+            capture: None,
+            launch: Box::new(|| Ok(Command::new("/nonexistent/vapor-test-helper"))),
+        };
+        press(&mut state, &mut driver, KeyCode::F(2), t0);
+        assert!(driver.capture.is_none());
+        assert_eq!(state.voice.phase, VoicePhase::Idle);
+        assert_eq!(state.voice.notice.as_deref(), Some(voice::NO_APP));
+        driver.launch = Box::new(|| Err(voice::OVER_SSH.to_owned()));
+        assert_eq!(driver.check(), Err(voice::OVER_SSH.to_owned()));
+    }
+
+    #[test]
+    fn a_hung_helper_is_paused_at_the_cap_and_given_up_after_the_wait() {
+        let t0 = Instant::now();
+        let mut state = composer();
+        let mut driver = fake(
+            r#"echo '{"kind":"recording","text":""}'; echo '{"kind":"preview","text":"two minutes"}'; read line; exec sleep 5"#,
+        );
+        press(&mut state, &mut driver, KeyCode::F(2), t0);
+        settle(&mut state, &mut driver, t0, |s| {
+            s.voice.live == "two minutes"
+        });
+        let cap = t0 + PIECE_CAP;
+        driver.poll(&mut state, cap);
+        assert_eq!(state.voice.phase, VoicePhase::Finishing);
+        assert_eq!(state.voice.elapsed(), PIECE_CAP);
+        driver.poll(&mut state, cap + FINISH_WAIT);
+        assert!(
+            driver.capture.is_none(),
+            "the hung helper is handed to the reaper"
+        );
+        assert!(matches!(state.voice.phase, VoicePhase::Failed(_)));
+        assert_eq!(state.draft, "two minutes");
     }
 }

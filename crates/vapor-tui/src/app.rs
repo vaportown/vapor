@@ -96,6 +96,8 @@ pub struct TuiState {
     pub daemon_label: String,
     pub status_message: Option<String>,
     pub should_quit: bool,
+    /// The run's `/voice` setting and the open recording, if any.
+    pub voice: crate::voice::Voice,
 }
 
 impl TuiState {
@@ -148,6 +150,7 @@ impl TuiState {
             daemon_label: daemon_label.into(),
             status_message: None,
             should_quit: false,
+            voice: Default::default(),
         }
     }
 
@@ -400,6 +403,13 @@ impl TuiState {
                 }
                 KeyIntent::Confirm => match self.editor {
                     InputMode::Search => self.editor = InputMode::Normal,
+                    // `/voice` is the one slash command the composer answers itself; any
+                    // other slash text goes to the session as typed.
+                    InputMode::Composer if crate::voice::parse_command(&self.draft).is_some() => {
+                        if let Some(command) = crate::voice::parse_command(&self.draft) {
+                            self.voice_command(command);
+                        }
+                    }
                     InputMode::Composer if !self.draft.trim().is_empty() => {
                         return Some(TuiAction::Dispatch(self.draft.trim().to_owned()));
                     }

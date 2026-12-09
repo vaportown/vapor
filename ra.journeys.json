@@ -61,12 +61,27 @@
       "title": "Dictate, review, and send a terminal prompt",
       "start": "The terminal composer receives synthetic microphone events through the native recorder protocol.",
       "steps": [
-        {"action":"Open a prompt, type an introduction, and start dictation.","expect":"A partial transcript appears in the draft.","image":"voice-preview.svg"},
-        {"action":"Release F2 and finish the transcript.","expect":"The final words replace the partial. The prompt stays editable.","image":"voice-review.svg"},
-        {"action":"Simulate a second recording whose microphone is unavailable.","expect":"The reason appears and the draft is preserved. Enter sends it once.","image":"voice-recovery.svg"}
+        {"action":"Open a prompt, type an introduction, and press F2.","expect":"The voice row reads Listening with the elapsed time. The partial words are drawn dimmed after the draft and are not part of it.","image":"voice-preview.svg"},
+        {"action":"Press F2 again and receive the final words.","expect":"The words go in at the end of the draft as one edit, and the row offers Resume F2.","image":"voice-review.svg"},
+        {"action":"Resume, and simulate a recorder whose microphone access is off.","expect":"The row reads Failed with the reason, and the draft is kept. Enter sends it once.","image":"voice-recovery.svg"}
       ],
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","dictate_then_review"],
-      "sources":["crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/voice.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "terminal-voice": {
+      "title": "Talk with Space or F2 in the terminal prompt at three widths",
+      "start": "The terminal composer receives synthetic keys and recorder events. No microphone or helper runs. Each step saves the frame at 80, 60, and 30 columns.",
+      "steps": [
+        {"action":"Type /voice and press Enter.","expect":"The voice row shows the hint to hold Space, narrowing to F2 talk at 30 columns.","image":"voice-idle-80.svg"},
+        {"action":"Press Space twice as a key repeat would.","expect":"The voice row reads keep holding….","image":"voice-warmup-80.svg"},
+        {"action":"Press F2.","expect":"The voice row reads Starting… until the recorder reports that it listens.","image":"voice-arming-80.svg"},
+        {"action":"Let the recorder listen for 42 seconds.","expect":"A dot, Listening, and 0:42 show. The words heard so far are drawn dimmed.","image":"voice-listening-80.svg"},
+        {"action":"Press F2 to pause.","expect":"The voice row reads Finishing… while the last words arrive.","image":"voice-finishing-80.svg"},
+        {"action":"Receive the final words.","expect":"Resume F2 comes first, then Paused 0:42.","image":"voice-paused-80.svg"},
+        {"action":"Start again with microphone access off.","expect":"The voice row reads Failed with the reason, and voice turns off.","image":"voice-failed-80.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","voice_states"],
+      "sources":["crates/vapor-tui/src/voice.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "session-lens": {
       "title":"Read a session lens and use its menu action",

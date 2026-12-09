@@ -7,6 +7,7 @@ pub mod graphics;
 mod pointer;
 pub mod surface_feed;
 pub mod ui;
+pub mod voice;
 mod workspace;
 
 use std::io::{self, Stdout, Write};
@@ -131,7 +132,7 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
-    let reaper = dictation::RecorderReaper::new();
+    let mut voice = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -143,6 +144,7 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
     let program = std::env::var("TERM_PROGRAM")
         .unwrap_or_default()
@@ -159,15 +161,11 @@ where
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
     let mut previous_link = None;
-    let mut dictation: Option<dictation::Dictation> = None;
 
     while !state.should_quit {
         apply_updates(&mut state);
-        if dictation
-            .as_mut()
-            .is_some_and(|capture| capture.update(&mut state))
-        {
-            dictation = None;
+        for action in voice.poll(&mut state, Instant::now()) {
+            on_tick_or_action(Some(action), &mut state);
         }
         render_synchronized_frame(
             &mut terminal,
@@ -176,47 +174,55 @@ where
             &mut previous_link,
         )?;
 
-        if event::poll(config.tick_rate)? {
+        // Hold detection without release events needs to wake between ticks.
+        let wait = state.voice.deadline().map_or(config.tick_rate, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(config.tick_rate)
+        });
+        if event::poll(wait)? {
             match event::read()? {
-                Event::Mouse(mouse) if dictation.is_none() => {
+                Event::Mouse(mouse) if !state.voice.recording() => {
                     if let Some(action) = state.handle_mouse(mouse) {
                         on_tick_or_action(Some(action), &mut state);
                     }
                 }
-                Event::Paste(text)
-                    if dictation.is_none()
-                        && state.editor == vapor_app_core::InputMode::Composer =>
-                {
-                    state.paste_draft(&text);
-                }
-                Event::Key(key) => {
-                    if key.code == KeyCode::F(2)
-                        && state.editor == vapor_app_core::InputMode::Composer
-                    {
-                        if let Some(capture) = dictation.as_mut() {
-                            if key.kind == KeyEventKind::Release
-                                || (!_guard.key_releases && key.kind == KeyEventKind::Press)
-                            {
-                                capture.finish();
-                            }
-                        } else if key.kind == KeyEventKind::Press {
-                            match dictation::Dictation::start(&mut state, &reaper) {
-                                Ok(capture) => dictation = Some(capture),
-                                Err(error) => state.status_message = Some(error),
+                Event::Paste(text) if state.editor == vapor_app_core::InputMode::Composer => {
+                    match state.voice_paste(&text) {
+                        Some(outs) => {
+                            for action in voice.run(&mut state, outs) {
+                                on_tick_or_action(Some(action), &mut state);
                             }
                         }
+                        None => state.paste_draft(&text),
+                    }
+                }
+                Event::Key(key) => {
+                    let composer = state.editor == vapor_app_core::InputMode::Composer;
+                    if composer
+                        && key.code == KeyCode::Enter
+                        && voice::parse_command(&state.draft).is_some()
+                    {
+                        state.voice.host = voice.check();
+                    }
+                    let step = if composer {
+                        state.voice_key(key, Instant::now(), _guard.key_releases)
+                    } else {
+                        voice::VoiceStep::Pass
+                    };
+                    if let voice::VoiceStep::Took(outs) = step {
+                        for action in voice.run(&mut state, outs) {
+                            on_tick_or_action(Some(action), &mut state);
+                        }
                     } else if key.kind != KeyEventKind::Press {
-                        continue;
                     } else if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c')
                     {
                         state.should_quit = true;
-                    } else if let Some(capture) = dictation.as_mut() {
-                        if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
-                            capture.finish();
-                        }
                     } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers)
                     {
+                        if matches!(action, TuiAction::Dispatch(_)) {
+                            state.voice_sent();
+                        }
                         on_tick_or_action(Some(action), &mut state);
                     }
                 }

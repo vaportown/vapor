@@ -1,10 +1,10 @@
 //! Native renderers for the shared session presentation and Forum page.
-use crate::{app::TuiState, pointer::WidgetId, ui::color};
+use crate::{app::TuiState, pointer::WidgetId, ui::color, voice};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use vapor_app_core::{InputMode, WorkspaceTab};
@@ -14,6 +14,8 @@ use vapor_proto::{UiSlotId as S, ViewNode, ViewportClass};
 const PANEL: Color = color(surface::PANEL);
 const INK: Color = color(surface::PAPER);
 const ACCENT: Color = color(surface::ACCENT);
+const MUTED: Color = color(surface::MUTED);
+const ALERT: Color = color(surface::ERROR);
 
 fn block(title: &str) -> Block<'_> {
     Block::default()
@@ -310,43 +312,41 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
         InputMode::Normal => {}
         mode => {
             let width = area.width.saturating_sub(4).min(72);
-            let text = match mode {
-                InputMode::ContextMenu => menu_items(state)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, label))| {
-                        format!(
-                            "{} {label}",
-                            if i == state.menu_selection {
-                                "›"
-                            } else {
-                                " "
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(
-                        "
-",
-                    ),
-                InputMode::Composer => [
-                    projected(state, "", S::COMPOSER_CHIPS, ""),
-                    state.draft.clone(),
-                    draft_action_hints(state),
-                    projected(state, "", S::COMPOSER_TOOLS, ""),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(
-                    "
-",
+            let text: Text<'static> = match mode {
+                InputMode::ContextMenu => Text::from(
+                    menu_items(state)
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, label))| {
+                            format!(
+                                "{} {label}",
+                                if i == state.menu_selection {
+                                    "›"
+                                } else {
+                                    " "
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 ),
-                _ => state.draft.clone(),
+                InputMode::Composer => composer_text(state, width),
+                _ => Text::from(state.draft.clone()),
             };
-            let height = area
-                .height
-                .min((text.lines().count().min(10) as u16 + 2).max(5));
+            // Voice lines wrap, so they count by the rows they take; other text keeps its
+            // line count.
+            let voice_lines = mode == InputMode::Composer
+                && (state.voice.recording() || state.voice.notice.is_some());
+            let inner = usize::from(width.saturating_sub(2)).max(1);
+            let rows = if voice_lines {
+                text.lines
+                    .iter()
+                    .map(|line| line.width().div_ceil(inner).max(1))
+                    .sum()
+            } else {
+                text.lines.len()
+            };
+            let height = area.height.min((rows.min(10) as u16 + 2).max(5));
             let rect = Rect::new(
                 area.x + (area.width - width) / 2,
                 area.y + (area.height - height) / 2,
@@ -401,12 +401,175 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                 return;
             }
 
+            let mut frame_block = block(title);
+            if mode == InputMode::Composer
+                && let Some(row) = voice_row(state, width)
+            {
+                frame_block = frame_block.title_bottom(row);
+            }
             frame.render_widget(
                 Paragraph::new(text)
                     .wrap(Wrap { trim: false })
-                    .block(block(title)),
+                    .block(frame_block),
                 rect,
             );
+        }
+    }
+}
+
+/// The composer's body. With no recording and no voice line it is the same text as before
+/// voice existed; otherwise the words heard so far are drawn dimmed at the cursor (or, past
+/// a minute of speech, as a one-line caption) and never become part of the draft until a pause.
+fn composer_text(state: &TuiState, width: u16) -> Text<'static> {
+    let blocks = [
+        projected(state, "", S::COMPOSER_CHIPS, ""),
+        state.draft.clone(),
+        draft_action_hints(state),
+        projected(state, "", S::COMPOSER_TOOLS, ""),
+    ];
+    let voice = &state.voice;
+    if !voice.recording() && voice.notice.is_none() {
+        return Text::from(
+            blocks
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    let dim = Style::default().fg(MUTED).add_modifier(Modifier::DIM);
+    let [chips, draft, hints, tools] = blocks;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !chips.is_empty() {
+        lines.extend(Text::from(chips).lines);
+    }
+    let mut body = Text::from(draft.clone()).lines;
+    if draft.ends_with('\n') {
+        body.push(Line::default());
+    }
+    let caption =
+        voice.phase == voice::VoicePhase::Listening && voice.piece() > voice::CAPTION_AFTER;
+    let mut anchor = Vec::new();
+    if voice.recording() && !voice.live.is_empty() && !caption {
+        let gap = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        anchor.push(Span::styled(format!("{gap}{}", voice.live), dim));
+    }
+    if voice.phase == voice::VoicePhase::Listening {
+        anchor.push(Span::styled("▍", Style::default().fg(ACCENT)));
+    }
+    if let Some(last) = body.last_mut() {
+        last.spans.extend(anchor);
+    }
+    lines.extend(body);
+    let room = usize::from(width.saturating_sub(2));
+    if caption && width >= 30 && !voice.live.is_empty() {
+        let chars: Vec<char> = voice.live.chars().collect();
+        let line = if chars.len() > room {
+            let tail: String = chars[chars.len() + 1 - room..].iter().collect();
+            format!("…{tail}")
+        } else {
+            voice.live.clone()
+        };
+        lines.push(Line::styled(line, dim));
+    }
+    for block in [hints, tools] {
+        if !block.is_empty() {
+            lines.extend(Text::from(block).lines);
+        }
+    }
+    if let Some(notice) = &voice.notice {
+        lines.push(Line::styled(notice.clone(), Style::default().fg(MUTED)));
+    }
+    Text::from(lines)
+}
+
+/// The voice row in the composer's bottom border: a glyph and a word for each state,
+/// narrowing below 60 and 30 columns. Nothing is drawn while voice is off and idle.
+pub(crate) fn voice_row(state: &TuiState, width: u16) -> Option<Line<'static>> {
+    use voice::{VoiceMode, VoicePhase};
+    let v = &state.voice;
+    let tier = if width >= 60 {
+        2
+    } else if width >= 30 {
+        1
+    } else {
+        0
+    };
+    let pick = |wide: String, mid: String, narrow: String| [narrow, mid, wide][tier].clone();
+    let ink = |text: String| Some(Line::from(Span::styled(text, Style::default().fg(INK))));
+    let s = |text: &str| text.to_owned();
+    let time = voice::clock(v.elapsed());
+    if v.warming() {
+        return ink(pick(s("keep holding…"), s("keep holding…"), s("…")));
+    }
+    match &v.phase {
+        VoicePhase::Idle => match v.mode {
+            _ if !state.draft.is_empty() => None,
+            VoiceMode::Off => None,
+            VoiceMode::Hold => ink(pick(
+                s("hold Space to talk · F2 dictate · Enter send"),
+                s("Space or F2 to talk"),
+                s("F2 talk"),
+            )),
+            VoiceMode::Tap => ink(pick(
+                s("tap Space to talk · F2 dictate · Enter send"),
+                s("Space or F2 to talk"),
+                s("F2 talk"),
+            )),
+        },
+        VoicePhase::Arming => ink(pick(s("Starting…  F2 cancel"), s("Starting…"), s("…"))),
+        VoicePhase::Listening => {
+            let (dot, style) = if v.no_color {
+                ("*", Style::default().fg(INK))
+            } else {
+                ("●", Style::default().fg(ALERT))
+            };
+            Some(Line::from(vec![
+                Span::styled(dot, style),
+                Span::styled(
+                    pick(
+                        format!(" Listening {time}  F2 or Esc to pause"),
+                        format!(" {time}  F2 pause"),
+                        format!(" {time}"),
+                    ),
+                    Style::default().fg(INK),
+                ),
+            ]))
+        }
+        VoicePhase::Finishing => ink(pick(s("Finishing…"), s("Finishing…"), s("…"))),
+        VoicePhase::Paused => Some(Line::from(vec![
+            Span::styled(
+                pick(s("▶ Resume F2"), s("▶ Resume F2"), s("▶ F2")),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                pick(
+                    format!(" · Paused {time} · Enter send"),
+                    format!(" · {time}"),
+                    String::new(),
+                ),
+                Style::default().fg(MUTED),
+            ),
+        ])),
+        VoicePhase::Failed(reason) => {
+            let text = format!("Failed: {reason}");
+            let room = usize::from(width.saturating_sub(4));
+            ink(if tier == 0 {
+                s("Failed")
+            } else if text.chars().count() > room {
+                format!(
+                    "{}…",
+                    text.chars()
+                        .take(room.saturating_sub(1))
+                        .collect::<String>()
+                )
+            } else {
+                text
+            })
         }
     }
 }
