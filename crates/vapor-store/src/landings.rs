@@ -217,20 +217,39 @@ impl VaporStore {
     /// asked for that: one that asks to only watch makes it watch only for good.
     /// A landing that is over is replaced by a new one under `new.id`, with only
     /// this session.
+    ///
+    /// Fails for a running landing with a cancel that waits to be carried out;
+    /// [`Self::landing_join`] tells that case apart.
     pub fn landing_register(
         &self,
         new: &NewLanding<'_>,
         now: u64,
     ) -> Result<(LandingRow, bool), String> {
+        self.landing_join(new, now)?
+            .ok_or_else(|| "the landing of this pull request is being cancelled".to_owned())
+    }
+
+    /// [`Self::landing_register`], with `None` and nothing changed when the pull
+    /// request's running landing has a cancel that waits to be carried out. The
+    /// cancel wins: nothing joins that landing. Decided in the transaction that
+    /// registers, so a cancel stored at the same moment is not missed.
+    pub fn landing_join(
+        &self,
+        new: &NewLanding<'_>,
+        now: u64,
+    ) -> Result<Option<(LandingRow, bool)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
-                "SELECT id, next_poll IS NOT NULL FROM landings \
+                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL FROM landings \
                  WHERE host = ?1 AND repo = ?2 AND pr = ?3",
                 &key,
             )?;
             let running = existing.first().filter(|row| row.get_i64(1) != 0);
+            if running.is_some_and(|row| row.get_i64(2) != 0) {
+                return Ok(None);
+            }
             let (id, created) = match running {
                 Some(row) => {
                     let id = row.get_string(0);
@@ -284,7 +303,7 @@ impl VaporStore {
             let row = landing_rows(conn, "WHERE id = ?1", &[id.into()])?
                 .pop()
                 .ok_or("the registered landing is missing")?;
-            Ok((row, created))
+            Ok(Some((row, created)))
         })
     }
 
@@ -347,22 +366,6 @@ impl VaporStore {
             &[id.into(), opt_text(merge_sha)],
         )?;
         Ok(changed > 0)
-    }
-
-    /// The running landing of one pull request on `host`, when it has one.
-    pub fn landing_running(
-        &self,
-        host: &str,
-        repo: &str,
-        pr: u64,
-    ) -> Result<Option<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(landing_rows(
-            &guard.conn,
-            "WHERE host = ?1 AND repo = ?2 AND pr = ?3 AND next_poll IS NOT NULL",
-            &[host.into(), repo.into(), pr.into()],
-        )?
-        .pop())
     }
 
     /// When the next landing of `host` is due, or `None` when none is running.
@@ -916,10 +919,18 @@ mod tests {
             .unwrap();
         let row = store.landing("l1").unwrap().unwrap();
         assert_eq!((row.cancel_requested, row.merge_sha), (Some(200), None));
+        // The cancel wins over a registration: nothing joins, nothing changes.
+        let before = store.landing("l1").unwrap();
         assert_eq!(
-            store.landing_running(HOST, "o/r", 84).unwrap().unwrap().id,
-            "l1"
+            store.landing_join(&new("l2", 84, "record-2"), 330).unwrap(),
+            None
         );
+        assert!(
+            store
+                .landing_register(&new("l2", 84, "record-2"), 330)
+                .is_err()
+        );
+        assert_eq!(store.landing("l1").unwrap(), before);
         // Over: nothing is left to cancel, and the pull request has none running.
         store
             .landing_save(&save("l1", "abandoned", None), 320)
@@ -927,7 +938,15 @@ mod tests {
         assert!(!store.landing_cancel("l1", 400).unwrap());
         assert!(!store.landing_cancel("unknown", 400).unwrap());
         assert!(!store.landing_merge_sha("unknown", None).unwrap());
-        assert_eq!(store.landing_running(HOST, "o/r", 84).unwrap(), None);
+        // A landing that is over is replaced as before.
+        let (row, created) = store
+            .landing_join(&new("l2", 84, "record-2"), 410)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.id.as_str(), created, row.cancel_requested),
+            ("l2", true, None)
+        );
         // The column is added once, however often the file is opened.
         let guard = store.inner.lock().unwrap();
         migrate(&guard.conn).unwrap();

@@ -419,8 +419,15 @@ fn cancelled(left: &Value, merging: bool) -> String {
     let pr = left["pr"].as_u64().unwrap_or(0);
     let by_hand = format!("`gh pr merge --disable-auto {pr} -R {repo}`");
     if running(left) {
+        // Only a daemon that says it stored the cancel is said to have: one
+        // from before that keeps it in memory and recalls no merge.
+        let how = if left["cancelling"] == true {
+            "The cancel is stored. vapord ends the landing when its call to the forge ends, or when it next starts, and recalls a merge it queued."
+        } else {
+            "vapord ends the landing when its call to the forge ends."
+        };
         return format!(
-            "vapord has not finished cancelling: {}\nThe cancel is stored. vapord ends the landing when its call to the forge ends, or when it next starts, and recalls a merge it queued. `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
+            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
             line(left)
         );
     }
@@ -760,6 +767,19 @@ mod tests {
             "{said}"
         );
         assert!(said.ends_with(by_hand), "{said}");
+        // A daemon from before the stored cancel is not said to have stored it.
+        let older = json!({"repo": "a/b", "pr": 1, "phase": "merging"});
+        let said = cancelled(&older, true);
+        assert!(
+            said.starts_with(
+                "vapord has not finished cancelling: a/b#1  merging  0/0 checks\nvapord ends the landing when its call to the forge ends. `vapor land --list`"
+            ),
+            "{said}"
+        );
+        assert!(
+            !said.contains("stored") && said.ends_with(by_hand),
+            "{said}"
+        );
     }
 
     #[test]

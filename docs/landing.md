@@ -126,7 +126,7 @@ This session cannot be messaged: its wrapper has not asked vapord for a line, an
 
 The daemon decides this from two signs. A wrapper from a release after 0.7.8 sets `VAPOR_SESSION_LINES=1` in its session, and `vapor land` passes that on. A 0.7.8 wrapper sets nothing, and the daemon records each wrapper session that asks for a line, which a wrapper does every five seconds while its session waits at an empty prompt. The record is kept across daemon restarts. A 0.7.8 session that has not waited at an empty prompt since the daemon last learned of it, for example one in its first turn, gets this warning although its lines arrive.
 
-A landing is marked only when no running session registered on it is known to type its lines.
+`vapor land` answers for the session that ran it: a session whose wrapper types no line gets the warning even when another session on the landing receives the lines. `vapor land --list` marks a landing only when no running session registered on it is known to type its lines.
 
 ## Routes
 
@@ -164,7 +164,7 @@ Four more fields appear only when they apply: `"merge_queued": true` while a mer
 - GitHub only, on `github.com`, through `gh`. A pull request on GitHub Enterprise Server or another forge is refused.
 - The merge is always a squash merge with auto-merge. A repository that does not allow auto-merge refuses it: after three refusals for one commit the session is told, and the landing keeps watching without merging.
 - A queued merge belongs to the forge. If a commit is pushed after the merge is queued, GitHub decides whether the queued merge stays; the landing shows `checking` for the new commit and reports its failures, and it withdraws the merge only when the landing is cancelled.
-- A cancel recalls the merge the daemon recorded as its own. The daemon records the head commit before it asks the forge, so a daemon that stopped while it queued a merge recalls it on a cancel. A pull request whose landing was never asked to merge it keeps a merge somebody else queued.
+- A cancel recalls the merge the daemon recorded as its own. The daemon records the head commit before it asks the forge and forgets it only when the forge refuses, so a daemon that stopped while it queued a merge, or a `gh` that gave no answer, leaves a merge the cancel recalls. A pull request whose landing was never asked to merge it keeps a merge somebody else queued.
 - Repositories with a GitHub merge queue are not covered by the recall. `gh pr merge --disable-auto` does not take a pull request out of a merge queue, and `gh pr view` reports nothing about the queue, so a cancelled landing can read `merge recalled` for a pull request that is in the queue and merges. Take it out of the queue on GitHub.
 - The landing does not follow the merge commit's checks on the base branch.
 - The daemon learns of a failure at its next read, up to a minute after the check ends.

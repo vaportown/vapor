@@ -89,6 +89,19 @@ const UNDELIVERED: &str = "no live session to message";
 /// A forge read or write that has not finished.
 pub type ForgeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
+/// Why a merge was not known to be queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeFailure {
+    /// The forge answered and refused: no merge is queued for this call.
+    Refused(String),
+    /// No answer came (the call timed out, or could not be made), so the forge
+    /// may have queued the merge.
+    Unanswered(String),
+}
+
+/// What [`Forge::queue_merge`] resolves to.
+pub type MergeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MergeFailure>> + Send + 'a>>;
+
 /// The forge a landing reads: the pull request, its checks, and the logs of
 /// failed checks. Only `queue_merge` and `recall_merge` change anything there.
 ///
@@ -106,7 +119,7 @@ pub trait Forge: Send + Sync {
     /// The end of the log of a failed job.
     fn failed_log<'a>(&'a self, repo: &'a str, job: u64) -> ForgeFuture<'a, String>;
     /// Queues the squash merge of `pr`, bound to the head commit `sha`.
-    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> ForgeFuture<'a, ()>;
+    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a>;
     /// Withdraws the queued merge of `pr`. An `Err` leaves it unknown whether a
     /// merge is queued.
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()>;
@@ -417,17 +430,22 @@ impl Forge for GhForge {
         })
     }
 
-    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> ForgeFuture<'a, ()> {
+    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
         Box::pin(async move {
             if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
-                return Err("the merge names no pull request and commit gh can take".into());
+                let reason = "the merge names no pull request and commit gh can take";
+                return Err(MergeFailure::Refused(reason.into()));
             }
             let number = pr.to_string();
-            let out = gh_json(&merge_args(&number, repo, sha)).await?;
+            // Only an exit status is an answer. A `gh` that timed out may have
+            // reached the forge before it was stopped.
+            let out = gh_json(&merge_args(&number, repo, sha))
+                .await
+                .map_err(MergeFailure::Unanswered)?;
             if out.status.success() {
                 Ok(())
             } else {
-                Err(gh_failure(&out))
+                Err(MergeFailure::Refused(gh_failure(&out)))
             }
         })
     }
@@ -974,16 +992,6 @@ impl DaemonState {
         if let Some(wrapper) = wrapper.as_deref().filter(|_| req.types_lines) {
             self.note_inbox_reader(wrapper);
         }
-        // A cancel that waits to be carried out wins: nothing joins that landing,
-        // and the pull request is landed again once it ended.
-        let cancelling = self
-            .landing_store()?
-            .landing_running(&self.host_id().0, &repo, req.pr)
-            .map_err(store_error)?
-            .is_some_and(|row| row.cancel_requested.is_some());
-        if cancelling {
-            return Err(LandError::Cancelling);
-        }
         let forge = self.landing_notes().forge();
         let wait = Duration::from_secs(REGISTER_SECS);
         match tokio::time::timeout(wait, forge.pr(&repo, req.pr)).await {
@@ -1010,10 +1018,13 @@ impl DaemonState {
             state_json: &state_json,
             session: Some((&session, wrapper.as_deref())),
         };
+        // A cancel that waits to be carried out wins: nothing joins that landing,
+        // and the pull request is landed again once it ended.
         let (row, created) = self
             .landing_store()?
-            .landing_register(&new, now)
-            .map_err(store_error)?;
+            .landing_join(&new, now)
+            .map_err(store_error)?
+            .ok_or(LandError::Cancelling)?;
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting: a session that joined to only
             // watch changed it, and the facet says so before the next step.
@@ -1021,10 +1032,11 @@ impl DaemonState {
             self.publish_landing(&row, &current).await;
         }
         self.landing_notes().wake.notify_one();
-        Ok(LandResponse {
-            landing: self.landing_record(&row),
-            created,
-        })
+        // The answer is about the session that asked: it gets no line when its
+        // own wrapper types none, although another session on the landing may.
+        let mut landing = record(&row);
+        landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w));
+        Ok(LandResponse { landing, created })
     }
 
     /// The newest [`LIST_LIMIT`] landings of this host, running or over, that
@@ -1191,7 +1203,8 @@ impl DaemonState {
     /// to `step`, whose answer is carried out too.
     ///
     /// The head commit of a merge is stored before the forge is asked and the
-    /// earlier value put back when the forge refuses. A daemon that stops between
+    /// earlier value put back when the forge refuses. It is kept when no answer
+    /// came, since the forge may have taken the merge. A daemon that stops between
     /// the asking and the storing of the step therefore knows the merge is its
     /// own, and recalls it when the landing is cancelled.
     async fn carry_out(
@@ -1216,14 +1229,24 @@ impl DaemonState {
                             state.merge_queued = true;
                             merge_sha = Some(sha);
                         }
-                        Err(reason) => {
+                        Err(failure) => {
+                            let reason = match &failure {
+                                MergeFailure::Refused(reason) => {
+                                    db.landing_merge_sha(&row.id, row.merge_sha.as_deref())?;
+                                    reason
+                                }
+                                MergeFailure::Unanswered(reason) => {
+                                    state.merge_queued = true;
+                                    merge_sha = Some(sha.clone());
+                                    reason
+                                }
+                            };
                             eprintln!(
                                 "vapord: landing {}#{}: the merge was not queued: {}",
                                 row.repo,
                                 row.pr,
-                                brief(&reason)
+                                brief(reason)
                             );
-                            db.landing_merge_sha(&row.id, row.merge_sha.as_deref())?;
                             effects.extend(step(state, Observation::MergeFailed { sha }, now));
                         }
                     }
@@ -1676,7 +1699,11 @@ mod tests {
             ("--repo", HEAD),
             ("vaportown/vapor;id", HEAD),
         ] {
-            let refused = GhForge.queue_merge(repo, 84, sha).await.unwrap_err();
+            // Nothing was sent, so no merge is queued: a refusal.
+            let failure = GhForge.queue_merge(repo, 84, sha).await.unwrap_err();
+            let MergeFailure::Refused(refused) = failure else {
+                panic!("{failure:?}");
+            };
             assert!(refused.contains("names no pull request"), "{refused}");
         }
         assert!(GhForge.queue_merge("o/n", 0, HEAD).await.is_err());

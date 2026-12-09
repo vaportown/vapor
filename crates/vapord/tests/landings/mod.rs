@@ -26,7 +26,7 @@ use vapor_proto::{
     PoolEvent, ProviderKind, SessionId,
 };
 use vapor_store::landings::{InboxRow, LandingSave};
-use vapord::landing::{Forge, ForgeFuture, LandError};
+use vapord::landing::{Forge, ForgeFuture, LandError, MergeFailure, MergeFuture};
 use vapord::state::DaemonState;
 
 const REPO: &str = "vaportown/vapor";
@@ -61,6 +61,8 @@ struct Answers {
     run_head: String,
     log: Result<String, String>,
     merge: Result<(), String>,
+    /// A failed merge got no answer from the forge, as a timeout does.
+    merge_unanswered: bool,
     merges: Vec<(String, u64, String)>,
     recall: Result<(), String>,
     /// Every recall asked for: the repository and the pull request.
@@ -109,6 +111,7 @@ impl FakeForge {
             run_head: SHA_A.into(),
             log: Ok(String::new()),
             merge: Ok(()),
+            merge_unanswered: false,
             merges: Vec::new(),
             recall: Ok(()),
             recalls: Vec::new(),
@@ -191,10 +194,18 @@ impl Forge for FakeForge {
         let answer = self.0.lock().unwrap().log.clone();
         Box::pin(async move { answer })
     }
-    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> ForgeFuture<'a, ()> {
+    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
         let mut answers = self.0.lock().unwrap();
         answers.merges.push((repo.into(), pr, sha.into()));
-        let (answer, gate) = (answers.merge.clone(), answers.merge_gate.clone());
+        let failure = if answers.merge_unanswered {
+            MergeFailure::Unanswered
+        } else {
+            MergeFailure::Refused
+        };
+        let (answer, gate) = (
+            answers.merge.clone().map_err(failure),
+            answers.merge_gate.clone(),
+        );
         Box::pin(async move {
             if let Some((began, release)) = gate {
                 began.notify_one();
@@ -1210,6 +1221,35 @@ async fn a_merge_is_recorded_before_the_forge_is_asked_so_a_cancel_recalls_it() 
     );
 }
 
+// The bug: a `gh` that timed out while it queued the merge was taken for a
+// refusal, so the commit was forgotten and a merge GitHub had accepted was not
+// recalled on cancel. The commit is forgotten only when the forge refused.
+#[tokio::test]
+async fn a_merge_call_with_no_answer_keeps_the_commit_so_a_cancel_recalls_it() {
+    let mut world = World::new("merge-unanswered").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.forge.set(|a| {
+        a.merge = Err("gh did not answer within 20 seconds".into());
+        a.merge_unanswered = true;
+    });
+    world.tick().await;
+    let db = world.state.vapor_store().unwrap();
+    let stored = db.landing(&id).unwrap().unwrap();
+    assert_eq!(stored.merge_sha.as_deref(), Some(SHA_A));
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.state.landing_tick(world.now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+}
+
 // A state this build cannot read is never acted on, and the landing ends. A
 // cancel that was accepted for it recalls the merge the landing queued first.
 #[tokio::test]
@@ -1315,10 +1355,12 @@ async fn a_landing_says_when_its_session_never_asked_for_a_line() {
     // before it first asks.
     let second = world.session("w2").await;
     assert_eq!(land("w2", true).await.get("cannot_message"), None);
-    // A third joins whose wrapper says nothing and never asked. A line goes to
-    // the newest session that reads its lines, so the landing can be messaged.
+    // A third joins whose wrapper says nothing and never asked. It is told that
+    // it gets no line. A line goes to the newest session that reads its lines,
+    // so the landing as listed can be messaged.
     let third = world.session("w3").await;
-    assert_eq!(land("w3", false).await.get("cannot_message"), None);
+    assert_eq!(land("w3", false).await["cannot_message"], true);
+    assert_eq!(listed().await.get("cannot_message"), None);
     let store = world.state.vapor_store().unwrap();
     assert!(store.inbox_reader("w1").unwrap() && store.inbox_reader("w2").unwrap());
     assert!(!store.inbox_reader("w3").unwrap());
