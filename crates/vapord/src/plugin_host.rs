@@ -174,7 +174,9 @@ pub fn name_failure_line(plugin: &str, cause: &str) -> String {
     )
 }
 
-/// `text` for one log line: control characters escaped, at most 128 characters kept.
+/// `text` for one log line: at most 128 characters kept, and every character but printable
+/// ASCII escaped (`\n`, `\u{202e}`), so neither a control character nor a Unicode format
+/// character such as a bidirectional override can split the line or change how it reads.
 pub fn log_safe(text: &str) -> String {
     let mut out = String::new();
     for (i, c) in text.chars().enumerate() {
@@ -182,7 +184,7 @@ pub fn log_safe(text: &str) -> String {
             out.push_str("...");
             break;
         }
-        if c.is_control() {
+        if !(c.is_ascii_graphic() || c == ' ') {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -454,6 +456,11 @@ mod art_tests {
         );
         assert_eq!(name_failures(&line).len(), 1, "{line}");
         assert!(line.starts_with("name_task plugin demo/x\\nname_task plugin forged"));
+        let flipped = name_failure_line("demo/\u{202e}gnimaner\u{200b}", "the memory cap");
+        assert!(
+            flipped.starts_with("name_task plugin demo/\\u{202e}gnimaner\\u{200b} stopped"),
+            "{flipped}"
+        );
         let long = name_failure_line(&"a".repeat(1000), "the memory cap");
         assert!(long.contains(&format!("{}... stopped by the memory cap", "a".repeat(128))));
         assert!(long.len() < 200);
