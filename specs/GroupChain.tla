@@ -15,8 +15,11 @@
  *   R      a member whose keys a thief holds from the start (stolen, or
  *          removed but still holding its keys). In Scenario "R" it is the
  *          only genesis member; in Scenario "AR" the honest A is genesis and
- *          added R.
- *   P      an honest phone, added by R after genesis in both scenarios.
+ *          added R. Scenario "H" is "R" with a members-only change the
+ *          thief proposed confirmed and held: KT is the current recovery
+ *          key, the person's K0 the previous one, and every epoch is sealed
+ *          to both until the person's re-founding with K0 (ruling 79).
+ *   P      an honest phone, added by R after genesis in every scenario.
  *   A      an honest genesis device (Scenario "AR" only).
  *   N      an honest device in the person's hand that was never a member: it
  *          can be added by a join, or named by a `refound` (via recovery).
@@ -95,23 +98,27 @@
  *                     existing on its chain instead of on the head
  *   "post_regardless" a named device posts its older keys at a refound
  *                     even while it holds a device back (the earlier rule)
+ *   "target_only_hold" a device holds back only a removal's target, not the
+ *                     devices its cascade removed (the rule before ruling 77)
  *   "seal_while_held" a device seals while it holds a device back
+ *   "keep_displaced"  the person's re-founding with the held previous key
+ *                     keeps the displaced key as the held one (Scenario "H")
  *)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS Scenario, Liar, Puppets, Mutant, MaxV, BadBox, Compare
 
 None == "none"
-HonestDevs == IF Scenario = "R" THEN {"P", "N"} ELSE {"A", "P", "N"}
+HonestDevs == IF Scenario \in {"R", "H"} THEN {"P", "N"} ELSE {"A", "P", "N"}
 ThiefDevs == {"R"} \cup Puppets
 Devs == {"A", "P", "N"} \cup ThiefDevs
 Caps == {"ap", "app"}
 PersonKeys == {"K0", "K1"}
 
-StartMem == IF Scenario = "R" THEN {"R", "P"} ELSE {"A", "R", "P"}
+StartMem == IF Scenario \in {"R", "H"} THEN {"R", "P"} ELSE {"A", "R", "P"}
 StartBy == [d \in Devs |->
               CASE d = "A" /\ Scenario = "AR" -> "g"
-                [] d = "R" -> IF Scenario = "R" THEN "g" ELSE "A"
+                [] d = "R" -> IF Scenario \in {"R", "H"} THEN "g" ELSE "A"
                 [] d = "P" -> "R"
                 [] OTHER -> None]
 \* R is a command-line Mac: it lacks the app-keys cap, and so does P,
@@ -120,11 +127,20 @@ StartCaps == [d \in Devs |->
               IF d = "A" /\ Scenario = "AR" THEN Caps
               ELSE IF d \in StartMem THEN {"ap"} ELSE {}]
 StartSt == [mem |-> StartMem, ever |-> StartMem, by |-> StartBy,
-            caps |-> StartCaps, rk |-> "K0", eid |-> 1]
+            caps |-> StartCaps, eid |-> 1,
+            \* Scenario "H": a members-only change the thief proposed from R is
+            \* confirmed and held: its key KT is current and the person's K0
+            \* is the held previous key, and every epoch is sealed to both.
+            rk |-> IF Scenario = "H" THEN "KT" ELSE "K0",
+            prev |-> IF Scenario = "H" THEN "K0" ELSE None]
+
+\* The recovery boxes of an epoch sealed at state st: the current key's
+\* and, during a hold, the previous key's (ruling 62).
+RecBoxes(st) == {"rec:" \o st.rk} \cup (IF st.prev # None THEN {"rec:" \o st.prev} ELSE {})
 
 StartV == [v |-> 1, par |-> 0, cnt |-> 0, kind |-> "start", sg |-> None,
            co |-> None, tgt |-> None, keep |-> {}, gc |-> {}, st |-> StartSt,
-           eid |-> 1, boxes |-> StartMem \cup {"rec"}, path |-> {1},
+           eid |-> 1, boxes |-> StartMem \cup RecBoxes(StartSt), path |-> {1},
            stale |-> FALSE, known |-> {}, carry |-> {}, seen |-> 0, bad |-> None]
 
 VARIABLES
@@ -197,7 +213,7 @@ NewEpoch(k) == k \in {"remove", "rset", "refound"}
 \* What a device checks of a version, given the state it extends.
 
 SignerOK(x, pst) ==
-    CASE x.kind = "refound" -> x.sg = pst.rk
+    CASE x.kind = "refound" -> x.sg = pst.rk \/ (pst.prev # None /\ x.sg = pst.prev)
       [] x.kind = "rset" ->
            CASE Mutant = "two_signers" ->
                   Approves(pst, x.sg) /\ Approves(pst, x.co) /\ x.co # x.sg
@@ -218,7 +234,7 @@ CapsOK(x, pst) ==
 
 BoxesOK(x) ==
     ~NewEpoch(x.kind) \/ Mutant = "no_boxes_check"
-    \/ x.boxes = x.st.mem \cup {"rec"}
+    \/ x.boxes = x.st.mem \cup RecBoxes(x.st)
 
 \* Every check but extension, against the parent's state.
 ValidAt(i, pst) ==
@@ -267,17 +283,23 @@ Forward(old, new) ==
 
 Known == UNION {hremv[e] : e \in HonestDevs}
 
+\* The devices removal r took out: its target and every device its cascade
+\* removed (ruling 77).
+RemovedBy(r) == St(V(r).par).mem \ St(r).mem
+
 \* The devices a refound names that a removal d accepted had removed,
 \* where the person had not seen that removal.
 HeldBy(d, x) ==
     IF x.kind # "refound" \/ Mutant = "no_hold" THEN {}
-    ELSE {t \in x.st.mem : \E r \in hremv[d] : V(r).tgt = t /\ r \notin Path(x.seen)}
+    ELSE {t \in x.st.mem : \E r \in hremv[d] :
+            /\ IF Mutant = "target_only_hold" THEN t = V(r).tgt ELSE t \in RemovedBy(r)
+            /\ r \notin Path(x.seen)}
 
 \* Posting key e under version j's epoch, by d, gives a target of a removal
 \* d accepted a key made at or after that removal, which the person did not
 \* answer for.
 Leaks(d, j, e, ans) ==
-    \E r \in hremv[d] : e >= r /\ V(r).tgt \in V(j).boxes /\ r \notin ans
+    \E r \in hremv[d] : e >= r /\ RemovedBy(r) \cap V(j).boxes # {} /\ r \notin ans
 
 \* The keys posted under version i's epoch.
 PostedFor(i) == {q[2] : q \in {q \in posted : q[1] = i}}
@@ -359,7 +381,7 @@ Mk(p, k, s, co, t, keep, gc, st, boxes) ==
 Honest(st, k, s, co, t, keep, gc, p) ==
     LET i == Len(pool) + 1
         nst == Apply(st, k, s, t, keep, gc, i)
-    IN Mk(p, k, s, co, t, keep, gc, nst, nst.mem \cup {"rec"})
+    IN Mk(p, k, s, co, t, keep, gc, nst, nst.mem \cup RecBoxes(nst))
 
 Room == Len(pool) < MaxV
 
@@ -490,14 +512,9 @@ Deliver(d, e) ==
 \* ------------------------------------------------------------------------
 \* The person's refound: fetched and prepared on device d, then posted.
 
-PersonKey(st) == IF st.rk \in PersonKeys THEN st.rk ELSE None
-
-\* The thief's devices the person would name: those not shown removed.
-\* Fixed rule: the device fetches to the relay's head and shows every
-\* device a version after its own head removed.
-Shown(d, base) ==
-    {V(j).tgt : j \in {j \in Path(base) \ Path(head[d]) : V(j).kind = "remove"}}
-    \cup (St(head[d]).ever \ St(head[d]).mem)
+PersonKey(st) ==
+    IF st.rk \in PersonKeys THEN st.rk
+    ELSE IF st.prev \in PersonKeys THEN st.prev ELSE None
 
 Prepare(d) ==
     /\ Room
@@ -509,11 +526,12 @@ Prepare(d) ==
          /\ PersonKey(St(base)) # None
          /\ LET st == St(base)
                 hon == (st.ever \cap HonestDevs) \cup {d}
-                thief == (st.ever \cap ThiefDevs) \ Shown(d, base)
-            IN \E named \in {hon, hon \cup thief} :
+            \* Any subset of the thief's devices that were ever members
+            \* (ruling 77): the person cannot tell them from its own.
+            IN \E named \in {hon \cup S : S \in SUBSET (st.ever \cap ThiefDevs)} :
                  /\ Cardinality(named \ st.ever) <= 1
                  /\ pend' = {[d |-> d, base |-> base, named |-> named,
-                             key |-> st.rk, cnt |-> MaxCnt(base) + 1,
+                             key |-> PersonKey(st), cnt |-> MaxCnt(base) + 1,
                              known |-> Known,
                              carry |-> keys[d] \cup {St(j).eid : j \in Path(base)}]}
     /\ UNCHANGED <<pool, rhead, app, sealedE, refused, missed>>
@@ -526,10 +544,15 @@ RefoundV(p, r) ==
                            !.by = [x \in Devs |->
                                      IF x \in r.named \ bst.ever THEN "rec"
                                      ELSE bst.by[x]],
-                           !.rk = r.key, !.eid = i]
+                           !.rk = r.key, !.eid = i,
+                           \* The previous-key re-founding ends the hold: the
+                           \* displaced key gets no box (ruling 79).
+                           !.prev = IF bst.prev # None /\ r.key = bst.prev
+                                    THEN IF Mutant = "keep_displaced" THEN bst.rk ELSE None
+                                    ELSE bst.prev]
     IN [v |-> V(p).v + 1, par |-> p, cnt |-> r.cnt, kind |-> "refound",
         sg |-> r.key, co |-> None, tgt |-> None, keep |-> {}, gc |-> {},
-        st |-> nst, eid |-> i, boxes |-> r.named \cup {"rec"},
+        st |-> nst, eid |-> i, boxes |-> r.named \cup RecBoxes(nst),
         path |-> Path(p) \cup {i}, stale |-> FALSE, known |-> r.known,
         carry |-> r.carry, seen |-> r.base, bad |-> None]
 
@@ -539,7 +562,7 @@ PostRefound ==
         /\ IF Liar
            THEN /\ pool' = Append(pool, RefoundV(r.base, r))
                 /\ UNCHANGED <<rhead, app, refused>>
-           ELSE LET ok == /\ r.key = St(rhead).rk
+           ELSE LET ok == /\ (r.key = St(rhead).rk \/ r.key = St(rhead).prev)
                           /\ (Mutant # "bearer" \/ Bearer(r.d))
                           /\ (Mutant # "race" \/ r.base = rhead)
                     stale == r.cnt <= MaxCnt(rhead)
@@ -668,7 +691,7 @@ SignerEntitled ==
     \A d \in HonestDevs : \A i \in Chain(d) \ {1} :
         LET x == V(i)
             pst == St(x.par)
-        IN CASE x.kind = "refound" -> x.sg = pst.rk
+        IN CASE x.kind = "refound" -> x.sg = pst.rk \/ (pst.prev # None /\ x.sg = pst.prev)
              [] x.kind = "rset" -> Approves(pst, x.sg) /\ x.co = pst.rk
              [] OTHER -> Approves(pst, x.sg)
 
@@ -705,7 +728,7 @@ CapsBounded ==
 \* recovery key.
 EpochToMembersOnly ==
     \A d \in HonestDevs : \A i \in Chain(d) :
-        NewEpoch(V(i).kind) => V(i).boxes = V(i).st.mem \cup {"rec"}
+        NewEpoch(V(i).kind) => V(i).boxes = V(i).st.mem \cup RecBoxes(V(i).st)
 
 \* After a refound, every key a named device held when it accepted is
 \* carried by the refound, posted by that device, or held back while it
@@ -748,7 +771,7 @@ AlwaysRecoverable ==
 RecoveryKeyKept ==
     \A d \in HonestDevs : \A i \in Chain(d) \ {1} :
         V(i).st.rk # St(V(i).par).rk =>
-            \/ V(i).kind = "refound" /\ V(i).sg = St(V(i).par).rk
+            \/ V(i).kind = "refound" /\ V(i).sg \in {St(V(i).par).rk, St(V(i).par).prev}
             \/ V(i).kind = "rset" /\ V(i).co = St(V(i).par).rk
                /\ Approves(St(V(i).par), V(i).sg)
 
@@ -797,6 +820,24 @@ NeverThiefFirst ==
 NeverCascadeKept ==
     \A d \in HonestDevs : \A i \in Chain(d) :
         ~(V(i).kind = "remove" /\ V(i).keep # {})
+\* Ruling 79: after the person's re-founding with the held previous key, no
+\* epoch an uncompromised device accepted on that chain is sealed to the key
+\* it displaced.
+NoEpochToDisplaced ==
+    \A d \in HonestDevs : \A i \in Chain(d) : \A j \in Path(i) :
+        (/\ V(j).kind = "refound"
+         /\ St(V(j).par).prev # None /\ V(j).sg = St(V(j).par).prev)
+            => ("rec:" \o St(V(j).par).rk) \notin V(i).boxes
+
+\* Ruling 79's witness: a plain removal of the proposer during the hold
+\* still seals to the thief's key.
+NeverRemovalSealsToHeld ==
+    ~\E d \in HonestDevs : \E i \in Chain(d) :
+        V(i).kind = "remove" /\ V(i).tgt = "R" /\ "rec:KT" \in V(i).boxes
+
+\* Ruling 77: a device holds back a puppet, which only a cascade removed.
+NeverPuppetHeld == \A d \in HonestDevs : hold[d] \cap Puppets = {}
+
 NeverSplitShown == \A d \in HonestDevs : ~stopped[d]
 \* One device shows the split while the other, on another chain, does not.
 NeverOneSided ==

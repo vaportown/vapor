@@ -52,7 +52,13 @@
  * "empty" (the rule as first worded) it asks only when it finds no valid
  * kept item; with "no" it never asks. A member answers with its winner once
  * that winner is valid after the removal; the asker verifies it and takes it
- * if it beats what it has. With `Liar` the relay may deliver any item anyone signed, forks
+ * if it beats what it has; that answer is one exchange, not final. With
+ * `Compare` (the rule), each member that applied the removal carries a digest
+ * of its winners in presence while its window is open (abstract here: open
+ * from applying, never closed in the model's bounded time), and on a
+ * mismatch the pair sends each other its winners, which each verifies and
+ * takes if better, until the digests match. Without it (a mutant: the one-time
+ * answer of round five) nothing repairs a winner after the answer. With `Liar` the relay may deliver any item anyone signed, forks
  * included, to any member; without it, it delivers what it accepted, in any
  * order, or withholds it.
  *)
@@ -60,7 +66,7 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS Rule, Liar, Ask, Descend, Wait, Stall, Thief, ForkCheck, LinkCheck, DeviceLink,
           EpochStale,
-          Store, Keep, KeepRule, AskMembers,
+          Store, Keep, KeepRule, AskMembers, Compare, DropKept,
           Fields, Writers, Bound, MaxT, MaxF, MaxItems
 
 Honest == {"A", "B"}
@@ -81,10 +87,11 @@ VARIABLES
     sup,         \* [Honest -> SUBSET <<id, time replaced>>] kept replaced items
     resend,      \* <<member, id>> re-sent items not yet delivered
     forkShown,   \* [Honest -> BOOLEAN] shows "signed two different histories"
-    asks         \* <<member, field>> requests for the other member's winner
+    asks,        \* <<member, field>> requests for the other member's winner
+    wnd          \* each member's comparison set for the removal: "open" or "gone"
 
 vars == <<now, items, rl, removedAt, frozenHead, frozenMax,
-          reported, got, knows, rok, recv, win, sup, resend, forkShown, asks>>
+          reported, got, knows, rok, recv, win, sup, resend, forkShown, asks, wnd>>
 
 Ids == {it.id : it \in items}
 Item(i) == CHOOSE it \in items : it.id = i
@@ -193,6 +200,7 @@ Init ==
     /\ resend = {}
     /\ forkShown = [d \in Honest |-> FALSE]
     /\ asks = {}
+    /\ wnd = [d \in Honest |-> "open"]
 
 \* Time passes; kept items older than `Keep` are dropped, except at a member
 \* that holds the removal version and has not yet re-judged.
@@ -202,7 +210,7 @@ Tick ==
     /\ sup' = [d \in Honest |->
                 IF got[d] /\ ~knows[d] THEN sup[d]
                 ELSE {p \in sup[d] : p[2] + Keep >= now'}]
-    /\ UNCHANGED <<items, rl, removedAt, frozenHead, frozenMax,
+    /\ UNCHANGED <<wnd, items, rl, removedAt, frozenHead, frozenMax,
                    reported, got, knows, rok, recv, win, resend, forkShown, asks>>
 
 Fence(fld) == IF fld = "x" THEN 0
@@ -246,7 +254,7 @@ Write(w, fld) ==
        /\ ToList(it)
        \* The writer stores its own write when the relay confirms it
        \* (Deliver), like any other item.
-       /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
+       /\ UNCHANGED <<wnd, now, removedAt, frozenHead, frozenMax,
                       reported, resend, got, knows, rok, recv, win, sup, forkShown, asks>>
 
 \* The thief signs with R's key at any position of R's chain, at any time.
@@ -261,7 +269,7 @@ Forge(fld, h, f, prev) ==
        /\ prev = 0 \/ prev \in RIds
        /\ items' = items \cup {it}
        /\ ToList(it)
-       /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
+       /\ UNCHANGED <<wnd, now, removedAt, frozenHead, frozenMax,
                       reported, got, knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 \* The freeze and the removal, signed by A.
@@ -303,7 +311,7 @@ Remove ==
     /\ reported' = held \cup (IF online THEN recv["B"] \cap RIds ELSE {})
     /\ forkShown' = [forkShown EXCEPT !["A"] = @ \/ (need # {} /\ heads = {})]
     \* A applies the version once the relay appended it (Apply below).
-    /\ UNCHANGED <<now, items, rl, got, knows, rok, recv, win, sup,
+    /\ UNCHANGED <<wnd, now, items, rl, got, knows, rok, recv, win, sup,
                    resend, asks>>
 
 \* After the removal: a member receives the version, then applies it and
@@ -312,7 +320,7 @@ GetRemoval(d) ==
     /\ removedAt # 0
     /\ ~got[d]
     /\ got' = [got EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead, frozenMax, reported,
                    knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 Apply(d) ==
@@ -320,7 +328,7 @@ Apply(d) ==
     /\ ~knows[d]
     /\ knows' = [knows EXCEPT ![d] = TRUE]
     /\ Rejudge(d)
-    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead,
                    frozenMax, reported, got, rok, recv, sup, forkShown>>
 
 \* The relay delivers an item: what it accepted, or anything if it lies.
@@ -328,7 +336,7 @@ Deliver(d, i) ==
     /\ i \in Ids /\ i \notin recv[d]
     /\ Liar \/ i \in rl \/ Item(i).w # "R"
     /\ Receive(d, i)
-    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead,
                    frozenMax, reported, got, knows, resend, asks>>
 
 \* A re-sent write arrives.
@@ -336,7 +344,7 @@ Resent(p) ==
     /\ p \in resend
     /\ resend' = resend \ {p}
     /\ Receive(p[1], p[2])
-    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead,
                    frozenMax, reported, got, knows, asks>>
 
 \* Member e answers d's request with its current winner of the field when
@@ -353,8 +361,43 @@ Answer(e, a) ==
     /\ \A it \in items : (it.w = e /\ it.fld = a[2]) => it.id \in recv[e]
     /\ asks' = asks \ {a}
     /\ Receive(a[1], i)
-    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead, frozenMax, reported,
                    got, knows, resend>>
+
+\* The digest: the member's winners (the model's fields are all re-judged by
+\* the removal, since R may write each).
+Digest(d) == {<<fld, win[d][fld]>> : fld \in Fields}
+
+\* A comparison step: d and e applied the removal and their digests differ;
+\* d verifies e's winner of a field and takes it, and this changes d's winner.
+\* Whether d would take item i as its winner: Take's test, with Receive's
+\* link check.
+Takes(d, i) ==
+    /\ ~(Item(i).w = "R" /\ DeviceLink /\ Unlinked(d, i))
+    /\ Valid(i, d) /\ Beats(i, win[d][Item(i).fld])
+
+\* The fields on which a comparison step from e to d changes d's winner.
+CompareFields(d, e) ==
+    IF Compare /\ d # e /\ knows[d] /\ knows[e]
+       /\ wnd[d] = "open" /\ wnd[e] = "open" /\ Digest(d) # Digest(e)
+    THEN {fld \in Fields : win[e][fld] # 0 /\ win[e][fld] # win[d][fld]
+                           /\ Takes(d, win[e][fld])}
+    ELSE {}
+
+CompareStep(d, e) ==
+    /\ \E fld \in CompareFields(d, e) : Receive(d, win[e][fld])
+    /\ UNCHANGED <<wnd, now, items, rl, removedAt, frozenHead, frozenMax, reported,
+                   got, knows, resend, asks>>
+
+\* With `DropKept`, a member that applied the removal drops its comparison
+\* set: its window ended and the further period it keeps the set for ran
+\* out. The model does not separate the window from the further period: in
+\* both a differing digest from the other member reopens the comparison.
+DropSet(d) ==
+    /\ DropKept /\ knows[d] /\ wnd[d] = "open"
+    /\ wnd' = [wnd EXCEPT ![d] = "gone"]
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
+                   got, knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 Next ==
     \/ Tick \/ Remove
@@ -365,6 +408,8 @@ Next ==
     \/ \E d \in Honest, i \in 1..MaxItems : Deliver(d, i)
     \/ \E p \in resend : Resent(p)
     \/ \E e \in Honest, a \in asks : Answer(e, a)
+    \/ \E d, e \in Honest : CompareStep(d, e)
+    \/ \E d \in Honest : DropSet(d)
 
 Spec == Init /\ [][Next]_vars
 
@@ -394,12 +439,18 @@ EquivocationShown ==
     /\ \A d \in Honest : Forks(recv[d]) => forkShown[d]
 
 \* Members that applied the removal, received the same items, and have no
-\* re-sent write or request on the way show the same fields.
+\* re-sent write, request, or comparison step on the way (CompareFields is
+\* exactly when a comparison step is enabled) show the same
+\* fields. With `Compare`, a mismatch always leaves a step that changes a
+\* winner, so this says the comparison never gets stuck; it ends because each
+\* step replaces a winner by a better valid one (the order is total and the
+\* items finite).
 RejudgeConverges ==
     \A d, e \in Honest :
         (/\ knows[d] /\ knows[e] /\ recv[d] = recv[e]
          /\ ~\E p \in resend : p[1] \in {d, e}
-         /\ ~\E a \in asks : a[1] \in {d, e})
+         /\ ~\E a \in asks : a[1] \in {d, e}
+         /\ CompareFields(d, e) = {} /\ CompareFields(e, d) = {})
         => win[d] = win[e]
 
 \* A member's write is never stored and later refused: an old-epoch write

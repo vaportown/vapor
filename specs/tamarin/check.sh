@@ -231,12 +231,17 @@ if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
         "Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true)" \
         "Eq(verify(sig, n, rpk), true)"
     falsify "recovery proof signed over the bare nonce" \
-        "$WORK/rec-proof-untagged.spthy" no_signature_accepted_as_another
+        "$WORK/rec-proof-untagged.spthy" no_confusion_refound
     mutate "$RC" "$WORK/rec-read-1.spthy" "Out(sign(<'vapor-removed-read-v1', c>, ka))" "Out(sign(c, ka))"
     mutate "$WORK/rec-read-1.spthy" "$WORK/rec-read-untagged.spthy" \
         "Eq(verify(sig, <'vapor-removed-read-v1', c>, pkA), true)" "Eq(verify(sig, c, pkA), true)"
     falsify "removed device's read signed over the bare challenge" \
-        "$WORK/rec-read-untagged.spthy" no_signature_accepted_as_another
+        "$WORK/rec-read-untagged.spthy" no_confusion_confirm
+    mutate "$RC" "$WORK/rec-item-1.spthy" "Out(<m, sign(<'vapor-item-v1', m>, ka)>)" "Out(<m, sign(m, ka)>)"
+    mutate "$WORK/rec-item-1.spthy" "$WORK/rec-item-untagged.spthy" \
+        "Eq(verify(sig, <'vapor-item-v1', m>, pkA), true)" "Eq(verify(sig, m, pkA), true)"
+    falsify "item signed over the bare content" \
+        "$WORK/rec-item-untagged.spthy" no_confusion_confirm
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then

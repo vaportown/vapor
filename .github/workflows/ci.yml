@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [group, group-ar, group-puppets, liar, liar-ar, liar-split, removal, removal-kept, removal-liar, removal-liar-owned, recovery, recovery-liar]
+        set: [group, group-ar, group-puppets, group-puppet-refound, liar, liar-ar, liar-split, removal, removal-kept, removal-keep0, removal-liar, removal-liar-owned, recovery, recovery-liar, recovery-liar-puppet, recovery-timed, recovery-order, recovery-join]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

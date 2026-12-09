@@ -30,16 +30,29 @@ HEAVY=(
     "removal-liar-owned Removal.tla RemovalLiarSafeOwned.cfg"
     "recovery GroupRecovery.tla GroupRecovery.cfg"
     "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
-    "recovery-liar GroupRecovery.tla GroupRecoveryLiarPuppet.cfg"
+    "recovery-liar-puppet GroupRecovery.tla GroupRecoveryLiarPuppet.cfg"
+    "recovery-timed GroupRecovery.tla GroupRecoveryLiarTimed.cfg"
+    "recovery-timed GroupRecovery.tla GroupRecoveryLiarTimedSecond.cfg"
+    "recovery-order GroupRecovery.tla GroupRecoveryLiarOrder.cfg"
+    "recovery-join GroupRecovery.tla GroupRecoveryJoin.cfg"
+    "removal-keep0 Removal.tla RemovalKeep0.cfg"
+    "group-puppet-refound GroupChain.tla GroupChainLiarPuppetRefound.cfg"
 )
 
 # Expected failures that take minutes, each with the set that runs it:
 # set|module|config|property|pattern, as in FAIL below.
 HEAVY_FAIL=(
-    "removal-kept|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
-    "removal-kept|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
-    "removal-kept|Removal.tla|RemovalKeep0.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
-    "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarSecondPending.cfg|PreviousKeyHonoured|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<Fetch"
+    "removal-keep0|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "removal-keep0|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
+    "removal-keep0|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
+    "removal-keep0|Removal.tla|RemovalKeep0Dropped.cfg|RejudgeConverges|<DropSet"
+    "recovery-timed|GroupRecovery.tla|GroupRecoveryLiarSecondPending.cfg|PreviousKeyHonoured|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<Fetch"
+    "recovery-timed|GroupRecovery.tla|GroupRecoveryConfirmReplaces.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"confirm\".*<Fetch"
+    "recovery-timed|GroupRecovery.tla|GroupRecoveryRefoundClears.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch"
+    "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarReachTwoHeld.cfg|NeverTwoHeld|<Fetch"
+    "recovery-order|GroupRecovery.tla|GroupRecoveryNoOrder.cfg|CancelHolds|kind \\|-> \"refound\".*<Fetch"
+    "group-puppet-refound|GroupChain.tla|GroupChainTargetOnlyHold.cfg|RemovedGetsNoLaterKey|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
+    "group-puppet-refound|GroupChain.tla|GroupChainLiarPuppetReachHeld.cfg|NeverPuppetHeld|<PostRefound.*<FetchLiar"
 )
 
 # TLA_SET picks what to run: "main" (every configuration but the heavy
@@ -131,6 +144,10 @@ PASS=(
     "SyncMerge.tla SyncMerge.cfg"
     "ClockSkew.tla ClockSkew.cfg"
     "ClockSkew.tla ClockSkewAllNew.cfg"
+    "ClockSkew.tla ClockSkewRelayTime.cfg"
+    "ClockSkew.tla ClockSkewUncappedApplied.cfg"
+    "GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
+    "GroupChain.tla GroupChainHeld.cfg"
     "ClockRepair.tla ClockRepair.cfg"
     "ClockRepair.tla ClockRepairEdge1.cfg"
     "GroupChain.tla GroupChainLiarRefound.cfg"
@@ -198,6 +215,9 @@ FAIL=(
     "GroupRecovery.tla|GroupRecoverySecondPendingSigner.cfg|RecoverySignerEntitled|kind \\|-> \"propose\".*kind \\|-> \"confirm\".*kind \\|-> \"propose\""
     "GroupRecovery.tla|GroupRecoveryStatedPrev.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch.*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoWaitKeyKept.cfg|RecoveryKeyKept|kind \\|-> \"confirm\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoServedTime.cfg|ServedTimeChecked|<Fetch"
+    "GroupRecovery.tla|GroupRecoveryJoinAnyRow.cfg|RecoverySignerEntitled|<Join.*<Fetch"
+    "ClockSkew.tla|ClockSkewRelayUncapped.cfg|CapBounded|<Collude.*<Deliver"
     "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordHostId|hid \\|-> \"O\""
     "Removal.tla|RemovalCounter.cfg|NoPostRemovalData|forged \\|-> TRUE"
     "Removal.tla|RemovalNoDeviceLink.cfg|DeviceLinkCheck|<Forge.*<Deliver"
@@ -208,6 +228,7 @@ FAIL=(
     "Removal.tla|RemovalAckThenDrop.cfg|OldEpochToFace|<Write\\(\"[AB]\""
     "GroupChain.tla|GroupChainPuppetRecovery.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"X\""
     "GroupChain.tla|GroupChainNoHold.cfg|RemovalBindsSeen|<PostRefound"
+    "GroupChain.tla|GroupChainHeldKeepDisplaced.cfg|NoEpochToDisplaced|<Prepare.*<PostRefound"
     "GroupChain.tla|GroupChainRelayNoChecks.cfg|RelayRefusesInvalid|<ThiefSign"
     "GroupChain.tla|GroupChainApplyBadBox.cfg|InvalidNeverHead|bad \\|-> \"P\""
     "GroupChain.tla|GroupChainReplay.cfg|RefoundNotReplayed|<PostRefound.*<HonestSign\\(\"P\"\\).*<FetchLiar.*<FetchLiar"
@@ -229,6 +250,9 @@ FAIL=(
     "GroupChain.tla|GroupChainSealWhileHeld.cfg|HeldSealsNothing|<PostRefound.*<FetchLiar.*<Seal"
     "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
     "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
+    "GroupRecovery.tla|GroupRecoveryOldFinalRefound.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryOldFinalSecond.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"propose\".*kind \\|-> \"confirm\".*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
     "NotificationRecord.tla|NotificationRecordMutant.cfg|RequestIdIsOneWriters|<(Report|Resend)\\(.*<(Report|Resend)\\("
     # Witnesses.
     "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
@@ -249,6 +273,12 @@ FAIL=(
     "GroupChain.tla|GroupChainReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
     "GroupChain.tla|GroupChainLiarReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
     "GroupChain.tla|GroupChainReachRset.cfg|NeverRsetByPerson|kind \\|-> \"rset\", sg \\|-> \"P\", co \\|-> \"K0\""
+    "GroupChain.tla|GroupChainHeldReachRemovalSeals.cfg|NeverRemovalSealsToHeld|<HonestSign"
+    "GroupRecovery.tla|GroupRecoveryLiarPuppetReachConfirmRefused.cfg|NeverPuppetConfirmRefusedAlone|kind \\|-> \"confirm\", sg \\|-> \"X\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryLiarReachSecondRefused.cfg|NeverSecondProposalRefused|<Fetch.*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryReachFinalAfterRemoval.cfg|NeverFinalAfterRemoval|kind \\|-> \"remove\".*kind \\|-> \"final\""
+    "GroupRecovery.tla|GroupRecoveryReachProposerRemoved.cfg|NeverProposerRemoved|<PersonRemove"
+    "GroupRecovery.tla|GroupRecoveryReachPostdatedRemoval.cfg|NeverPostdatedRemoval|<Fetch"
 )
 
 expect_fail() {

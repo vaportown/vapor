@@ -230,6 +230,19 @@ rule Relay_removed_read:
   --[ Eq(verify(sig, <'vapor-removed-read-v1', c>, pkA), true), RemovedRead(c) ]->
     [ Out(<'chain', c>) ]
 
+/* A member signs a sync item with its device key under its own tag, over
+   content the relay may choose (a synced value can carry anything), and a
+   member accepts an item that verifies under that tag. */
+rule A_signs_item:
+    [ !Ltk('A', ka), In(m) ]
+  --[ ItemSigned(m) ]->
+    [ Out(<m, sign(<'vapor-item-v1', m>, ka)>) ]
+
+rule Member_accepts_item:
+    [ !Pk('A', pkA), In(<m, sig>) ]
+  --[ Eq(verify(sig, <'vapor-item-v1', m>, pkA), true), ItemAccepted(m) ]->
+    [ ]
+
 /* ------------------------------- lemmas ------------------------------ */
 
 /* The person's change can complete, and so can the thief's. */
@@ -283,21 +296,38 @@ lemma proof_only_refound:
      ==> ((Ex #j. PersonRefounds(r) @ j & j < i) | (Ex #j. RevealRec() @ j & j < i))
        & not (Ex r2 #k. SessionRefound(s, r2) @ k & not (#k = #i))"
 
-/* No signature is accepted as another: a re-founding is accepted only as
-   one the recovery key signed as a re-founding, a co-signature only as a
-   co-signature, a proof only as a proof, a read of the removed route only
-   as that device's read, and a confirmation by A's key only as one A
-   signed as a version. */
-lemma no_signature_accepted_as_another:
-  "(All D r #i. RefoundAccepted(D, r) @ i
-      ==> (Ex #j. PersonRefounds(r) @ j) | (Ex #j. RevealRec() @ j))
-   & (All D nk #i. RsetAccepted(D, nk) @ i
-      ==> (Ex #j. PersonCosigns(nk) @ j) | (Ex #j. RevealRec() @ j))
-   & (All s n rpk #i. SessionStart(s, n, rpk) @ i
-      ==> (Ex #j. Proves(n) @ j) | (Ex #j. RevealRec() @ j))
-   & (All c #i. RemovedRead(c) @ i ==> Ex #j. ReadSigned(c) @ j)
-   & (All D p s #i #g. Confirmed(D, p, s) @ i & KeyOfA(s) @ g
-      ==> Ex #j. PersonConfirms(p) @ j)"
+/* No signature is accepted as another, one lemma per kind: a re-founding
+   is accepted only as one the recovery key signed as a re-founding, a
+   co-signature only as a co-signature, a proof only as a proof, a read of
+   the removed route only as that device's read, a confirmation by A's key
+   only as one A signed as a version, and an item only as one A signed as
+   an item. */
+lemma no_confusion_refound:
+  "All D r #i. RefoundAccepted(D, r) @ i
+     ==> (Ex #j. PersonRefounds(r) @ j) | (Ex #j. RevealRec() @ j)"
+
+lemma no_confusion_cosig:
+  "All D nk #i. RsetAccepted(D, nk) @ i
+     ==> (Ex #j. PersonCosigns(nk) @ j) | (Ex #j. RevealRec() @ j)"
+
+lemma no_confusion_proof:
+  "All s n rpk #i. SessionStart(s, n, rpk) @ i
+     ==> (Ex #j. Proves(n) @ j) | (Ex #j. RevealRec() @ j)"
+
+lemma no_confusion_read:
+  "All c #i. RemovedRead(c) @ i ==> Ex #j. ReadSigned(c) @ j"
+
+lemma no_confusion_confirm:
+  "All D p s #i #g. Confirmed(D, p, s) @ i & KeyOfA(s) @ g
+     ==> Ex #j. PersonConfirms(p) @ j"
+
+lemma no_confusion_item:
+  "All m #i. ItemAccepted(m) @ i ==> Ex #j. ItemSigned(m) @ j"
+
+/* An item can be signed and accepted. */
+lemma item_possible:
+  exists-trace
+  "Ex m #i. ItemAccepted(m) @ i"
 
 /* The removed device's read can happen. */
 lemma removed_read_possible:
