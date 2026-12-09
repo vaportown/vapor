@@ -360,7 +360,7 @@ impl Updater<'_> {
         let layout = &self.ctx.layout;
         let _lock = Lock::take(&layout.data_dir)?;
         let from = self.ctx.installed();
-        layout.adopt_plain_install()?;
+        // A plain-file install is kept as a release folder when `activate` switches away.
         let to = layout.rollback_target(&from, blocked).ok_or_else(|| {
             UpdateError::Io(format!(
                 "no release older than {from} that is not blocked is kept to roll back to"
