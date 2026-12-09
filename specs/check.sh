@@ -32,6 +32,14 @@ HEAVY=(
     "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
 )
 
+# Expected failures that take minutes, each with the set that runs it:
+# set|module|config|property|pattern, as in FAIL below.
+HEAVY_FAIL=(
+    "removal-kept|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "removal-kept|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
+    "removal-kept|Removal.tla|RemovalKeep0.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
+)
+
 # TLA_SET picks what to run: "main" (every configuration but the heavy
 # ones, with the trace validator), one heavy set, or "all" (the default).
 TLA_SET="${TLA_SET:-all}"
@@ -155,9 +163,6 @@ FAIL=(
     "Removal.tla|RemovalNoLink.cfg|HonestRowsKept|<Forge.*<Write\\(\"R\".*<Remove"
     "Removal.tla|RemovalLiar.cfg|HonestRowsKept|<Forge"
     "Removal.tla|RemovalKeepReplaced.cfg|RejudgeConverges|<Apply"
-    "Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
-    "Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
-    "Removal.tla|RemovalKeep0.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
     "GroupChain.tla|GroupChainLiarSplitAsWorded.cfg|OneChainAsWorded|<FetchLiar"
     "GroupChain.tla|GroupChainLiarRefoundAddedRemover.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound"
     # Mutants.
@@ -242,27 +247,8 @@ FAIL=(
     "GroupChain.tla|GroupChainReachRset.cfg|NeverRsetByPerson|kind \\|-> \"rset\", sg \\|-> \"P\", co \\|-> \"K0\""
 )
 
-for entry in "${HEAVY[@]}"; do
-    read -r set module config <<<"$entry"
-    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
-        echo "==> Running TLC on $module with $config..."
-        tlc "$module" "$config"
-    fi
-done
-
-if [[ "$TLA_SET" != main && "$TLA_SET" != all ]]; then
-    echo "==> The $TLA_SET TLA+ checks passed."
-    exit 0
-fi
-
-for entry in "${PASS[@]}"; do
-    read -r module config <<<"$entry"
-    echo "==> Running TLC on $module with $config..."
-    tlc "$module" "$config"
-done
-
-for entry in "${FAIL[@]}"; do
-    IFS='|' read -r module config property pattern <<<"$entry"
+expect_fail() {
+    local module="$1" config="$2" property="$3" pattern="$4"
     echo "==> Expecting $config to violate $property..."
     out="$TMP_META/$config.out"
     if tlc "$module" "$config" >"$out" 2>&1; then
@@ -283,6 +269,37 @@ for entry in "${FAIL[@]}"; do
         exit 1
     fi
     grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /' || true
+}
+
+for entry in "${HEAVY[@]}"; do
+    read -r set module config <<<"$entry"
+    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
+        echo "==> Running TLC on $module with $config..."
+        tlc "$module" "$config"
+    fi
+done
+
+for entry in "${HEAVY_FAIL[@]}"; do
+    IFS='|' read -r set module config property pattern <<<"$entry"
+    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
+        expect_fail "$module" "$config" "$property" "$pattern"
+    fi
+done
+
+if [[ "$TLA_SET" != main && "$TLA_SET" != all ]]; then
+    echo "==> The $TLA_SET TLA+ checks passed."
+    exit 0
+fi
+
+for entry in "${PASS[@]}"; do
+    read -r module config <<<"$entry"
+    echo "==> Running TLC on $module with $config..."
+    tlc "$module" "$config"
+done
+
+for entry in "${FAIL[@]}"; do
+    IFS='|' read -r module config property pattern <<<"$entry"
+    expect_fail "$module" "$config" "$property" "$pattern"
 done
 
 echo "==> All TLA+ checks and trace validations passed."
