@@ -58,6 +58,13 @@ Every event has the same envelope:
 | `trigger.fired`, `trigger.suppressed` | A trigger fires or is held back. See [triggers](triggers.md) |
 | `trigger.action.finished`, `trigger.action.failed` | A trigger's command ended, or failed, timed out, was stopped, or left a result that cannot be known; or a trigger's `start` started a session, did not, or cannot know whether it did. Holds the outcome and exit status, never the command's output, or the session's id and the outcome, never the prompt |
 | `user.<name>` | A trigger's `emit` action records it. The `user.` family is open: any well-formed name under it is a type |
+| `forum.post.changed` | A Forum question gets an answer, on this host or from another device, while `vapord` runs with `VAPOR_FORUM_WAKE_BY_EVENT=1`. Off by default; `/v2/meta` marks the type emitted only with the switch on |
+
+A Forum question's event is recorded in the transaction that writes the answer, so the log never holds one without the other. Its subject is `post/<id>`, and its id is a hash of the question's id and the clock the answer left on it, the same however the change reached this host. Its data names the post, its kind, the state before and after (`open`, `answered`, or `null` when unknown), and the Mission the question belongs to, when there is one. An event `vapord` records at start, for an answer an older build or a run with the switch off wrote, carries `"reconciled": true`. The question, the answer, and who wrote either stay out:
+
+```json
+{"post": "post/q-7f2c9a", "kind": "question", "from_state": "open", "to_state": "answered", "mission": "guide"}
+```
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 
