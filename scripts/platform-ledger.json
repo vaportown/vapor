@@ -7,7 +7,7 @@
     "crates/vapor-app-core/src/ts_runtime.rs": 3,
     "crates/vapor-providers/src/antigravity.rs": 2,
     "crates/vapor-providers/src/claude_usage.rs": 3,
-    "crates/vapor-providers/src/codex_rpc.rs": 9,
+    "crates/vapor-providers/src/codex_rpc.rs": 13,
     "crates/vapor-providers/src/host_identity.rs": 2,
     "crates/vapor-providers/src/interrupted/tests.rs": 1,
     "crates/vapor-providers/src/native_codex_display.rs": 3,
