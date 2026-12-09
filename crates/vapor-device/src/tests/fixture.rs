@@ -11,7 +11,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "cb8c53bae0b94dfe63e4e1cc04d605015109f4daf74be69bdfc2557d75f15f4d";
+const FIXTURE_SHA256: &str = "6600376ffcb06208731f2aba7c6ca3da4231fa88557abc78b3ae69fc9e80f009";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -129,6 +129,19 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
     );
     // forgot-later: one more version after the forgetting.
     let v6x = legacy_off(&v5x, &c.phone);
+    // forgot-across: the relay's chain rotated after the forgetting and was re-founded from
+    // it; this device meets that across the fork with `seen` held.
+    let b6x = rotate(&v5x, &c.mac2);
+    let v7x = refound(
+        &b6x,
+        &v5x,
+        &c.recovery,
+        &[&c.phone.id, &c.mac2.id],
+        None,
+        None,
+    );
+    // revoked: Mac 1 revokes the phone's app keys after version 3.
+    let v4c = caps(&v3, &c.mac1, &c.phone.id, &[], &[Cap::AppKeys]);
     // The relay's other fork, where the Linux host stayed and Mac 1 rotated.
     let v5l = rotate(&v4l, &c.mac1);
 
@@ -183,6 +196,22 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
                 v5x.clone(),
                 v6x.clone(),
             ],
+        },
+        Chain {
+            name: "forgot-across",
+            versions: vec![
+                g.clone(),
+                v2.clone(),
+                v3.clone(),
+                v4l.clone(),
+                v5x.clone(),
+                v6x.clone(),
+                v7x.clone(),
+            ],
+        },
+        Chain {
+            name: "revoked",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4c.clone()],
         },
         Chain {
             name: "forgot",
@@ -693,7 +722,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
                 &v5x,
                 &c.phone,
                 &c.linux,
-                &[Cap::FullReplica],
+                &[Cap::Approves],
                 JoinVia::Code,
             )),
             "invalid:device-known",
@@ -719,7 +748,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
                 &v6x,
                 &c.phone,
                 &c.linux,
-                &[Cap::FullReplica],
+                &[Cap::Approves],
                 JoinVia::Code,
             )),
             "invalid:device-known",
@@ -780,6 +809,60 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             "refound/across-changes-an-unnamed-entry",
             "rotated",
             edited(&v5f, &c.mac1.id, &all),
+            "invalid:members-differ",
+        );
+        // An across re-founding with `seen` held after the forgetting keeps the list.
+        case(
+            "add/a-forgotten-device-after-an-across-refounding",
+            "forgot-across",
+            text(&add(
+                &v7x,
+                &c.phone,
+                &c.linux,
+                &[Cap::Approves],
+                JoinVia::Code,
+            )),
+            "invalid:device-known",
+        );
+        // This device revoked the phone's app keys after `seen`. A re-founding across the
+        // fork that lists the phone unnamed may not restore them (at `seen`'s capabilities),
+        // and must still equal the state at `seen` (at the device's own).
+        let restoring = refound(&v4r, &v3, &c.recovery, &[&c.mac2.id], None, None);
+        case(
+            "refound/across-restores-a-revoked-capability",
+            "revoked",
+            text(&restoring),
+            "invalid:caps-restored",
+        );
+        let narrowed = |m: &mut Member| m.caps = vec![Cap::Approves];
+        case(
+            "refound/across-lists-the-revocation-not-seen",
+            "revoked",
+            edited(&restoring, &c.phone.id, &narrowed),
+            "invalid:members-differ",
+        );
+        // In order every listed entry is compared with the parent's state, the newest this
+        // device holds: the phone's app keys were revoked after `seen`, and a re-founding
+        // listing it at `seen`'s wider set is invalid.
+        let in_order = refound(
+            &v4c,
+            &v3,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        case(
+            "refound/after-a-revocation-since-seen",
+            "revoked",
+            text(&in_order),
+            "valid",
+        );
+        let wider = |m: &mut Member| m.caps = vec![Cap::AppKeys, Cap::Approves];
+        case(
+            "refound/restores-a-capability-revoked-since-seen",
+            "revoked",
+            edited(&in_order, &c.phone.id, &wider),
             "invalid:members-differ",
         );
         // A recovery kind is not judged, but its form is: one carrying `seen` is refused.

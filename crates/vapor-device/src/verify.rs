@@ -119,6 +119,7 @@ pub enum Invalid {
     OptionalField,
     RefoundNames,
     Members,
+    CapsRestored,
     CapsNotSubset,
     HostTaken,
     DeviceKnown,
@@ -155,6 +156,7 @@ impl Invalid {
             Invalid::OptionalField => "optional-field",
             Invalid::RefoundNames => "refound-names",
             Invalid::Members => "members-differ",
+            Invalid::CapsRestored => "caps-restored",
             Invalid::CapsNotSubset => "caps-not-subset",
             Invalid::HostTaken => "host-taken",
             Invalid::DeviceKnown => "device-known",
@@ -931,6 +933,14 @@ fn judge_refound(chain: &Chain, version: &GroupVersion, across: bool) -> Step<Le
                     ..reference.clone()
                 } == *listed,
                 Invalid::Members,
+            )?;
+            // Nor does it restore a capability this device has since seen revoked: the
+            // listed capabilities are also within this device's own entry's. Otherwise the
+            // person resolves the split by re-founding with the narrower set.
+            require(
+                Check::AcrossCapsOwn,
+                subset(&listed.caps, &own.caps),
+                Invalid::CapsRestored,
             )?;
             let status_kept = match own.status {
                 Status::Replaced => listed.status == Status::Replaced,
