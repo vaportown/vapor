@@ -159,16 +159,18 @@ impl ChildActivity {
     }
 }
 
-/// One session whose current stay is in the mission. A session that moved out, or whose
-/// record was removed, is not a child here; it counts only in
-/// [`MissionRowInput::stays_total`].
+/// One session record whose stay in the mission is open. A conversation that was resumed
+/// or restarted can have several records, each passed here; a session that moved out,
+/// or whose record was removed, is not passed and counts only in
+/// [`MissionRowInput::children_ever`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildInput {
     /// The session's id, as needs-you records name it.
     pub session: String,
     #[serde(flatten)]
     pub activity: ChildActivity,
-    /// The session's prompt waits for a free slot; its activity is not read.
+    /// The session's prompt waits for a free slot (a pending dispatch); its activity is
+    /// not read.
     #[serde(default)]
     pub queued: bool,
 }
@@ -180,7 +182,29 @@ impl ChildInput {
     }
 }
 
-/// Why a mission's own status is `paused`.
+/// A mission's lifecycle status. `Ending` is the state while the mission's children are
+/// being stopped before it ends. Today's stored status has no `Ending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Active,
+    Paused,
+    Ending,
+    Ended,
+}
+
+impl From<MissionStatus> for Lifecycle {
+    fn from(status: MissionStatus) -> Self {
+        match status {
+            MissionStatus::Active => Self::Active,
+            MissionStatus::Paused => Self::Paused,
+            MissionStatus::Ended => Self::Ended,
+        }
+    }
+}
+
+/// Why a mission's own status is `paused`. A reason this build does not know reads as
+/// [`PauseReason::Other`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum PauseReason {
@@ -192,6 +216,9 @@ pub enum PauseReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_secs: Option<u64>,
     },
+    /// Any other reason the mission's kernel paused it.
+    #[serde(other)]
+    Other,
 }
 
 /// What a needs-you record is about.
@@ -202,14 +229,47 @@ pub enum RecordSubject {
     Session { id: String },
 }
 
-/// One open needs-you record that reached the person (a Decision at the person's stage,
-/// or until Decisions exist, a notification of kind `needs_you`). Passive follow-ups are
-/// not needs-you records and are never passed here.
+/// Where a Decision is in its life. Only `open` ones count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionState {
+    Open,
+    Answered,
+    Expired,
+    Withdrawn,
+    #[serde(other)]
+    Other,
+}
+
+/// The handler stage a Decision has reached. Only `person` counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStage {
+    Rules,
+    Program,
+    Manager,
+    Person,
+    #[serde(other)]
+    Other,
+}
+
+/// One Decision about the mission or one of its sessions, of any kind. The row counts
+/// it when it is open and has reached the person: the stage decides, never the kind.
+/// Until Decisions exist, an open notification of kind `needs_you` is passed as
+/// `open` at the `person` stage; passive follow-ups are not passed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeedsYouRecord {
+pub struct DecisionInput {
     pub subject: RecordSubject,
-    /// The record's short text ("publish 1.8.1?"); shown when it is the only one.
+    pub state: DecisionState,
+    pub stage: DecisionStage,
+    /// Its short text ("publish 1.8.1?"); shown when it is the only one counted.
     pub text: String,
+}
+
+impl DecisionInput {
+    fn waits_on_person(&self) -> bool {
+        self.state == DecisionState::Open && self.stage == DecisionStage::Person
+    }
 }
 
 /// The next time a rule or a timer of the mission is due, as a window when it has one.
@@ -223,7 +283,7 @@ pub struct NextDue {
 /// Everything a row is computed from. Times are Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionRowInput {
-    pub status: MissionStatus,
+    pub status: Lifecycle,
     /// Read only while `status` is `paused`.
     #[serde(default)]
     pub pause_reason: PauseReason,
@@ -236,8 +296,10 @@ pub struct MissionRowInput {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Every stay ever recorded in the mission, open or closed.
-    pub stays_total: u32,
+    /// The distinct conversations (child names) the mission has ever had, open or closed.
+    /// A resume or restart continues a conversation under a new record and is not a
+    /// second child.
+    pub children_ever: u32,
     #[serde(default)]
     pub child_missions: u32,
     #[serde(default)]
@@ -246,11 +308,15 @@ pub struct MissionRowInput {
     #[serde(default)]
     pub deciding: bool,
     #[serde(default)]
-    pub needs_you: Vec<NeedsYouRecord>,
+    pub decisions: Vec<DecisionInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due: Option<NextDue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_work_secs: Option<u64>,
+    /// Starts the mission planned that wait for a slot under its parallel limit and have
+    /// no session record yet.
+    #[serde(default)]
+    pub starts_waiting: u32,
     /// The mission's limit on sessions running at once, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<u32>,
@@ -350,28 +416,40 @@ pub fn row(input: &MissionRowInput, clock: Clock) -> MissionRow {
 /// mission that lost one of two sessions stays a mission.
 #[must_use]
 pub fn shape(input: &MissionRowInput) -> Shape {
-    if !input.kept && input.stays_total <= 1 && input.child_missions == 0 {
+    if !input.kept && input.children_ever <= 1 && input.child_missions == 0 {
         Shape::Session
     } else {
         Shape::Mission
     }
 }
 
-/// The open needs-you records about the mission or about a session whose current stay
-/// is in it. A record about a session that has left the mission is not counted.
+/// The open Decisions that reached the person, about the mission or about a session
+/// whose stay is open in it. A Decision about a session that left the mission, one still
+/// at an earlier stage, and one answered, expired, or withdrawn are not counted.
 #[must_use]
 pub fn needs_you(input: &MissionRowInput) -> u32 {
     u32::try_from(counted_records(input).count()).unwrap_or(u32::MAX)
 }
 
-fn counted_records(input: &MissionRowInput) -> impl Iterator<Item = &NeedsYouRecord> {
+fn counted_records(input: &MissionRowInput) -> impl Iterator<Item = &DecisionInput> {
+    input.decisions.iter().filter(|record| {
+        record.waits_on_person()
+            && match &record.subject {
+                RecordSubject::Mission => true,
+                RecordSubject::Session { id } => input.children.iter().any(|c| &c.session == id),
+            }
+    })
+}
+
+/// Pending dispatches and planned starts waiting for a slot.
+fn queued(input: &MissionRowInput) -> usize {
+    let starts = usize::try_from(input.starts_waiting).unwrap_or(usize::MAX);
     input
-        .needs_you
+        .children
         .iter()
-        .filter(|record| match &record.subject {
-            RecordSubject::Mission => true,
-            RecordSubject::Session { id } => input.children.iter().any(|c| &c.session == id),
-        })
+        .filter(|c| c.queued)
+        .count()
+        .saturating_add(starts)
 }
 
 fn open_children(input: &MissionRowInput) -> impl Iterator<Item = &ChildInput> {
@@ -400,17 +478,20 @@ pub fn state(input: &MissionRowInput) -> RowState {
         || open_children(input).any(|c| paused_kind(c).is_some_and(PauseKind::needs_person))
     {
         RowState::NeedsYou
-    } else if input.deciding || open_children(input).any(is_working) {
+    } else if input.deciding
+        || input.status == Lifecycle::Ending
+        || open_children(input).any(is_working)
+    {
         RowState::Working
-    } else if input.status == MissionStatus::Paused
+    } else if input.status == Lifecycle::Paused
         || open_children(input).any(|c| paused_kind(c).is_some())
     {
         RowState::Paused
-    } else if input.children.iter().any(|c| c.queued) {
+    } else if queued(input) > 0 {
         RowState::Queued
     } else if open_children(input).any(|c| c.activity == ChildActivity::Ready) {
         RowState::Ready
-    } else if input.status != MissionStatus::Ended && shape(input) == Shape::Mission {
+    } else if input.status != Lifecycle::Ended && shape(input) == Shape::Mission {
         if input.next_due.is_some() {
             RowState::Waiting
         } else {
@@ -446,7 +527,7 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
     };
     match state(input) {
         RowState::NeedsYou => {
-            let records: Vec<&NeedsYouRecord> = counted_records(input).collect();
+            let records: Vec<&DecisionInput> = counted_records(input).collect();
             match records.as_slice() {
                 [one] => say(Words::NeedsYouOn(&clean(&one.text))),
                 [] => {
@@ -464,6 +545,9 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
             }
         }
         RowState::Working => {
+            if input.status == Lifecycle::Ending {
+                return say(Words::Ending(open.len()));
+            }
             if input.group {
                 return answered();
             }
@@ -479,9 +563,9 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
             }
         }
         RowState::Paused => {
-            if input.status == MissionStatus::Paused {
+            if input.status == Lifecycle::Paused {
                 return match input.pause_reason {
-                    PauseReason::Person => say(Words::State(RowState::Paused)),
+                    PauseReason::Person | PauseReason::Other => say(Words::State(RowState::Paused)),
                     PauseReason::Fuel { until_secs } => {
                         match until_secs.filter(|t| *t > clock.now_secs) {
                             Some(t) => say(Words::FuelUntil(&until_time(t, clock))),
@@ -497,7 +581,7 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
             }
         }
         RowState::Queued => {
-            let queued = input.children.iter().filter(|c| c.queued).count();
+            let queued = queued(input);
             let limit = match shape {
                 Shape::Mission => input.max_parallel,
                 Shape::Session => None,
@@ -689,6 +773,7 @@ enum Words<'a> {
     SessionsReady(usize),
     Answered { done: usize, total: usize },
     Queued { queued: usize, limit: Option<u32> },
+    Ending(usize),
     Fuel,
     FuelUntil(&'a str),
     Next(&'a str),
@@ -788,6 +873,8 @@ fn say(words: Words<'_>) -> String {
         Words::SessionsPaused(n) => format!("{} paused", sessions(n)),
         Words::SessionsReady(n) => format!("{} ready", sessions(n)),
         Words::Answered { done, total } => format!("{done} of {total} answered"),
+        Words::Ending(0) => "Ending".to_owned(),
+        Words::Ending(n) => format!("Ending: stopping {}", sessions(n)),
         Words::Queued { queued, limit } => {
             let head = if queued <= 1 {
                 "Queued for a free slot".to_owned()
