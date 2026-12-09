@@ -10,7 +10,11 @@ for _ in range(runs):
     walls.append(time.monotonic() - start)
     if done.returncode != 0:
         fail += 1
-        print("\n".join(l for l in done.stdout.splitlines() if "FAILED" in l or "panicked" in l)[:2000])
+        out = (done.stdout + done.stderr).splitlines()
+        at = next((i for i, l in enumerate(out) if "panicked" in l), 0)
+        print("\n".join(l for l in out if "FAILED" in l))
+        for l in out[at:at + 50]:
+            print("  |", ascii(l)[1:-1][:400])
     for name, t in re.findall(r"^test unix_e2e::(\S+) \.\.\. \w+ <([0-9.]+)s>", done.stdout, re.M):
         slowest[name] = max(slowest.get(name, 0), float(t))
 walls.sort()
