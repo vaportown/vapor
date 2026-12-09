@@ -395,6 +395,8 @@ mod tests {
             .unwrap();
         let first = replica.db.pending_outbox_ops(40).unwrap();
         assert_eq!(first.len(), 2);
+        // A replica follows no search index, so it keeps no change log for one.
+        assert!(!replica.db.search_log_enabled());
         drop(replica);
         let reopened = SurfaceReplica::open("phone".into(), path.clone()).unwrap();
         assert_eq!(first, reopened.db.pending_outbox_ops(40).unwrap());

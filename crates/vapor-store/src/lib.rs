@@ -3,7 +3,7 @@
 //! - Trigger-deduplicated `_vapor_outbox`, `HlcClock`, `scrub_secrets`, field-level HLC LWW + `max(fence)`,
 //! - Stepped `20ms` watermark garbage collection,
 //! - Content-addressed `_vapor_blobs`,
-//! - Local `_vapor_vec_index` + `FTS5` Two-Pass Hybrid Search (`256-bit` Hamming -> `256d int8` + BM25 RRF),
+//! - Local search documents in `_vapor_vec_index`, logged for the derived `search.db` that `vapor-search` builds,
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
@@ -23,6 +23,11 @@ pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_pac
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
 pub mod scrub;
+mod search_source;
+pub use search_source::{
+    SEARCH_LOG_CAP, SearchLogBounds, SearchSource, SearchSourceChange, SearchSourceChanges,
+    StoreSearchDoc,
+};
 pub mod sqlite_ffi;
 pub mod sync_blobs;
 pub mod triggers;
@@ -38,8 +43,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     ForumDecision, ForumDecisionStatus, ForumPost, ForumPrimeContext, ForumQuestion,
-    ForumQuestionAudience, ForumSnapshot, ForumTask, ForumThread, HlcStamp, HybridSearchHit,
-    PluginPermissions, SyncChange, SyncOp, TaskRecord,
+    ForumQuestionAudience, ForumSnapshot, ForumTask, ForumThread, HlcStamp, PluginPermissions,
+    SyncChange, SyncOp, TaskRecord,
 };
 
 mod history;
@@ -53,10 +58,7 @@ pub use plugins::{
 };
 pub use scrub::{scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
-pub use vectors::{
-    IndexedDoc, KEPT_DECISION_BOOST, RRF_K, cosine_similarity_int8, embed_text_256d,
-    fuse_two_pass_and_fts, hamming_distance_256,
-};
+pub use vectors::embed_text_256d;
 
 /// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
 #[must_use]
@@ -575,6 +577,7 @@ impl VaporStore {
         triggers::migrate(&conn)?;
         facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
+        search_source::repair(&conn);
         Ok(Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
@@ -1101,10 +1104,12 @@ impl VaporStore {
     }
 
     // -------------------------------------------------------------------------
-    // Local Vector Index + FTS5 Two-Pass Hybrid Search
+    // Search documents (`vapor-search` reads them into `search.db`)
     // -------------------------------------------------------------------------
 
-    /// Indexes or updates a document in `_vapor_vec_index` and local `FTS5`.
+    /// Indexes or updates a document in `_vapor_vec_index`, which logs the change for
+    /// `search.db`. `_vapor_search_fts` is written for daemons older than `search.db`
+    /// that open the same file; nothing in this version reads it.
     pub fn index_document(
         &self,
         doc_id: &str,
@@ -1124,29 +1129,6 @@ impl VaporStore {
             title,
             body,
             is_kept_decision,
-        )
-    }
-
-    /// Runs Two-Pass Hybrid Search (`256-bit` Hamming coarse -> `256d int8` cosine rescore +
-    /// SQLite `FTS5` BM25 RRF + `kept` Forum decision boost).
-    pub fn hybrid_search(
-        &self,
-        project: Option<&str>,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<HybridSearchHit>, String> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let (q_int8, q_bits) = embed_text_256d(trimmed);
-        self.search_in_vector_space(
-            project,
-            trimmed,
-            &q_int8,
-            &q_bits,
-            limit,
-            "vapor-hash-256d-v1",
         )
     }
 
@@ -1180,25 +1162,6 @@ impl VaporStore {
             )?;
             Ok(())
         })
-    }
-
-    /// Runs Two-Pass Hybrid Search using caller-supplied `256d int8` + `256-bit` query embeddings.
-    pub fn hybrid_search_with_embedding(
-        &self,
-        project: Option<&str>,
-        query: &str,
-        query_int8: &[i8; 256],
-        query_bits: &[u8; 32],
-        limit: usize,
-    ) -> Result<Vec<HybridSearchHit>, String> {
-        self.search_in_vector_space(
-            project,
-            query,
-            query_int8,
-            query_bits,
-            limit,
-            "embeddinggemma-2",
-        )
     }
 
     /// Returns a bounded batch for the local embedding service. Only the content hash may authorize
@@ -1236,86 +1199,6 @@ impl VaporStore {
                 WHERE content_sha256 = ?3 AND model_id = 'vapor-hash-256d-v1'",
             &[SqlVal::from(bytes),SqlVal::from(bits.to_vec()),SqlVal::from(hash)])?;
         Ok(())
-    }
-
-    fn search_in_vector_space(
-        &self,
-        project: Option<&str>,
-        query: &str,
-        query_int8: &[i8; 256],
-        query_bits: &[u8; 32],
-        limit: usize,
-        model: &str,
-    ) -> Result<Vec<HybridSearchHit>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT doc_id, kind, project, title, body, is_kept_decision, vec_int8, vec_bits, model_id
-             FROM _vapor_vec_index WHERE (?1 IS NULL OR project = ?1)",
-            &[project.filter(|p|!p.trim().is_empty()).map(SqlVal::from).unwrap_or(SqlVal::Null)])?;
-
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let raw_i8 = row.get_blob(6);
-            let raw_bits = row.get_blob(7);
-            if raw_i8.len() != 256 || raw_bits.len() != 32 {
-                continue;
-            }
-            let mut vec_int8 = [0i8; 256];
-            for (i, &b) in raw_i8.iter().enumerate() {
-                vec_int8[i] = b as i8;
-            }
-            let mut vec_bits = [0u8; 32];
-            vec_bits.copy_from_slice(&raw_bits);
-            docs.push(IndexedDoc {
-                doc_id: row.get_string(0),
-                kind: row.get_string(1),
-                project: row.get_string(2),
-                title: row.get_string(3),
-                body: row.get_string(4),
-                is_kept_decision: row.get_i64(5) != 0,
-                query_space: row.get_string(8) == model,
-                vec_int8,
-                vec_bits,
-            });
-        }
-
-        let mut fts_ids = Vec::new();
-        if guard.fts5_enabled
-            && let Some(fts_expr) = build_fts5_match_query(query)
-        {
-            let fts_rows = match project.filter(|p| !p.trim().is_empty()) {
-                Some(proj) => guard
-                    .conn
-                    .query(
-                        "SELECT doc_id FROM _vapor_search_fts
-                         WHERE _vapor_search_fts MATCH ?1 AND project = ?2
-                         ORDER BY bm25(_vapor_search_fts) LIMIT ?3",
-                        &[
-                            SqlVal::from(fts_expr),
-                            SqlVal::from(proj),
-                            SqlVal::from((limit * 4).max(32) as i64),
-                        ],
-                    )
-                    .unwrap_or_default(),
-                None => guard
-                    .conn
-                    .query(
-                        "SELECT doc_id FROM _vapor_search_fts
-                         WHERE _vapor_search_fts MATCH ?1
-                         ORDER BY bm25(_vapor_search_fts) LIMIT ?2",
-                        &[
-                            SqlVal::from(fts_expr),
-                            SqlVal::from((limit * 4).max(32) as i64),
-                        ],
-                    )
-                    .unwrap_or_default(),
-            };
-            fts_ids.extend(fts_rows.into_iter().map(|r| r.get_string(0)));
-        }
-
-        Ok(fuse_two_pass_and_fts(
-            &docs, &fts_ids, query_int8, query_bits, limit,
-        ))
     }
 
     // -------------------------------------------------------------------------
@@ -2869,20 +2752,6 @@ fn remove_doc_index_locked(
     Ok(())
 }
 
-fn build_fts5_match_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| !t.is_empty())
-        .take(12)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
-    }
-}
-
 fn paths_overlap(a: &[String], b: &[String]) -> bool {
     let norm = |s: &str| s.trim().trim_matches('/').to_string();
     for pa in a {
@@ -3029,14 +2898,6 @@ mod tests {
             db.index_local_media("sample", "image", "design", title, &vector, &bits)
                 .unwrap();
         }
-        let hits = db
-            .hybrid_search_with_embedding(Some("design"), "map of the coast", &vector, &bits, 8)
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            (&*hits[0].doc_id, &*hits[0].title),
-            ("media:sample", "renamed.png")
-        );
         assert!(db.pending_embeddings(None, 8).unwrap().is_empty());
         assert_eq!(db.outbox_len().unwrap(), 0);
     }
@@ -3354,56 +3215,6 @@ mod tests {
     }
 
     #[test]
-    fn semantic_index_never_scores_incompatible_vectors_or_reuses_stale_results() {
-        let store = VaporStore::open_in_memory("search-test").unwrap();
-        store
-            .index_document("one", "post", "demo", "Feline", "The kitten rests.", false)
-            .unwrap();
-        store
-            .index_document(
-                "two",
-                "post",
-                "demo",
-                "Rail",
-                "A steel freight train.",
-                false,
-            )
-            .unwrap();
-        let original = store.pending_embeddings(Some("demo"), 8).unwrap();
-        assert_eq!(original.len(), 2);
-        store
-            .index_document("one", "post", "demo", "Feline", "The cat is asleep.", false)
-            .unwrap();
-        let mut v = [0i8; 256];
-        v[0] = 127;
-        let bits = [0x55u8; 32];
-        store
-            .store_local_embedding(&original[0].0, &v, &bits)
-            .unwrap();
-        assert_eq!(store.pending_embeddings(Some("demo"), 8).unwrap().len(), 2);
-        let selected = store.pending_embeddings(Some("demo"), 1).unwrap();
-        store
-            .store_local_embedding(&selected[0].0, &v, &bits)
-            .unwrap();
-        store
-            .index_document("one", "post", "demo", "Feline", "The cat is asleep.", false)
-            .unwrap();
-        assert_eq!(store.pending_embeddings(Some("demo"), 8).unwrap().len(), 1);
-        let hits = store
-            .hybrid_search_with_embedding(Some("demo"), "unshared words", &v, &bits, 5)
-            .unwrap();
-        assert_eq!(
-            hits.iter().map(|h| h.doc_id.as_str()).collect::<Vec<_>>(),
-            vec!["one"]
-        );
-        // Once upgraded, the document still participates in offline FTS.
-        assert_eq!(
-            store.hybrid_search(Some("demo"), "Feline", 5).unwrap()[0].doc_id,
-            "one"
-        );
-    }
-
-    #[test]
     fn independent_writers_share_clock_and_ack_cannot_remove_newer_row() {
         let path = std::env::temp_dir().join(format!(
             "vapor-clock-{}-{}.db",
@@ -3536,7 +3347,7 @@ mod tests {
     }
 
     #[test]
-    fn forum_promote_decision_hybrid_search_boost_blobs_plugins_and_gc() {
+    fn forum_promote_decision_blobs_plugins_and_gc() {
         let store = VaporStore::open_in_memory("dev0123456789abc").unwrap();
 
         // Forum post + owner question -> one-action answer & promote to kept decision!
@@ -3618,14 +3429,6 @@ mod tests {
         let prime = store.forum_prime("vapor", 180).unwrap();
         assert!(prime.estimated_tokens <= 185);
         assert!(prime.markdown.contains("Kept Decisions"));
-
-        // Hybrid search boosts the kept decision to the top!
-        let hits = store
-            .hybrid_search(Some("vapor"), "SQLite sync storage embeddings FTS5", 5)
-            .unwrap();
-        assert!(!hits.is_empty());
-        assert!(hits[0].kept_decision_boosted);
-        assert_eq!(hits[0].kind, "forum_decision");
 
         // Blobs + stepped GC.
         let sha = store.put_blob("image/png", b"\x89PNG-mock", 120).unwrap();

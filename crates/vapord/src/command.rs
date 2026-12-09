@@ -403,6 +403,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         shutdown_rx.clone(),
     ));
 
+    let search_upkeep =
+        crate::workspace_http::spawn_search_upkeep(state.clone(), shutdown_rx.clone());
+
     let mut server_handles = Vec::new();
 
     if let Some((listener, local_addr)) = tcp_bound {
@@ -465,6 +468,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     embedding_index.abort();
     mission_supervisor.abort();
     retention.abort();
+    search_upkeep.abort();
     // Running trigger commands are stopped and their firings recorded as stopped,
     // never done, before the evaluator goes.
     state.stop_trigger_runs().await;

@@ -3,6 +3,8 @@
 
 pub mod missions;
 
+pub mod search;
+
 pub mod surface;
 
 use serde::{Deserialize, Serialize};
