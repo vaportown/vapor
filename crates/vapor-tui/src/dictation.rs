@@ -23,21 +23,32 @@ pub enum SpeechEvent {
     Error(String),
 }
 
+/// How long a helper whose input was closed may take to finish before it is killed. Closing
+/// its input is its stop signal: it prints what it heard and removes its own temporary
+/// recording. A helper killed without that notice leaves the recording in the app's cache
+/// folder, which nothing removes today.
+pub(crate) const POLITE_WAIT: Duration = Duration::from_millis(1_500);
+
 /// The terminal guard is dropped before this owner joins. Slow or incompatible helpers
-/// therefore cannot strand the shell in raw mode or block interactive redraws.
+/// therefore cannot strand the shell in raw mode or block interactive redraws. Each retired
+/// helper is waited for on its own thread, so joining takes one polite wait at most.
 pub(crate) struct RecorderReaper {
     sender: Option<Sender<Child>>,
     worker: Option<JoinHandle<()>>,
 }
 impl RecorderReaper {
     pub(crate) fn new() -> Self {
-        Self::with_grace(Duration::from_millis(400))
+        Self::with_grace(POLITE_WAIT)
     }
     fn with_grace(grace: Duration) -> Self {
-        let (sender, retired) = channel();
+        let (sender, retired) = channel::<Child>();
         let worker = thread::spawn(move || {
+            let mut waits = Vec::new();
             for child in retired {
-                reap(child, grace);
+                waits.push(thread::spawn(move || reap(child, grace)));
+            }
+            for wait in waits {
+                let _ = wait.join();
             }
         });
         Self {
@@ -54,32 +65,21 @@ impl Drop for RecorderReaper {
         }
     }
 }
+
+/// Waits up to `grace` for a helper whose input is closed, then kills and reaps it.
 fn reap(mut child: Child, grace: Duration) {
-    fn exited(child: &mut Child, grace: Duration) -> bool {
-        let deadline = Instant::now() + grace;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Err(_) => return false,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
             }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
         }
     }
-    if exited(&mut child, grace) {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
-        if exited(&mut child, grace) {
-            return;
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 const CLOSED: &str = "The recorder closed before returning a transcript.";
@@ -144,14 +144,41 @@ impl Dictation {
         })
     }
 
-    /// Stops the helper at once and waits for it: the way out of the terminal interface.
-    /// After SIGKILL the wait is bounded by the kernel, not by the helper.
-    fn kill(&mut self) {
-        self.input.take();
-        if let Some(mut child) = self.child.take() {
+    /// The way out of the terminal interface: closes the helper's input, waits up to `wait`
+    /// for it to finish, and only then kills and reaps it. Returns what it printed. After
+    /// SIGKILL the wait is bounded by the kernel, not by the helper.
+    fn stop(&mut self, wait: Duration) -> Vec<SpeechEvent> {
+        self.finish();
+        let mut events = Vec::new();
+        let Some(mut child) = self.child.take() else {
+            return events;
+        };
+        let deadline = Instant::now() + wait;
+        let exited = loop {
+            events.extend(self.events.try_iter());
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Err(_) => break false,
+                Ok(None) if Instant::now() >= deadline => break false,
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        if !exited {
             let _ = child.kill();
             let _ = child.wait();
+            return events;
         }
+        let _ = child.wait();
+        // The reader may still hold the finished helper's last lines; it ends when the pipe
+        // closes, or the wait is given up after a moment.
+        let drain = Instant::now() + Duration::from_millis(100);
+        while let Some(left) = drain.checked_duration_since(Instant::now()) {
+            match self.events.recv_timeout(left) {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        events
     }
 
     pub(crate) fn finish(&mut self) {
@@ -203,15 +230,17 @@ pub(crate) struct VoiceDriver {
     reaper: RecorderReaper,
     capture: Option<Dictation>,
     launch: Launcher,
+    polite: Duration,
 }
 
 /// However the terminal interface ends (a quit, an error, a panic unwinding, or a signal
-/// the run loop turned into a quit), an open recording's helper is killed and reaped before
-/// the reaper is joined, so the microphone closes and the exit cannot wait on the helper.
+/// the run loop turned into a quit), an open recording's helper is stopped politely, then
+/// killed and reaped, before the reaper is joined. The microphone closes and the exit waits
+/// at most one polite wait on the helper.
 impl Drop for VoiceDriver {
     fn drop(&mut self) {
         if let Some(mut capture) = self.capture.take() {
-            capture.kill();
+            capture.stop(self.polite);
         }
     }
 }
@@ -222,6 +251,19 @@ impl VoiceDriver {
             reaper: RecorderReaper::new(),
             capture: None,
             launch,
+            polite: POLITE_WAIT,
+        }
+    }
+
+    /// The interface is ending normally: the helper gets its polite stop, and the words it
+    /// prints meanwhile go into the draft. Nothing is sent.
+    pub(crate) fn close(&mut self, state: &mut TuiState, now: Instant) {
+        let Some(mut capture) = self.capture.take() else {
+            return;
+        };
+        state.voice.unarm_send();
+        for event in capture.stop(self.polite) {
+            state.voice_event(event, now);
         }
     }
 
@@ -361,6 +403,8 @@ mod tests {
     }
 
     /// A driver whose helper is a shell script written for the test, never the app.
+    /// The polite wait is scaled down here so the timed test run stays short; the bound
+    /// itself is checked against [`POLITE_WAIT`] in `the_exit_bound_stays_under_two_and_a_half_seconds`.
     fn fake(script: &'static str) -> VoiceDriver {
         VoiceDriver {
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
@@ -370,6 +414,7 @@ mod tests {
                 command.args(["-c", script]);
                 Ok(command)
             }),
+            polite: Duration::from_millis(30),
         }
     }
 
@@ -492,6 +537,7 @@ echo '{"kind":"final","text":"the build"}'"#;
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
             capture: None,
             launch: Box::new(|| Ok(Command::new("/nonexistent/vapor-test-helper"))),
+            polite: Duration::from_millis(30),
         };
         press(&mut state, &mut driver, KeyCode::F(2), t0);
         assert!(driver.capture.is_none());
@@ -536,10 +582,90 @@ echo '{"kind":"final","text":"the build"}'"#;
     const EXIT_BOUND: Duration = Duration::from_secs(2);
 
     #[test]
+    fn the_exit_bound_stays_under_two_and_a_half_seconds() {
+        // The polite wait, the kill, and the last read of the helper's output.
+        assert!(POLITE_WAIT + Duration::from_millis(100) < Duration::from_millis(2_500));
+        assert_eq!(
+            VoiceDriver::new(Box::new(|| Err(String::new()))).polite,
+            POLITE_WAIT
+        );
+    }
+
+    /// A helper that stops when its input closes, after `delay`, and prints its words.
+    fn finishing(delay: &'static str) -> VoiceDriver {
+        let script: &'static str = Box::leak(
+            format!(
+                r#"echo '{{"kind":"recording","text":""}}'; echo '{{"kind":"preview","text":"last"}}'; read line; sleep {delay}; echo '{{"kind":"final","text":"last words"}}'"#
+            )
+            .into_boxed_str(),
+        );
+        fake(script)
+    }
+
+    /// Scaled: a 120 ms polite wait, and helpers that finish at once, after half of it,
+    /// and never. Each runs as its own test so they overlap.
+    #[test]
+    fn a_quit_lets_a_helper_that_finishes_at_once_keep_its_words_unsent() {
+        quit_with("0", true);
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_helper_that_finishes_within_the_polite_wait() {
+        quit_with("0.05", true);
+    }
+
+    #[test]
+    fn a_quit_kills_a_helper_that_never_finishes_after_the_polite_wait() {
+        quit_with("", false);
+    }
+
+    fn quit_with(delay: &'static str, words: bool) {
+        const WAIT: u64 = 120;
+        {
+            let mut driver = if delay.is_empty() {
+                fake(STUBBORN)
+            } else {
+                finishing(delay)
+            };
+            driver.polite = Duration::from_millis(WAIT);
+            let (mut state, pid) = recording(&mut driver);
+            settle(&mut state, &mut driver, Instant::now(), |s| {
+                !s.voice.live.is_empty() || !words
+            });
+            state.draft = "Fix".into();
+            state.voice_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+                Instant::now(),
+                false,
+            );
+            let start = Instant::now();
+            driver.close(&mut state, Instant::now());
+            let took = start.elapsed();
+            assert!(
+                took < Duration::from_millis(WAIT + 400),
+                "{delay}: {took:?}"
+            );
+            assert!(!alive(pid), "{delay}");
+            if words {
+                assert!(
+                    took < Duration::from_millis(WAIT),
+                    "{delay}: not killed early"
+                );
+                assert_eq!(state.draft, "Fix last words", "{delay}");
+            } else {
+                assert!(took >= Duration::from_millis(WAIT));
+                assert_eq!(state.draft, "Fix");
+            }
+            assert_eq!(state.editor, InputMode::Composer);
+            drop(driver);
+        }
+    }
+
+    #[test]
     fn quitting_while_recording_kills_the_helper_and_returns_in_bounded_time() {
         // The production reaper, whose grace once made this exit wait forever.
         let mut driver = fake(STUBBORN);
-        driver.reaper = RecorderReaper::new();
+        driver.reaper = RecorderReaper::with_grace(Duration::from_millis(30));
         let (_state, pid) = recording(&mut driver);
         assert!(alive(pid));
         let start = Instant::now();
@@ -592,6 +718,13 @@ echo '{"kind":"final","text":"the build"}'"#;
             }
             // The loop's condition reads this, and leaving the loop drops the driver.
             assert_eq!(signals.received(), Some(signal));
+            assert!(
+                !crate::ExitSignals::default_restored(),
+                "caught, not fatal, while watching"
+            );
+            drop(signals);
+            // The default action is back, so later shutdown code can still be ended by it.
+            assert!(crate::ExitSignals::default_restored());
             let start = Instant::now();
             drop(driver);
             assert!(start.elapsed() < EXIT_BOUND);

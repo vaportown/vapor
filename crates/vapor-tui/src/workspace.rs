@@ -521,6 +521,12 @@ pub(crate) fn voice_row(state: &TuiState, width: u16) -> Option<Line<'static>> {
                 s("F2 talk"),
             )),
         },
+        // The helper says nothing while macOS asks for the microphone the first time.
+        VoicePhase::Arming if v.arming_long() => ink(pick(
+            s("Starting… allow the microphone if macOS asks  F2 cancel"),
+            s("Allow the microphone?"),
+            s("…"),
+        )),
         VoicePhase::Arming => ink(pick(s("Starting…  F2 cancel"), s("Starting…"), s("…"))),
         VoicePhase::Listening => {
             let (dot, style) = if v.no_color {

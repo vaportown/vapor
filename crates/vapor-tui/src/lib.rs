@@ -151,9 +151,25 @@ pub(crate) struct ExitSignals {
     ids: Vec<signal_hook::SigId>,
 }
 
+/// Whether the signals' default action (ending the process) runs, which is the case
+/// whenever no terminal interface is watching. signal-hook keeps its handler installed once
+/// registered, so the default comes back through this flag rather than through `SIG_DFL`.
+fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
+    static ARMED: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+        std::sync::OnceLock::new();
+    ARMED.get_or_init(|| {
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+            let _ = signal_hook::flag::register_conditional_default(signal, armed.clone());
+        }
+        armed
+    })
+}
+
 impl ExitSignals {
     pub(crate) fn watch() -> io::Result<Self> {
         use signal_hook::consts::{SIGHUP, SIGTERM};
+        default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
         let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut ids = Vec::new();
         for signal in [SIGHUP, SIGTERM] {
@@ -172,13 +188,23 @@ impl ExitSignals {
             signal => i32::try_from(signal).ok(),
         }
     }
+
+    /// Whether a SIGHUP or SIGTERM now ends the process, as it does once the interface
+    /// has returned.
+    #[cfg(test)]
+    pub(crate) fn default_restored() -> bool {
+        default_armed().load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
+/// When the interface returns, both signals end the process again, so a hang in later
+/// shutdown code can still be ended by them.
 impl Drop for ExitSignals {
     fn drop(&mut self) {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+        default_armed().store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -290,6 +316,8 @@ where
         }
     }
 
+    // A quit or a signal: the helper's last words go into the draft, never out.
+    recorder.close(&mut state, Instant::now());
     Ok(())
 }
 
