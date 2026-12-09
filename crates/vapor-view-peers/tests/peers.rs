@@ -318,10 +318,10 @@ fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_tur
         let open = open_relayed_over_udp(&mut pair, Duration::from_secs(15));
         assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
         pair.net.link = lossy();
-        let dropped_before = pair.net.dropped;
+        let lost_before = pair.net.lost;
         bytes_cross_intact_and_encrypted(&mut pair, seed);
         assert!(
-            pair.net.dropped > dropped_before,
+            pair.net.lost > lost_before,
             "seed {seed}: no packet was lost while the bytes crossed"
         );
     }
@@ -333,9 +333,9 @@ fn a_channel_opens_under_loss_and_reordering_and_then_carries_bytes_intact() {
     // 1.2 s to 22.4 s of virtual time (most within 10 s). The window is five times
     // the longest; virtual time costs nothing while it waits. The run is not
     // repeatable: the stack's own unseeded timers shift which packets are lost.
-    // Seeds 122, 239, 275, and 373 are left out. On them the first UDP allocation
-    // misses the gather, the view goes live relayed over TCP, and every climb back to
-    // UDP ends at the first packet the peer sends on the TCP pair after the restart.
+    // Seeds 122, 239, 275, and 373 are left out. On them the session connects
+    // through the TCP relay and ICE then stays on the TCP pair: a climb back to the
+    // UDP relay does not succeed. That is a known product defect with its own fix.
     for seed in 41u64..=48 {
         let mut pair = relayed_pair(seed, lossy());
         let open = open_relayed_over_udp(&mut pair, Duration::from_secs(120));
