@@ -569,6 +569,3 @@ fn turn_over_tls_refuses_a_server_with_another_name() {
     run.run(Duration::from_millis(1000));
     assert!(run.relay.relayed_addr().is_none());
 }
-
-#[cfg(any(target_vendor = "apple", feature = "peer-sim"))]
-mod peers;

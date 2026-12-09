@@ -123,9 +123,16 @@ impl Reflex {
             // The round trip of the last request is an upper bound when an earlier
             // copy was answered; the first try is the usual case.
             let sent = self.last_sent.or(self.first_sent).unwrap_or(now);
-            self.state = ReflexState::Mapped {
-                addr: mapped.addr(self.transaction),
-                rtt: now.saturating_duration_since(sent),
+            let addr = mapped.addr(self.transaction);
+            // The same filter as remote candidates: an address that would point the
+            // other end at its own loopback, a link, or nowhere is never offered.
+            self.state = if crate::transport::refused_candidate_ip(addr.ip()) {
+                ReflexState::Failed
+            } else {
+                ReflexState::Mapped {
+                    addr,
+                    rtt: now.saturating_duration_since(sent),
+                }
             };
         }
         true
@@ -167,6 +174,26 @@ mod tests {
                 rtt: Duration::from_millis(40)
             }
         );
+    }
+
+    #[test]
+    fn refuses_a_mapped_address_no_candidate_may_name() {
+        let t0 = Instant::now();
+        let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+        for mapped in [
+            "127.0.0.1:5000",
+            "169.254.1.1:5000",
+            "0.0.0.0:5000",
+            "224.0.0.1:5000",
+            "[::1]:5000",
+            "[fe80::1]:5000",
+        ] {
+            let mut reflex = Reflex::new("10.1.0.2:4000".parse().unwrap(), server, t0);
+            let request = reflex.poll_transmit(t0).unwrap();
+            assert!(reflex.handle_input(t0, server, &answer(&request, mapped.parse().unwrap())));
+            assert_eq!(reflex.state(), ReflexState::Failed, "{mapped}");
+            assert!(reflex.poll_transmit(t0 + Duration::from_secs(1)).is_none());
+        }
     }
 
     #[test]

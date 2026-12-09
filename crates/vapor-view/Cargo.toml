@@ -20,16 +20,10 @@ turn-client-proto = { version = "=0.8.0", default-features = false, features = [
 
 # WebRTC's DTLS and SRTP use the system's CryptoKit, CommonCrypto, and Security
 # frameworks on Apple platforms, the only targets the peer ships on. Other targets
-# build the peer but have no crypto provider to give it outside tests: see
-# EVALUATION.md.
+# build the peer but have no crypto provider to give it; the peer tests in
+# `vapor-view-peers` use a test-only one there. See EVALUATION.md.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 str0m-apple-crypto = { version = "=0.7.0" }
-
-[features]
-# Run the WebRTC peer simulations on targets without the system crypto provider,
-# with `str0m-rust-crypto` from the dev-dependencies. Off in the timed workspace
-# run; CI runs it as its own step with its own time budget.
-peer-sim = []
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -37,8 +31,3 @@ rand = { workspace = true }
 rand_chacha = { workspace = true }
 turn-server-proto = { version = "=0.8.0", default-features = false, features = ["std"] }
 turn-server-rustls = { version = "=0.2.0" }
-
-# Test-only crypto for the peer simulations off Apple platforms. It must never reach a
-# normal or build graph; scripts/verify-repo.sh checks that.
-[target.'cfg(not(target_vendor = "apple"))'.dev-dependencies]
-str0m-rust-crypto = { version = "=0.7.0" }

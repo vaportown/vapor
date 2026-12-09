@@ -64,7 +64,7 @@
       "unit": "ms",
       "goal": 4000,
       "runner": "linux-peers",
-      "note": "The WebRTC peer simulations and TURN input property tests on Linux with test-only crypto (feature peer-sim), build excluded. CI 3258 ms on Intel Xeon 8370C, 4 CPUs; limit about twice that."
+      "note": "The WebRTC peer simulations and TURN input property tests (crate vapor-view-peers) on Linux with test-only crypto, build excluded. CI 3258 ms on Intel Xeon 8370C, 4 CPUs; limit about twice that."
     },
     "installed_executables_mb": {
       "max": 13.91,

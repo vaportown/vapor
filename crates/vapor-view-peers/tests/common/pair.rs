@@ -1,7 +1,9 @@
 //! A host and a viewer joined by the seeded network, for the peer tests and the
 //! loopback measurement.
 
-use super::{self as sim, Firewall, Link, NatKind, Network, Packet, Side, TurnStandIn, Wire, addr};
+#![allow(dead_code)]
+
+use crate::sim::{self, Firewall, Link, NatKind, Network, Packet, Side, TurnStandIn, Wire, addr};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::VecDeque;

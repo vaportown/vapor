@@ -7,8 +7,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Keep rustdoc validation outside the warm-runtime metric: --no-run does not
 # precompile doc tests, so timing default `cargo test` includes compiler work.
 # Documentation examples retain their own mandatory gate.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --doc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --no-run --quiet
+# vapor-view-peers holds test-only crypto and has its own job and budget
+# (scripts/check-view-peers.sh); this run never builds it.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --doc --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --quiet
 
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
@@ -22,7 +24,7 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 ELAPSED_MS=""
 for _ in 1 2 3; do
   START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --quiet
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --quiet
   END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
   RUN_MS=$((END_MS - START_MS))
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"

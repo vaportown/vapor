@@ -49,6 +49,9 @@ pub enum Policy {
     RelayOnly,
 }
 
+/// The longest round-trip sample the ladder takes; a longer one counts as this.
+pub const MAX_RTT_SAMPLE: Duration = Duration::from_secs(2);
+
 /// Timings and thresholds of the ladder. Limits that depend on the link are a number
 /// of round trips with a floor; before any round trip is measured, `assumed_rtt`
 /// stands in, set for a poor mobile link.
@@ -550,6 +553,8 @@ impl Ladder {
                 }
             }
             Input::RoundTrip(rtt) => {
+                // A party on the path that slows checks must not stretch every limit.
+                let rtt = rtt.min(MAX_RTT_SAMPLE);
                 self.rtt = Some(match self.rtt {
                     Some(old) => (old * 7 + rtt) / 8,
                     None => rtt,
@@ -748,6 +753,25 @@ mod tests {
                     relays: vec![UDP]
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn slow_round_trip_samples_cannot_stretch_the_limits() {
+        let t0 = Instant::now();
+        let mut ladder = ladder(Policy::Any, t0);
+        for _ in 0..64 {
+            ladder.handle(t0, Input::RoundTrip(Duration::from_secs(60)));
+        }
+        assert_eq!(ladder.rtt(), MAX_RTT_SAMPLE);
+        let config = LadderConfig::default();
+        assert!(
+            ladder.silence_limit()
+                <= (MAX_RTT_SAMPLE * config.silence_rounds).max(config.silence_floor)
+        );
+        assert!(
+            ladder.connect_limit()
+                <= (MAX_RTT_SAMPLE * config.connect_rounds).max(config.connect_floor)
         );
     }
 

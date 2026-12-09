@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
-PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view --release --test perf_budgets -- --nocapture)"
+PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view-peers --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
 
 python3 - "$ROOT_DIR/budgets.json" "$PERF_OUT" <<'PY'

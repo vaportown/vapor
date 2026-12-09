@@ -64,19 +64,28 @@ if command -v cargo >/dev/null 2>&1; then
     fi
   done
 
-  # 4. The peer simulations' pure-Rust crypto (and the aws-lc it brings) is for tests
-  #    only: it never appears in a normal or build graph of any workspace crate, with
-  #    or without the simulation feature.
-  for features in "" "--features vapor-view/peer-sim"; do
-    # shellcheck disable=SC2086
-    if ! TREE="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --workspace $features -e normal,build --target all --prefix none)"; then
-      echo "FAIL: cargo tree failed for the workspace graph ${features}" >&2
-      FAIL=1
-    elif grep -Eq '^(str0m-rust-crypto|aws-lc-rs|aws-lc-sys) ' <<<"$TREE"; then
-      echo "FAIL: test-only crypto reaches a normal or build graph ${features}" >&2
-      FAIL=1
-    fi
-  done
+  # 4. The peer tests' pure-Rust crypto (and the aws-lc it brings) lives in the
+  #    test-only crate vapor-view-peers as a dev-dependency: it never appears in a
+  #    normal or build graph of any workspace crate, no other crate's graph (dev
+  #    included) has it, and no crate depends on vapor-view-peers. The timed
+  #    workspace run excludes vapor-view-peers, so it never builds that crypto.
+  if ! TREE="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --workspace -e normal,build --target all --prefix none)"; then
+    echo "FAIL: cargo tree failed for the workspace graph" >&2
+    FAIL=1
+  elif grep -Eq '^(str0m-rust-crypto|aws-lc-rs|aws-lc-sys) ' <<<"$TREE"; then
+    echo "FAIL: test-only crypto reaches a normal or build graph" >&2
+    FAIL=1
+  fi
+  if ! TREE="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers -e normal,build,dev --target all --prefix none)"; then
+    echo "FAIL: cargo tree failed for the workspace graph without vapor-view-peers" >&2
+    FAIL=1
+  elif grep -Eq '^vapor-view-peers ' <<<"$TREE"; then
+    echo "FAIL: a workspace crate depends on the test-only vapor-view-peers" >&2
+    FAIL=1
+  elif grep -Eq '^(str0m-rust-crypto|aws-lc-rs|aws-lc-sys) ' <<<"$TREE"; then
+    echo "FAIL: test-only crypto reaches a crate outside vapor-view-peers" >&2
+    FAIL=1
+  fi
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

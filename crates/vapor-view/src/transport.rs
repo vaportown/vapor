@@ -753,7 +753,8 @@ pub fn refused_candidate_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// The session description without the candidates [`refused_candidate_ip`] refuses.
+/// The session description without the candidates [`refused_candidate_ip`] refuses
+/// and without candidate lines that do not parse.
 pub fn usable_candidates(sdp: &Sdp) -> Sdp {
     let mut out = String::with_capacity(sdp.0.len());
     for line in sdp.0.split_inclusive('\n') {
@@ -761,8 +762,9 @@ pub fn usable_candidates(sdp: &Sdp) -> Sdp {
         let refused = body
             .strip_prefix("a=")
             .filter(|l| l.starts_with("candidate:"))
-            .and_then(|l| Candidate::from_sdp_string(l).ok())
-            .is_some_and(|c| refused_candidate_ip(c.addr().ip()));
+            .is_some_and(|l| {
+                Candidate::from_sdp_string(l).map_or(true, |c| refused_candidate_ip(c.addr().ip()))
+            });
         if !refused {
             out.push_str(line);
         }
@@ -795,5 +797,23 @@ mod tests {
             .collect();
         assert_eq!(addrs, ["192.168.1.20", "198.51.100.7"]);
         assert!(kept.0.starts_with("v=0\r\n") && kept.0.ends_with("a=end-of-candidates\r\n"));
+    }
+
+    #[test]
+    fn candidate_lines_that_do_not_parse_are_dropped() {
+        let sdp = Sdp(concat!(
+            "v=0\r\n",
+            "a=candidate:1 1 udp 2130706175 not-an-address 5000 typ host\r\n",
+            "a=candidate:2 1 udp\r\n",
+            "a=candidate:\r\n",
+            "a=candidate:3 1 udp 2130706175 192.168.1.20 5000 typ host\r\n",
+            "a=end-of-candidates\r\n",
+        )
+        .into());
+        let kept = usable_candidates(&sdp);
+        assert_eq!(
+            kept.0,
+            "v=0\r\na=candidate:3 1 udp 2130706175 192.168.1.20 5000 typ host\r\na=end-of-candidates\r\n"
+        );
     }
 }

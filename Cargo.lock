@@ -4301,10 +4301,26 @@ dependencies = [
  "sha2 0.10.9",
  "str0m",
  "str0m-apple-crypto",
- "str0m-rust-crypto",
  "turn-client-proto",
  "turn-server-proto",
  "turn-server-rustls",
+]
+
+[[package]]
+name = "vapor-view-peers"
+version = "0.7.7"
+dependencies = [
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rustls",
+ "rustls-pki-types",
+ "sha2 0.10.9",
+ "str0m",
+ "str0m-rust-crypto",
+ "turn-server-proto",
+ "turn-server-rustls",
+ "vapor-view",
 ]
 
 [[package]]

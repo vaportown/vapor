@@ -1,10 +1,15 @@
 //! Two WebRTC peers through the seeded network, on every rung of the ladder, behind
 //! the NATs a home network has.
 
-use crate::sim::pair::{Pair, Topology};
-use crate::sim::{self, Firewall, Link, NatKind};
+#[path = "common/pair.rs"]
+mod pair;
+#[path = "../../vapor-view/tests/sim/mod.rs"]
+mod sim;
+
+use pair::{Pair, Topology};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use sim::{Firewall, Link, NatKind};
 use std::time::Duration;
 use vapor_view::flow::{Ack, Admit, FlowControl, Header};
 use vapor_view::ladder::{Policy, Rung};

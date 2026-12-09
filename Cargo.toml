@@ -15,6 +15,7 @@ members = [
     "crates/vapor-sim",
     "crates/vapor-runtime",
     "crates/vapor-view",
+    "crates/vapor-view-peers",
 ]
 
 [workspace.package]

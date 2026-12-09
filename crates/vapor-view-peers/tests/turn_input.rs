@@ -6,12 +6,8 @@
 //! Over TLS the bytes arrive two ways: as raw records, and as plaintext inside a
 //! valid session, so the TURN parser behind the TLS layer sees them too. A counting
 //! allocator measures the bytes each case holds live on its own thread.
-//!
-//! Off Apple platforms this runs in its own CI step (`scripts/check-view-peers.sh`),
-//! outside the timed workspace run.
 
-#![cfg(any(target_vendor = "apple", feature = "peer-sim"))]
-
+#[path = "../../vapor-view/tests/sim/mod.rs"]
 mod sim;
 
 use proptest::prelude::*;

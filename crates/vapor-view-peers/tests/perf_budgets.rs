@@ -7,14 +7,17 @@
 //! stack takes, which is where the computing time enters. The encoder and decoder
 //! live in the apps and are not part of it.
 //!
-//! The WebRTC peer builds on Apple platforms only, so the figure is measured on the
-//! macOS runner (`scripts/check-view-budgets.sh`).
+//! The apps ship the peer on Apple platforms, so the figure is measured on the macOS
+//! runner with the system crypto (`scripts/check-view-budgets.sh`).
 
 #![cfg(target_vendor = "apple")]
 
+#[path = "common/pair.rs"]
+mod pair;
+#[path = "../../vapor-view/tests/sim/mod.rs"]
 mod sim;
 
-use sim::pair::Pair;
+use pair::Pair;
 use sim::{Firewall, Link};
 use std::time::Duration;
 use vapor_view::ladder::Policy;

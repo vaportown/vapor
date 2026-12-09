@@ -30,9 +30,6 @@ use turn_server_proto::stun::types::message::Message;
 use turn_server_rustls::RustlsTurnServer;
 use vapor_view::turn::{RelayCredentials, RelayServer, RelayTransport, Secret};
 
-#[cfg(any(target_vendor = "apple", feature = "peer-sim"))]
-pub mod pair;
-
 pub const HOST_IP: [u8; 4] = [10, 1, 0, 2];
 pub const VIEWER_IP: [u8; 4] = [10, 2, 0, 2];
 pub const REALM: &str = "vapor.test";

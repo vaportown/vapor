@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Run the remote view's WebRTC peer and TURN input tests off Apple platforms, with the
-# test-only pure-Rust crypto provider, and hold their time to the budget marked
-# `"runner": "linux-peers"`. The timed workspace run leaves the `peer-sim` feature off,
-# so this step has its own budget; the build is not timed.
+# Run the remote view's WebRTC peer and TURN input tests (crate vapor-view-peers) off
+# Apple platforms, with the test-only pure-Rust crypto provider, and hold their time
+# to the budget marked `"runner": "linux-peers"`. The timed workspace run excludes the
+# crate, so this step has its own budget; the build is not timed.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
-TESTS=(--test simulation --test turn_input)
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view --features peer-sim "${TESTS[@]}" --no-run --quiet
+TESTS=(--test peers --test turn_input)
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view-peers "${TESTS[@]}" --no-run --quiet
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view --features peer-sim "${TESTS[@]}" --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view-peers "${TESTS[@]}" --quiet
 END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 RUN_MS=$((END_MS - START_MS))
 
