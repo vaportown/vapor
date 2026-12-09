@@ -2508,6 +2508,73 @@ impl DaemonState {
     /// `expected_updated_at` is when the task last changed as the client saw it: a session
     /// that changed since (it may have started working again) is refused, never closed on a
     /// stale view.
+    /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost
+    /// session `id` was running, on whichever Claude account leases (its wrapper copies the
+    /// conversation over when that is not the one it last ran on). The lost record then says
+    /// which session took over. Asking twice for the same lost session opens one.
+    pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        let Some(lost) = self.get_task(id) else {
+            return Ok(None);
+        };
+        if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
+            return Err(DispatchError::BadRequest(
+                "resume this session on its owning host".into(),
+            ));
+        }
+        let (Some(conversation), Some(account)) =
+            (lost.resumable_conversation(), lost.account_id.clone())
+        else {
+            return Err(DispatchError::BadRequest(
+                "only a Claude session lost to a crash or reboot, whose conversation Vapor \
+                 recorded, can be resumed"
+                    .into(),
+            ));
+        };
+        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
+        let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
+        let facet = serde_json::json!({
+            "from": lost.id, "id": conversation, "account_id": account,
+        });
+        let record: RecordKeyed = {
+            let state = self.clone();
+            Arc::new(move |task: &TaskRecord| {
+                let db = state.vapor_store().map_err(|e| e.to_string())?;
+                if db.get_task(&task.id)?.is_some() {
+                    return Ok(false);
+                }
+                db.upsert_task(task)?;
+                Ok(true)
+            })
+        };
+        let keyed = Keyed {
+            id: new_id,
+            facets: [(vapor_proto::RESUME_FACET.to_owned(), facet)].into(),
+            record,
+        };
+        let request = DispatchRequest {
+            prompt: format!("Resume {}", lost.title),
+            project: None,
+            cwd: Some(lost.cwd.clone()),
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        let resumed = self.dispatch_keyed(request, None, Some(&keyed)).await?.task;
+        let note = format!("Resumed as {}", resumed.id);
+        let closed = self
+            .inner
+            .tasks
+            .write()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+            .close(&lost.id, &note, Self::now_secs());
+        if let Some(closed) = closed {
+            self.publish_if_present(closed);
+        }
+        self.persist_tasks()
+            .await
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+        Ok(Some(resumed))
+    }
+
     pub async fn close_task(
         &self,
         id: &str,
@@ -4549,6 +4616,7 @@ mod tests {
             .unwrap();
         let record = state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: vapor_proto::SessionId(wrapper.into()),

@@ -295,7 +295,17 @@ pub type ClaimResetCallback =
     Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
 /// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
-pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId) + Send + Sync>;
+/// Told the wrapper's pid, its session, the leased account and, when known, the client's
+/// own conversation id, at the first launch and after every account switch.
+pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync>;
+
+/// A Claude conversation the first launch resumes instead of typing a prompt, last written
+/// under `account`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeConversation {
+    pub id: String,
+    pub account: AccountId,
+}
 
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
@@ -311,6 +321,8 @@ pub struct RunnerConfig {
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
+    /// Resume this conversation at the first launch (Claude only).
+    pub resume: Option<ResumeConversation>,
     pub handoff_dir: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -358,6 +370,7 @@ impl RunnerConfig {
             spare_capacity: false,
             extra_args: Vec::new(),
             initial_prompt: None,
+            resume: None,
             handoff_dir,
             rows: 24,
             cols: 80,
@@ -393,6 +406,8 @@ enum PtyEvent {
 
 struct LivePty {
     trail_source: Option<crate::trail::NativeSource>,
+    /// The client's own conversation id, when it is known at launch.
+    native_id: Option<String>,
     master: Box<dyn MasterPty + Send>,
     writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
@@ -443,7 +458,12 @@ impl LivePty {
             || mission_run_id.is_some())
             && (crate::trail::local_subscription(spec, provider)
                 || (mission_run_id.is_some() && provider == ProviderKind::Antigravity));
-        let explicit_id = if collect && provider == ProviderKind::Claude {
+        // Every Claude launch gets a conversation id it can be resumed by, unless its
+        // command line already names one.
+        let named = (provider == ProviderKind::Claude)
+            .then(|| vapor_providers::claude::named_conversation(&spec.argv))
+            .flatten();
+        let explicit_id = if provider == ProviderKind::Claude && named.is_none() {
             let options: Vec<_> = spec
                 .argv
                 .iter()
@@ -504,6 +524,7 @@ impl LivePty {
             }
         });
 
+        let native_id = explicit_id.clone().or(named);
         let trail_source = if collect {
             child
                 .process_id()
@@ -524,6 +545,7 @@ impl LivePty {
             None
         };
         Ok(Self {
+            native_id,
             trail_source,
             master: pair.master,
             writer: Arc::new(Mutex::new(writer)),
@@ -1068,7 +1090,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// event callback. A caller that forwards both to the daemon must keep that order.
     pub fn with_spawn_callback<F>(mut self, f: F) -> Self
     where
-        F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
+        F: Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync + 'static,
     {
         self.on_spawn = Some(Arc::new(f));
         self
@@ -1178,6 +1200,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 std::process::id(),
                 &self.config.session_id,
                 &active.account.id,
+                active.native_id.as_deref(),
             );
         }
 
@@ -2050,6 +2073,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             std::process::id(),
                             &self.config.session_id,
                             &active.account.id,
+                            active.native_id.as_deref(),
                         );
                     }
                     if let Some(cb) = &self.on_handoff {
@@ -2278,6 +2302,42 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .ok_or_else(|| format!("harness `{}` not found in the pool", id.0))
     }
 
+    /// Puts the conversation to resume where the leased account's Claude looks for it. It
+    /// was last written under the account it ran on, which may not be the one leased now.
+    fn place_resumed_conversation(
+        &self,
+        resume: &ResumeConversation,
+        leased: &AccountRecord,
+    ) -> Result<(), String> {
+        if leased.provider != ProviderKind::Claude {
+            return Err("A Claude conversation resumes only on a Claude harness".into());
+        }
+        let profile = |account: &AccountRecord| {
+            account
+                .config_dir
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+                .ok_or_else(|| format!("Cannot locate the profile of `{}`", account.id.0))
+        };
+        let target = profile(leased)?;
+        // A harness removed from the pool since leaves its copy, if any, where it was.
+        let source = match self.find_account(&resume.account) {
+            Ok(account) => profile(&account)?,
+            Err(_) => target.clone(),
+        };
+        vapor_providers::claude::place_conversation(
+            &source,
+            &target,
+            &self.config.cwd,
+            &resume.id,
+            now_secs(),
+        )
+        .map(|_| ())
+    }
+
     fn build_spawn_spec(
         &self,
         account: &AccountRecord,
@@ -2302,6 +2362,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             extra.push("--".to_string());
             extra.push(prompt.to_string());
+        }
+        if include_initial_prompt && let Some(resume) = &self.config.resume {
+            self.place_resumed_conversation(resume, account)?;
+            let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
+            extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
         }
         let mut spec = adapter.build_spawn_spec(
             account,
@@ -2925,6 +2990,103 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    fn claude_account(id: &str, config_dir: &Path, readiness: AccountReadiness) -> AccountRecord {
+        let mut account = codex_account(id, id, config_dir, false);
+        account.provider = ProviderKind::Claude;
+        account.readiness = readiness;
+        account
+    }
+
+    /// Runs one Claude session whose client prints the arguments it was started with,
+    /// and returns what it printed and the conversation the spawn callback was told.
+    fn run_printing_claude(
+        dir: &Path,
+        store: LocalPoolStore,
+        config: RunnerConfig,
+    ) -> (String, Option<String>) {
+        let script = dir.join("claude.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\nstty -echo\nprintf 'ARGS:%s\\r\\n' \"$*\"\nexit 0\n",
+        );
+        let program = script.to_string_lossy().into_owned();
+        let told: Arc<Mutex<Option<String>>> = Arc::default();
+        let told_cb = Arc::clone(&told);
+        let out = BufWriter::default();
+        PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec.env.clear();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                *told_cb.lock().unwrap() = native.map(str::to_owned);
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("session runs");
+        let told = told.lock().unwrap().clone();
+        (out.text(), told)
+    }
+
+    #[test]
+    fn a_claude_launch_is_given_a_conversation_id_and_reports_it() {
+        let dir = unique_temp_dir("claude-conversation-id");
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:a",
+                &dir.join("a"),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        let (printed, told) = run_printing_claude(&dir, store, config);
+        let id = told.expect("the wrapper knows the conversation it started");
+        assert!(vapor_providers::claude::is_conversation_id(&id));
+        assert!(
+            printed.contains(&format!("--session-id {id}")),
+            "the client is started on that conversation: {printed}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_copies_the_conversation_to_the_leased_account_and_resumes_it() {
+        let dir = unique_temp_dir("claude-resume");
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let source = vapor_providers::claude::conversation_path(&cfg_a, &cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let store = LocalPoolStore::in_memory();
+        // The account the conversation ran on is out of quota, so another one leases.
+        let limited = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "weekly".into(),
+        };
+        store
+            .upsert_account(claude_account("claude:a", &cfg_a, limited))
+            .unwrap();
+        store
+            .upsert_account(claude_account("claude:b", &cfg_b, AccountReadiness::Ready))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_str());
+        config.allow_cross_provider = false;
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: AccountId("claude:a".into()),
+        });
+        let (printed, told) = run_printing_claude(&dir, store, config);
+        assert!(printed.contains(&format!("--resume {id}")), "{printed}");
+        assert!(!printed.contains("--session-id"), "{printed}");
+        assert_eq!(told.as_deref(), Some(id), "the same conversation goes on");
+        let placed = vapor_providers::claude::conversation_path(&cfg_b, &cwd, id);
+        assert_eq!(fs::read_to_string(placed).unwrap(), "{\"type\":\"user\"}\n");
+        assert!(source.exists(), "the original stays where it was");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

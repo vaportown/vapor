@@ -81,6 +81,83 @@ pub fn find_latest_transcript(config_dir: &Path, cwd: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// Whether `id` can name a Claude conversation: a short run of ASCII letters, digits and
+/// `-`, as Claude's UUIDs are. Anything else could step out of the projects directory.
+pub fn is_conversation_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The conversation a Claude command line continues or names, if any: the value of
+/// `--resume`/`-r` or `--session-id` before `--`. `--fork-session` starts a new one,
+/// so it names none.
+pub fn named_conversation(args: &[String]) -> Option<String> {
+    let options: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| *a != "--")
+        .collect();
+    if options.contains(&"--fork-session") {
+        return None;
+    }
+    options.iter().enumerate().find_map(|(i, arg)| {
+        let value = match *arg {
+            "--resume" | "-r" | "--session-id" => options.get(i + 1).copied(),
+            _ => arg
+                .strip_prefix("--resume=")
+                .or_else(|| arg.strip_prefix("--session-id=")),
+        }?;
+        is_conversation_id(value).then(|| value.to_string())
+    })
+}
+
+/// Where one account keeps conversation `id` of a session in `cwd`.
+pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
+    config_dir
+        .join("projects")
+        .join(slug_for_cwd(cwd))
+        .join(format!("{id}.jsonl"))
+}
+
+/// Makes conversation `id`, last written under `source` (an account's config dir), resumable
+/// under `target`, so `claude --resume <id>` finds it on whichever account the session
+/// leases. Never loses a transcript: a copy already under `target` that is at least as new
+/// stays as it is, and an older one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
+/// before the newer one replaces it.
+pub fn place_conversation(
+    source: &Path,
+    target: &Path,
+    cwd: &str,
+    id: &str,
+    now_secs: u64,
+) -> Result<PathBuf, String> {
+    if !is_conversation_id(id) {
+        return Err(format!("`{id}` is not a Claude conversation id"));
+    }
+    let from = conversation_path(source, cwd, id);
+    let to = conversation_path(target, cwd, id);
+    let modified = |path: &Path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+    };
+    let (have, want) = (modified(&to), modified(&from));
+    if from == to || want.is_none() {
+        return have
+            .map(|_| to)
+            .ok_or_else(|| format!("conversation {id} was not found under {}", source.display()));
+    }
+    if let (Some(have), Some(want)) = (have, want) {
+        if have >= want {
+            return Ok(to);
+        }
+        let kept = to.with_file_name(format!("{id}.jsonl.before-resume-{now_secs}"));
+        fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
+    }
+    stage_file_atomic(&from, &to).map_err(|e| format!("could not copy conversation {id}: {e}"))?;
+    Ok(to)
+}
+
 /// Extracts recent public user/assistant text turns from a Claude JSONL transcript.
 pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     if max_turns == 0 {
@@ -397,6 +474,87 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_command_line_names_the_conversation_it_resumes_or_pins() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        for line in [
+            &["--resume", id][..],
+            &["-r", id],
+            &[&format!("--resume={id}")],
+            &["--model", "opus", "--session-id", id],
+            &[&format!("--session-id={id}"), "--", "hello"],
+        ] {
+            assert_eq!(named_conversation(&args(line)), Some(id.into()), "{line:?}");
+        }
+        for line in [
+            &[][..],
+            &["--resume"],
+            &["--resume", id, "--fork-session"],
+            &["--", "--resume", id],
+            &["--resume", "../../etc/passwd"],
+            &["--continue"],
+        ] {
+            assert_eq!(named_conversation(&args(line)), None, "{line:?}");
+        }
+    }
+
+    fn write_at(path: &Path, body: &str, secs: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn placing_a_conversation_copies_it_to_the_leased_account() {
+        let root = unique_temp_dir("place-copy");
+        let (src, dst, cwd, id) = (root.join("a"), root.join("b"), "/w/p", "abc-123");
+        write_at(&conversation_path(&src, cwd, id), "a\n", 2_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap();
+        assert_eq!(placed, conversation_path(&dst, cwd, id));
+        assert_eq!(fs::read_to_string(placed).unwrap(), "a\n");
+        // The same account needs no copy.
+        assert_eq!(
+            place_conversation(&src, &src, cwd, id, 9).unwrap(),
+            conversation_path(&src, cwd, id)
+        );
+    }
+
+    #[test]
+    fn placing_a_conversation_never_loses_a_copy_the_target_already_has() {
+        let root = unique_temp_dir("place-keep");
+        let (src, dst, cwd, id) = (root.join("a"), root.join("b"), "/w/p", "abc-123");
+        // A newer copy on the target stays as it is.
+        write_at(&conversation_path(&src, cwd, id), "old\n", 1_000);
+        write_at(&conversation_path(&dst, cwd, id), "newer\n", 2_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 9).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), "newer\n");
+        // An older copy is kept beside the newer one that replaces it.
+        write_at(&conversation_path(&src, cwd, id), "newest\n", 3_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 77).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
+        let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
+        assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");
+    }
+
+    #[test]
+    fn placing_a_conversation_refuses_unknown_and_unsafe_ids() {
+        let root = unique_temp_dir("place-refuse");
+        let (src, dst) = (root.join("a"), root.join("b"));
+        assert!(place_conversation(&src, &dst, "/w/p", "missing", 1).is_err());
+        assert!(place_conversation(&src, &dst, "/w/p", "../x", 1).is_err());
+        assert!(!dst.exists());
     }
 
     #[test]

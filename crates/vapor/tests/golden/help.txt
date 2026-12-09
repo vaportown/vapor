@@ -27,6 +27,9 @@ USAGE:
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
+  vapor sessions resume [<session-id>... | --all]
+      Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
+      stopped. With no argument, list the sessions that can be resumed.
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls

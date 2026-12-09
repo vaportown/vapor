@@ -8,8 +8,8 @@ use tokio::sync::Notify;
 use vapor_store::VaporStore;
 
 use vapor_proto::{
-    AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, PoolEvent, SessionActivity,
-    SessionId, TaskOrigin, TaskRecord, TaskState,
+    AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, NATIVE_SESSION_FACET,
+    PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin, TaskRecord, TaskState,
 };
 
 /// The facet a session record a trigger started carries: the trigger, the firing,
@@ -24,6 +24,39 @@ pub struct TaskStore {
     /// The running sessions a trigger started, by record id.
     started: BTreeSet<String>,
     freed: Option<Arc<Notify>>,
+}
+
+/// Records which native conversation `task` runs now, or forgets it when the wrapper
+/// reported none (an account switch to another client, an older wrapper).
+fn note_conversation(
+    task: &mut TaskRecord,
+    provider: ProviderKind,
+    account: &AccountId,
+    id: Option<&str>,
+) {
+    match id {
+        Some(id) => {
+            task.facets.insert(
+                NATIVE_SESSION_FACET.to_owned(),
+                serde_json::json!({"provider": provider, "id": id, "account_id": account}),
+            );
+        }
+        None => {
+            task.facets.remove(NATIVE_SESSION_FACET);
+        }
+    }
+}
+
+/// What a lost session says it is: how to resume it, when it can be.
+fn lost_headline(task: &TaskRecord) -> String {
+    if task.resumable_conversation().is_some() {
+        format!(
+            "Interrupted: resume with `vapor sessions resume {}`",
+            task.id
+        )
+    } else {
+        "Session ended unexpectedly".to_string()
+    }
 }
 
 /// Whether `task` is a session a trigger started that has not ended.
@@ -211,6 +244,13 @@ impl TaskStore {
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
+        let provider = task.provider;
+        note_conversation(
+            task,
+            provider,
+            &req.account_id,
+            req.native_session_id.as_deref(),
+        );
         if let Some(tier) = tier {
             task.tier = Some(tier);
         }
@@ -262,6 +302,12 @@ impl TaskStore {
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             task.account_id = Some(req.account_id.clone());
             task.provider = req.provider;
+            note_conversation(
+                task,
+                req.provider,
+                &req.account_id,
+                req.native_session_id.as_deref(),
+            );
             if tier.is_some() {
                 task.tier = tier;
             }
@@ -309,13 +355,21 @@ impl TaskStore {
             title_pinned: false,
             facets: BTreeMap::new(),
         };
+        let mut task = task;
+        note_conversation(
+            &mut task,
+            req.provider,
+            &req.account_id,
+            req.native_session_id.as_deref(),
+        );
         self.upsert(task.clone());
         task
     }
 
     /// Settles the task of a session whose wrapper vanished without reporting an exit
-    /// (its lease expired). A terminal session is forgotten; a dispatched task is marked
-    /// failed so it does not show as working forever. Returns the affected task.
+    /// (its lease expired, or the machine went down). It is marked failed so it does not
+    /// show as working forever, and says how to resume it when it can be. A terminal
+    /// session that cannot be resumed is forgotten. Returns the affected task.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         let id = self
             .tasks
@@ -328,7 +382,7 @@ impl TaskStore {
         let task = self.tasks.get_mut(&id)?;
         task.state = TaskState::Failed;
         task.attention = None;
-        task.headline = "Session ended unexpectedly".to_string();
+        task.headline = lost_headline(task);
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         note(
@@ -338,7 +392,7 @@ impl TaskStore {
             Some(&*task),
         );
         let task = task.clone();
-        if task.origin == TaskOrigin::Terminal {
+        if task.origin == TaskOrigin::Terminal && task.resumable_conversation().is_none() {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -672,6 +726,7 @@ mod tests {
             .attach(
                 "task-1",
                 &AttachTaskRequest {
+                    native_session_id: None,
                     pid: 1234,
                     host_id: Some(this_host()),
                     session_id: SessionId("sess-1".into()),
@@ -765,6 +820,7 @@ mod tests {
             .attach(
                 "task-1",
                 &AttachTaskRequest {
+                    native_session_id: None,
                     pid: 1234,
                     host_id: Some(this_host()),
                     session_id: SessionId("sess-1".into()),
@@ -806,6 +862,7 @@ mod tests {
 
     fn adopt_request(session: &str, account: &str) -> AdoptSessionRequest {
         AdoptSessionRequest {
+            native_session_id: None,
             pid: 4321,
             host_id: Some(this_host()),
             session_id: SessionId(session.into()),
@@ -949,6 +1006,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lost_session_whose_conversation_is_known_can_be_resumed() {
+        let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
+        // A dispatched session that reported its conversation says how to resume it.
+        let mut store = TaskStore::new();
+        store.upsert(sample_task("task-1", 100, TaskState::Launching));
+        let mut attach = AttachTaskRequest {
+            native_session_id: Some(conversation.into()),
+            pid: 1234,
+            host_id: Some(this_host()),
+            session_id: SessionId("sess-1".into()),
+            account_id: AccountId("claude:a".into()),
+            rex_block: None,
+        };
+        let task = store
+            .attach("task-1", &attach, Some(&this_host()), None, 105)
+            .expect("attached");
+        assert_eq!(
+            task.facets[NATIVE_SESSION_FACET],
+            serde_json::json!({"provider": "claude", "id": conversation, "account_id": "claude:a"})
+        );
+        assert_eq!(
+            task.resumable_conversation(),
+            None,
+            "a live session is not resumable"
+        );
+        // After a switch the session runs another conversation on another account.
+        attach.account_id = AccountId("claude:b".into());
+        attach.native_session_id = Some("1f8e6c1a-1111-4222-8333-444455556666".into());
+        store.attach("task-1", &attach, Some(&this_host()), None, 106);
+        let lost = store
+            .session_lost(&SessionId("sess-1".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.state, TaskState::Failed);
+        assert_eq!(
+            lost.resumable_conversation(),
+            Some("1f8e6c1a-1111-4222-8333-444455556666")
+        );
+        assert_eq!(lost.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(
+            lost.headline,
+            "Interrupted: resume with `vapor sessions resume task-1`"
+        );
+
+        // A switch to a client that reported no conversation forgets the old one.
+        let mut store = TaskStore::new();
+        store.upsert(sample_task("task-1", 100, TaskState::Launching));
+        attach.native_session_id = Some(conversation.into());
+        store.attach("task-1", &attach, Some(&this_host()), None, 105);
+        attach.native_session_id = None;
+        let task = store
+            .attach("task-1", &attach, Some(&this_host()), None, 106)
+            .unwrap();
+        assert!(!task.facets.contains_key(NATIVE_SESSION_FACET));
+
+        // A session started by hand is kept, not forgotten, when it can be resumed.
+        let mut store = TaskStore::new();
+        let mut adopt = adopt_request("sess-2", "claude:a");
+        adopt.native_session_id = Some(conversation.into());
+        store.adopt(&adopt, Some(this_host()), None, 100);
+        let lost = store
+            .session_lost(&SessionId("sess-2".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.origin, TaskOrigin::Terminal);
+        assert_eq!(lost.resumable_conversation(), Some(conversation));
+        assert_eq!(store.list().len(), 1);
+    }
+
     fn attached_store() -> TaskStore {
         let mut store = TaskStore::new();
         store.upsert(sample_task("task-1", 100, TaskState::Launching));
@@ -956,6 +1081,7 @@ mod tests {
             .attach(
                 "task-1",
                 &AttachTaskRequest {
+                    native_session_id: None,
                     pid: 1234,
                     host_id: Some(this_host()),
                     session_id: SessionId("sess-1".into()),
