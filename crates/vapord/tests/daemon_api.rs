@@ -3339,7 +3339,14 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
         }
     })
     .await
-    .expect("live session receives local model title and art");
+    .unwrap_or_else(|_| {
+        let current = state.get_task(&task.id).unwrap();
+        panic!(
+            "live session receives local model title and art: the title is {:?} and the art {:?}",
+            current.title,
+            current.facets.get("session-art")
+        )
+    });
     let blob = state
         .vapor_store()
         .unwrap()

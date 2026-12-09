@@ -4147,6 +4147,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "oxc_allocator",
  "oxc_codegen",
  "oxc_parser",

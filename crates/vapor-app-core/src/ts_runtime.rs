@@ -13,7 +13,8 @@ use vapor_proto::{
 
 /// Default instruction-fuel cap per UI slot evaluation (`<= 50 ms`).
 pub const DEFAULT_SLOT_FUEL: u64 = 40_000;
-/// Default wall-clock deadline per UI slot evaluation (`50 ms`).
+/// Default time budget per UI slot evaluation (`50 ms`), counted in the CPU time of the
+/// thread that evaluates the plugin (see [`Budget`]).
 pub const DEFAULT_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
 /// Default heap memory cap per isolate (`64 MB`).
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -223,6 +224,50 @@ globalThis.WebAssembly = Object.freeze({instantiate(bytes) {
 }});
 "#;
 
+/// The time a plugin evaluation has spent, counted in its thread's CPU time where the
+/// platform reports it. A plugin cannot wait or block (no I/O, no timers, and
+/// `Atomics.wait` is refused), so its wall time beyond that CPU time is only the system
+/// running other work; counting wall time failed plugins on a loaded machine that had
+/// done less than their budget. Where thread CPU time is unavailable, wall time is used.
+struct Budget {
+    limit: Duration,
+    start: Option<Duration>,
+    wall: Instant,
+}
+
+impl Budget {
+    fn start(limit: Duration) -> Self {
+        Self {
+            limit,
+            start: thread_cpu_time(),
+            wall: Instant::now(),
+        }
+    }
+
+    fn spent(&self) -> bool {
+        match (self.start, thread_cpu_time()) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= self.limit,
+            _ => self.wall.elapsed() >= self.limit,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    (rc == 0).then(|| Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
 fn run(
     limits: TsSandboxLimits,
     plugin: Option<&str>,
@@ -233,13 +278,13 @@ fn run(
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(limits.max_memory_bytes.min(DEFAULT_MAX_MEMORY_BYTES));
     rt.set_max_stack_size(256 * 1024);
-    let until = Instant::now() + limits.timeout.min(DEFAULT_SLOT_TIMEOUT);
+    let budget = Budget::start(limits.timeout.min(DEFAULT_SLOT_TIMEOUT));
     let mut interrupts = limits.max_fuel.div_ceil(10_000).max(1);
     let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hit = exhausted.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
         interrupts = interrupts.saturating_sub(1);
-        let stop = interrupts == 0 || Instant::now() >= until;
+        let stop = interrupts == 0 || budget.spent();
         if stop {
             hit.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -575,6 +620,29 @@ impl TsPluginEngine {
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    // The budget counts the plugin's own work: time its thread spends paused by the
+    // system, as on a loaded machine, does not spend it, and work does.
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_does_not_spend_the_budget_and_work_does() {
+        let budget = Budget::start(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!budget.spent(), "60 ms asleep spent a 20 ms budget");
+        let spin = Instant::now();
+        while !budget.spent() {
+            assert!(
+                spin.elapsed() < Duration::from_secs(5),
+                "work never spent the budget"
+            );
+            std::hint::black_box(spin.elapsed());
+        }
     }
 }
 
