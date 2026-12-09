@@ -104,14 +104,18 @@ pub fn own_group(command: &mut Command) -> &mut Command {
 }
 
 /// Ends the process group `group` (the pid of a process started with [`own_group`]) and
-/// everything in it at once.
+/// everything in it at once. Refuses 0, 1, an id past the platform's range, and the
+/// caller's own group.
 pub fn kill_group(group: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
-        // Group 0 would be this process's own group.
+        // Group 0 is this process's own group, 1 is init's, and an id past pid_t's range
+        // would turn negative; none of them is a helper's group, and neither is ours.
+        // SAFETY: getpgrp takes no arguments and cannot fail.
+        let own = unsafe { libc::getpgrp() };
         let group = libc::pid_t::try_from(group)
             .ok()
-            .filter(|g| *g > 0)
+            .filter(|g| *g > 1 && *g != own)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
         // SAFETY: `killpg` takes plain integers and touches no memory of this process.
         if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
@@ -218,6 +222,48 @@ fn resident_bytes(status: &str) -> Option<u64> {
     (words.next()? == "kB").then(|| kib.checked_mul(1024))?
 }
 
+/// What one look at a watched helper found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sample {
+    /// It has exited, whether or not its parent has collected it yet.
+    Ended,
+    /// It is running and holds this many bytes.
+    Bytes(u64),
+    /// It may be running, but its memory could not be read.
+    Unknown,
+}
+
+/// Looks at the helper `pid` for the watchdog.
+fn sample(pid: u32) -> Sample {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Sample::Ended,
+            Err(_) => Sample::Unknown,
+            Ok(status) => linux_sample(&status),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // An exited macOS process that is not yet collected reads as zero bytes.
+        footprint_bytes(pid).map_or(Sample::Unknown, Sample::Bytes)
+    }
+}
+
+/// A Linux `/proc/<pid>/status` file read as a sample: a zombie (`Z`) or a dead (`X`)
+/// process has ended, and has no resident set line.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_sample(status: &str) -> Sample {
+    let state = status
+        .lines()
+        .find_map(|l| l.strip_prefix("State:"))
+        .and_then(|rest| rest.split_whitespace().next());
+    if matches!(state, Some("Z" | "X")) {
+        return Sample::Ended;
+    }
+    resident_bytes(status).map_or(Sample::Unknown, Sample::Bytes)
+}
+
 /// The most memory and wall time a watched helper may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -253,8 +299,10 @@ impl Limits {
 }
 
 /// Samples a helper's memory and wall time on a thread of its own, and ends the helper's
-/// whole process group the first time it passes a limit. The operating system's own
-/// resource limits are not relied on: macOS does not enforce one on memory.
+/// whole process group the first time it passes a limit. Memory is measured on the group's
+/// leader only (a confined helper cannot fork). A helper that has exited, collected or
+/// not, has ended: the watch stops without a kill. The operating system's own resource
+/// limits are not relied on: macOS does not enforce one on memory.
 pub struct Watchdog {
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: JoinHandle<Option<Breach>>,
@@ -274,7 +322,7 @@ impl Watchdog {
                     &limits,
                     || stopped_within(&signal, interval),
                     || is_alive(group),
-                    || footprint_bytes(group),
+                    || sample(group),
                     || started.elapsed(),
                     || {
                         let _ = kill_group(group);
@@ -308,7 +356,7 @@ fn watch(
     limits: &Limits,
     mut stopped: impl FnMut() -> bool,
     mut alive: impl FnMut() -> Option<bool>,
-    mut footprint: impl FnMut() -> Option<u64>,
+    mut sample: impl FnMut() -> Sample,
     mut elapsed: impl FnMut() -> Duration,
     kill: impl FnOnce(),
 ) -> Option<Breach> {
@@ -316,12 +364,14 @@ fn watch(
         if stopped() || alive() == Some(false) {
             return None;
         }
-        let sample = footprint();
-        // A helper that ended between the two questions passed nothing.
-        if sample.is_none() && alive() == Some(false) {
-            return None;
-        }
-        if let Some(breach) = limits.check(sample, elapsed()) {
+        let footprint = match sample() {
+            Sample::Ended => return None,
+            Sample::Bytes(bytes) => Some(bytes),
+            // A helper that ended between the two questions passed nothing.
+            Sample::Unknown if alive() == Some(false) => return None,
+            Sample::Unknown => None,
+        };
+        if let Some(breach) = limits.check(footprint, elapsed()) {
             kill();
             return Some(breach);
         }
@@ -376,17 +426,20 @@ mod tests {
 
     #[test]
     fn a_group_that_would_be_this_process_is_never_killed() {
-        if cfg!(unix) {
-            for group in [0, u32::MAX] {
+        #[cfg(unix)]
+        {
+            // SAFETY: getpgrp takes no arguments and cannot fail.
+            let own = unsafe { libc::getpgrp() } as u32;
+            for group in [0, 1, u32::MAX, i32::MAX as u32 + 1, own] {
                 let err = kill_group(group).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             }
-        } else {
-            assert_eq!(
-                kill_group(1).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
         }
+        #[cfg(not(unix))]
+        assert_eq!(
+            kill_group(1).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 
     #[test]
@@ -439,7 +492,7 @@ mod tests {
             &limits,
             || false,
             || Some(true),
-            || samples.next(),
+            || samples.next().map_or(Sample::Unknown, Sample::Bytes),
             || Duration::from_secs(1),
             || kills += 1,
         );
@@ -453,7 +506,7 @@ mod tests {
             &limits,
             || false,
             || Some(true),
-            || Some(1),
+            || Sample::Bytes(1),
             || clock.next().unwrap(),
             || killed = true,
         );
@@ -466,7 +519,7 @@ mod tests {
                 &limits,
                 || true,
                 || Some(true),
-                || Some(1000),
+                || Sample::Bytes(1000),
                 || Duration::ZERO,
                 || killed = true
             ),
@@ -478,13 +531,63 @@ mod tests {
                 &limits,
                 || false,
                 || alive.next().unwrap(),
-                || None,
+                || Sample::Unknown,
                 || Duration::ZERO,
                 || killed = true
             ),
             None
         );
         assert!(!killed);
+    }
+
+    #[test]
+    fn linux_zombies_have_ended_and_running_processes_have_a_size() {
+        let zombie = "Name:\tx\nState:\tZ (zombie)\nThreads:\t1\n";
+        assert_eq!(linux_sample(zombie), Sample::Ended);
+        assert_eq!(linux_sample("State:\tX (dead)\n"), Sample::Ended);
+        let running = "State:\tR (running)\nVmRSS:\t  8 kB\n";
+        assert_eq!(linux_sample(running), Sample::Bytes(8192));
+        assert_eq!(linux_sample("State:\tS (sleeping)\n"), Sample::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_unreaped_helper_has_ended_and_is_not_killed() {
+        let mut command = Command::new("/usr/bin/true");
+        let mut child = own_group(&mut command).spawn().unwrap();
+        let pid = child.id();
+        // Wait for it to exit without collecting it, so it stays a zombie.
+        // SAFETY: siginfo_t is plain data; waitid writes it for this one child.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "{}", io::Error::last_os_error());
+        assert_eq!(is_alive(pid), Some(true), "a zombie still answers kill(0)");
+        let limits = Limits {
+            memory_bytes: 1,
+            wall: Duration::from_secs(3600),
+        };
+        let mut looks = 0;
+        let mut killed = false;
+        let breach = watch(
+            &limits,
+            || {
+                looks += 1;
+                looks > 2
+            },
+            || is_alive(pid),
+            || sample(pid),
+            || Duration::ZERO,
+            || killed = true,
+        );
+        assert_eq!((breach, killed), (None, false));
+        child.wait().unwrap();
     }
 
     #[test]

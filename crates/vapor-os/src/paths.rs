@@ -10,10 +10,17 @@
 //!
 //! [`Folders::resolve`] reads nothing from the machine itself: the caller passes in the
 //! environment and the existence check, so tests never touch a real home folder.
-//! [`Folders::current`] passes in this process's environment and file system.
+//! [`Folders::current`] passes in this process's environment and file system, once: the
+//! XDG choice is made the first time and kept for the life of the process, so creating
+//! an old folder later never moves Vapor's files between calls.
+//!
+//! A `HOME` that is missing, empty, or relative gives no folders at all (`None`), where
+//! code that joins paths to `HOME` itself would use it as it is. Callers moving to this
+//! module take on that difference.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The platform whose folder layout applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,14 +126,26 @@ impl Folders {
         }
     }
 
-    /// Vapor's folders for this process's platform, environment, and file system.
+    /// Vapor's folders for this process's platform, environment, and file system, as
+    /// resolved the first time any caller asked.
     pub fn current() -> Option<Self> {
-        Self::resolve(
-            Platform::current(),
-            |name| std::env::var_os(name),
-            Path::exists,
-        )
+        static CURRENT: OnceLock<Option<Folders>> = OnceLock::new();
+        once(&CURRENT, || {
+            Self::resolve(
+                Platform::current(),
+                |name| std::env::var_os(name),
+                Path::exists,
+            )
+        })
     }
+}
+
+/// The value in `cell`, resolving it the first time.
+fn once(
+    cell: &OnceLock<Option<Folders>>,
+    resolve: impl FnOnce() -> Option<Folders>,
+) -> Option<Folders> {
+    cell.get_or_init(resolve).clone()
 }
 
 /// Where Vapor keeps its configuration, or `None` when that cannot be known.
@@ -228,6 +247,22 @@ mod tests {
             assert_eq!(folders.config, Path::new("/roaming/Vapor"));
             assert_eq!(folders.cache, Path::new("/local/Vapor"));
         }
+    }
+
+    #[test]
+    fn the_xdg_choice_is_made_once_and_kept() {
+        let cell = OnceLock::new();
+        let vars = || env(&[("HOME", "/home/user"), ("XDG_STATE_HOME", "/xdg/state")]);
+        let first = once(&cell, || {
+            Folders::resolve(Platform::Linux, vars(), nothing_exists)
+        });
+        // The old folder appears later; the folders already handed out do not move.
+        let old_exists = |p: &Path| p == Path::new("/home/user/.local/state/vapor");
+        let again = once(&cell, || {
+            Folders::resolve(Platform::Linux, vars(), old_exists)
+        });
+        assert_eq!(first, again);
+        assert_eq!(again.unwrap().state, Path::new("/xdg/state/vapor"));
     }
 
     #[test]

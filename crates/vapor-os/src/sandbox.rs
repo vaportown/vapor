@@ -5,10 +5,13 @@
 //! step fails, the program never runs and the error comes back; a helper is never left
 //! running unconfined.
 //!
-//! Every profile reads only the helper's own folder and the system's libraries, writes
-//! only the one writable folder it is given (if any), and cannot start another process.
+//! Every profile reads only the helper's own folder and the system's libraries and writes
+//! only the one writable folder it is given (if any). No profile lets the helper fork: it
+//! cannot start a second process. It may replace itself by `exec` with a program it can
+//! read, and that program runs under the same confinement.
 //! [`Profile::NoNetwork`] opens no socket. [`Profile::NetworkClient`] may connect out over
-//! TCP and UDP but may not bind or listen.
+//! TCP and UDP but may not bind or listen; it is refused until CI has qualified it
+//! ([`NETWORK_CLIENT_QUALIFIED`]).
 //!
 //! - macOS: `sandbox-exec` with a Seatbelt profile.
 //! - Linux on x86-64 and ARM64: Landlock for files, with a seccomp filter that allows a
@@ -16,7 +19,12 @@
 //! - Anywhere else: refused.
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Whether [`Profile::NetworkClient`] may be used. It stays off until a CI qualification
+/// shows, on each platform, that a helper under it cannot bind, listen, write outside its
+/// folder, or start a process; until then [`Confinement::new`] refuses it.
+pub const NETWORK_CLIENT_QUALIFIED: bool = false;
 
 /// What a confined helper may do beyond reading its folder and writing its writable one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,28 +45,72 @@ impl Profile {
     }
 }
 
-/// Where a confined helper may read and write.
-#[derive(Clone, Copy, Debug)]
-pub struct Confinement<'a> {
-    pub profile: Profile,
-    /// The helper's own folder, readable. Must be a resolved absolute path below `/`.
-    pub root: &'a Path,
-    /// The one folder the helper may write in, if any.
-    pub writable: Option<&'a Path>,
+/// Where a confined helper may read and write, checked when it is made.
+#[derive(Clone, Debug)]
+pub struct Confinement {
+    profile: Profile,
+    root: PathBuf,
+    writable: Option<PathBuf>,
+}
+
+impl Confinement {
+    /// A confinement under `profile` that reads `root` and writes only `writable`.
+    ///
+    /// `root` must be an absolute path to an existing folder other than `/`; it is
+    /// resolved, so `/usr/..` is refused as `/`. `writable`, when given, must be an
+    /// existing folder strictly inside the resolved root. A profile that is not
+    /// qualified on this platform is refused.
+    pub fn new(profile: Profile, root: &Path, writable: Option<&Path>) -> Result<Self, String> {
+        if profile == Profile::NetworkClient && !NETWORK_CLIENT_QUALIFIED {
+            return Err("the network_client sandbox profile is not qualified yet".into());
+        }
+        if !root.is_absolute() {
+            return Err("sandbox needs an absolute folder".into());
+        }
+        let root = std::fs::canonicalize(root).map_err(|e| format!("sandbox folder: {e}"))?;
+        if root.parent().is_none() || !root.is_dir() {
+            return Err("sandbox needs a folder of its own".into());
+        }
+        let writable = match writable {
+            None => None,
+            Some(dir) => {
+                let dir = std::fs::canonicalize(dir)
+                    .map_err(|e| format!("sandbox writable folder: {e}"))?;
+                if !dir.is_dir() || dir == root || !dir.starts_with(&root) {
+                    return Err("the sandbox's writable folder must be a folder inside it".into());
+                }
+                Some(dir)
+            }
+        };
+        Ok(Self {
+            profile,
+            root,
+            writable,
+        })
+    }
+
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// The resolved folder the helper reads.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The resolved folder the helper may write in, if any.
+    pub fn writable(&self) -> Option<&Path> {
+        self.writable.as_deref()
+    }
 }
 
 /// Confines this process as `confinement` says and replaces it with `program` and
 /// `args`. Returns only when that failed, with the reason; the program has not run.
-// Inlined so a caller that names one profile carries no code for the other.
-#[inline(always)]
 pub fn exec_confined(
-    confinement: &Confinement<'_>,
+    confinement: &Confinement,
     program: &str,
     args: &[String],
 ) -> Result<Infallible, String> {
-    if !confinement.root.is_absolute() || confinement.root.parent().is_none() {
-        return Err("sandbox needs a folder of its own".into());
-    }
     platform::exec(confinement, program, args)
 }
 
@@ -99,7 +151,7 @@ mod platform {
     use std::os::unix::process::CommandExt;
 
     pub(super) fn exec(
-        confinement: &Confinement<'_>,
+        confinement: &Confinement,
         program: &str,
         args: &[String],
     ) -> Result<Infallible, String> {
@@ -127,7 +179,7 @@ mod platform {
             "PACKAGE={}",
             confinement.root.to_str().ok_or("invalid package path")?
         ));
-        if let Some(data) = confinement.writable {
+        if let Some(data) = &confinement.writable {
             cmd.arg("-D").arg(format!(
                 "DATA={}",
                 data.to_str().ok_or("invalid data path")?
@@ -148,9 +200,8 @@ mod platform {
     use super::{Confinement, Infallible, Profile};
     use std::path::Path;
 
-    #[inline(always)]
     pub(super) fn exec(
-        confinement: &Confinement<'_>,
+        confinement: &Confinement,
         program: &str,
         args: &[String],
     ) -> Result<Infallible, String> {
@@ -176,7 +227,7 @@ mod platform {
             ],
         };
         for path in [
-            confinement.root,
+            confinement.root.as_path(),
             Path::new("/usr/bin"),
             Path::new("/bin"),
             Path::new("/lib"),
@@ -209,7 +260,7 @@ mod platform {
                 ))
                 .map_err(|e| e.to_string())?;
         }
-        if let Some(dir) = confinement.writable {
+        if let Some(dir) = &confinement.writable {
             let fd = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -256,7 +307,6 @@ mod platform {
 
         /// The system calls a helper under `profile` may make, with the rules that narrow
         /// some of them. Every other call fails with `EPERM`.
-        #[inline(always)]
         pub(crate) fn allowed(profile: Profile) -> Result<BTreeMap<i64, Vec<SeccompRule>>, String> {
             // Positive list for ordinary dynamically linked compute/file helpers. Network, process tracing,
             // signal delivery to peers, session escape and new kernel interfaces stay closed.
@@ -407,7 +457,6 @@ mod platform {
             Ok(allowed)
         }
 
-        #[inline(always)]
         pub(super) fn restrict(profile: Profile) -> Result<(), String> {
             let target = std::env::consts::ARCH
                 .try_into()
@@ -437,7 +486,7 @@ mod platform {
 mod platform {
     use super::{Confinement, Infallible};
 
-    pub(super) fn exec(_: &Confinement<'_>, _: &str, _: &[String]) -> Result<Infallible, String> {
+    pub(super) fn exec(_: &Confinement, _: &str, _: &[String]) -> Result<Infallible, String> {
         Err("native sandbox unavailable on this OS".into())
     }
 }
@@ -499,16 +548,80 @@ mod tests {
         assert!(!seatbelt(Profile::NoNetwork, true).contains("network"));
     }
 
+    /// A temporary folder holding a helper folder `root` and a folder beside it.
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp(label: &str) -> Temp {
+        let dir =
+            std::env::temp_dir().join(format!("vapor-os-sandbox-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("root/data")).unwrap();
+        std::fs::create_dir_all(dir.join("beside")).unwrap();
+        std::fs::write(dir.join("root/file"), "x").unwrap();
+        Temp(dir)
+    }
+
+    // These build confinements only. None calls exec_confined, so a broken check fails
+    // the test instead of replacing the test process.
     #[test]
-    fn a_root_folder_or_a_relative_one_is_refused_before_anything_runs() {
-        for root in ["/", "relative/folder", ""] {
-            let confinement = Confinement {
-                profile: Profile::NoNetwork,
-                root: Path::new(root),
-                writable: None,
-            };
-            let err = exec_confined(&confinement, "/usr/bin/true", &[]).unwrap_err();
-            assert_eq!(err, "sandbox needs a folder of its own", "{root:?}");
+    fn a_root_that_is_relative_missing_or_resolves_to_slash_is_refused() {
+        let t = temp("root");
+        for root in ["/", "/usr/..", "relative/folder", ""] {
+            let made = Confinement::new(Profile::NoNetwork, Path::new(root), None);
+            assert!(made.is_err(), "{root:?} was accepted");
+        }
+        let missing = t.0.join("missing");
+        assert!(Confinement::new(Profile::NoNetwork, &missing, None).is_err());
+        let file = t.0.join("root/file");
+        assert!(Confinement::new(Profile::NoNetwork, &file, None).is_err());
+    }
+
+    #[test]
+    fn a_writable_folder_must_be_an_existing_folder_inside_the_root() {
+        let t = temp("writable");
+        let root = t.0.join("root");
+        let refused = [
+            t.0.join("beside"),
+            root.clone(),
+            root.join("data/.."),
+            root.join("missing"),
+            root.join("file"),
+            PathBuf::from("/"),
+        ];
+        for writable in &refused {
+            let made = Confinement::new(Profile::NoNetwork, &root, Some(writable));
+            assert!(made.is_err(), "{writable:?} was accepted");
+        }
+        #[cfg(unix)]
+        {
+            // A link inside the root that leads out of it is judged by where it leads.
+            let link = root.join("out");
+            std::os::unix::fs::symlink(t.0.join("beside"), &link).unwrap();
+            assert!(Confinement::new(Profile::NoNetwork, &root, Some(&link)).is_err());
+        }
+        // The plugin host's shape: the root and its data folder, both resolved.
+        let made = Confinement::new(Profile::NoNetwork, &root, Some(&root.join("data"))).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(made.root(), resolved);
+        assert_eq!(made.writable(), Some(resolved.join("data").as_path()));
+        assert_eq!(made.profile(), Profile::NoNetwork);
+    }
+
+    #[test]
+    fn network_client_is_refused_until_qualified() {
+        let t = temp("client");
+        let made = Confinement::new(Profile::NetworkClient, &t.0.join("root"), None);
+        if NETWORK_CLIENT_QUALIFIED {
+            assert!(made.is_ok());
+        } else {
+            assert_eq!(
+                made.unwrap_err(),
+                "the network_client sandbox profile is not qualified yet"
+            );
         }
         assert_eq!(Profile::NoNetwork.as_str(), "no_network");
         assert_eq!(Profile::NetworkClient.as_str(), "network_client");

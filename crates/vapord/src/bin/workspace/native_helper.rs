@@ -34,10 +34,6 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         None
     };
     // Plugins and trigger commands never reach the network.
-    let confinement = Confinement {
-        profile: Profile::NoNetwork,
-        root: &root,
-        writable: data.as_deref(),
-    };
+    let confinement = Confinement::new(Profile::NoNetwork, &root, data.as_deref())?;
     match exec_confined(&confinement, program, argv)? {}
 }

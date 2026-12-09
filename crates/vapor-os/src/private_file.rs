@@ -22,6 +22,7 @@ pub enum Create {
 /// Creates the folder `path` readable only by this user. With `recursive`, missing parent
 /// folders are created the same way and a folder that is already there is accepted, as
 /// [`std::fs::DirBuilder::recursive`] does; folders that already existed keep their mode.
+/// A link at `path` is refused either way, even one that leads to a folder.
 pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -29,7 +30,14 @@ pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(recursive)
-            .create(path)
+            .create(path)?;
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a link is at the private folder's name",
+            ));
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -127,6 +135,19 @@ mod tests {
             is_private(&std::fs::metadata(&nested).unwrap()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn a_link_at_a_folder_name_is_refused_even_when_it_leads_to_a_folder() {
+        let root = temp("dirlink");
+        let real = root.0.join("real");
+        create_dir(&real, false).unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for recursive in [true, false] {
+            let err = create_dir(&link, recursive).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{recursive}");
+        }
     }
 
     #[test]

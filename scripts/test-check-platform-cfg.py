@@ -7,21 +7,39 @@ import sys
 import tempfile
 
 check = Path(__file__).resolve().with_name("check-platform-cfg.py")
+LEDGER = "scripts/platform-ledger.json"
 
 
-def run(files, ledger, *flags):
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def write(repo, files, ledger):
+    for name, body in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(body)
+    git(repo, "add", "-f", "--", *files)
+    if ledger is not None:
+        (repo / "scripts").mkdir(exist_ok=True)
+        (repo / LEDGER).write_text(json.dumps({"files": ledger}))
+        git(repo, "add", "-f", "--", LEDGER)
+
+
+def run(files, ledger, *flags, base=None):
+    """Check `files` with `ledger`; with `base`, a first commit holds (files, ledger) of the base."""
     with tempfile.TemporaryDirectory(prefix="vapor-platform-cfg-") as temp:
         repo = Path(temp)
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        for name, body in files.items():
-            (repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (repo / name).write_text(body)
-        subprocess.run(["git", "-C", str(repo), "add", "-f", "--", *files], check=True)
-        if ledger is not None:
-            (repo / "scripts").mkdir(exist_ok=True)
-            (repo / "scripts/platform-ledger.json").write_text(json.dumps({"files": ledger}))
+        git(repo, "init", "-q")
+        if base is not None:
+            write(repo, *base)
+            git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+            flags = (*flags, "--base", "HEAD")
+            for name in base[0]:
+                if name not in files:
+                    git(repo, "rm", "-q", "--", name)
+        write(repo, files, ledger)
         done = subprocess.run([sys.executable, "-I", str(check), *flags, str(repo)], capture_output=True, text=True)
-        written = repo / "scripts/platform-ledger.json"
+        written = repo / LEDGER
         return done, json.loads(written.read_text())["files"] if written.exists() else None
 
 
@@ -49,6 +67,24 @@ done, _ = run({**FILES, "crates/c/src/new.rs": "#[cfg(target_family = \"wasm\")]
 assert done.returncode == 1 and "crates/c/src/new.rs: 1 platform conditionals, the ledger allows 0" in done.stderr, done.stderr
 print("catches: a new file with a conditional")
 
+# Shapes a line-by-line count missed: a cfg split over lines (rustfmt's form for a long
+# all(...)), target_vendor, cfg! with its argument on the next line, and a build-script
+# alias with the cfg that uses it.
+ESCAPES = {
+    "crates/d/src/split.rs": '#[cfg(all(\n    target_os = "linux",\n    target_arch = "x86_64"\n))]\nfn f() {}\n',
+    "crates/d/src/vendor.rs": '#[cfg(target_vendor = "apple")]\nfn g() {}\n',
+    "crates/d/src/macro.rs": "let w = cfg!(\n    windows\n);\n",
+    "crates/d/build.rs": 'fn main() { println!("cargo:rustc-cfg=mac"); }\n',
+    "crates/d/src/alias.rs": "#[cfg(mac)]\nfn h() {}\n#[cfg(not(mac))]\nfn i() {}\n",
+}
+for name in ESCAPES:
+    done, _ = run({**FILES, name: ESCAPES[name], "crates/d/build.rs": ESCAPES["crates/d/build.rs"]}, EXACT)
+    assert done.returncode == 1 and f"{name}: " in done.stderr, (name, done.stderr)
+done, written = run({**FILES, **ESCAPES}, None, "--update")
+assert written == {**EXACT, "crates/d/src/split.rs": 1, "crates/d/src/vendor.rs": 1, "crates/d/src/macro.rs": 1,
+                   "crates/d/build.rs": 1, "crates/d/src/alias.rs": 2}, written
+print("catches: a cfg split over lines, target_vendor, cfg! over two lines, and a build-script alias")
+
 done, _ = run(FILES, {**EXACT, "crates/a/src/lib.rs": 3, "crates/gone.rs": 1})
 assert done.returncode == 1 and "crates/a/src/lib.rs: the ledger says 3, the code has 2" in done.stderr, done.stderr
 assert "crates/gone.rs: the ledger says 1, the code has 0" in done.stderr, done.stderr
@@ -67,3 +103,24 @@ assert done.returncode == 0 and written == EXACT, (done.stderr, written)
 done, _ = run(FILES, None)
 assert done.returncode == 1 and "the ledger allows 0" in done.stderr, done.stderr
 print("--update with no ledger records the counts; the check without one fails")
+
+# Against the base commit's ledger.
+RAISED = {**FILES, "crates/a/src/lib.rs": FILES["crates/a/src/lib.rs"] + "#[cfg(windows)]\n"}
+done, _ = run(RAISED, {**EXACT, "crates/a/src/lib.rs": 3}, base=(FILES, EXACT))
+assert done.returncode == 1 and "crates/a/src/lib.rs: the ledger says 3, above the base's 2" in done.stderr, done.stderr
+NEW = {**FILES, "crates/c/src/new.rs": "#[cfg(unix)]\n"}
+done, _ = run(NEW, {**EXACT, "crates/c/src/new.rs": 1}, base=(FILES, EXACT))
+assert done.returncode == 1 and "crates/c/src/new.rs: the ledger says 1, above the base's 0" in done.stderr, done.stderr
+print("catches against the base: a count raised by hand in the same commit, and a new name")
+
+LOWER = {**FILES, "crates/a/src/lib.rs": "#[cfg(unix)]\nfn a() {}\n"}
+done, _ = run(LOWER, {**EXACT, "crates/a/src/lib.rs": 1}, base=(FILES, EXACT))
+assert done.returncode == 0, done.stderr
+done, _ = run(LOWER, EXACT, base=(FILES, EXACT))
+assert done.returncode == 1 and "the ledger says 2, the code has 1" in done.stderr, done.stderr
+done, _ = run(FILES, EXACT, base=(FILES, None))
+assert done.returncode == 0 and "nothing to compare with" in done.stdout, done.stdout + done.stderr
+done = subprocess.run([sys.executable, "-I", str(check), "--base", "0" * 40, str(Path(__file__).resolve().parent.parent)],
+                      capture_output=True, text=True)
+assert done.returncode != 0 and "is not in this checkout" in done.stderr, done.stderr
+print("against the base: a lowered count passes once written down, a base without a ledger is skipped, a missing base fails")
