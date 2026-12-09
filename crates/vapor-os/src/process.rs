@@ -213,6 +213,27 @@ pub fn footprint_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// The CPU time the calling thread has used. `None` where the platform does not report
+/// it, or the clock cannot be read.
+pub fn thread_cpu_time() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        let secs = u64::try_from(now.tv_sec).ok()?;
+        let nanos = u32::try_from(now.tv_nsec).ok()?;
+        (rc == 0).then(|| Duration::new(secs, nanos))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// The resident set a Linux `/proc/<pid>/status` file reports, in bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn resident_bytes(status: &str) -> Option<u64> {
@@ -423,6 +444,14 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thread_cpu_clock_reads_and_never_goes_back() {
+        let first = thread_cpu_time();
+        let second = thread_cpu_time();
+        assert_eq!(first.is_some(), cfg!(unix));
+        assert!(second >= first);
+    }
 
     #[test]
     fn this_process_is_alive_and_impossible_pids_are_not() {

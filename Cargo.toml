@@ -22,6 +22,7 @@ members = [
     "crates/vapor-device",
     "crates/vapor-telemetry",
     "crates/vapor-update",
+    "crates/vapor-program",
     "crates/vapor-test-support",
 ]
 
@@ -107,6 +108,12 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.ring]
+opt-level = 2
+
+# QuickJS-NG's C sources: unoptimized, a 256 KiB stack limit holds only about twenty
+# levels of JavaScript recursion and a program's meter runs out several times slower.
+# The engine's assertions stay compiled in.
+[profile.dev.package.rquickjs-sys]
 opt-level = 2
 
 # Property tests spend most of their time in proptest's own random source and value

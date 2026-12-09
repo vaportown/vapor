@@ -1,0 +1,17 @@
+[package]
+name = "vapor-program"
+description = "Runs a mission's pure JavaScript step function on QuickJS-NG under deterministic limits. Library only: nothing calls it yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# QuickJS-NG 0.18.0, vendored in rquickjs-sys 0.15.0. Only `std` (error file names):
+# no loader, no macros, no async, no bindgen (the crate ships pre-generated bindings).
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+vapor-os = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

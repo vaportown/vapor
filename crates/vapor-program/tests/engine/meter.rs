@@ -1,0 +1,198 @@
+//! The deciding limits count the engine's own work: the same program and input give the
+//! same polls, peak bytes, kind, and output in every run, in fresh runtimes, and after any
+//! number of runtimes kept alive before them.
+
+use std::time::Duration;
+
+use vapor_program::{Engine, Function, Limits, Request, Run, RunKind, StepKind};
+
+use super::PLAIN_INPUT;
+
+/// The review's example: an honest loop that only CPU time limits made flaky.
+const LOOP: &str = "function step(state) {\n  let h = 0;\n  for (let i = 0; i < 1500000; i++) h = (h * 31 + i) | 0;\n  return { state: { ...state, h }, effects: [] };\n}";
+/// A fifteenth of that loop, which fits the scaled meter.
+const SHORT_LOOP: &str = "function step(state) {\n  let h = 0;\n  for (let i = 0; i < 100000; i++) h = (h * 31 + i) | 0;\n  return { state: { ...state, h }, effects: [] };\n}";
+/// Objects into an array and a Map, then a sort and a serialization.
+const BUILD: &str = "function step(state) {\n  const items = [];\n  const byKey = new Map();\n  for (let i = 0; i < 2000; i++) {\n    const item = { id: 'k' + ((i * 7919) % 2000), n: i };\n    items.push(item);\n    byKey.set(item.id, item);\n  }\n  items.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n  return { state: { first: items[0].id, size: byKey.size }, effects: [] };\n}";
+/// Close to the scaled heap limit: 3 MiB of strings kept live.
+const NEAR_HEAP: &str = "function step(state) {\n  const keep = [];\n  for (let i = 0; i < 48; i++) keep.push(String(i).padEnd(32 * 1024, '.'));\n  return { state: { n: keep.length }, effects: [] };\n}";
+
+fn request(source: &str) -> Request<'_> {
+    Request {
+        source,
+        function: Function::Step,
+        input: PLAIN_INPUT,
+    }
+}
+
+fn reading(run: &Run) -> (RunKind, u32, usize, Option<String>) {
+    (
+        run.kind,
+        run.polls,
+        run.peak_bytes,
+        run.output_sha256.clone(),
+    )
+}
+
+#[test]
+fn polls_and_peak_bytes_are_identical_across_repeated_runs() {
+    let mut engine = Engine::new(Limits::SCALED);
+    let kinds = [RunKind::StepLimit, RunKind::Ok, RunKind::Ok, RunKind::Ok];
+    for (source, kind) in [LOOP, SHORT_LOOP, BUILD, NEAR_HEAP].into_iter().zip(kinds) {
+        let first = reading(&engine.run_once(&request(source)));
+        assert_eq!(first.0, kind);
+        for _ in 0..2 {
+            assert_eq!(reading(&engine.run_once(&request(source))), first);
+        }
+        // A fresh engine reads the same.
+        assert_eq!(
+            reading(&Engine::new(Limits::SCALED).run_once(&request(source))),
+            first
+        );
+    }
+}
+
+#[test]
+fn the_review_loop_stops_one_poll_past_the_limit_every_time() {
+    let outcome = super::step(LOOP, PLAIN_INPUT);
+    assert_eq!(outcome.kind, StepKind::Run(RunKind::StepLimit));
+    for run in &outcome.runs {
+        assert_eq!(run.polls, Limits::SCALED.polls + 1);
+    }
+}
+
+#[test]
+fn a_second_run_after_many_kept_runtimes_reads_like_the_first() {
+    let mut engine = Engine::new(Limits::SCALED);
+    let first = reading(&engine.run_once(&request(NEAR_HEAP)));
+    assert_eq!(first.0, RunKind::Ok);
+    for _ in 0..40 {
+        engine.run_once(&request(
+            "function step(s) { return { state: s, effects: [] }; }",
+        ));
+    }
+    let kept = engine.retained();
+    assert_eq!(kept.runtimes, 41);
+    // Forty runtimes hold more than the heap limit between them, so a shared counter
+    // would have refused this run.
+    assert!(kept.bytes > Limits::SCALED.heap_bytes as u64, "{kept:?}");
+    let later = engine.run_step(&request(NEAR_HEAP));
+    assert_eq!(later.kind, StepKind::Run(RunKind::Ok));
+    assert_eq!(reading(&later.runs[0]), first);
+    assert_eq!(reading(&later.runs[1]), first);
+    assert_eq!(engine.retained().runtimes, 43);
+}
+
+#[test]
+fn retained_bytes_are_what_each_runtime_keeps_after_collection() {
+    let mut engine = Engine::new(Limits::SCALED);
+    let run = engine.run_once(&request(BUILD));
+    assert!(
+        run.retained_bytes > 0 && run.retained_bytes < run.peak_bytes,
+        "{run:?}"
+    );
+    assert_eq!(engine.retained().bytes, run.retained_bytes as u64);
+}
+
+#[test]
+fn a_regular_expression_spends_the_meter_too() {
+    let source = "function step(s) { return { state: { m: /^(a|aa)+$/.test('a'.repeat(22) + 'b') }, effects: [] }; }";
+    let outcome = super::step_with(
+        Limits {
+            polls: 10_000,
+            ..Limits::SCALED
+        },
+        source,
+        PLAIN_INPUT,
+    );
+    assert_eq!(outcome.kind, StepKind::Run(RunKind::Ok));
+    assert!(outcome.runs[0].polls > 1, "{:?}", outcome.runs[0]);
+    assert_eq!(outcome.runs[0].polls, outcome.runs[1].polls);
+}
+
+#[test]
+fn the_stack_limit_is_measured_from_the_same_depth_whatever_the_caller_depth() {
+    let source = "let depth = 0; function down(n) { depth = n; return down(n + 1) + 1; }\n\
+                  function step(s) { try { down(0); } catch (e) {} return { state: { depth }, effects: [] }; }";
+    let shallow = super::step(source, PLAIN_INPUT);
+    let deep = deep_call(200, source);
+    let depth = super::ok_output(&shallow)["state"]["depth"]
+        .as_u64()
+        .unwrap();
+    assert!(depth > 100, "{depth}");
+    assert_eq!(
+        super::ok_output(&deep)["state"]["depth"].as_u64(),
+        Some(depth)
+    );
+}
+
+#[inline(never)]
+fn deep_call(levels: u32, source: &str) -> vapor_program::StepOutcome {
+    let pad = std::hint::black_box([levels as u8; 512]);
+    if levels == 0 {
+        return super::step(source, PLAIN_INPUT);
+    }
+    let outcome = deep_call(levels - 1, source);
+    std::hint::black_box(pad);
+    outcome
+}
+
+thread_local! {
+    static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STILL_FOR: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// A CPU clock that stands still for `STILL_FOR` readings, then jumps a second a reading.
+fn stalling_clock() -> Option<Duration> {
+    let calls = CALLS.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    let still = STILL_FOR.with(|s| s.get());
+    Some(Duration::from_secs(calls.saturating_sub(still)))
+}
+
+#[test]
+fn a_backstop_in_either_run_is_a_backstop_and_never_nondeterministic() {
+    // The clock is read once when a run starts and once per poll, so one run of this
+    // program reads it `1 + polls` times; the meter makes that count exact.
+    let probe = Engine::new(Limits::SCALED)
+        .with_cpu_clock(stalling_clock)
+        .run_once(&request(LOOP));
+    assert_eq!(probe.kind, RunKind::StepLimit);
+    CALLS.with(|c| c.set(0));
+    STILL_FOR.with(|s| s.set(u64::from(probe.polls)));
+    let outcome = Engine::new(Limits::SCALED)
+        .with_cpu_clock(stalling_clock)
+        .run_step(&request(LOOP));
+    STILL_FOR.with(|s| s.set(u64::MAX));
+    assert_eq!(
+        outcome.runs[0].kind,
+        RunKind::StepLimit,
+        "{:?}",
+        outcome.runs[0]
+    );
+    assert_eq!(
+        outcome.runs[1].kind,
+        RunKind::Backstop,
+        "{:?}",
+        outcome.runs[1]
+    );
+    assert_eq!(outcome.kind, StepKind::Run(RunKind::Backstop));
+    assert!(outcome.output().is_none());
+}
+
+#[test]
+fn without_a_cpu_backstop_no_clock_is_read() {
+    fn never() -> Option<Duration> {
+        panic!("the clock was read")
+    }
+    let limits = Limits {
+        cpu_backstop: None,
+        ..Limits::SCALED
+    };
+    let outcome = Engine::new(limits)
+        .with_cpu_clock(never)
+        .run_step(&request(LOOP));
+    assert_eq!(outcome.kind, StepKind::Run(RunKind::StepLimit));
+}
