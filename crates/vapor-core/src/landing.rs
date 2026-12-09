@@ -22,13 +22,17 @@
 //!    for a draft, a pull request labelled [`HOLD_LABEL`], or a landing registered
 //!    to watch only.
 //!
+//! A cancelled landing whose own queued merge the forge took returns
+//! [`Effect::RecallMerge`] before it stops, so cancelling keeps the pull request
+//! from merging on its own.
+//!
 //! Every effect is safe to carry out twice, so the daemon carries the effects out
 //! before it stores the state: a crash between the two repeats them.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::{LandingPhase, TaskLanding};
+use vapor_proto::{LandingPhase, MergeRecall, TaskLanding};
 
 /// A head commit with no check after this long is never merged.
 pub const NO_CHECKS_SECS: u64 = 300;
@@ -40,6 +44,9 @@ pub const ADVISORY_SECS: u64 = 3 * 60 * 60;
 pub const MERGE_ATTEMPTS: u32 = 3;
 /// The label that keeps a pull request from being merged.
 pub const HOLD_LABEL: &str = "hold";
+/// The longest name [`sanitize_check_name`] returns, in bytes. A line typed into a
+/// session carries the whole name, so the daemon's line budget counts on this.
+pub const CHECK_NAME_MAX: usize = 80;
 
 const MERGED_KEY: &str = "merged";
 const ADVISORY_FAILED_KEY: &str = "advisory_failed";
@@ -178,6 +185,9 @@ pub enum Effect {
     /// Send the session one message. `key` is unique within the landing, so a
     /// message stored under it is sent once.
     Notify { key: String, kind: NotifyKind },
+    /// Withdraw the merge this landing queued, so the pull request does not merge
+    /// after the landing was cancelled. Always followed by [`Effect::Stop`].
+    RecallMerge,
     /// The landing is over: stop polling.
     Stop,
 }
@@ -232,6 +242,14 @@ pub struct LandingState {
     pub url: String,
     /// Whether to queue the merge. The daemon may change it between steps.
     pub merge: bool,
+    /// Whether the forge took a merge this landing queued. The daemon sets it
+    /// from what it stored when the forge answered.
+    #[serde(default)]
+    pub merge_queued: bool,
+    /// What became of that merge when the landing was cancelled. The daemon sets
+    /// it after it carried out [`Effect::RecallMerge`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall: Option<MergeRecall>,
     pub phase: LandingPhase,
     /// When the landing was registered, in seconds.
     pub created: u64,
@@ -283,6 +301,8 @@ impl LandingState {
             pr,
             url: url.to_owned(),
             merge,
+            merge_queued: false,
+            recall: None,
             phase: LandingPhase::Checking,
             created: now,
             head_sha: String::new(),
@@ -575,7 +595,13 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
         Observation::Cancelled if state.phase == LandingPhase::Advisory => {
             state.finish(LandingPhase::Merged, "", &mut out);
         }
-        Observation::Cancelled => state.finish(LandingPhase::Abandoned, "cancelled", &mut out),
+        Observation::Cancelled => {
+            // Only its own merge: one somebody else queued is theirs to withdraw.
+            if state.merge_queued {
+                out.push(Effect::RecallMerge);
+            }
+            state.finish(LandingPhase::Abandoned, "cancelled", &mut out);
+        }
         Observation::Poll {
             pr,
             checks,
@@ -648,13 +674,14 @@ fn number(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// A check name reduced to ASCII letters, digits, `.`, `_`, and `-`, at most 64
-/// bytes, for a file name or a line typed into a session. Never empty.
+/// A check name reduced to ASCII letters, digits, `.`, `_`, and `-`, at most
+/// [`CHECK_NAME_MAX`] bytes, for a file name or a line typed into a session.
+/// Never empty.
 #[must_use]
 pub fn sanitize_check_name(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
-        if out.len() >= 64 {
+        if out.len() >= CHECK_NAME_MAX {
             break;
         }
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
@@ -738,6 +765,7 @@ pub fn verify_step(
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
     let mut merges = 0;
     let mut stops = 0;
+    let mut recalls = 0;
     let mut keys = BTreeSet::new();
     for (index, effect) in effects.iter().enumerate() {
         match effect {
@@ -807,11 +835,30 @@ pub fn verify_step(
                     return Err(format!("the message {key} does not fit what was seen"));
                 }
             }
+            Effect::RecallMerge => {
+                recalls += 1;
+                if !matches!(seen, Observation::Cancelled) || !before.merge_queued {
+                    return Err("a merge was recalled that no cancel of this landing owns".into());
+                }
+                if !matches!(effects.get(index + 1), Some(Effect::Stop)) {
+                    return Err("a recalled merge did not end the landing".into());
+                }
+            }
             Effect::Stop => stops += 1,
         }
     }
     if merges > 1 {
         return Err("one step queued more than one merge".into());
+    }
+    // A cancel leaves the landing's own queued merge on the forge only when the
+    // pull request already merged.
+    let owed =
+        matches!(seen, Observation::Cancelled) && before.merge_queued && before.phase != Advisory;
+    if recalls != usize::from(owed) {
+        return Err("a cancel recalls the landing's queued merge exactly once".into());
+    }
+    if after.merge_queued != before.merge_queued || after.recall != before.recall {
+        return Err("a step changed what only the daemon records about the merge".into());
     }
     if stops != usize::from(after.phase.is_final()) {
         return Err("a landing stops exactly when it reaches a final phase".into());
@@ -1462,6 +1509,73 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_recalls_the_merge_the_landing_queued_and_no_other() {
+        let passing = [check("build", Bucket::Pass)];
+        let recalled = [Effect::RecallMerge, Effect::Stop];
+        // The landing queued the merge and the forge took it.
+        let mut s = new();
+        assert_eq!(
+            go(&mut s, poll(open(A), &passing, &["build"]), 1_010),
+            [queue(A)]
+        );
+        s.merge_queued = true;
+        let merging = s.clone();
+        assert_eq!(go(&mut s, Observation::Cancelled, 1_020), recalled);
+        assert_eq!((s.phase, s.detail.as_str()), (Abandoned, "cancelled"));
+        // Over: a second cancel recalls nothing.
+        assert!(go(&mut s, Observation::Cancelled, 1_021).is_empty());
+
+        // A new commit, or a check that failed after, leaves the merge on the forge.
+        let pending = [check("build", Bucket::Pending)];
+        let failing = [check("build", Bucket::Fail)];
+        for (pr, checks, phase) in [(open(B), &pending, Checking), (open(A), &failing, Failed)] {
+            let mut s = merging.clone();
+            go(&mut s, poll(pr, checks, &["build"]), 1_030);
+            assert_eq!(s.phase, phase);
+            assert_eq!(go(&mut s, Observation::Cancelled, 1_040), recalled);
+        }
+
+        // The forge refused the merge, so the daemon recorded none.
+        let mut s = new();
+        go(&mut s, poll(open(A), &passing, &["build"]), 1_010);
+        go(&mut s, Observation::MergeFailed { sha: A.into() }, 1_011);
+        assert_eq!(go(&mut s, Observation::Cancelled, 1_020), [Effect::Stop]);
+        // Somebody else queued the merge: it is theirs.
+        let mut s = new();
+        let theirs = PrView {
+            auto_merge: true,
+            ..open(A)
+        };
+        go(&mut s, poll(theirs, &passing, &["build"]), 1_010);
+        assert_eq!(s.phase, Merging);
+        assert_eq!(go(&mut s, Observation::Cancelled, 1_020), [Effect::Stop]);
+        // The pull request merged: nothing is left to recall.
+        let mut s = merging.clone();
+        let merged = PrView {
+            state: PrState::Merged,
+            ..open(A)
+        };
+        let running = [check("build", Bucket::Pass), check("docs", Bucket::Pending)];
+        go(&mut s, poll(merged, &running, &["build"]), 1_030);
+        assert_eq!(go(&mut s, Observation::Cancelled, 1_040), [Effect::Stop]);
+        assert_eq!(s.phase, Merged);
+
+        // The invariant check refuses a cancel that forgets the merge, and a
+        // recall nobody asked for.
+        let mut after = merging.clone();
+        after.phase = Abandoned;
+        let cancel = Observation::Cancelled;
+        assert!(verify_step(&merging, &cancel, &after, &[Effect::Stop]).is_err());
+        assert!(verify_step(&merging, &cancel, &after, &recalled).is_ok());
+        let mut unqueued = merging.clone();
+        unqueued.merge_queued = false;
+        let mut ended = unqueued.clone();
+        ended.phase = Abandoned;
+        assert!(verify_step(&unqueued, &cancel, &ended, &recalled).is_err());
+        assert!(verify_step(&merging, &Observation::ForgeError, &after, &recalled).is_err());
+    }
+
+    #[test]
     fn forge_errors_back_off_and_never_fail_a_landing() {
         let mut s = new();
         let pending = [check("build", Bucket::Pending)];
@@ -1543,7 +1657,12 @@ mod tests {
         assert_eq!(sanitize_check_name(""), "check");
         assert_eq!(sanitize_check_name("..."), "check");
         let long = sanitize_check_name(&"x".repeat(500));
-        assert_eq!(long.len(), 64);
+        assert_eq!(long.len(), CHECK_NAME_MAX);
+        // The name of this repository's longest check comes through whole.
+        assert_eq!(
+            sanitize_check_name("Fast (Linux fmt + clippy + unit + PBT + DST + budgets)"),
+            "Fast-Linux-fmt-clippy-unit-PBT-DST-budgets"
+        );
         assert_eq!(label("\u{1b}\n"), "a check");
         assert_eq!(label(&"y".repeat(100)).len(), 60);
     }

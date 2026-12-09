@@ -78,6 +78,8 @@ pub struct LandingReport {
     /// Merges the forge accepted.
     pub merges_queued: u32,
     pub merges_refused: u32,
+    /// Queued merges a cancel recalled.
+    pub merges_recalled: u32,
     pub forge_merged: bool,
     pub was_advisory: bool,
     pub pushes: u32,
@@ -300,6 +302,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         detail: String::new(),
         merges_queued: 0,
         merges_refused: 0,
+        merges_recalled: 0,
         forge_merged: false,
         was_advisory: false,
         pushes: 0,
@@ -388,7 +391,21 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     } else {
                         report.merges_queued += 1;
                         forge.auto_merge = true;
+                        // The daemon records the merge the forge took with the step.
+                        state.merge_queued = true;
                     }
+                }
+                Effect::RecallMerge => {
+                    assert!(
+                        matches!(seen, Observation::Cancelled) && before.merge_queued,
+                        "seed {seed}: recall without a cancel of a queued merge"
+                    );
+                    assert!(
+                        report.merges_queued > 0,
+                        "seed {seed}: recall of a merge the forge never took"
+                    );
+                    report.merges_recalled += 1;
+                    forge.auto_merge = false;
                 }
                 Effect::Notify { key, kind } => {
                     match kind {
@@ -457,6 +474,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             );
             if state.detail == "closed without merging" {
                 assert_eq!(forge.state, PrState::Closed, "seed {seed}");
+            }
+            // A cancelled landing leaves no merge of its own queued on the forge.
+            if state.detail == "cancelled" && state.merge_queued {
+                assert!(report.merges_recalled > 0, "seed {seed}: no recall");
+                assert!(!forge.auto_merge, "seed {seed}: the merge stayed queued");
             }
         }
         other => panic!("seed {seed}: ended in {other:?}"),

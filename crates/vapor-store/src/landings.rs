@@ -14,6 +14,9 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 pub const INBOX_CLAIM_SECS: u64 = 120;
 /// Messages older than this are deleted, whatever became of them.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+/// A wrapper session recorded as asking for its messages is forgotten after this
+/// long. The daemon records each one again when it next starts and the session asks.
+pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, phase, head_sha, merge_sha, \
     state_json, created, updated, next_poll";
@@ -471,6 +474,34 @@ impl VaporStore {
         Ok(changed > 0)
     }
 
+    /// Records that a wrapper session asks for its messages, and forgets those
+    /// last recorded more than [`INBOX_READER_KEEP_SECS`] ago.
+    pub fn inbox_reader_put(&self, wrapper_session: &str, now: u64) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            conn.execute(
+                "DELETE FROM session_inbox_readers WHERE seen < ?1",
+                &[now.saturating_sub(INBOX_READER_KEEP_SECS).into()],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO session_inbox_readers (wrapper_session, seen) \
+                 VALUES (?1, ?2)",
+                &[wrapper_session.into(), now.into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether a wrapper session was recorded as asking for its messages.
+    pub fn inbox_reader(&self, wrapper_session: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT 1 FROM session_inbox_readers WHERE wrapper_session = ?1",
+            &[wrapper_session.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Every stored message for one session record, the oldest first.
     pub fn inbox(&self, session: &str) -> Result<Vec<InboxRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -802,6 +833,22 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, ["kept", "new"]);
+    }
+
+    #[test]
+    fn a_wrapper_session_that_asked_for_messages_is_remembered() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        assert!(!store.inbox_reader("wrapper-1").unwrap());
+        store.inbox_reader_put("wrapper-1", 100).unwrap();
+        store.inbox_reader_put("wrapper-1", 200).unwrap();
+        assert!(store.inbox_reader("wrapper-1").unwrap());
+        assert!(!store.inbox_reader("wrapper-2").unwrap());
+        // A later put forgets the ones last recorded long before it.
+        store
+            .inbox_reader_put("wrapper-2", 201 + INBOX_READER_KEEP_SECS)
+            .unwrap();
+        assert!(!store.inbox_reader("wrapper-1").unwrap());
+        assert!(store.inbox_reader("wrapper-2").unwrap());
     }
 
     #[test]

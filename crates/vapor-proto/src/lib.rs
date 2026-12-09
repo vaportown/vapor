@@ -656,10 +656,38 @@ pub struct LandRequest {
     /// Queue the merge once the required checks pass. `false` only watches.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// The wrapper of the session that asked types the lines `vapord` holds for
+    /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub types_lines: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// What became of the merge a landing had queued when it was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeRecall {
+    /// The forge holds no queued merge for the pull request.
+    Recalled,
+    /// The pull request had merged before the merge could be recalled.
+    Merged,
+    /// The forge could not be asked, or refused. The merge may still be queued.
+    Failed,
+}
+
+impl MergeRecall {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recalled => "recalled",
+            Self::Merged => "merged",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One landing as `vapord` lists it.
@@ -684,6 +712,16 @@ pub struct LandingRecord {
     /// The session records registered on it, the newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+    /// A merge the landing queued is on the forge, as far as `vapord` knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_queued: bool,
+    /// What became of that merge when the landing was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_recall: Option<MergeRecall>,
+    /// The running session a line would go to has a wrapper that never asked
+    /// `vapord` for one, so the landing's lines reach nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_message: bool,
     pub created_at_secs: u64,
     pub updated_at_secs: u64,
 }
@@ -2254,11 +2292,12 @@ mod tests {
             "session_id": "wrapper-1"
         }))
         .unwrap();
-        assert!(request.merge);
+        assert!(request.merge && !request.types_lines);
         assert_eq!(request.session_id, Some(SessionId("wrapper-1".into())));
         assert_eq!(request.task_id, None);
         let encoded = serde_json::to_value(&request).unwrap();
         assert_eq!(encoded.get("task_id"), None);
+        assert_eq!(encoded.get("types_lines"), None);
         assert_eq!(
             serde_json::from_value::<LandRequest>(encoded).unwrap(),
             request
@@ -2277,12 +2316,18 @@ mod tests {
                 merge: true,
                 head_sha: Some("0123abcd".into()),
                 sessions: vec!["record-1".into()],
+                merge_queued: false,
+                merge_recall: Some(MergeRecall::Recalled),
+                cannot_message: true,
                 created_at_secs: 10,
                 updated_at_secs: 20,
             },
             created: true,
         };
         let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["landing"]["merge_recall"], "recalled");
+        assert_eq!(encoded["landing"]["cannot_message"], true);
+        assert_eq!(encoded["landing"].get("merge_queued"), None);
         assert_eq!(encoded["landing"]["phase"], "failed");
         assert_eq!(encoded["landing"]["detail"], "build failed");
         assert_eq!(encoded["landing"]["pr"], 84);
