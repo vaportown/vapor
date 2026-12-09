@@ -13,5 +13,9 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-os = { workspace = true }
 
+[build-dependencies]
+# Only for the target triple a build script is given; see build.rs.
+vapor-os = { workspace = true }
+
 [dev-dependencies]
 proptest = { workspace = true }

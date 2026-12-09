@@ -28,8 +28,8 @@ const LONG_RUN: &[&str] = &[
     "stack::each_recorded_depth_is_what_a_program_observes",
 ];
 
-/// The command in `scripts/check-budgets.sh` that runs them.
-const RUN_LINE: &str = "--test engine --quiet -- --ignored";
+/// The command in `scripts/check-budgets.sh` that runs them, as the whole line.
+const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored";
 
 /// `module::name` for every test marked `#[ignore` in the `.rs` files of `dir`.
 fn ignored_in(dir: &Path, module_of: impl Fn(&str) -> String) -> BTreeSet<String> {

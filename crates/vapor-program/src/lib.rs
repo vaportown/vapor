@@ -122,8 +122,7 @@ pub const ENGINE_OPT_LEVEL: &str = "z";
 /// - this crate's Rust optimisation level, read from the build, and whether debug
 ///   assertions are on: Rust frames of this crate and the engine's bindings sit between
 ///   the stack top and the program, so they change how deep a program can go;
-/// - `cc-`: a hash of the C compiler as this crate's build script finds it (the
-///   compiler's `--version` line and the `CC` and `CFLAGS` variables it reads); see
+/// - `cc-`: a hash of the C compiler as this crate's build script finds it; see
 ///   [`engine_c_compiler`];
 /// - `stack-`: a hash of how deep seven native recursion paths get before their stack
 ///   overflow is caught, under [`Limits::PRODUCTION`]; see [`stack_depths`].
@@ -149,7 +148,7 @@ pub fn build_id() -> &'static str {
             "quickjs-ng-0.18.0/{}/{}/cc-{}/stack-{}",
             vapor_os::process::target(),
             rust_profile(),
-            short_hash(engine_c_compiler()),
+            engine_c_compiler(),
             short_hash(&depths)
         )
     })
@@ -170,10 +169,32 @@ pub fn stack_depths() -> &'static [(&'static str, u64)] {
     })
 }
 
-/// The C compiler as this crate's build script found it: its `--version` line, and the
-/// `CC` and `CFLAGS` variables set for the build.
+/// A hash of the C compiler as this crate's build script found it: the compiler's
+/// `--version` line and the `CC` and `CFLAGS` variables the C build reads. Only the hash
+/// is built in; the values themselves never reach the binary.
 pub fn engine_c_compiler() -> &'static str {
-    env!("VAPOR_PROGRAM_CC")
+    CC_HASH
+}
+
+const CC_HASH: &str = env!("VAPOR_PROGRAM_CC_HASH");
+const _: () = assert!(
+    is_hex12(CC_HASH),
+    "the build script passes a 12-character hash only"
+);
+
+const fn is_hex12(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 12 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn short_hash(text: &str) -> String {

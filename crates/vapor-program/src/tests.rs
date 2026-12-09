@@ -225,7 +225,8 @@ fn the_build_id_names_the_rust_profile_the_compiler_and_the_stack_fingerprint() 
         format!("/rust-opt-{level}/")
     };
     assert!(id.contains(&profile), "{id}");
-    let compiler = crate::short_hash(crate::engine_c_compiler());
+    let compiler = crate::engine_c_compiler();
+    assert!(crate::is_hex12(compiler), "{compiler}");
     assert!(id.contains(&format!("/cc-{compiler}/")), "{id}");
     let depths: String = crate::stack_depths()
         .iter()
