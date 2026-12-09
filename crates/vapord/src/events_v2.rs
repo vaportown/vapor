@@ -438,6 +438,34 @@ fn started_by_trigger(
     })
 }
 
+/// Records a claim for an earned reset the daemon honoured as a person's, with the
+/// handler that served it and what came of it.
+pub(crate) fn record_reset_claimed_by_person(
+    state: &DaemonState,
+    response: &vapor_proto::ClaimResetResponse,
+) {
+    if let Some((subject, refs)) = harness_target(&response.account_id.0) {
+        let draft = Draft {
+            event_type: "harness.reset.claimed",
+            subject,
+            refs,
+            time: None,
+            data: serde_json::json!({
+                "by": "person",
+                "source": response.source,
+                "status": response.status,
+            }),
+        };
+        append_drafts(
+            state,
+            vec![draft],
+            Origin::INTERNAL,
+            Some(&state.event_log().deadline()),
+            None,
+        );
+    }
+}
+
 /// Records that a harness was removed from the pool.
 pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
     if let Some((subject, refs)) = harness_target(&id.0) {

@@ -25,6 +25,7 @@ use vapor_proto::{
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
     RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
 };
+use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::events_v2::HostRule;
 pub use crate::state::RoutingStatus;
@@ -567,15 +568,64 @@ async fn local_probe_usage(
     Ok(Json(state.local_snapshot().await))
 }
 
+/// Who asked for a claim. A person's own command says so (`?by=person`); any other
+/// request, an older client's included, is unattended, which redeems at most one credit
+/// per limit window.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ClaimResetQuery {
+    by: Option<String>,
+    /// The session a claim was asked from, if any.
+    session: Option<String>,
+}
+
+/// Who a claim is from, read the stricter way: a person's only when the request says
+/// `by=person` and nothing in it names a session (a `session` in the query, or a wrapper
+/// or session token this daemon issued). Anything else is unattended.
+///
+/// This guards against a faulty or repeated automatic claim. It does not authenticate a
+/// person: any program running as the user can ask for a claim, as it always could.
+fn claim_requester(by: Option<&str>, names_a_session: bool) -> ClaimRequester {
+    if by == Some("person") && !names_a_session {
+        ClaimRequester::Person
+    } else {
+        ClaimRequester::Unattended
+    }
+}
+
+/// Whether a request names a session: a `session` in its query, or a wrapper or session
+/// token this daemon issued.
+fn names_a_session(
+    state: &DaemonState,
+    query: &ClaimResetQuery,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    query.session.is_some()
+        || headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|token| state.tokens().resolve(token.trim()))
+            .is_some_and(|writer| writer != crate::tokens::Writer::Person)
+}
+
 async fn claim_reset(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ClaimResetQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
-    state
-        .claim_reset(&AccountId(id))
+    let requester = claim_requester(
+        query.by.as_deref(),
+        names_a_session(&state, &query, &headers),
+    );
+    let response = state
+        .claim_reset(&AccountId(id), requester)
         .await
-        .map(Json)
-        .map_err(internal_error)
+        .map_err(internal_error)?;
+    if requester == ClaimRequester::Person {
+        crate::events_v2::record_reset_claimed_by_person(&state, &response);
+    }
+    Ok(Json(response))
 }
 
 async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
@@ -867,6 +917,30 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_claim_that_says_a_person_asked_and_names_no_session_is_a_persons() {
+        // An older client sends no `by`: its claims count as unattended.
+        assert_eq!(claim_requester(None, false), ClaimRequester::Unattended);
+        assert_eq!(claim_requester(Some(""), false), ClaimRequester::Unattended);
+        assert_eq!(
+            claim_requester(Some("session"), false),
+            ClaimRequester::Unattended
+        );
+        assert_eq!(
+            claim_requester(Some("Person"), false),
+            ClaimRequester::Unattended
+        );
+        assert_eq!(
+            claim_requester(Some("person"), false),
+            ClaimRequester::Person
+        );
+        // Anything that names a session wins over the mark.
+        assert_eq!(
+            claim_requester(Some("person"), true),
+            ClaimRequester::Unattended
+        );
+    }
     use crate::rex_client::{RexClient, RexSpawnResult};
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, Sender, channel};

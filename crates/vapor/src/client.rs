@@ -1210,16 +1210,49 @@ impl VaporClient {
         }
     }
 
-    /// Requests an earned-reset claim for `account_id` (`POST /v1/accounts/{id}/claim-reset`).
+    /// Requests an earned-reset claim for `account_id` (`POST /v1/accounts/{id}/claim-reset`)
+    /// with no person asking, as a session does at a limit. The daemon redeems at most one
+    /// credit per limit window for such a claim.
     ///
     /// In standalone mode or when `vapord` is unreachable, returns a `ClaimResetResponse`
     /// with `ClaimResetStatus::Unavailable` and reason `"vapord daemon not reachable"`.
     pub async fn claim_reset(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
+        self.claim_reset_as(account_id, "").await
+    }
+
+    /// Requests an earned-reset claim that a person asked for, with
+    /// `vapor harness claim-reset`. Inside a session (`VAPOR_SESSION_ID` set) the claim
+    /// names the session instead and counts as unattended: this marks a person's request
+    /// so a repeated automatic claim is refused; it does not authenticate the person.
+    pub async fn claim_reset_by_person(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<ClaimResetResponse, String> {
+        let session = std::env::var(crate::swap::SESSION_ID_ENV).ok();
+        self.claim_reset_asked_from(account_id, session.as_deref())
+            .await
+    }
+
+    /// [`Self::claim_reset_by_person`] asked from inside `session`, or from outside any.
+    pub async fn claim_reset_asked_from(
+        &self,
+        account_id: &AccountId,
+        session: Option<&str>,
+    ) -> Result<ClaimResetResponse, String> {
+        self.claim_reset_as(account_id, &person_claim_query(session))
+            .await
+    }
+
+    async fn claim_reset_as(
+        &self,
+        account_id: &AccountId,
+        query: &str,
+    ) -> Result<ClaimResetResponse, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(self.unavailable_claim_reset(account_id));
         };
         let path = format!(
-            "/v1/accounts/{}/claim-reset",
+            "/v1/accounts/{}/claim-reset{query}",
             encode_path_segment(&account_id.0)
         );
         match self.req_async(ep, "POST", &path, None).await {
@@ -2078,6 +2111,7 @@ impl VaporClient {
             provider,
             status: ClaimResetStatus::Unavailable,
             reason: Some("vapord daemon not reachable".to_string()),
+            reason_code: None,
             claim_url: None,
             source: "local".to_string(),
         }
@@ -2422,6 +2456,15 @@ async fn exchange_https(
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+}
+
+/// The query of a claim a person asked for: `by=person`, unless it is asked from inside
+/// the session `session`, which it names instead.
+fn person_claim_query(session: Option<&str>) -> String {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(session) => format!("?session={}", encode_path_segment(session)),
+        None => "?by=person".to_string(),
+    }
 }
 
 fn build_http_request(
@@ -2769,6 +2812,13 @@ mod tests {
     use vapor_proto::{
         AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
     };
+
+    #[test]
+    fn a_claim_asked_from_inside_a_session_names_it_and_carries_no_person_mark() {
+        assert_eq!(person_claim_query(None), "?by=person");
+        assert_eq!(person_claim_query(Some(" ")), "?by=person");
+        assert_eq!(person_claim_query(Some("s-1")), "?session=s-1");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3313,7 +3363,7 @@ exit 1
         // Sixteen v1 requests, and the GET /v2/meta a lifecycle report asks first: this
         // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
-            for _ in 0..17 {
+            for _ in 0..18 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -3361,12 +3411,25 @@ exit 1
                         revoked_leases: 1,
                     };
                     ("200 OK", serde_json::to_string(&resp).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset?by=person ")
+                {
+                    let resp = ClaimResetResponse {
+                        account_id: AccountId("codex:a".into()),
+                        provider: ProviderKind::Codex,
+                        status: ClaimResetStatus::Restored,
+                        reason: None,
+                        reason_code: None,
+                        claim_url: None,
+                        source: "person".into(),
+                    };
+                    ("200 OK", serde_json::to_string(&resp).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset ") {
                     let resp = ClaimResetResponse {
                         account_id: AccountId("codex:a".into()),
                         provider: ProviderKind::Codex,
                         status: ClaimResetStatus::Restored,
                         reason: Some("redeemed earned reset".into()),
+                        reason_code: None,
                         claim_url: None,
                         source: "native:codex".into(),
                     };
@@ -3472,6 +3535,12 @@ exit 1
             .unwrap();
         assert_eq!(claim.status, ClaimResetStatus::Restored);
         assert_eq!(claim.source, "native:codex");
+        // A person's command says so; a session's claim carries nothing.
+        let by_person = client
+            .claim_reset_asked_from(&AccountId("codex:a".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(by_person.source, "person");
 
         let plugins = client.list_plugins().await.unwrap();
         assert_eq!(plugins.len(), 1);

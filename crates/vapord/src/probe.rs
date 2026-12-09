@@ -1527,7 +1527,13 @@ fi
             "an undated cache must not override the new payer's first meter"
         );
         fs::write(profile.join("status"), r#"{"loggedIn":false}"#).unwrap();
-        let declined = state.claim_reset(&native.id).await.unwrap();
+        let declined = state
+            .claim_reset(
+                &native.id,
+                vapor_providers::codex_rpc::ClaimRequester::Unattended,
+            )
+            .await
+            .unwrap();
         assert_eq!(declined.status, vapor_proto::ClaimResetStatus::Unavailable);
         assert_eq!(declined.source, "native:claude-browser");
         // Even a repeated hold with the same reason supersedes an earlier unhold.

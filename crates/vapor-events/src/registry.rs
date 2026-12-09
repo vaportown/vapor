@@ -125,6 +125,7 @@ pub const FAMILIES: &[Family] = &[
             live(state("harness.usage.observed")),
             live(fact("harness.limit.reached")),
             fact("harness.limit.reset"),
+            fact("harness.reset.claimed"),
             live(fact("harness.reset_eligible")),
             live(fact("harness.lease.acquired")),
             live(fact("harness.lease.released")),
