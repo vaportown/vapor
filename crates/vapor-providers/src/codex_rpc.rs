@@ -526,13 +526,19 @@ pub enum ClaimRequester {
     Unattended,
 }
 
-/// Why an unattended claim redeemed nothing: a credit was spent on this account's window
-/// before it reset.
-pub const ALREADY_SPENT_ON_THIS_WINDOW: &str =
-    "an earned reset was redeemed for this limit window already";
+/// Why an unattended claim for `account_id` redeemed nothing: a credit was spent on its
+/// window before it reset. It names the command a person runs to redeem another, for a
+/// caller that shows the daemon's reason as it is.
+pub fn already_spent_on_this_window(account_id: &str) -> String {
+    format!(
+        "an earned reset was redeemed for this limit window already; to redeem another, run \
+         `vapor harness claim-reset {account_id}` in your own terminal, outside a session"
+    )
+}
 
-/// The furthest ahead a reset time from the provider is believed: a weekly window's length.
-pub const RESTORED_UNTIL_MAX_SECS: u64 = 7 * 86_400;
+/// The furthest ahead of the re-read a reset time from the provider is believed: a weekly
+/// window's length and an hour, so a weekly window the reset restarts is kept.
+pub const RESTORED_UNTIL_MAX_SECS: u64 = 7 * 86_400 + 3_600;
 
 /// When the window a confirmed reset opened ends, from the provider's reading right after
 /// the reset (`verified`): the reset time of the window the limit was on in `before`, and
@@ -567,7 +573,8 @@ pub fn claim_codex_reset_sync(
     timeout: Duration,
     requester: ClaimRequester,
 ) -> Result<CodexClaimOutcome, String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let _lock = JournalLockGuard::acquire(journal_path, deadline)?;
     let mut journal = ResetJournal::load(journal_path)?;
     if requester == ClaimRequester::Unattended
@@ -575,7 +582,7 @@ pub fn claim_codex_reset_sync(
     {
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotClaimed,
-            reason: Some(ALREADY_SPENT_ON_THIS_WINDOW.to_string()),
+            reason: Some(already_spent_on_this_window(account_id)),
             reason_code: Some(ClaimResetReason::SpentOnThisWindow),
             updated_usage: None,
             idempotency_key: None,
@@ -681,7 +688,12 @@ pub fn claim_codex_reset_sync(
                 );
                 journal.mark_restored_until(
                     &idempotency_key,
-                    restored_until(&reading.usage, &verified.usage, observed_at_secs),
+                    // Measured from the re-read, after the lock wait and the consume.
+                    restored_until(
+                        &reading.usage,
+                        &verified.usage,
+                        observed_at_secs + started.elapsed().as_secs(),
+                    ),
                 );
                 journal.save_atomic(journal_path)?;
                 Ok(CodexClaimOutcome {
@@ -1107,9 +1119,11 @@ impl ResetJournal {
             .iter()
             .filter(|entry| entry.account_id == account_id && entry.may_have_spent())
             .any(|entry| match entry.restored_until_secs {
+                // The time was measured from the re-read, which comes after the recorded
+                // time by the lock wait and the consume: an hour more covers them.
                 Some(until)
                     if until > entry.updated_at_secs
-                        && until - entry.updated_at_secs <= RESTORED_UNTIL_MAX_SECS =>
+                        && until - entry.updated_at_secs <= RESTORED_UNTIL_MAX_SECS + 3_600 =>
                 {
                     now_secs < until
                 }
@@ -1990,7 +2004,15 @@ for line in sys.stdin:
         // The provider reports the limit again at once and holds another credit.
         let again = claim(observed + 5, ClaimRequester::Unattended);
         assert_eq!(again.status, ClaimResetStatus::NotClaimed);
-        assert_eq!(again.reason.as_deref(), Some(ALREADY_SPENT_ON_THIS_WINDOW));
+        assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        // A caller that shows only the daemon's reason still learns how to claim by hand.
+        assert!(
+            again
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("`vapor harness claim-reset codex:a`")),
+            "{again:?}"
+        );
         assert_eq!(consumes(&count), 1);
         let entries = ResetJournal::load(&journal).unwrap().entries;
         assert_eq!(entries[0].restored_until_secs, Some(resets));
@@ -2035,6 +2057,37 @@ for line in sys.stdin:
         let answering = flapping_codex(&dir, &count, observed + 60, observed + 3_600, false);
         let again = claim(&answering, observed + 5).expect("claim runs");
         assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        assert_eq!(consumes(&count), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restarted_weekly_window_keeps_its_time_and_blocks_a_claim_after_six_hours() {
+        let dir = unique_temp_dir("claim-weekly");
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        // The reset restarts a weekly window: it ends a week after the re-read.
+        let resets = observed + 7 * 86_400 + 30;
+        let bin = flapping_codex(&dir, &count, observed + 60, resets, false);
+        let claim = |at: u64| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                at,
+                Duration::from_secs(5),
+                ClaimRequester::Unattended,
+            )
+            .expect("claim runs")
+        };
+        assert_eq!(claim(observed).status, ClaimResetStatus::Restored);
+        let entries = ResetJournal::load(&journal).unwrap().entries;
+        assert_eq!(entries[0].restored_until_secs, Some(resets));
+        let later = claim(observed + AUTO_CLAIM_COOLDOWN_SECS + 1);
+        assert_eq!(later.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
         assert_eq!(consumes(&count), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2112,10 +2165,17 @@ for line in sys.stdin:
             restored_until(&before, &after(Some(now + RESTORED_UNTIL_MAX_SECS)), now),
             Some(now + RESTORED_UNTIL_MAX_SECS)
         );
+        // A weekly window the reset restarts, read a few seconds after the claim began.
+        let weekly = now + 7 * 86_400 + 30;
+        assert_eq!(
+            restored_until(&before, &after(Some(weekly)), now),
+            Some(weekly)
+        );
         for unusable in [
             Some(now),
             Some(now - 1),
             Some(0),
+            Some(now + RESTORED_UNTIL_MAX_SECS + 1),
             Some(now + 8 * 86_400),
             None,
         ] {

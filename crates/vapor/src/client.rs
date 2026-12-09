@@ -1229,7 +1229,17 @@ impl VaporClient {
         account_id: &AccountId,
     ) -> Result<ClaimResetResponse, String> {
         let session = std::env::var(crate::swap::SESSION_ID_ENV).ok();
-        self.claim_reset_as(account_id, &person_claim_query(session.as_deref()))
+        self.claim_reset_asked_from(account_id, session.as_deref())
+            .await
+    }
+
+    /// [`Self::claim_reset_by_person`] asked from inside `session`, or from outside any.
+    pub async fn claim_reset_asked_from(
+        &self,
+        account_id: &AccountId,
+        session: Option<&str>,
+    ) -> Result<ClaimResetResponse, String> {
+        self.claim_reset_as(account_id, &person_claim_query(session))
             .await
     }
 
@@ -3527,7 +3537,7 @@ exit 1
         assert_eq!(claim.source, "native:codex");
         // A person's command says so; a session's claim carries nothing.
         let by_person = client
-            .claim_reset_by_person(&AccountId("codex:a".into()))
+            .claim_reset_asked_from(&AccountId("codex:a".into()), None)
             .await
             .unwrap();
         assert_eq!(by_person.source, "person");

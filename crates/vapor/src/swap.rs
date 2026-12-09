@@ -3555,7 +3555,9 @@ mod tests {
         );
         // Any other answer is not this notice.
         // The code decides, not the wording; any other code is not this notice.
-        resp.reason = Some(vapor_providers::codex_rpc::ALREADY_SPENT_ON_THIS_WINDOW.into());
+        resp.reason = Some(vapor_providers::codex_rpc::already_spent_on_this_window(
+            "codex:a",
+        ));
         resp.reason_code = Some(vapor_proto::ClaimResetReason::Other);
         assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
         resp.reason_code = None;
