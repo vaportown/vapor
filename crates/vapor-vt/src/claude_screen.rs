@@ -572,45 +572,83 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
 /// varies with the subscription. Only the final numbered menu is read, so quoted refusal
 /// text and the wording of a payment offer cannot trigger it.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
+    model_limit_heading(lines).is_some()
+}
+
+/// The model a limit stopped, as Claude's model-limit menu names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitedModel {
+    /// The menu's heading names the model: `You've hit your Fable limit`.
+    Named(String),
+    /// Older clients say `You've hit your limit for this model.` and name none.
+    Unnamed,
+}
+
+/// Rows above the choices that the menu's heading is read from: a narrow window wraps it.
+const HEADING_ROWS: usize = 3;
+
+/// Longest model name read from a heading. Claude Code names a family (`Fable`, `Opus`).
+const MODEL_NAME_CHARS: usize = 24;
+
+/// The model a Claude model-limit menu at the foot of the screen names, read only from
+/// the block right above its choices. `None` when the screen does not end in that menu.
+pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
+    let heading = model_limit_heading(lines)?;
+    let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+    let text = rows
+        .iter()
+        .map(|row| row.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(
+        text.split_once("hit your ")
+            .and_then(|(_, rest)| rest.split_once(" limit"))
+            .map(|(name, _)| name)
+            .filter(|name| {
+                name.chars().count() <= MODEL_NAME_CHARS
+                    && name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-'))
+            })
+            .map_or(LimitedModel::Unnamed, |name| {
+                LimitedModel::Named(name.to_string())
+            }),
+    )
+}
+
+/// The block of rows right above Claude's model-limit choices (empty when there is none),
+/// when the screen ends in that menu.
+fn model_limit_heading(lines: &[String]) -> Option<&[String]> {
     const HINT: &str = "Enter to confirm · Esc to cancel";
     const STOP: &str = "Stop and wait for limit to reset";
     const WAIT: &str = "Wait here, then continue automatically at";
-    let Some(last) = lines.iter().rposition(|l| !is_blank(l)) else {
-        return false;
-    };
+    let last = lines.iter().rposition(|l| !is_blank(l))?;
     if !HINT.ends_with(lines[last].trim()) {
-        return false;
+        return None;
     }
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
     let tail = &lines[last.saturating_sub(23)..=last];
     let mut blocks = tail.rsplit(|l| is_blank(l)).filter(|b| !b.is_empty());
     let compact = |s: &str| s.split_whitespace().collect::<String>();
-    let Some(footer) = blocks.next() else {
-        return false;
-    };
+    let footer = blocks.next()?;
     if compact(&footer.join(" ")) != compact(HINT) {
-        return false;
+        return None;
     }
-    let Some(block) = blocks.next() else {
-        return false;
-    };
+    let block = blocks.next()?;
     let mut choices: Vec<LimitChoice> = Vec::with_capacity(3);
     for line in block {
-        let Some((row, number)) = limit_choice(line) else {
-            return false;
-        };
+        let (row, number) = limit_choice(line)?;
         if let Some(number) = number {
             if number != choices.len() + 1 || number > 3 {
-                return false;
+                return None;
             }
             choices.push(row);
         } else {
-            let Some(previous) = choices.last_mut() else {
-                return false;
-            };
+            let previous = choices.last_mut()?;
             if row.selected {
-                return false;
+                return None;
             }
             if line.starts_with(char::is_whitespace) {
                 previous.label.push(' ');
@@ -619,15 +657,16 @@ pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
         }
     }
     let [first, second, third] = choices.as_slice() else {
-        return false;
+        return None;
     };
-    first.column == second.column
+    (first.column == second.column
         && second.column == third.column
         && compact(&first.label) == compact(STOP)
         && compact(&second.label)
             .strip_prefix(&compact(WAIT))
             .is_some_and(|time| !time.is_empty())
-        && choices.iter().filter(|choice| choice.selected).count() == 1
+        && choices.iter().filter(|choice| choice.selected).count() == 1)
+        .then(|| blocks.next().unwrap_or(&[]))
 }
 
 /// Rows of the screen's tail the older limit menu is looked for in.
@@ -1395,6 +1434,65 @@ mod tests {
         quoted.extend_from_slice(&["", RULE, "❯ ", RULE]);
         assert!(!model_limit_menu(&screen(&quoted)));
         assert!(!model_limit_menu(&[]));
+    }
+
+    #[test]
+    fn the_model_limit_menu_names_the_model_its_heading_names() {
+        // spec[verify session.rotation.none-left]
+        let menu = |heading: &[&str]| {
+            let mut rows = heading.to_vec();
+            rows.extend_from_slice(&[
+                "",
+                " ❯ 1. Stop and wait for limit to reset",
+                "   2. Wait here, then continue automatically at 10pm",
+                "   3. Switch to usage credits",
+                "",
+                " Enter to confirm · Esc to cancel",
+            ]);
+            limited_model(&screen(&rows))
+        };
+        let named = |name: &str| Some(LimitedModel::Named(name.to_string()));
+        // Claude Code 2.1.340 builds the heading from the model's name.
+        assert_eq!(menu(&["  You've hit your Fable limit"]), named("Fable"));
+        assert_eq!(
+            menu(&["  You’ve hit your Opus limit · resets Mon 7pm"]),
+            named("Opus")
+        );
+        assert_eq!(
+            menu(&["⏺ Earlier reply.", "", "  You've hit your Sonnet limit."]),
+            named("Sonnet")
+        );
+        // A narrow window wraps the heading.
+        assert_eq!(
+            menu(&["  You've hit your", "  Fable limit"]),
+            named("Fable")
+        );
+        // Older clients do not name the model.
+        assert_eq!(
+            menu(&["  You've hit your limit for this model."]),
+            Some(LimitedModel::Unnamed)
+        );
+        for heading in [
+            "  You've hit your usage limit",
+            "  You've hit your monthly spend limit",
+            "  You've hit your limit",
+            "  Something else entirely",
+        ] {
+            assert_eq!(menu(&[heading]), Some(LimitedModel::Unnamed), "{heading}");
+        }
+        assert_eq!(menu(&[]), Some(LimitedModel::Unnamed));
+        // Not a model-limit menu: nothing is read, whatever the conversation says.
+        assert_eq!(
+            limited_model(&screen(&[
+                "⏺ You've hit your Fable limit",
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+            ])),
+            None
+        );
+        assert_eq!(limited_model(&[]), None);
     }
 
     #[test]

@@ -598,6 +598,209 @@ mod unix_e2e {
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
     }
 
+    /// Claude's model-limit menu as Claude Code 2.1.340 draws it, naming the model.
+    fn fable_limit_menu() -> String {
+        let menu = samples::CLAUDE_LIMIT_MENU.replace(
+            "You've hit your limit for this model.",
+            "You've hit your Fable limit",
+        );
+        assert_ne!(menu, samples::CLAUDE_LIMIT_MENU);
+        menu
+    }
+
+    /// The incident of 2026-12-09: a session met its Fable limit, the first replacement
+    /// never reached its prompt, and the rotation stopped there with other Claude harnesses
+    /// ready. The replacement is passed over, and the session moves to the next harness.
+    fn real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt() {
+        // spec[verify session.rotation.at-limit]
+        let dir = unique_temp_dir("stuck-replacement");
+        let handoff_dir = dir.join("handoffs");
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("a", "Account A"), ("b", "Account B"), ("c", "Account C")] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            store
+                .upsert_account(make_claude_account(&format!("claude:{id}"), label, &cfg))
+                .unwrap();
+        }
+
+        let limited = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &limited,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ncat '{}'\nsleep 30\n",
+                frame_file(&dir, "limit", &fable_limit_menu())
+            ),
+        );
+        // A launch dialog the wrapper does not answer, such as a question about paying for
+        // the default model, keeps this client off its prompt.
+        let stuck = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &stuck,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 30\n",
+                frame_file(
+                    &dir,
+                    "launch-dialog",
+                    "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
+                     ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
+                     Enter to confirm · Esc to cancel",
+                )
+            ),
+        );
+        let ready = dir.join("mock_claude_c.sh");
+        write_executable_script(
+            &ready,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty -echo\n\
+                 cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            ),
+        );
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-stuck-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = handoff_dir;
+        // Long enough for a mock on a loaded runner to draw its prompt; the stuck one
+        // costs this much.
+        config.admission_timeout = Duration::from_secs(3);
+
+        let scripts = [limited, stuck, ready].map(|p| p.to_string_lossy().into_owned());
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = match account.id.0.as_str() {
+                    "claude:a" => scripts[0].clone(),
+                    "claude:b" => scripts[1].clone(),
+                    _ => scripts[2].clone(),
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
+        assert!(
+            captured.contains("── Continued on Account C ──"),
+            "captured:\n{captured}"
+        );
+        assert!(
+            captured.contains("RECEIVED_HANDOFF:"),
+            "the handoff reaches the harness that started:\n{captured}"
+        );
+    }
+
+    /// When every other harness is at the same model's limit, the session says which model
+    /// ran out, what became of each harness, and that another model keeps it working.
+    fn real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model() {
+        // spec[verify session.rotation.none-left]
+        let dir = unique_temp_dir("model-limit-everywhere");
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("a", "Account A"), ("b", "Account B")] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            store
+                .upsert_account(make_claude_account(&format!("claude:{id}"), label, &cfg))
+                .unwrap();
+        }
+        let menu = frame_file(&dir, "limit", &fable_limit_menu());
+        let fifo = dir.join("needs-you.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // The session's own client stays at its menu until Vapor reports it needs the
+        // person; the replacement shows the same limit.
+        let original = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &original,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{menu}'\n\
+                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
+                fifo.display()
+            ),
+        );
+        let replacement = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &replacement,
+            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{menu}'\nsleep 30\n"),
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-model-limit-1".to_string());
+        config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+
+        let scripts = [original, replacement].map(|p| p.to_string_lossy().into_owned());
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    scripts[0].clone()
+                } else {
+                    scripts[1].clone()
+                };
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(attention),
+                    ..
+                } = &event
+                    && attention.kind == AttentionKind::Limit
+                {
+                    (&ack).write_all(b"needs you\n").unwrap();
+                }
+                sink(event);
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+        let said: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionStatus {
+                    attention: Some(attention),
+                    ..
+                } if attention.kind == AttentionKind::Limit => Some(attention.message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said.first().map(String::as_str),
+            Some(
+                "Claude Fable limit reached. No other harness took over: Account B is at its \
+                 limit too. To keep working, press Esc and switch models with /model."
+            ),
+            "captured:\n{captured}"
+        );
+    }
+
     /// The incident of 2026-12-07: a rotation typed the handoff prompt and its Enter into
     /// the replacement in one burst. Claude Code reads such a burst as a paste and keeps the
     /// Enter as part of the text, so the prompt sat unsent in the editor and the session
@@ -2189,5 +2392,7 @@ mod unix_e2e {
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
+        real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
+        real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
     ];
 }

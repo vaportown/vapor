@@ -408,15 +408,17 @@ def validate_step(state: ValidatorState, event: dict[str, Any]) -> None:
             state.replacement_typed = False
 
     elif action == "replacement_timed_out":
+        # Like replacement_limited: the replacement is withdrawn and the next harness tried.
         if phase_before not in {"staging_replacement", "awaiting_admission"} or phase_after not in {
             "withdrawing",
             "running",
+            "looking_for_account",
         }:
             raise TraceViolation(
                 step,
                 "TransitionRelation",
                 f"replacement_timed_out requires staging_replacement|awaiting_admission -> "
-                f"withdrawing|running, got {phase_before!r} -> {phase_after!r}",
+                f"withdrawing|running|looking_for_account, got {phase_before!r} -> {phase_after!r}",
             )
         if swap_epoch != prev_epoch:
             raise TraceViolation(
@@ -424,9 +426,11 @@ def validate_step(state: ValidatorState, event: dict[str, Any]) -> None:
                 "MonotonicSwapEpoch",
                 f"replacement_timed_out must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
             )
-        if phase_after == "running" and pending_lease is not None:
+        if phase_after in {"running", "looking_for_account"} and pending_lease is not None:
             raise TraceViolation(
-                step, "TransitionRelation", "replacement_timed_out -> running must clear pending_lease"
+                step,
+                "TransitionRelation",
+                f"replacement_timed_out -> {phase_after} must clear pending_lease",
             )
         if active_lease != prev_active:
             raise TraceViolation(
@@ -440,7 +444,7 @@ def validate_step(state: ValidatorState, event: dict[str, Any]) -> None:
                 "NoLostQueuedPrompts",
                 f"replacement_timed_out dropped queued prompts ({prev_queued} -> {queued_count})",
             )
-        if phase_after == "running":
+        if phase_after in {"running", "looking_for_account"}:
             state.replacement_typed = False
 
     elif action == "replacement_user_typed":
