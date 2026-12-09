@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,8 +17,8 @@ use vapor_core::rotation::InPlaceRotation;
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
-    ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, LeaseToken, ModelTier, PoolEvent,
-    ProviderKind, QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
+    ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, InboxMessage, LeaseToken,
+    ModelTier, PoolEvent, ProviderKind, QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
 };
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
@@ -35,7 +35,8 @@ use vapor_vt::{
 
 use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
 use crate::autopilot::{
-    Continuation, ContinueAction, FolderAnswerer, Observed, Pace, Status, StatusTracker, TermModes,
+    Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed, Pace, Status,
+    StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
@@ -892,6 +893,52 @@ impl LivePty {
     }
 }
 
+/// Where the session gets the daemon's messages for it, and reports what became of them.
+struct InboxLink {
+    messages: mpsc::Receiver<InboxMessage>,
+    settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
+    /// Set while the session would take a message.
+    idle: Arc<AtomicBool>,
+}
+
+/// The session's inbox for as long as its loop runs. When the loop is left, by the
+/// client exiting or by an error such as the person's terminal closing, the daemon
+/// hears what became of every message still in hand, so none it counts as handed
+/// over is left without an outcome.
+struct InboxAtExit<'a> {
+    inbox: Inbox,
+    link: Option<&'a InboxLink>,
+}
+
+impl std::ops::Deref for InboxAtExit<'_> {
+    type Target = Inbox;
+
+    fn deref(&self) -> &Inbox {
+        &self.inbox
+    }
+}
+
+impl std::ops::DerefMut for InboxAtExit<'_> {
+    fn deref_mut(&mut self) -> &mut Inbox {
+        &mut self.inbox
+    }
+}
+
+impl Drop for InboxAtExit<'_> {
+    fn drop(&mut self) {
+        let Some(link) = self.link else {
+            return;
+        };
+        link.idle.store(false, Ordering::Relaxed);
+        while let Ok(message) = link.messages.try_recv() {
+            self.inbox.offer(message);
+        }
+        for (id, outcome) in self.inbox.session_ended() {
+            (link.settle)(id, outcome);
+        }
+    }
+}
+
 /// Runs a provider CLI inside a `portable-pty` pair and performs seamless in-place
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
@@ -906,6 +953,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
+    inbox: Option<InboxLink>,
     on_spawn: Option<SpawnCallback>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
@@ -928,6 +976,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_event: None,
             judge: None,
             on_claim_reset: None,
+            inbox: None,
             on_spawn: None,
             size_source: None,
             size: Cell::new(size),
@@ -986,6 +1035,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Types the messages the daemon holds for this session.
+    ///
+    /// Messages arrive on `messages`, and `settle` is told what became of each one, by
+    /// id. The session keeps `idle` set while it sits at an empty prompt with no message
+    /// in hand, which is the only time the caller should ask the daemon for one. A
+    /// Mission pass types none.
+    pub fn with_inbox<F>(
+        mut self,
+        messages: mpsc::Receiver<InboxMessage>,
+        settle: F,
+        idle: Arc<AtomicBool>,
+    ) -> Self
+    where
+        F: Fn(String, &'static str) + Send + Sync + 'static,
+    {
+        self.inbox = Some(InboxLink {
+            messages,
+            settle: Box::new(settle),
+            idle,
+        });
         self
     }
 
@@ -1162,6 +1234,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
                 .with_timing(self.config.continue_policy, self.config.pace);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
+        let inbox_link = self
+            .inbox
+            .as_ref()
+            .filter(|_| self.config.mission_run_id.is_none());
+        // Dropped when the session is over, however this function is left.
+        let mut inbox = InboxAtExit {
+            inbox: Inbox::new(self.config.pace),
+            link: inbox_link,
+        };
         let mut view = ScreenView::default();
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
@@ -1346,6 +1427,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
+                            inbox.client_replaced();
                             failures = FailureReader::new(&active, &self.config.cwd);
                             tracker = StatusTracker::new(
                                 self.config.session_id.clone(),
@@ -1571,6 +1653,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let next_action = if exit_requested {
                 ContinueAction::Nothing
             } else {
+                // A message being typed owns the composer until it is settled.
+                let seen = Observed {
+                    at_empty_prompt: seen.at_empty_prompt && !inbox.typing(),
+                    ..seen
+                };
                 continuation.tick(seen, &active.modes, &mut || failures.read())
             };
             match next_action {
@@ -1584,6 +1671,37 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ContinueAction::Nothing => {}
             }
 
+            // Messages the daemon holds for this session, typed under the same rules.
+            if let Some(link) = inbox_link {
+                while let Ok(message) = link.messages.try_recv() {
+                    inbox.offer(message);
+                }
+                // Never while the continue sentence waits for its Enter, or on the way out.
+                let seen = Observed {
+                    clear_to_submit: seen.clear_to_submit
+                        && !continuation.typing()
+                        && !exit_requested,
+                    ..seen
+                };
+                // Enter goes in only while the composer shows the message and nothing
+                // else: a dialog drawn over it would take Enter as its answer.
+                let mut draft_shown =
+                    |text: &str| view.approval.is_none() && active.shows_prompt(text);
+                match inbox.tick(seen, &active.modes, &mut draft_shown) {
+                    InboxAction::Type(bytes) => match active.send_keys(&bytes) {
+                        Ok(true) => {}
+                        Ok(false) => inbox.withheld(),
+                        Err(_) => inbox.write_failed(),
+                    },
+                    InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
+                    InboxAction::Nothing => {}
+                }
+                let idle = seen.at_empty_prompt && seen.clear_to_submit && !inbox.holding();
+                if link.idle.load(Ordering::Relaxed) != idle {
+                    link.idle.store(idle, Ordering::Relaxed);
+                }
+            }
+
             if let Some(event) = tracker.poll(now, now_secs(), answering) {
                 self.emit_event(event);
             }
@@ -1595,6 +1713,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
+        drop(inbox);
         drop(heartbeat);
 
         if let Some(mut rep) = pending_pty.take() {
@@ -2957,9 +3076,36 @@ else:
         config.admission_timeout = Duration::from_secs(3);
         // The fixture prints one complete frame, then waits for the handoff line.
         config.pace.enter_delay = Duration::from_millis(10);
+        // A Mission pass has no inbox: a message handed to it is neither typed nor
+        // reported, and the session never says it would take one.
+        let (inbox_tx, inbox_rx) = mpsc::channel();
+        inbox_tx
+            .send(InboxMessage {
+                id: "landing/1/merged".into(),
+                text: "json".into(),
+            })
+            .unwrap();
+        let inbox_settled = Arc::new(Mutex::new(Vec::new()));
+        let inbox_sink = Arc::clone(&inbox_settled);
+        let inbox_idle = Arc::new(AtomicBool::new(false));
         let outcome = PtySessionRunner::new(config, store)
+            .with_inbox(
+                inbox_rx,
+                move |id, outcome| inbox_sink.lock().unwrap().push((id, outcome)),
+                Arc::clone(&inbox_idle),
+            )
             .run_with_writer(BufWriter::default(), None)
             .unwrap();
+        assert_eq!(*inbox_settled.lock().unwrap(), []);
+        assert!(!inbox_idle.load(Ordering::Relaxed));
+        assert!(
+            inbox_tx
+                .send(InboxMessage {
+                    id: "x".into(),
+                    text: "y".into()
+                })
+                .is_err()
+        );
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.active_provider, ProviderKind::Antigravity);

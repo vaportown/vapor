@@ -368,7 +368,7 @@ mod tests {
                 (
                     "landing/l1/merged",
                     "landing",
-                    "delivered",
+                    "failed",
                     Some("left_in_editor")
                 ),
             ]

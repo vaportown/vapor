@@ -676,7 +676,8 @@ pub struct InboxSettle {
 impl InboxSettle {
     /// The wrapper typed and submitted the message, and the session started working.
     pub const SENT: &'static str = "sent";
-    /// The wrapper typed the message and left it for the person to submit.
+    /// The wrapper typed the message and left it for the person to submit. The session
+    /// has not received it.
     pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";
 }
 
