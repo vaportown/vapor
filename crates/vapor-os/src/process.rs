@@ -316,15 +316,30 @@ impl Limits {
 /// `linux_sample` for the one-thread assumption that rests on); a helper that exists but
 /// cannot be measured counts as past its limit. The operating system's own resource
 /// limits are not relied on: macOS does not enforce one on memory.
-pub struct Watchdog {
+///
+/// The watch knows the helper only by its pid, so it must end before the helper is
+/// collected: once `wait` has collected it, its pid (and group id) may name another
+/// process. The watchdog borrows the helper's [`Child`](std::process::Child) for as long
+/// as it runs, so `wait` cannot be called until [`Watchdog::stop`] or a drop, which also
+/// stops the watch and joins its thread.
+pub struct Watchdog<'a> {
     stop: Arc<(Mutex<bool>, Condvar)>,
-    thread: JoinHandle<Option<Breach>>,
+    thread: Option<JoinHandle<Option<Breach>>>,
+    _helper: std::marker::PhantomData<&'a std::process::Child>,
 }
 
-impl Watchdog {
-    /// Starts watching `group`, the pid of a helper started with [`own_group`], from now,
-    /// sampling every `interval`.
-    pub fn start(group: u32, limits: Limits, interval: Duration) -> io::Result<Self> {
+impl<'a> Watchdog<'a> {
+    /// Starts watching `helper`, started with [`own_group`] so its pid names its group,
+    /// from now, sampling every `interval`.
+    pub fn start(
+        helper: &'a std::process::Child,
+        limits: Limits,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::watch_group(helper.id(), limits, interval)
+    }
+
+    fn watch_group(group: u32, limits: Limits, interval: Duration) -> io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
         let started = Instant::now();
@@ -342,15 +357,29 @@ impl Watchdog {
                     },
                 )
             })?;
-        Ok(Self { stop, thread })
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+            _helper: std::marker::PhantomData,
+        })
     }
 
     /// Stops watching. Returns the limit the helper passed when the watchdog ended it.
-    pub fn stop(self) -> Option<Breach> {
+    pub fn stop(mut self) -> Option<Breach> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Option<Breach> {
         let (flag, wake) = &*self.stop;
         *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
         wake.notify_all();
-        self.thread.join().ok().flatten()
+        self.thread.take()?.join().ok().flatten()
+    }
+}
+
+impl Drop for Watchdog<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -655,6 +684,10 @@ mod tests {
             || killed = true,
         );
         assert_eq!((breach, killed), (None, false));
+        // The watchdog itself on the same helper: it holds the child until stopped, and
+        // only then can the helper be collected.
+        let watchdog = Watchdog::start(&child, limits, Duration::from_secs(3600)).unwrap();
+        assert_eq!(watchdog.stop(), None);
         child.wait().unwrap();
     }
 
@@ -666,7 +699,8 @@ mod tests {
             memory_bytes: u64::MAX,
             wall: Duration::from_secs(3600),
         };
-        let watchdog = Watchdog::start(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
+        let watchdog =
+            Watchdog::watch_group(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
         assert_eq!(watchdog.stop(), None);
     }
 }

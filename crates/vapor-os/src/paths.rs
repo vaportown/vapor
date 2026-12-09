@@ -126,6 +126,22 @@ impl Folders {
         }
     }
 
+    /// Vapor's folders for `platform` under `home`, with no environment at all: no XDG
+    /// variable is honoured, so these are the folders Vapor uses when none is set. For
+    /// checks that must not trust the environment, with [`account_home`].
+    pub fn for_home(
+        platform: Platform,
+        home: &Path,
+        exists: impl Fn(&Path) -> bool,
+    ) -> Option<Self> {
+        let home = home.as_os_str().to_owned();
+        Self::resolve(
+            platform,
+            |name| (name == "HOME").then(|| home.clone()),
+            exists,
+        )
+    }
+
     /// Vapor's folders for this process's platform, environment, and file system, as
     /// resolved the first time any caller asked.
     pub fn current() -> Option<Self> {
@@ -137,6 +153,42 @@ impl Folders {
                 Path::exists,
             )
         })
+    }
+}
+
+/// The home folder of the user this process runs as, from the account database
+/// (`getpwuid_r` for the real user id), never from `HOME`. `None` where it cannot be
+/// learned or is not an absolute path, and on platforms with no such database here.
+pub fn account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CStr, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: passwd is plain data; zeroes are a valid value for every field.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is to live memory of the size passed, and getpwuid_r
+        // writes the entry's strings into `buffer`, which outlives their use here.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: pw_dir points to a NUL-terminated string inside `buffer`.
+        let dir = unsafe { CStr::from_ptr(entry.pw_dir) };
+        Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes()))).filter(|p| p.is_absolute())
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -263,6 +315,27 @@ mod tests {
         });
         assert_eq!(first, again);
         assert_eq!(again.unwrap().state, Path::new("/xdg/state/vapor"));
+    }
+
+    #[test]
+    fn folders_for_a_home_ignore_the_environment() {
+        let folders =
+            Folders::for_home(Platform::Linux, Path::new("/home/user"), nothing_exists).unwrap();
+        assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
+        assert_eq!(
+            Folders::for_home(Platform::Linux, Path::new("home"), nothing_exists),
+            None
+        );
+    }
+
+    #[test]
+    fn the_account_home_is_absolute_where_the_platform_has_accounts() {
+        let home = account_home();
+        if cfg!(unix) {
+            assert!(home.as_ref().is_some_and(|h| h.is_absolute()), "{home:?}");
+        } else {
+            assert_eq!(home, None);
+        }
     }
 
     #[test]

@@ -76,12 +76,20 @@ impl Confinement {
     ///
     /// `root` must be an absolute path to a folder that exists; it is resolved, so
     /// `/usr/..` is refused as `/`. The resolved root may not be `/`, the root of a
-    /// volume, or the person's home folder, Vapor's state folder, or a folder above
+    /// volume (on macOS, `/System/Volumes/Data` and the other volume-group folders by
+    /// name), or the person's home folder, Vapor's state folder, or a folder above
     /// either. `writable`, when given, must be an absolute path, not a link, to a folder
     /// that exists strictly inside the resolved root. A profile that is not qualified yet
     /// is refused.
+    ///
+    /// The home folder comes from the account database for this process's user
+    /// ([`paths::account_home`](crate::paths::account_home)), never from the environment,
+    /// which a helper's caller sets; the state folder is derived from it with no XDG
+    /// variable ([`Folders::for_home`](crate::paths::Folders::for_home)). When the home
+    /// folder cannot be learned, every confinement is refused.
     pub fn new(profile: Profile, root: &Path, writable: Option<&Path>) -> Result<Self, String> {
-        Self::within(profile, root, writable, &protected_folders())
+        let protected = protected_folders(crate::paths::account_home())?;
+        Self::within(profile, root, writable, &protected)
     }
 
     /// [`Confinement::new`] with the folders a root may not be or contain passed in.
@@ -99,12 +107,20 @@ impl Confinement {
         if root.parent().is_none() || !root.is_dir() {
             return Err("sandbox needs a folder of its own".into());
         }
-        if is_volume_root(&root) {
+        if is_volume_root(&root) || is_volume_group_folder(&root) {
             return Err("sandbox folder is the root of a volume".into());
         }
+        // On macOS the data volume's folders are also reached under its mount point
+        // (`/System/Volumes/Data/Users` is `/Users`); judge a root in both forms.
+        let firmlinked = root
+            .strip_prefix(DATA_VOLUME)
+            .ok()
+            .map(|rest| Path::new("/").join(rest));
         for folder in protected {
-            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
-            if folder.starts_with(&root) {
+            let folder = resolve_existing(folder);
+            if folder.starts_with(&root)
+                || firmlinked.as_ref().is_some_and(|r| folder.starts_with(r))
+            {
                 return Err("sandbox folder holds the home or Vapor state folder".into());
             }
         }
@@ -150,14 +166,44 @@ impl Confinement {
     }
 }
 
-/// The folders a sandbox root may not be or contain: the home folder and Vapor's state
-/// folder, where they are known.
-fn protected_folders() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let state = crate::paths::Folders::current().map(|f| f.state);
-    home.into_iter().chain(state).collect()
+/// Where macOS mounts the data volume whose folders appear at `/Users`, `/private`, and
+/// the rest. The path is only a name to compare with, on every platform.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// The folders a sandbox root may not be or contain: `home` and Vapor's state folder
+/// under it. No home refuses everything: a guard that cannot be held is not skipped.
+fn protected_folders(home: Option<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let home = home.ok_or("sandbox cannot learn this user's home folder")?;
+    let state =
+        crate::paths::Folders::for_home(crate::paths::Platform::current(), &home, Path::exists)
+            .map(|f| f.state);
+    Ok(std::iter::once(home).chain(state).collect())
+}
+
+/// `path` with its nearest existing ancestor resolved and the rest appended, so a
+/// folder that does not exist yet compares in the same form as a resolved root.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(resolved, |p, name| p.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `/System/Volumes` or a folder directly in it: macOS's volume-group mount points,
+/// which share a device with their parent on APFS and so pass [`is_volume_root`].
+fn is_volume_group_folder(dir: &Path) -> bool {
+    let volumes = Path::new("/System/Volumes");
+    dir == volumes || dir.parent() == Some(volumes)
 }
 
 /// Whether `dir` is the root of a mounted volume: its parent is on another device.
@@ -727,6 +773,94 @@ mod tests {
             Confinement::within(Profile::NoNetwork, &t.0.join("root/data"), None, &protected)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn without_a_home_every_confinement_is_refused() {
+        assert_eq!(
+            protected_folders(None).unwrap_err(),
+            "sandbox cannot learn this user's home folder"
+        );
+        let protected = protected_folders(Some(PathBuf::from("/home/user"))).unwrap();
+        assert_eq!(protected[0], Path::new("/home/user"));
+        if cfg!(unix) {
+            assert_eq!(protected[1], Path::new("/home/user/.local/state/vapor"));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_yet_resolves_through_its_nearest_ancestor() {
+        let t = temp("ancestor");
+        let missing = t.0.join("state/vapor");
+        let resolved = std::fs::canonicalize(&t.0).unwrap().join("state/vapor");
+        assert_eq!(resolve_existing(&missing), resolved);
+    }
+
+    #[test]
+    fn the_data_volume_and_its_firmlinked_forms_are_refused() {
+        for name in [
+            "/System/Volumes",
+            "/System/Volumes/Data",
+            "/System/Volumes/Preboot",
+        ] {
+            assert!(is_volume_group_folder(Path::new(name)), "{name}");
+        }
+        assert!(!is_volume_group_folder(Path::new(
+            "/System/Volumes/Data/Users"
+        )));
+        // Where the data volume exists (macOS), its Users folder holds every home folder.
+        let users = Path::new("/System/Volumes/Data/Users");
+        if users.is_dir() {
+            let protected = [PathBuf::from("/Users/nobody-in-particular")];
+            for root in [users, Path::new(DATA_VOLUME)] {
+                let made = Confinement::within(Profile::NoNetwork, root, None, &protected);
+                assert!(made.is_err(), "{root:?} was accepted");
+            }
+        }
+    }
+
+    /// `Confinement::new` itself, in a child copy of this test binary run with no
+    /// environment and with a `HOME` that is not the user's: the home folder comes from
+    /// the account database either way.
+    #[cfg(unix)]
+    #[test]
+    fn new_protects_the_account_home_whatever_the_environment_says() {
+        const CHILD: &str = "VAPOR_OS_NEW_CHILD";
+        const NAME: &str =
+            "sandbox::tests::new_protects_the_account_home_whatever_the_environment_says";
+        if let Some(accepted) = std::env::var_os(CHILD) {
+            let home = crate::paths::account_home().unwrap();
+            let refused = |root: &Path| Confinement::new(Profile::NoNetwork, root, None).is_err();
+            let mut ok = refused(&home) && home.parent().is_none_or(refused);
+            ok &= Confinement::new(Profile::NoNetwork, Path::new(&accepted), None).is_ok();
+            std::process::exit(if ok { 42 } else { 1 });
+        }
+        let t = temp("new-child");
+        let accepted = t.0.join("root");
+        // No environment; a home that does not exist; and a home at the very folder the
+        // child must accept, which a check reading HOME would refuse.
+        for home in [
+            None,
+            Some(PathBuf::from("/nonexistent")),
+            Some(accepted.clone()),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env_clear()
+                .env(CHILD, &accepted)
+                .stdin(std::process::Stdio::null());
+            if let Some(home) = &home {
+                command.env("HOME", home);
+            }
+            let out = command.output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(42),
+                "HOME {home:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[cfg(unix)]

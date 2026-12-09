@@ -20,6 +20,10 @@ Known limits, so the count is a ratchet against drift and not a proof:
   a `cfg(` body;
 - exclusion goes by where a file sits, so `#[path = "..."]` can compile a file from a
   `tests/` folder or from crates/vapor-os into another crate's library uncounted.
+- a target written as a dotted key (`target.<triple>.dependencies.x = ...`) rather than
+  a `[target.<triple>]` table header is not counted;
+- a read of `TARGET` through a variable holding the name (`var(name)`), and any read of
+  `HOST`, are not counted.
 
 The check fails when a file's count rises, when a file the ledger does not name gains one,
 and when the ledger is higher than the code (so the ledger always says where things
