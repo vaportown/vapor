@@ -1801,6 +1801,7 @@ async fn run_provider(
     // happened, so a slow or absent daemon never holds up terminal output and a
     // registration sent after an account switch arrives after the switch.
     let event_client = client.clone();
+    let inbox_session = config.session_id.0.clone();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let event_sender = tokio::spawn(async move {
         while let Some(message) = event_rx.recv().await {
@@ -1818,9 +1819,52 @@ async fn run_provider(
                 ToDaemon::Adopt(request) => {
                     let _ = event_client.adopt_session(&request).await;
                 }
+                // Best effort: a message the daemon never hears about is offered again,
+                // and the session answers with the same outcome without typing it.
+                ToDaemon::InboxSettled(id, outcome) => {
+                    let _ = event_client
+                        .settle_inbox(&inbox_session, &id, outcome)
+                        .await;
+                }
             }
         }
     });
+    // Messages the daemon holds for this session are asked for only while it sits idle
+    // at an empty prompt. A Mission pass takes none, and neither does a session whose
+    // daemon is on another machine.
+    let inbox = has_inbox(mission_run, &client).then(|| {
+        let idle = Arc::new(AtomicBool::new(false));
+        let (messages, held) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let client = client.clone();
+        let session = config.session_id.0.clone();
+        let fetch = move || {
+            let (client, session) = (client.clone(), session.clone());
+            async move { client.session_inbox(&session).await }
+        };
+        // A message that arrives as the session ends has nobody to type it.
+        let lost_tx = event_tx.clone();
+        let lost = move |id| {
+            let _ = lost_tx.send(ToDaemon::InboxSettled(
+                id,
+                crate::autopilot::INBOX_SESSION_ENDED,
+            ));
+        };
+        let poller = tokio::spawn(poll_inbox(
+            fetch,
+            Arc::clone(&idle),
+            messages,
+            stopped,
+            lost,
+        ));
+        (poller, stop, held, idle, event_tx.clone())
+    });
+    let (inbox_poller, inbox_link) = match inbox {
+        Some((poller, stop, held, idle, settle_tx)) => {
+            (Some((poller, stop)), Some((held, idle, settle_tx)))
+        }
+        None => (None, None),
+    };
     let register_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
@@ -1841,6 +1885,15 @@ async fn run_provider(
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
             });
+        if let Some((held, idle, settle_tx)) = inbox_link {
+            runner = runner.with_inbox(
+                held,
+                move |id, outcome| {
+                    let _ = settle_tx.send(ToDaemon::InboxSettled(id, outcome));
+                },
+                idle,
+            );
+        }
         if let Some(tid) = attach_task_id {
             runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
                 spawned.store(true, Ordering::Relaxed);
@@ -1875,6 +1928,18 @@ async fn run_provider(
     .await
     .map_err(|e| format!("session runner task panicked: {e}"))
     .and_then(|result| result);
+    // The runner is gone. A request already on its way to the daemon may still come
+    // back with a message, which the poller then reports as not typed.
+    if let Some((mut poller, stop)) = inbox_poller {
+        drop(stop);
+        if tokio::time::timeout(std::time::Duration::from_secs(3), &mut poller)
+            .await
+            .is_err()
+        {
+            poller.abort();
+            let _ = poller.await;
+        }
+    }
     if let Some(run) = mission_run {
         crate::mission_checkpoint::wrapper_finished(
             run,
@@ -1894,6 +1959,68 @@ enum ToDaemon {
     Attach(String, AttachTaskRequest),
     /// This process runs a session a person started by hand.
     Adopt(AdoptSessionRequest),
+    /// What became of the inbox message with this id.
+    InboxSettled(String, &'static str),
+}
+
+/// How often an idle session asks the daemon for a message.
+const INBOX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest wait between two asks of a daemon that keeps failing.
+const INBOX_POLL_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The wait before the next ask, after `failures` asks in a row failed: a daemon that is
+/// down, or too old to have an inbox, is asked less and less often.
+fn inbox_poll_delay(failures: u32) -> std::time::Duration {
+    INBOX_POLL
+        .saturating_mul(1 << failures.min(4))
+        .min(INBOX_POLL_MAX)
+}
+
+/// Whether this session asks the daemon for messages to type: not a Mission pass, and
+/// only a daemon on this machine, which is the only kind that serves an inbox.
+fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
+    mission_run.is_none()
+        && client
+            .endpoint()
+            .is_some_and(crate::client::DaemonEndpoint::is_local)
+}
+
+/// Hands the messages `fetch` gets from the daemon to the session's runner, asking only
+/// while `idle` is set. Failures are silent: the session runs the same without an inbox.
+///
+/// It ends when `stop` is dropped or the runner is gone. A message it gets after the
+/// runner is gone goes to `lost`, by id.
+async fn poll_inbox<F, Fut>(
+    mut fetch: F,
+    idle: Arc<AtomicBool>,
+    messages: std::sync::mpsc::Sender<vapor_proto::InboxMessage>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    lost: impl Fn(String),
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<vapor_proto::InboxMessage>, String>>,
+{
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            _ = &mut stop => return,
+            () = tokio::time::sleep(inbox_poll_delay(failures)) => {}
+        }
+        if !idle.load(Ordering::Relaxed) {
+            continue;
+        }
+        match fetch().await {
+            Ok(Some(message)) => {
+                failures = 0;
+                if let Err(std::sync::mpsc::SendError(message)) = messages.send(message) {
+                    lost(message.id);
+                    return;
+                }
+            }
+            Ok(None) => failures = 0,
+            Err(_) => failures = failures.saturating_add(1),
+        }
+    }
 }
 
 /// Column names of `vapor harness ls`.
@@ -2251,6 +2378,107 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
+        let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
+            .into_iter()
+            .map(|failures| inbox_poll_delay(failures).as_secs())
+            .collect();
+        assert_eq!(secs, [5, 10, 20, 40, 60, 60, 60, 60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_inbox_is_asked_only_while_the_session_is_idle() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Duration;
+
+        let idle = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let counter = Arc::clone(&asked);
+        // The third and fourth asks fail, as an older or absent daemon's do; the sixth
+        // has a message.
+        let fetch = move || {
+            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            async move {
+                match n {
+                    3 | 4 => Err("vapord inbox returned HTTP 404".to_owned()),
+                    6 => Ok(Some(vapor_proto::InboxMessage {
+                        id: "landing/7/merged".into(),
+                        text: "Merged.".into(),
+                    })),
+                    _ => Ok(None),
+                }
+            }
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let lost = |id| panic!("{id} was handed on while the runner lived");
+        let poller = tokio::spawn(poll_inbox(fetch, Arc::clone(&idle), tx, stopped, lost));
+        let asked_after = async |wait: Duration| {
+            tokio::time::sleep(wait).await;
+            asked.load(Ordering::Relaxed)
+        };
+
+        // Busy: a minute passes without one request.
+        assert_eq!(asked_after(Duration::from_secs(61)).await, 0);
+        // Idle: one every five seconds.
+        idle.store(true, Ordering::Relaxed);
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 1);
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 2);
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 3);
+        // After a failure the next ask waits ten seconds, then twenty.
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 3);
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 4);
+        assert_eq!(asked_after(Duration::from_secs(15)).await, 4);
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 5);
+        // An answer restores the pace, and a message is handed on.
+        assert!(rx.try_recv().is_err());
+        assert_eq!(asked_after(Duration::from_secs(5)).await, 6);
+        assert_eq!(rx.try_recv().unwrap().id, "landing/7/merged");
+        // Busy again: nothing more.
+        idle.store(false, Ordering::Relaxed);
+        assert_eq!(asked_after(Duration::from_secs(120)).await, 6);
+        // Stopped: it ends by itself.
+        drop(stop);
+        poller.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_inbox_message_that_arrives_after_the_runner_is_gone_is_reported_lost() {
+        let idle = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let lost = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lost);
+        let fetch = || async {
+            Ok(Some(vapor_proto::InboxMessage {
+                id: "landing/7/merged".into(),
+                text: "Merged.".into(),
+            }))
+        };
+        drop(rx);
+        poll_inbox(fetch, idle, tx, stopped, move |id| {
+            sink.lock().unwrap().push(id);
+        })
+        .await;
+        assert_eq!(*lost.lock().unwrap(), ["landing/7/merged"]);
+    }
+
+    #[test]
+    fn only_a_session_with_a_daemon_on_this_machine_and_no_mission_has_an_inbox() {
+        let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
+        let socket = VaporClient::new("unix:///tmp/vapord.sock", None).unwrap();
+        let remote = VaporClient::new("https://relay.example.test", None).unwrap();
+        let standalone = VaporClient::standalone(crate::client::LocalPoolStore::in_memory());
+        assert!(has_inbox(None, &local));
+        assert!(has_inbox(None, &socket));
+        assert!(!has_inbox(None, &remote));
+        assert!(!has_inbox(None, &standalone));
+        let run = "mission-1234567890abcdef1234567890abcdef";
+        assert!(!has_inbox(Some(run), &local));
+        assert!(!has_inbox(Some(run), &socket));
+    }
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
