@@ -602,16 +602,16 @@ echo '{"kind":"final","text":"the build"}'"#;
         fake(script)
     }
 
-    /// Scaled: a 120 ms polite wait, and helpers that finish at once, after half of it,
-    /// and never. Each runs as its own test so they overlap.
+    /// Helpers that finish at once, after a moment, and never. Each runs as its own test so
+    /// they overlap.
     #[test]
     fn a_quit_lets_a_helper_that_finishes_at_once_keep_its_words_unsent() {
         quit_with("0", true);
     }
 
     #[test]
-    fn a_quit_waits_for_a_helper_that_finishes_within_the_polite_wait() {
-        quit_with("0.05", true);
+    fn a_quit_waits_for_a_helper_that_finishes_after_a_moment() {
+        quit_with("0.2", true);
     }
 
     #[test]
@@ -619,46 +619,49 @@ echo '{"kind":"final","text":"the build"}'"#;
         quit_with("", false);
     }
 
+    /// A helper that finishes is waited for only as long as it takes, so those cases use the
+    /// real polite wait; the helper that never finishes uses a scaled one.
     fn quit_with(delay: &'static str, words: bool) {
-        const WAIT: u64 = 120;
-        {
-            let mut driver = if delay.is_empty() {
-                fake(STUBBORN)
-            } else {
-                finishing(delay)
-            };
-            driver.polite = Duration::from_millis(WAIT);
-            let (mut state, pid) = recording(&mut driver);
-            settle(&mut state, &mut driver, Instant::now(), |s| {
-                !s.voice.live.is_empty() || !words
-            });
-            state.draft = "Fix".into();
-            state.voice_key(
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-                Instant::now(),
-                false,
+        let wait = if words {
+            POLITE_WAIT
+        } else {
+            Duration::from_millis(120)
+        };
+        let mut driver = if delay.is_empty() {
+            fake(STUBBORN)
+        } else {
+            finishing(delay)
+        };
+        driver.polite = wait;
+        let (mut state, pid) = recording(&mut driver);
+        settle(&mut state, &mut driver, Instant::now(), |s| {
+            !s.voice.live.is_empty() || !words
+        });
+        state.draft = "Fix".into();
+        state.voice_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+            Instant::now(),
+            false,
+        );
+        let start = Instant::now();
+        driver.close(&mut state, Instant::now());
+        let took = start.elapsed();
+        assert!(
+            took < wait + Duration::from_millis(400),
+            "{delay}: {took:?}"
+        );
+        assert!(!alive(pid), "{delay}");
+        if words {
+            // A killed helper prints nothing more, so its words show it finished.
+            assert_eq!(
+                state.draft, "Fix last words",
+                "{delay}: words kept, not sent"
             );
-            let start = Instant::now();
-            driver.close(&mut state, Instant::now());
-            let took = start.elapsed();
-            assert!(
-                took < Duration::from_millis(WAIT + 400),
-                "{delay}: {took:?}"
-            );
-            assert!(!alive(pid), "{delay}");
-            if words {
-                assert!(
-                    took < Duration::from_millis(WAIT),
-                    "{delay}: not killed early"
-                );
-                assert_eq!(state.draft, "Fix last words", "{delay}");
-            } else {
-                assert!(took >= Duration::from_millis(WAIT));
-                assert_eq!(state.draft, "Fix");
-            }
-            assert_eq!(state.editor, InputMode::Composer);
-            drop(driver);
+        } else {
+            assert!(took >= wait);
+            assert_eq!(state.draft, "Fix");
         }
+        assert_eq!(state.editor, InputMode::Composer);
     }
 
     #[test]
