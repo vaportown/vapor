@@ -1862,7 +1862,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if let Some(copy) = active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every) {
+            if let Some(copy) =
+                active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+            {
                 // The copy is the conversation from here on: a later switch resumes it,
                 // and the daemon is told, so `vapor sessions resume` does too.
                 self.copied.replace(Some(ResumeConversation {
