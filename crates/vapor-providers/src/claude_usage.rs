@@ -409,6 +409,26 @@ impl Drop for PrivateTempDir {
     }
 }
 
+/// A temporary folder for one test, removed when it drops, a failing test included.
+/// [`PrivateTempDir`] makes a new folder and moves to another name when one exists,
+/// so a folder left by an earlier process with the same id is never reused.
+#[cfg(test)]
+pub(crate) struct TestDir(PrivateTempDir);
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_dir() -> TestDir {
+    TestDir(PrivateTempDir::create().expect("create temp dir"))
+}
+
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -1183,6 +1203,26 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn a_test_folder_is_new_and_goes_when_the_test_fails() {
+        let (first, second) = (test_dir(), test_dir());
+        assert_ne!(first.to_path_buf(), second.to_path_buf());
+        assert_eq!(fs::read_dir(&*first).unwrap().count(), 0);
+        let mut path = None;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let root = test_dir();
+            fs::write(root.join("leftover"), "x").unwrap();
+            path = Some(root.to_path_buf());
+            std::panic::resume_unwind(Box::new("the test failed"));
+        }));
+        assert!(unwound.is_err());
+        let path = path.unwrap();
+        assert!(!path.exists(), "{} was left behind", path.display());
+        let kept = first.to_path_buf();
+        drop(first);
+        assert!(!kept.exists());
+    }
 
     fn utc_ts(year: i64, month: u32, day: u32, hour: u64, minute: u64, sec: u64) -> u64 {
         let days = days_from_civil(year, month, day);
