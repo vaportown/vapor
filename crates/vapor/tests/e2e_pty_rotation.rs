@@ -3270,6 +3270,159 @@ mod unix_e2e {
         );
     }
 
+    /// A launch that forks a conversation another login started is asked about a copy,
+    /// and Vapor answers for the signed-in login. The client then writes both a copy and
+    /// the fork Vapor named. The session stays on the fork: the next harness resumes the
+    /// fork, and the copy is recorded as one it does not follow.
+    fn real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies() {
+        let dir = unique_temp_dir("fork-copy");
+        let (cfg_a, cfg_b) = (dir.join("cfg-a"), dir.join("cfg-b"));
+        fs::create_dir_all(&cfg_b).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let copy = "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab";
+        let projects_a = cfg_a.join("projects").join(&slug);
+        fs::create_dir_all(&projects_a).unwrap();
+        fs::write(
+            cfg_a.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"User@Example.com"}}"#,
+        )
+        .unwrap();
+        fs::write(projects_a.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+            .iter()
+            .enumerate()
+            .map(|(i, (confirm, pointer))| {
+                frame_file(
+                    &dir,
+                    &format!("copy-{i}"),
+                    &account_copy_frame(*confirm, *pointer),
+                )
+            })
+            .collect();
+        let key = |n: usize| format!("dd bs=1 count={n} >/dev/null 2>&1");
+        let fork_file = dir.join("fork-id");
+        let recorded = dir.join("copy-recorded");
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
+                 {WATCHDOG}\n\
+                 fork=$(for a in \"$@\"; do [ -n \"$next\" ] && {{ echo \"$a\"; break; }}; [ \"$a\" = --session-id ] && next=1; done)\n\
+                 [ -n \"$fork\" ] || {{ printf 'A_NO_FORK_ID\\r\\n'; exit 7; }}\n\
+                 printf '%s' \"$fork\" > '{fork_file}'\n\
+                 stty -icanon -echo\n\
+                 cat '{f0}'\n{k3}\ncat '{f1}'\n{k3}\ncat '{f2}'\n{k1}\n\
+                 cat '{f3}'\n{k3}\ncat '{f4}'\n{k1}\n\
+                 printf '{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
+                   > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
+                 printf '{{}}\\n' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
+                 n=0; while [ ! -f '{recorded}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_RECORDED\\r\\n'; exit 9; }}; sleep 0.02; done\n\
+                 cat '{limit}'\nsleep 30\n",
+                fork_file = fork_file.display(),
+                recorded = recorded.display(),
+                f0 = frames[0],
+                f1 = frames[1],
+                f2 = frames[2],
+                f3 = frames[3],
+                f4 = frames[4],
+                k3 = key(3),
+                k1 = key(1),
+            ),
+        );
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 fork=$(cat '{fork_file}')\n\
+                 exec '{resume}' \"$fork\" \"$@\"\n",
+                fork_file = fork_file.display(),
+                resume = dir.join("resume_fork.sh").display(),
+            ),
+        );
+        write_executable_script(
+            &dir.join("resume_fork.sh"),
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 fork=$1; shift\n\
+                 case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 stty -echo\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line\n\
+                 cat '{working}'\n\
+                 printf 'B_RESUMED_FORK\\r\\n'\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        for (id, cfg) in [("claude:a", &cfg_a), ("claude:b", &cfg_b)] {
+            store
+                .upsert_account(make_claude_account(id, id, cfg))
+                .unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-fork-copy".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), original.into(), "--fork-session".into()];
+        let scripts = [
+            ("claude:a", script_a.to_string_lossy().into_owned()),
+            ("claude:b", script_b.to_string_lossy().into_owned()),
+        ];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let marker = recorded.clone();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = scripts
+                    .iter()
+                    .find(|(id, _)| *id == account.id.0)
+                    .map(|(_, script)| script.clone())
+                    .unwrap();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::NativeSessionCopied(_)) {
+                    let _ = fs::write(&marker, "");
+                }
+                log.lock().unwrap().push(event);
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("the session should keep to its fork");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(captured.contains("B_RESUMED_FORK"), "captured:\n{captured}");
+        let copies: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].from_id, original);
+        assert_eq!(copies[0].to_id.as_deref(), Some(copy));
+        assert_eq!(
+            copies[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::Kept
+        );
+    }
+
     /// A fork named by a `--session-id` that is not a session id is refused before any
     /// client starts.
     fn real_pty_refuses_a_fork_named_by_something_else_than_a_session_id() {
@@ -3534,6 +3687,7 @@ mod unix_e2e {
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
+        real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,

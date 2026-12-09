@@ -252,12 +252,14 @@ pub enum NativeSessionCopyOutcome {
     /// The switch passed over the harness, and Vapor removed the copy it had made there,
     /// which nothing had used.
     Removed,
-    /// The switch passed over the harness, and the copy stays there: Vapor could not show
-    /// that it made it and that nothing used it.
+    /// The copy stays where it was made, and the session does not continue on it: the
+    /// switch passed over the harness and Vapor could not show that it made the copy and
+    /// that nothing used it, or the launch forked the session under another id.
     Kept,
-    /// The switch passed over the harness, and the session Vapor placed there for it to
-    /// resume stays: something changed it, or the copy it came from is gone. `from_id`
-    /// names it.
+    /// The session Vapor placed on a harness for a launch to resume stays there, with the
+    /// older copy it moved aside, if any: the switch passed over the harness, or the
+    /// launch failed to start, and Vapor could not show that the placement was unchanged
+    /// and still copied elsewhere. `from_id` names it.
     PlacementKept,
     /// An outcome a newer wrapper reports.
     #[serde(other)]

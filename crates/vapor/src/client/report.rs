@@ -132,6 +132,17 @@ struct State {
     types_at: Option<tokio::time::Instant>,
 }
 
+/// Where a report goes when the route is not served: through v1, unless the daemon was
+/// already known not to list its type and only asked again in case it was upgraded. Such a
+/// report is dropped, as before the asking.
+fn v1_unless(type_unlisted: bool) -> Sent {
+    if type_unlisted {
+        Sent::Done
+    } else {
+        Sent::UseV1
+    }
+}
+
 /// The wrapper's side of the report route. One per client; clones share it.
 pub(crate) struct Reports {
     state: tokio::sync::Mutex<State>,
@@ -313,7 +324,7 @@ impl Reports {
                     .quiet_until
                     .is_some_and(|until| tokio::time::Instant::now() < until)
                 {
-                    return Sent::UseV1;
+                    return v1_unless(rechecked);
                 }
                 state.route = match http_request_async_with_auth(
                     ep,
@@ -361,11 +372,11 @@ impl Reports {
                     }
                     // Not reachable now: v1 fails the same way at once, and the next report
                     // asks again.
-                    Err(_) => return Sent::UseV1,
+                    Err(_) => return v1_unless(rechecked),
                 };
             }
             if state.route == Route::V1 {
-                return Sent::UseV1;
+                return v1_unless(rechecked);
             }
             // A daemon from before this event's type was added refuses the report, and its v1
             // route cannot read the event either. A list read a while ago, or before the
@@ -1032,10 +1043,10 @@ mod tests {
         assert_eq!(lines(&seen).len(), 2, "{:?}", lines(&seen));
         upgraded.store(true, Ordering::SeqCst);
         // The list was read a while ago.
-        let Some(long_ago) = tokio::time::Instant::now().checked_sub(TYPES_RECHECK) else {
-            return;
-        };
-        reports.state.lock().await.types_at = Some(long_ago);
+        // A machine up for less than that cannot date it so: it reads as unknown, which
+        // asks again just the same.
+        reports.state.lock().await.types_at =
+            tokio::time::Instant::now().checked_sub(TYPES_RECHECK);
         assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
         let sent = lines(&seen);
         assert_eq!(sent.len(), 4, "{sent:?}");
@@ -1049,5 +1060,19 @@ mod tests {
         reports.state.lock().await.types_at = None;
         assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
         assert_eq!(lines(&seen).len(), 5, "asked again, and still not listed");
+        // Asked again with the daemon gone: still dropped, never sent through v1.
+        reports.state.lock().await.types_at = None;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gone = DaemonEndpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+            base_path: String::new(),
+            tls: false,
+        };
+        assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
     }
 }

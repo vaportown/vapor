@@ -625,6 +625,8 @@ struct LivePty {
     /// The Claude conversation this launch's command line resumes or forks: the one the
     /// client's copy question is about.
     resumed: Option<String>,
+    /// This launch forks `resumed` under its own id (`native_id`).
+    forks: bool,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -850,6 +852,7 @@ impl LivePty {
             login_lookup: None,
             placement: None,
             resumed: None,
+            forks: false,
         })
     }
 
@@ -888,12 +891,15 @@ impl LivePty {
     /// then on the copy is the conversation this client continues. Returns the copied
     /// conversation's id alone, once, when the copy cannot be looked for or was not found
     /// in time.
+    /// Answers once, when the copy is found or the watch gives up: the original, the
+    /// copy's id, and whether the session continues on the copy. A fork continues on the
+    /// fork Vapor named, so a copy under another id is recorded and not followed.
     fn find_copy(
         &mut self,
         now: Instant,
         cwd: &str,
         every: Duration,
-    ) -> Option<(String, Option<String>)> {
+    ) -> Option<(String, Option<String>, bool)> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.resumed.clone()
@@ -906,11 +912,14 @@ impl LivePty {
                 now,
             ));
         }
-        let found = self.copy_watch.as_mut()?.poll(now, cwd, every)?;
-        if let Some(copy) = &found.1 {
-            self.native_id = Some(copy.clone());
+        let (original, copy) = self.copy_watch.as_mut()?.poll(now, cwd, every)?;
+        let follows = copy
+            .as_ref()
+            .is_some_and(|copy| !self.forks || self.native_id.as_ref() == Some(copy));
+        if follows {
+            self.native_id.clone_from(&copy);
         }
-        Some(found)
+        Some((original, copy, follows))
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -2079,10 +2088,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
             let mut found_copy = None;
-            if let Some((original, copy)) =
+            if let Some((original, copy, follows)) =
                 active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
             {
-                found_copy.clone_from(&copy);
+                if follows {
+                    found_copy.clone_from(&copy);
+                }
                 self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
                     session_id: self.config.session_id.clone(),
                     account_id: active.account.id.clone(),
@@ -2090,7 +2101,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     from_id: original,
                     to_id: copy.clone(),
                     copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
-                    outcome: NativeSessionCopyOutcome::Continued,
+                    outcome: if follows || copy.is_none() {
+                        NativeSessionCopyOutcome::Continued
+                    } else {
+                        NativeSessionCopyOutcome::Kept
+                    },
                 }));
             }
             if let Some(copy) = found_copy {
@@ -2954,6 +2969,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .flatten()
             .map(|(_, id)| id);
         let resumes = resumed.is_some();
+        let forks = claude::forked_conversation(&spec.argv).is_some();
         let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
         // profile did not hold.
@@ -2980,6 +2996,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         pty.known_conversations = known;
         pty.resumed = resumed;
+        pty.forks = forks;
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.

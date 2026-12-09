@@ -468,9 +468,10 @@ pub fn remove_unused_copy(
             path.display()
         ));
     }
-    // The copy is the original's: Claude Code keeps the ids (`uuid`) of the records it
-    // copies, though it may leave out a few, and adds records without one. Nearly all
-    // of the original's ids must be in the copy.
+    // The copy is the original's and nothing more: Claude Code keeps the ids (`uuid`) of
+    // the records it copies, though it may leave out a few, and adds records without one.
+    // Nearly all of the original's ids must be in the copy, and every id in the copy must
+    // be the original's: a record of its own is a turn someone took on it.
     let ids = |text: &str| -> std::collections::BTreeSet<String> {
         text.lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -485,8 +486,11 @@ pub fn remove_unused_copy(
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let body = text.split_once('\n').map_or("", |(_, rest)| rest);
-    let kept = ids(body).intersection(&theirs).count();
-    if kept * 10 < theirs.len() * 9 {
+    let ours = ids(body);
+    if !ours.is_subset(&theirs) {
+        return Err(format!("{} has records of its own", path.display()));
+    }
+    if ours.len() * 10 < theirs.len() * 9 {
         return Err(format!("{} is not a copy of {original}", path.display()));
     }
     remove_if_unchanged(&path, &stamp)
@@ -1264,8 +1268,16 @@ mod tests {
         let some: String = body.lines().take(17).map(|l| format!("{l}\n")).collect();
         write_at(&copy_path, &format!("{owner}{some}"), 2_000);
         assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
-        // A few left out, and records of its own added, as Claude Code copies: the
-        // original's.
+        // A turn taken on the copy: kept.
+        write_at(
+            &copy_path,
+            &format!("{owner}{body}{{\"type\":\"user\",\"uuid\":\"new-1\"}}\n"),
+            2_000,
+        );
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        assert!(copy_path.is_file());
+        // A few left out, and records without an id added, as Claude Code copies: the
+        // original's, and nothing more.
         let most: String = body
             .lines()
             .enumerate()
