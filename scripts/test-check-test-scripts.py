@@ -8,11 +8,11 @@ import tempfile
 check = Path(__file__).resolve().with_name("check-test-scripts.py")
 
 
-def verdict(body):
+def verdict(body, path="crates/x/src/t.rs"):
     with tempfile.TemporaryDirectory(prefix="vapor-test-scripts-") as temp:
-        (Path(temp) / "crates/x").mkdir(parents=True)
-        (Path(temp) / "crates/x/t.rs").write_text(body)
-        return subprocess.run([sys.executable, "-I", str(check), temp, "crates/x/t.rs"],
+        (Path(temp) / path).parent.mkdir(parents=True)
+        (Path(temp) / path).write_text(body)
+        return subprocess.run([sys.executable, "-I", str(check), temp, path],
                               capture_output=True, text=True)
 
 
@@ -25,7 +25,10 @@ for name, body in (
         ("fs::copy in production code",
          'std::fs::copy(&src, &p).unwrap();\n#[cfg(test)]\nmod tests {}\n'),
         ("chmod in production code",
-         'Command::new("chmod").arg("+x").arg(&p).status().unwrap();\n')):
+         'Command::new("chmod").arg("+x").arg(&p).status().unwrap();\n'),
+        ("fs::copy after a test-only function, before the test module",
+         '#[cfg(test)]\nfn only_in_tests() {}\nstd::fs::copy(&src, &p).unwrap();\n'
+         '#[cfg(test)]\nmod tests {}\n')):
     done = verdict(body)
     assert done.returncode == 0, (name, done.stderr)
     print(f"passes {name}")
@@ -52,4 +55,12 @@ for name, body, said in (
          "runs chmod")):
     done = verdict(body)
     assert done.returncode == 1 and said in done.stderr, (name, done.stderr)
+    print(f"catches {name}")
+
+# A test module kept in its own file: `tests.rs`, or a file in the module's own folder.
+for name, path in (
+        ("fs::copy in a tests.rs file", "crates/x/src/missions/tests.rs"),
+        ("fs::copy in a test module's folder", "crates/x/src/missions/tests/copy.rs")):
+    done = verdict('fn t() { std::fs::copy(&src, &p).unwrap(); }\n', path)
+    assert done.returncode == 1 and "copies a file" in done.stderr, (name, done.stderr)
     print(f"catches {name}")

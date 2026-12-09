@@ -34,6 +34,13 @@ for _ in 1 2 3; do
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
 
+# The PTY tests that `e2e_pty_rotation` leaves out of the timed run (its LONG_RUN list):
+# each waits over a second in windows that prove a key is never sent. They run here, in
+# the same job, after the timed run.
+# The same selection as the timed run, so the binary it built is reused, not rebuilt with
+# other features.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
 
