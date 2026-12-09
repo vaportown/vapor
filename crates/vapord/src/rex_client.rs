@@ -679,7 +679,7 @@ pub fn find_rex_binary() -> Option<PathBuf> {
     select_rex_binary(&rex_binary_candidates(env::var_os("PATH").as_deref()))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

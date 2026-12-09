@@ -34,6 +34,7 @@ enum Command {
     Trail(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
+    Land(Vec<String>),
     Mission(Vec<String>),
     Routing(Vec<String>),
     Search {
@@ -150,6 +151,7 @@ where
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
+        "land" => Ok(Command::Land(iter.collect())),
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "claude" => Ok(Command::RunProvider {
@@ -936,6 +938,7 @@ USAGE:
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor trigger --help                    Run actions when events happen on this host
+  vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
@@ -1019,6 +1022,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
+        Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Routing(args) => crate::mission::routing(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
@@ -2708,6 +2712,18 @@ mod tests {
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
         assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
         assert!(parse_args(vec_s(&["doctor", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_the_land_command() {
+        assert_eq!(
+            parse_args(vec_s(&["land"])).unwrap(),
+            Command::Land(Vec::new())
+        );
+        assert_eq!(
+            parse_args(vec_s(&["land", "84", "--no-merge"])).unwrap(),
+            Command::Land(vec_s(&["84", "--no-merge"]))
+        );
     }
 
     #[test]
