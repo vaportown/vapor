@@ -994,43 +994,60 @@ impl DaemonState {
     /// with that origin's trust mark, and the session record change it causes directly
     /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
     pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
-        self.emit_event_with(event, origin, None);
+        self.emit_event_with(event, origin, None, None);
     }
 
     /// [`Self::emit_event`] for a lifecycle report from Vapor's own wrapper, which
     /// arrived with a wrapper token or the person's local token. Its log event is
     /// `internal` and carries `id`, so the log records it at most once however often
-    /// the wrapper repeats it.
-    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) -> (Option<u64>, Option<String>) {
-        self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id))
+    /// the wrapper repeats it. `deadline` is the one the report took when the route
+    /// began recording it, which its lookups and append share.
+    pub(crate) fn emit_report(
+        &self,
+        event: PoolEvent,
+        id: &str,
+        deadline: &vapor_store::Deadline,
+    ) -> (Option<u64>, Option<String>) {
+        self.emit_event_with(
+            event,
+            vapor_events::Origin::INTERNAL,
+            Some(id),
+            Some(deadline),
+        )
     }
 
     /// Records the log event of a report already applied to the session table and
     /// broadcast, whose append the store did not take, under the session record it was
-    /// filed under then. Changes nothing else. Returns its position when recorded.
+    /// filed under then, within the report's `deadline`. Changes nothing else.
+    /// Returns its position when recorded.
     pub(crate) fn record_report(
         &self,
         event: &PoolEvent,
         record: Option<&str>,
         id: &str,
+        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        crate::events_v2::record(
+        crate::events_v2::record_with(
             self,
             event,
             vapor_events::Origin::INTERNAL,
             record,
             Some(id),
+            true,
+            deadline,
         )
     }
 
     /// [`Self::emit_event_as`], giving the event the broadcast stands for the
     /// producer id `id` when there is one. Returns the event's position in the log,
-    /// when the log took it, and the session record it was filed under.
+    /// when the log took it, and the session record it was filed under. `deadline`
+    /// bounds the log's hold on the event when the caller took one already.
     fn emit_event_with(
         &self,
         event: PoolEvent,
         origin: vapor_events::Origin,
         id: Option<&str>,
+        deadline: Option<&vapor_store::Deadline>,
     ) -> (Option<u64>, Option<String>) {
         let updated_task = if matches!(
             event,
@@ -1072,13 +1089,26 @@ impl DaemonState {
                     .session_record(wrapper)
                     .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
+        // A session update or removal takes its place in the publish order first (see
+        // [`crate::events_v2::EventLogNotes`]). The deadline measures the log's hold on
+        // the event, which begins once that order is settled: a wait behind another
+        // publish is not the log's, and never costs the event its record.
+        let host_local = event.is_host_local();
+        let order = (!host_local
+            && matches!(
+                event,
+                PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+            ))
+        .then(|| self.publish_order());
+        // One deadline for the lookup and the append together.
+        let deadline = deadline
+            .cloned()
+            .unwrap_or_else(|| self.event_log().deadline());
         // The origin the event is recorded with, which the change it causes follows:
         // a started session's events lead back to the firing that started it.
-        // One deadline for the lookup and the append together.
-        let deadline = self.event_log().deadline();
         let origin =
             crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
-        let seq = if event.is_host_local() {
+        let seq = if host_local {
             crate::events_v2::record_with(
                 self,
                 &event,
@@ -1089,8 +1119,10 @@ impl DaemonState {
                 &deadline,
             )
         } else {
-            self.publish_resolved(event, origin, record.as_deref(), id, &deadline)
+            // The origin is resolved, so the log does not look it up a second time.
+            self.broadcast_with(event, origin, record.as_deref(), id, false, &deadline)
         };
+        drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
@@ -1158,25 +1190,6 @@ impl DaemonState {
         )
         .then(|| self.publish_order());
         self.broadcast(event, origin, session, id)
-    }
-
-    /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
-    /// gave already, so the log does not look it up a second time. The append gets
-    /// what the lookup left of `deadline`.
-    fn publish_resolved(
-        &self,
-        event: PoolEvent,
-        origin: vapor_events::Origin,
-        session: Option<&str>,
-        id: Option<&str>,
-        deadline: &vapor_store::Deadline,
-    ) -> Option<u64> {
-        let _order = matches!(
-            event,
-            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
-        )
-        .then(|| self.publish_order());
-        self.broadcast_with(event, origin, session, id, false, deadline)
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {

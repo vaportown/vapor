@@ -618,7 +618,9 @@ impl vapor_store::WaitClock for Stepping {
 // its lock is free, so every emit starts with the lock held; and the other process
 // keeps its lock until every emit has returned, so an emit that waited for the store
 // would return only after the store's write gave up, and `is_finished` shows it.
-// `/v2/meta` counts the events the log could not record.
+// `/v2/meta` counts the events the log could not record. The store's write waits on
+// SQLite's own busy timeout, five seconds of wall time, as it does in the daemon; the
+// other process rolls back well before that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
     let dir = temp_dir("locked");

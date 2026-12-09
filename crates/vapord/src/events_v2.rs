@@ -323,24 +323,14 @@ pub(crate) fn append_drafts(
 /// `id` is the producer id a wrapper report gives the event, so a repeated report
 /// records nothing.
 ///
+/// The origin of an event about a session a trigger started is looked up only
+/// when `resolve` is set: a caller that already did ([`effective_origin`]) passes
+/// the result, so each event is looked up once. `deadline` is the one the event
+/// took when it entered, which the lookup and the append share.
+///
 /// Callers must not hold the session table's lock: the lookup and the append can
 /// wait up to [`APPEND_BUSY`] for the store, in all.
 // spec[impl event.log.single]
-pub(crate) fn record(
-    state: &DaemonState,
-    event: &PoolEvent,
-    origin: Origin,
-    session: Option<&str>,
-    id: Option<&str>,
-) -> Option<u64> {
-    let deadline = state.event_log().deadline();
-    record_with(state, event, origin, session, id, true, &deadline)
-}
-
-/// [`record`], looking up the origin of an event about a session a trigger started
-/// only when `resolve` is set: a caller that already did ([`effective_origin`])
-/// passes the result, so each event is looked up once. `deadline` is the one the
-/// event took when it entered, which a lookup before this shares.
 pub(crate) fn record_with(
     state: &DaemonState,
     event: &PoolEvent,
@@ -387,9 +377,9 @@ pub(crate) fn record_with(
 ///
 /// Only the stored record says so, read under the event's `deadline`, which its
 /// append then shares: never the event's own payload, which the released emit
-/// route lets any local program write, and never for an event that route sent. Only record ids that begin
-/// with [`crate::trigger_runs::SESSION_PREFIX`] are looked up; only the `start`
-/// action writes such a record.
+/// route lets any local program write, and never for an event that route sent.
+/// Only record ids that begin with [`crate::trigger_runs::SESSION_PREFIX`] are
+/// looked up; only the `start` action writes such a record.
 pub(crate) fn effective_origin(
     state: &DaemonState,
     event: &PoolEvent,
@@ -1047,7 +1037,7 @@ impl DaemonState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
@@ -1225,7 +1215,7 @@ mod tests {
 
     /// A clock that moves only when a wait pauses on it, by the pause's step, until
     /// it reaches `stop`; there it runs `at_stop` once and stands still.
-    struct Stepping {
+    pub(crate) struct Stepping {
         start: std::time::Instant,
         moved: StdMutex<Duration>,
         stop: Option<Duration>,
@@ -1233,7 +1223,10 @@ mod tests {
     }
 
     impl Stepping {
-        fn new(stop: Option<Duration>, at_stop: Option<Box<dyn FnOnce() + Send>>) -> Arc<Self> {
+        pub(crate) fn new(
+            stop: Option<Duration>,
+            at_stop: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 start: std::time::Instant::now(),
                 moved: StdMutex::new(Duration::ZERO),
@@ -1242,8 +1235,13 @@ mod tests {
             })
         }
 
-        fn moved(&self) -> Duration {
+        pub(crate) fn moved(&self) -> Duration {
             *self.moved.lock().unwrap()
+        }
+
+        /// Moves the clock on by `by`, as time passing outside any store wait.
+        fn advance(&self, by: Duration) {
+            *self.moved.lock().unwrap() += by;
         }
     }
 
@@ -1269,7 +1267,9 @@ mod tests {
 
     /// A daemon with a database file, and a session record a trigger started, whose
     /// events lead back to the firing at position 7.
-    fn with_started(label: &str) -> (DaemonState, std::path::PathBuf, vapor_proto::TaskRecord) {
+    pub(crate) fn with_started(
+        label: &str,
+    ) -> (DaemonState, std::path::PathBuf, vapor_proto::TaskRecord) {
         let dir =
             std::env::temp_dir().join(format!("vapord-deadline-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1294,8 +1294,10 @@ mod tests {
     }
 
     /// Another process holds `vapor.db`'s write lock, and other store work holds the
-    /// store's lock while it waits on it. Returns once the store's lock is held.
-    fn hold_store(
+    /// store's lock while it waits on it. Returns once the store's lock is held. The
+    /// other work waits on SQLite's own busy timeout, five seconds of wall time, as
+    /// it does in the daemon: the caller rolls the other process back well before.
+    pub(crate) fn hold_store(
         state: &DaemonState,
         dir: &std::path::Path,
         task: &vapor_proto::TaskRecord,
@@ -1331,6 +1333,13 @@ mod tests {
             .cause
     }
 
+    /// Records a session update the way a broadcast does, with a fresh deadline.
+    fn record(state: &DaemonState, task: vapor_proto::TaskRecord) -> Option<u64> {
+        let deadline = state.event_log().deadline();
+        let event = PoolEvent::TaskUpdated(task);
+        record_with(state, &event, Origin::INTERNAL, None, None, true, &deadline)
+    }
+
     fn granted(state: &DaemonState) -> Vec<Duration> {
         state.event_log().granted.lock().unwrap().clone()
     }
@@ -1348,13 +1357,7 @@ mod tests {
         });
         let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
         state.set_event_clock(clock.clone());
-        let seq = record(
-            &state,
-            &PoolEvent::TaskUpdated(task),
-            Origin::INTERNAL,
-            None,
-            None,
-        );
+        let seq = record(&state, task);
         writer.join().unwrap().unwrap();
         assert_eq!(clock.moved(), Duration::from_millis(40));
         assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
@@ -1372,13 +1375,7 @@ mod tests {
         let (other, writer) = hold_store(&state, &dir, &task);
         let clock = Stepping::new(None, None);
         state.set_event_clock(clock.clone());
-        let seq = record(
-            &state,
-            &PoolEvent::TaskUpdated(task),
-            Origin::INTERNAL,
-            None,
-            None,
-        );
+        let seq = record(&state, task);
         assert_eq!(clock.moved(), APPEND_BUSY);
         other.execute_batch("ROLLBACK").unwrap();
         writer.join().unwrap().unwrap();
@@ -1395,17 +1392,67 @@ mod tests {
     fn a_free_store_gives_the_append_the_whole_deadline() {
         let (state, dir, task) = with_started("free");
         state.set_event_clock(Stepping::new(Some(Duration::ZERO), None));
-        let seq = record(
-            &state,
-            &PoolEvent::TaskUpdated(task),
-            Origin::INTERNAL,
-            None,
-            None,
-        );
+        let seq = record(&state, task);
         record_harness_removed(&state, &AccountId("claude:work".into()));
         assert_eq!(granted(&state), vec![APPEND_BUSY, APPEND_BUSY]);
         assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
         assert_eq!(state.event_log().lost().0, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The same through `emit_event`, the path a wrapper's v1 emit and the relay
+    // take: the lookup of a started session's origin waits 40 ms on the store, and
+    // the append gets the 10 ms that leaves.
+    #[test]
+    fn an_emitted_event_shares_one_deadline_between_lookup_and_append() {
+        let (state, dir, task) = with_started("emitted");
+        let (other, writer) = hold_store(&state, &dir, &task);
+        let other = StdMutex::new(Some(other));
+        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let other = other.lock().unwrap().take().unwrap();
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
+        state.set_event_clock(clock.clone());
+        state.emit_event(PoolEvent::TaskRemoved {
+            task_id: task.id.clone(),
+        });
+        writer.join().unwrap().unwrap();
+        assert_eq!(clock.moved(), Duration::from_millis(40));
+        assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        assert_eq!(cause_at(&state, head), Some(7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A session update waits more than 50 ms behind another publish for its place
+    // in the publish order. That wait is not the log's: the append still gets the
+    // whole deadline, and the event is recorded.
+    #[test]
+    fn a_wait_for_the_publish_order_does_not_spend_the_deadline() {
+        let (state, dir, task) = with_started("ordered");
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let order = state.event_log().order.lock().unwrap();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let emitter = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                state.emit_event(PoolEvent::TaskUpdated(task));
+            })
+        };
+        started.recv().unwrap();
+        for _ in 0..60 {
+            clock.advance(Duration::from_millis(1));
+            std::thread::yield_now();
+        }
+        drop(order);
+        emitter.join().unwrap();
+        assert_eq!(granted(&state), vec![APPEND_BUSY]);
+        assert_eq!(state.event_log().lost().0, 0);
+        assert!(state.vapor_store().unwrap().event_head().unwrap() > head);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

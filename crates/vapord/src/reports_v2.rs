@@ -197,6 +197,10 @@ fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Re
     // One report at a time, so two copies of one report cannot both be applied.
     {
         let _one = state.report_lock();
+        // Recording the report's event, from asking whether the log holds it to the
+        // append, shares one deadline. It starts after the report lock, which orders
+        // reports and is not the log's hold.
+        let deadline = state.event_log().deadline();
         let id = format!(
             "{}{}/{}",
             crate::events_v2::REPORT_ID_PREFIX,
@@ -207,7 +211,7 @@ fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Re
             || state
                 .vapor_store()
                 .map_err(|e| e.to_string())
-                .and_then(|db| db.event_id_known(vapor_events::DAEMON_SOURCE, &id))
+                .and_then(|db| db.event_id_known_until(vapor_events::DAEMON_SOURCE, &id, &deadline))
                 .map_err(|e| {
                     eprintln!("vapord: could not look up report {id}: {e}");
                     Refusal(
@@ -223,16 +227,18 @@ fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Re
             };
             let recorded = match tokens.take_unlogged(&report.session, &report.id) {
                 // Applied and broadcast before: record the log event, nothing else.
-                Some(held) => match state.record_report(&held.event, held.record.as_deref(), &id) {
-                    Some(seq) => {
-                        state.event_log().note_found(lost(&held.event));
-                        Ok(seq)
+                Some(held) => {
+                    match state.record_report(&held.event, held.record.as_deref(), &id, &deadline) {
+                        Some(seq) => {
+                            state.event_log().note_found(lost(&held.event));
+                            Ok(seq)
+                        }
+                        None => Err(held),
                     }
-                    None => Err(held),
-                },
+                }
                 None => {
                     let event = report.event.clone();
-                    match state.emit_report(report.event, &id) {
+                    match state.emit_report(report.event, &id, &deadline) {
                         (Some(_), _) => Ok(0),
                         (None, record) => {
                             state
@@ -346,6 +352,35 @@ mod tests {
             2,
             "the event and the record, once each"
         );
+    }
+
+    // Other work holds the store while another process holds `vapor.db`. Asking
+    // whether the log holds a report waits at most the report's 50 ms deadline, on
+    // a clock that moves only while it waits, and the route answers 503 with
+    // nothing applied or broadcast, so the wrapper's repeat cannot record it twice.
+    #[test]
+    fn a_report_waits_on_the_store_at_most_its_deadline() {
+        use crate::events_v2::tests::{Stepping, hold_store, with_started};
+        let (state, dir, task) = with_started("report-held");
+        let mut rx = state.subscribe();
+        let (other, writer) = hold_store(&state, &dir, &task);
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let refused = accept(
+            &state,
+            &Writer::Person,
+            &body("r1", "session.started", &started()),
+        );
+        assert_eq!(clock.moved(), crate::events_v2::APPEND_BUSY);
+        other.execute_batch("ROLLBACK").unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(matches!(
+            refused,
+            Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
+        assert_eq!(broadcasts(&mut rx), 0);
+        assert_eq!(state.event_log().lost().0, 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn file_state(label: &str) -> (DaemonState, std::path::PathBuf) {
