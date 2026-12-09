@@ -100,6 +100,12 @@ pub enum Wider {
     FalseToTrue,
     /// A list gaining an item it did not hold is wider.
     AddsItem,
+    /// An ordered list: any change but removing items while the rest keep their order
+    /// is wider, so a reordering is wider.
+    Subsequence,
+    /// A larger integer is wider, and unset is the widest of all: raising or clearing
+    /// is wider.
+    HigherOrUnset,
     /// The named fields are compared, each by its own rule; other fields never widen.
     Fields(&'static [(&'static str, Wider)]),
     /// A map gaining an entry is wider, and every entry is compared by one rule.
@@ -172,6 +178,13 @@ const M: Scopes = &[Scope::Mission];
 const MODEL_SET: Shape = record(&[
     field("families", STRINGS),
     field("order", Shape::Word(&["strict", "balanced"])),
+]);
+
+const PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
+
+const JUDGE: Shape = record(&[
+    required("provider", Shape::Word(PROVIDERS)),
+    required("model", Shape::Str),
 ]);
 
 const FUEL_BUDGET: Shape = Shape::Record {
@@ -344,7 +357,10 @@ pub const KEYS: &[Key] = &[
         session_person_only: false,
         spend_bearing: true,
         merge: Merge::ByKey,
-        wider: Wider::Entries(&Wider::Fields(&[("families", Wider::AddsItem)])),
+        wider: Wider::Entries(&Wider::Fields(&[
+            ("families", Wider::Subsequence),
+            ("order", Wider::AnyChange),
+        ])),
     },
     Key {
         name: "route.thresholds",
@@ -505,26 +521,26 @@ pub const KEYS: &[Key] = &[
     Key {
         name: "route.project",
         path: &["route", "project"],
-        about: "The project a prompt runs in, as project/<id>. Bounded by path grants.",
+        about: "The project a prompt runs in, as project/<id>. Any change is wider: it selects placement rules that can set a provider.",
         shape: Shape::Checked(project_reference, "a reference project/<id>"),
         default: None,
         scopes: GPM,
         session_person_only: false,
-        spend_bearing: false,
+        spend_bearing: true,
         merge: Merge::Replace,
-        wider: Wider::Never,
+        wider: Wider::AnyChange,
     },
     Key {
         name: "route.cwd",
         path: &["route", "cwd"],
-        about: "The folder a prompt runs in, as an absolute path. Bounded by path grants.",
+        about: "The folder a prompt runs in, as an absolute path. Any change is wider: it selects placement rules that can set a provider.",
         shape: Shape::Checked(absolute_path, "an absolute path"),
         default: None,
         scopes: GPM,
         session_person_only: false,
-        spend_bearing: false,
+        spend_bearing: true,
         merge: Merge::Replace,
-        wider: Wider::Never,
+        wider: Wider::AnyChange,
     },
     Key {
         name: "route.work_class",
@@ -549,9 +565,9 @@ pub const KEYS: &[Key] = &[
         spend_bearing: true,
         merge: Merge::ByKey,
         wider: Wider::Fields(&[
-            ("taste", Wider::AddsItem),
-            ("complex", Wider::AddsItem),
-            ("routine", Wider::AddsItem),
+            ("taste", Wider::Subsequence),
+            ("complex", Wider::Subsequence),
+            ("routine", Wider::Subsequence),
         ]),
     },
     Key {
@@ -582,7 +598,7 @@ pub const KEYS: &[Key] = &[
         name: "placement.max_panes_per_window",
         path: &["placement", "max_panes_per_window"],
         about: "Panes a window holds before the next window opens.",
-        shape: UP_TO_64,
+        shape: POSITIVE,
         default: Some(|| json!(crate::DEFAULT_MAX_PANES_PER_WINDOW)),
         scopes: GP,
         session_person_only: false,
@@ -594,7 +610,7 @@ pub const KEYS: &[Key] = &[
         name: "placement.default_provider",
         path: &["placement", "default_provider"],
         about: "The provider placement uses when no rule names one. Not a pin.",
-        shape: Shape::Word(&["claude", "codex", "antigravity"]),
+        shape: Shape::Word(PROVIDERS),
         default: None,
         scopes: GP,
         session_person_only: false,
@@ -686,8 +702,11 @@ pub const KEYS: &[Key] = &[
     Key {
         name: "approvals.judge",
         path: &["approvals", "judge"],
-        about: "The judge harnesses in order and the judge's deadline; empty keeps the built-in choice.",
-        shape: record(&[field("harnesses", STRINGS), field("timeout_secs", SECS)]),
+        about: "The judges in order, each a provider and a model, and the judge's deadline; empty keeps the built-in choice.",
+        shape: record(&[
+            field("judges", Shape::List(&JUDGE)),
+            field("timeout_secs", Shape::Int { min: 5, max: 600 }),
+        ]),
         default: Some(|| json!({})),
         scopes: GPM,
         session_person_only: false,
@@ -784,26 +803,26 @@ pub const KEYS: &[Key] = &[
     Key {
         name: "limits.stall_secs",
         path: &["limits", "stall_secs"],
-        about: "Seconds without progress before a child counts as stalled.",
+        about: "Seconds without progress before a child counts as stalled. Lower is wider: more stalls, more restarts and manager turns.",
         shape: SECS,
         default: Some(|| json!(1800)),
         scopes: ALL,
         session_person_only: false,
-        spend_bearing: false,
+        spend_bearing: true,
         merge: Merge::Replace,
-        wider: Wider::Never,
+        wider: Wider::Lower,
     },
     Key {
         name: "limits.deadline_secs",
         path: &["limits", "deadline_secs"],
-        about: "Seconds a child may run in all.",
+        about: "Seconds a child may run in all. Raising or clearing it is wider.",
         shape: SECS,
         default: None,
         scopes: ALL,
         session_person_only: false,
-        spend_bearing: false,
+        spend_bearing: true,
         merge: Merge::Replace,
-        wider: Wider::Never,
+        wider: Wider::HigherOrUnset,
     },
     Key {
         name: "fuel.budgets",

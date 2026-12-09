@@ -11,20 +11,20 @@ use vapor_proto::ProviderKind;
 use crate::RoutingConfig;
 use crate::mission_routing::MissionRoutingPreferences;
 
-/// Today's approvals settings file, as its fields are written.
+/// Today's approvals settings file, as its fields are written. It reads exactly the
+/// texts today's reader reads: a test in the CLI compares the two.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TodayApprovals {
-    #[serde(default)]
     pub mode: Option<String>,
-    #[serde(default)]
     pub judges: Option<Vec<TodayJudge>>,
-    #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
-/// One judge in today's approvals settings file.
+/// One judge in today's approvals settings file. Unknown fields are refused, as
+/// today's reader refuses them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TodayJudge {
     pub provider: ProviderKind,
     pub model: String,
@@ -58,22 +58,87 @@ pub struct Seeded {
     pub notes: Vec<SeedNote>,
 }
 
-/// A fractional setting as the stored integer in hundredths: the value times 100,
-/// rounded to the nearest integer with halves away from zero. The note says what a
-/// value with more than two decimals became. `None` for a value that is not finite.
+/// A fractional setting as the stored integer in hundredths, from the number's decimal
+/// text: the value times 100, rounded to the nearest integer with halves away from zero,
+/// computed on the digits so no binary fraction can move a half. The note says what a
+/// value with more than two decimals became. `None` for text that is not a decimal
+/// number or whose result is beyond 2^53.
 #[must_use]
-pub fn to_hundredths(value: f64) -> Option<(i64, Option<String>)> {
-    let scaled = value * 100.0;
-    if !scaled.is_finite() || scaled.abs() > (1u64 << 53) as f64 {
+pub fn hundredths_from_text(text: &str) -> Option<(i64, Option<String>)> {
+    let t = text.trim();
+    let (negative, unsigned) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(i) => (&unsigned[..i], unsigned[i + 1..].parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        || !(-400..=400).contains(&exponent)
+    {
         return None;
     }
-    let rounded = scaled.round();
-    // Compare against the decimal text so 0.07 * 100 is not taken for 7.000000000000001.
-    let exact = format!("{value}")
-        .split_once('.')
-        .is_none_or(|(_, decimals)| decimals.len() <= 2);
-    let note = (!exact).then(|| format!("{value} is stored as {rounded} hundredths"));
-    Some((rounded as i64, note))
+    let digits: Vec<u8> = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .map(|b| b - b'0')
+        .collect();
+    // Where the point falls in `digits` once the value is multiplied by 100.
+    let point = whole.len() as i64 + i64::from(exponent) + 2;
+    let mut magnitude: i128 = 0;
+    for (i, d) in digits.iter().enumerate() {
+        if (i as i64) < point {
+            magnitude = magnitude.checked_mul(10)?.checked_add(i128::from(*d))?;
+            if magnitude > 1 << 54 {
+                return None;
+            }
+        }
+    }
+    // Digits the point falls short of are zeros.
+    for _ in digits.len() as i64..point.max(0) {
+        magnitude = magnitude.checked_mul(10)?;
+        if magnitude > 1 << 54 {
+            return None;
+        }
+    }
+    let dropped: &[u8] = if point < 0 {
+        &digits
+    } else {
+        digits.get(point as usize..).unwrap_or(&[])
+    };
+    let first_dropped = if point < 0 {
+        0
+    } else {
+        dropped.first().copied().unwrap_or(0)
+    };
+    if first_dropped >= 5 {
+        magnitude += 1;
+    }
+    if magnitude > 1 << 53 {
+        return None;
+    }
+    let result = if negative { -magnitude } else { magnitude } as i64;
+    let note = dropped
+        .iter()
+        .any(|d| *d != 0)
+        .then(|| format!("{t} is stored as {result} hundredths"));
+    Some((result, note))
+}
+
+/// [`hundredths_from_text`] for a number already parsed, through its shortest decimal
+/// text. `None` for a value that is not finite.
+#[must_use]
+pub fn to_hundredths(value: f64) -> Option<(i64, Option<String>)> {
+    if !value.is_finite() {
+        return None;
+    }
+    hundredths_from_text(&format!("{value}"))
 }
 
 /// Maps today's configuration to a global settings document.
@@ -98,16 +163,16 @@ pub fn from_today(today: &TodayConfig<'_>) -> Seeded {
             let rules = routing.rules.iter().map(rule_value).collect();
             placement.insert("rules".into(), Value::Array(rules));
         }
-        if let Some(panes) = routing.max_panes_per_window {
-            let kept = panes.clamp(1, 64);
-            if kept != panes {
-                note(
-                    "routing",
-                    "max_panes_per_window",
-                    format!("{panes} is above the limit of 64 and is stored as {kept}"),
-                );
+        match routing.max_panes_per_window {
+            Some(0) => note(
+                "routing",
+                "max_panes_per_window",
+                "0 is not a pane count: a window holds at least 1 pane, so it is not seeded".into(),
+            ),
+            Some(panes) => {
+                placement.insert("max_panes_per_window".into(), json!(panes));
             }
-            placement.insert("max_panes_per_window".into(), json!(kept));
+            None => {}
         }
         if let Some(provider) = routing.default_provider {
             placement.insert("default_provider".into(), json!(provider.as_str()));
@@ -151,11 +216,7 @@ pub fn from_today(today: &TodayConfig<'_>) -> Seeded {
             }
             let mut judge = Map::new();
             if let Some(judges) = &file.judges {
-                let ids: Vec<String> = judges
-                    .iter()
-                    .map(|j| format!("{}/{}", j.provider.as_str(), j.model))
-                    .collect();
-                judge.insert("harnesses".into(), json!(ids));
+                judge.insert("judges".into(), json!(judges));
             }
             if let Some(secs) = file.timeout_secs {
                 let kept = secs.clamp(5, 600);

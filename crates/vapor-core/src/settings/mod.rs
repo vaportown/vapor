@@ -9,7 +9,8 @@
 //!
 //! Everything here is pure: callers pass the layers' settings documents as values, and
 //! [`resolve`] returns the merged settings, the layer that supplied each leaf, and every
-//! problem it found, as data. [`wider`] and [`is_wider`] say whether a change widens what
+//! problem it found, as data. [`wider`], [`compare_definition`], and [`compare_start`] say
+//! whether a change widens what
 //! a mission may spend; the self-change check that acts on that is elsewhere.
 //!
 //! Nothing calls this module yet. The router, placement, a store, and commands read it
@@ -31,7 +32,8 @@ pub use table::{
     key,
 };
 pub use today::{
-    SeedNote, Seeded, TodayApprovals, TodayConfig, TodayJudge, from_today, to_hundredths,
+    SeedNote, Seeded, TodayApprovals, TodayConfig, TodayJudge, from_today, hundredths_from_text,
+    to_hundredths,
 };
 
 /// Where a setting may be written.
@@ -86,13 +88,6 @@ impl Layer {
             Layer::Child | Layer::Start | Layer::Session => Some(Scope::Session),
         }
     }
-
-    /// Whether the layer is part of a mission's own definition, which a self-change
-    /// edits.
-    #[must_use]
-    pub const fn is_definition(self) -> bool {
-        matches!(self, Layer::Mission | Layer::Child)
-    }
 }
 
 /// The settings documents of each layer. Absent layers are skipped. The project
@@ -146,8 +141,8 @@ pub enum ProblemKind {
     WrongType { expected: String },
     /// The key may not be set at this layer's scope; the layer's value is ignored.
     NotAllowedAtScope { allowed: Vec<Scope> },
-    /// The resolved manager set holds a family outside the resolved mid set, or names
-    /// no set. The value is kept; this is reported against the layer that set it.
+    /// A layer's manager set holds a family outside the resolved mid set, or names no
+    /// set. That layer's value is ignored, so the next layer's value applies.
     ManagerSetOutsideMid { set: String },
 }
 
@@ -165,7 +160,7 @@ pub struct Problem {
 pub struct Setting {
     /// `None` when no layer sets the key and it has no default.
     pub value: Option<Value>,
-    pub set_by: Option<Layer>,
+    pub nearest: Option<Layer>,
 }
 
 /// The result of [`resolve`].
@@ -173,26 +168,26 @@ pub struct Setting {
 pub struct Resolved {
     /// The merged settings document.
     pub values: Value,
-    /// Every key in the table, by dotted name.
+    /// Every key in the table, by its JSON pointer (`/route/pin`).
     pub keys: BTreeMap<String, Setting>,
-    /// The layer that supplied each leaf, by JSON pointer. `route.pin` and every array
-    /// are one leaf; each collected fuel budget is one leaf.
+    /// The layer that supplied each leaf, by JSON pointer. `route.pin`, every array, and
+    /// every empty object are one leaf; each collected fuel budget is one leaf.
     pub set_by: BTreeMap<String, Layer>,
     /// Problems in the layers, sorted.
     pub problems: Vec<Problem>,
 }
 
 impl Resolved {
-    /// The resolved value of a key by dotted name.
+    /// The resolved value of a key, by its JSON pointer.
     #[must_use]
-    pub fn value(&self, name: &str) -> Option<&Value> {
-        self.keys.get(name).and_then(|s| s.value.as_ref())
+    pub fn value(&self, pointer: &str) -> Option<&Value> {
+        self.keys.get(pointer).and_then(|s| s.value.as_ref())
     }
 
-    /// The nearest layer that supplied a key, by dotted name.
+    /// The nearest layer that supplied any part of a key, by its JSON pointer.
     #[must_use]
-    pub fn set_by(&self, name: &str) -> Option<Layer> {
-        self.keys.get(name).and_then(|s| s.set_by)
+    pub fn nearest(&self, pointer: &str) -> Option<Layer> {
+        self.keys.get(pointer).and_then(|s| s.nearest)
     }
 }
 
@@ -236,6 +231,11 @@ pub fn resolve(layers: &Layers<'_>) -> Resolved {
         let mut leaves = BTreeMap::new();
         let mut value: Option<Value> = None;
         let mut nearest = None;
+        let supplied = if key.name == "route.manager" {
+            manager_within_mid(&keys, supplied, &mut problems)
+        } else {
+            supplied
+        };
         let defaults = key.default.map(|d| (Layer::Default, d()));
         for (layer, v) in defaults.into_iter().chain(supplied) {
             nearest = Some(layer);
@@ -267,16 +267,9 @@ pub fn resolve(layers: &Layers<'_>) -> Resolved {
             insert_at(&mut values, key.path, v.clone());
         }
         set_by.extend(leaves);
-        keys.insert(
-            key.name.to_owned(),
-            Setting {
-                value,
-                set_by: nearest,
-            },
-        );
+        keys.insert(base, Setting { value, nearest });
     }
 
-    check_manager_set(&keys, &mut problems);
     problems.sort();
     problems.dedup();
     Resolved {
@@ -441,6 +434,14 @@ fn merge_by_key(
 ) {
     match (current, nearer) {
         (Value::Object(cur), Value::Object(near)) => {
+            if near.is_empty() {
+                if cur.is_empty() {
+                    leaves.insert(at.to_owned(), layer);
+                }
+                return;
+            }
+            // An object that gains a field is no longer an empty leaf.
+            leaves.remove(at);
             for (k, v) in near {
                 let p = child_pointer(at, &k);
                 match cur.get_mut(&k) {
@@ -475,7 +476,6 @@ fn record_leaves(value: &Value, at: &str, layer: Layer, leaves: &mut BTreeMap<St
                 record_leaves(v, &child_pointer(at, k), layer, leaves);
             }
         }
-        Value::Object(_) => {}
         _ => {
             leaves.insert(at.to_owned(), layer);
         }
@@ -496,40 +496,46 @@ fn insert_at(root: &mut Value, path: &[&str], value: Value) {
     }
 }
 
-/// Every family of the resolved manager set must be in the resolved mid set.
-fn check_manager_set(keys: &BTreeMap<String, Setting>, problems: &mut Vec<Problem>) {
-    let Some(manager) = keys.get("route.manager") else {
-        return;
-    };
-    let Some(set) = manager
-        .value
-        .as_ref()
-        .and_then(|m| m.get("set"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    let sets = keys.get("route.sets").and_then(|s| s.value.as_ref());
+/// Every family of a layer's manager set must be in the resolved mid set. A layer whose
+/// set is outside it is reported and ignored, so the next layer's value applies.
+fn manager_within_mid(
+    keys: &BTreeMap<String, Setting>,
+    supplied: Vec<(Layer, Value)>,
+    problems: &mut Vec<Problem>,
+) -> Vec<(Layer, Value)> {
+    let sets = keys.get("/route/sets").and_then(|s| s.value.as_ref());
     let families = |name: &str| -> Option<Vec<Value>> {
         sets?.get(name)?.get("families")?.as_array().cloned()
     };
-    let inside = match (families(set), families("mid")) {
-        (Some(chosen), Some(mid)) => chosen.iter().all(|f| mid.contains(f)),
-        _ => false,
-    };
-    if !inside {
-        problems.push(Problem {
-            layer: manager.set_by.unwrap_or(Layer::Default),
-            path: "/route/manager/set".into(),
-            kind: ProblemKind::ManagerSetOutsideMid {
-                set: set.to_owned(),
-            },
-        });
-    }
+    let mid = families("mid");
+    supplied
+        .into_iter()
+        .filter(|(layer, value)| {
+            let Some(set) = value.get("set").and_then(Value::as_str) else {
+                return true;
+            };
+            let inside = match (families(set), &mid) {
+                (Some(chosen), Some(mid)) => chosen.iter().all(|f| mid.contains(f)),
+                _ => false,
+            };
+            if !inside {
+                problems.push(Problem {
+                    layer: *layer,
+                    path: "/route/manager/set".into(),
+                    kind: ProblemKind::ManagerSetOutsideMid {
+                        set: set.to_owned(),
+                    },
+                });
+            }
+            inside
+        })
+        .collect()
 }
 
 /// Whether changing a key's resolved value from `before` to `after` widens what may be
-/// spent, by the key's rule in the table. `None` is an unset value.
+/// spent, by the key's rule in the table. `None` is an unset value. The comparison fails
+/// closed: a value of the wrong JSON type, a value it cannot order, and arithmetic it
+/// cannot do all count as wider.
 #[must_use]
 pub fn wider(key: &Key, before: Option<&Value>, after: Option<&Value>) -> bool {
     if !key.spend_bearing || before == after {
@@ -559,130 +565,179 @@ fn wider_by(
                 after.and_then(|v| rank(rule, v)),
             ) {
                 (Some(b), Some(a)) => a > b,
-                // Setting, clearing, or an unrankable value is wider.
+                // Setting, clearing, or a value that cannot be ordered is wider.
                 _ => true,
             }
         }
-        Wider::AddsItem => {
-            let had = before.and_then(Value::as_array);
-            match after.and_then(Value::as_array) {
-                Some(items) => items
-                    .iter()
-                    .any(|item| !had.is_some_and(|had| had.contains(item))),
-                None => before.is_some(),
-            }
-        }
-        Wider::Fields(fields) => fields.iter().any(|(name, rule)| {
-            let d = default.and_then(|d| d.get(*name));
-            let b = before.and_then(|v| v.get(*name));
-            let a = after.and_then(|v| v.get(*name));
-            wider_by(rule, d, b, a)
-        }),
-        Wider::Entries(rule) => {
-            let empty = Map::new();
-            let b = before.and_then(Value::as_object).unwrap_or(&empty);
-            let a = after.and_then(Value::as_object).unwrap_or(&empty);
-            a.iter().any(|(k, v)| match b.get(k) {
+        Wider::HigherOrUnset => match (before, after) {
+            // Clearing is wider: unset is the widest value.
+            (_, None) => true,
+            // Setting a limit where there was none narrows, if it is a number at all.
+            (None, Some(a)) => a.as_i64().is_none(),
+            (Some(b), Some(a)) => match (b.as_i64(), a.as_i64()) {
+                (Some(b), Some(a)) => a > b,
+                _ => true,
+            },
+        },
+        Wider::AddsItem => match (list(before), list(after)) {
+            (Some(b), Some(a)) if after.is_some() => a.iter().any(|item| !b.contains(item)),
+            _ => true,
+        },
+        Wider::Subsequence => match (list(before), list(after)) {
+            (Some(b), Some(a)) if after.is_some() => !is_subsequence(a, b),
+            _ => true,
+        },
+        Wider::Fields(fields) => match (object(before), object(after)) {
+            (Some(b), Some(a)) if after.is_some() => fields.iter().any(|(name, rule)| {
+                let d = default.and_then(|d| d.get(*name));
+                wider_by(rule, d, b.get(*name), a.get(*name))
+            }),
+            _ => true,
+        },
+        Wider::Entries(rule) => match (object(before), object(after)) {
+            (Some(b), Some(a)) if after.is_some() => a.iter().any(|(k, v)| match b.get(k) {
                 None => true,
                 Some(old) => wider_by(rule, None, Some(old), Some(v)),
-            })
-        }
-        Wider::FuelBudgets => fuel_wider(before, after),
+            }),
+            _ => true,
+        },
+        Wider::FuelBudgets => match (list(before), list(after)) {
+            (Some(b), Some(a)) if after.is_some() => fuel_wider(b, a),
+            _ => true,
+        },
     }
 }
 
-/// A position on the key's scale, larger being wider.
-fn rank(rule: &Wider, value: &Value) -> Option<i64> {
+/// A list, or the empty list for an unset value; `None` for a value of another type.
+fn list(value: Option<&Value>) -> Option<&[Value]> {
+    match value {
+        None => Some(&[]),
+        Some(v) => v.as_array().map(Vec::as_slice),
+    }
+}
+
+/// An object, or the empty object for an unset value; `None` for another type.
+fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    match value {
+        None => Some(EMPTY.get_or_init(Map::new)),
+        Some(v) => v.as_object(),
+    }
+}
+
+/// Whether `part` is `whole` with some items removed and the rest in the same order.
+fn is_subsequence(part: &[Value], whole: &[Value]) -> bool {
+    let mut rest = whole.iter();
+    part.iter().all(|item| rest.any(|w| w == item))
+}
+
+/// A position on the key's scale, larger being wider; `None` when it cannot be ordered.
+fn rank(rule: &Wider, value: &Value) -> Option<i128> {
     match rule {
-        Wider::Higher => value.as_i64(),
-        Wider::Lower => value.as_i64().map(|n| -n),
+        Wider::Higher => value.as_i64().map(i128::from),
+        Wider::Lower => value.as_i64().map(|n| -i128::from(n)),
         Wider::Order(words) => {
             let word = value.as_str()?;
-            words.iter().position(|w| *w == word).map(|i| i as i64)
+            words.iter().position(|w| *w == word).map(|i| i as i128)
         }
-        Wider::FalseToTrue => value.as_bool().map(i64::from),
+        Wider::FalseToTrue => value.as_bool().map(i128::from),
         _ => None,
     }
 }
 
-fn fuel_wider(before: Option<&Value>, after: Option<&Value>) -> bool {
-    let empty = Vec::new();
-    let b = before.and_then(Value::as_array).unwrap_or(&empty);
-    let a = after.and_then(Value::as_array).unwrap_or(&empty);
-    fn limit(v: &Value) -> Option<i64> {
-        v.get("limit_fuel").and_then(Value::as_i64)
+/// Every earlier budget must survive, with the same id and kind, a limit no higher, and
+/// `on_cross` not moved from `stop` to `debt`. A row of the wrong shape is wider.
+fn fuel_wider(before: &[Value], after: &[Value]) -> bool {
+    fn row(v: &Value) -> Option<(&str, &str, i64, &str)> {
+        Some((
+            v.get("id")?.as_str()?,
+            v.get("kind")?.as_str()?,
+            v.get("limit_fuel")?.as_i64()?,
+            v.get("on_cross")?.as_str()?,
+        ))
     }
-    fn cross(v: &Value) -> Option<&str> {
-        v.get("on_cross").and_then(Value::as_str)
-    }
-    let no_wider = |old: &Value, new: &Value| {
-        new.get("id") == old.get("id")
-            && new.get("kind") == old.get("kind")
-            && limit(new) <= limit(old)
-            && !(cross(old) == Some("stop") && cross(new) == Some("debt"))
+    let (Some(old), Some(new)) = (
+        before.iter().map(row).collect::<Option<Vec<_>>>(),
+        after.iter().map(row).collect::<Option<Vec<_>>>(),
+    ) else {
+        return true;
     };
-    // Each earlier budget must survive in the new list, no wider than it was.
-    b.iter().any(|old| !a.iter().any(|new| no_wider(old, new)))
+    old.iter().any(|(id, kind, limit, cross)| {
+        !new.iter().any(|(nid, nkind, nlimit, ncross)| {
+            nid == id
+                && nkind == kind
+                && nlimit <= limit
+                && !(*cross == "stop" && *ncross == "debt")
+                && matches!(*ncross, "stop" | "debt")
+        })
+    })
 }
 
 /// The narrowest value a key can take, where its rule names one.
 fn narrowest(key: &Key) -> Option<Value> {
     match (&key.wider, &key.shape) {
         (Wider::Higher, Shape::Int { min, .. }) => Some(Value::from(*min)),
+        (Wider::Lower, Shape::Int { max, .. }) => Some(Value::from(*max)),
         (Wider::Order(words), _) => words.first().map(|w| Value::from(*w)),
         (Wider::FalseToTrue, _) => Some(Value::Bool(false)),
         (Wider::AnyChangeExceptTo(word), _) => Some(Value::from(*word)),
         (Wider::AnyChangeExceptToDefault, _) => key.default.map(|d| d()),
-        (Wider::AddsItem | Wider::FuelBudgets, _) => Some(Value::Array(Vec::new())),
+        (Wider::AddsItem | Wider::Subsequence | Wider::FuelBudgets, _) => {
+            Some(Value::Array(Vec::new()))
+        }
         _ => None,
     }
 }
 
-/// One key whose resolved value changed, or that the mission's definition newly set.
+/// One key whose resolved value changed, or that the compared layers newly set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
+    /// The key's JSON pointer.
     pub key: String,
     pub before: Option<Value>,
     pub after: Option<Value>,
     pub spend_bearing: bool,
-    /// The mission's definition sets the key now and did not before.
+    /// The compared layers set the key now and did not before.
     pub newly_set: bool,
     pub wider: bool,
 }
 
-/// Compares resolved settings before and after a proposed change to a mission's own
-/// definition, key by key. A key the definition newly sets counts as wider, even at an
-/// unchanged value, unless the value is the narrowest the key can take.
+/// Compares resolved settings before and after a change made in the `own` layers, key
+/// by key, and returns every key that changed or that those layers newly set, wider or
+/// not. A key the layers newly set counts as wider, even at an unchanged value, unless
+/// the value is the narrowest the key can take; a deadline set where there was none is
+/// the exception, since unset is its widest value.
 #[must_use]
-pub fn is_wider(before: &Resolved, after: &Resolved) -> Vec<Change> {
+pub fn compare(before: &Resolved, after: &Resolved, own: &[Layer]) -> Vec<Change> {
     let mut changes = Vec::new();
     for key in KEYS {
-        let b = before.value(key.name);
-        let a = after.value(key.name);
         let base = pointer(key);
-        let own = |r: &Resolved| -> Vec<String> {
-            let below = format!("{base}/");
+        let b = before.value(&base);
+        let a = after.value(&base);
+        let below = format!("{base}/");
+        let owned = |r: &Resolved| -> Vec<String> {
             r.set_by
                 .iter()
-                .filter(|(p, l)| (**p == base || p.starts_with(&below)) && l.is_definition())
+                .filter(|(p, l)| (**p == base || p.starts_with(&below)) && own.contains(l))
                 .map(|(p, _)| p.clone())
                 .collect()
         };
         let newly_set = if key.merge == Merge::Collect {
-            own(after).len() > own(before).len()
+            owned(after).len() > owned(before).len()
         } else {
-            let had = own(before);
-            own(after).iter().any(|p| !had.contains(p))
+            let had = owned(before);
+            owned(after).iter().any(|p| !had.contains(p))
         };
         if b == a && !newly_set {
             continue;
         }
         let mut is_wider = wider(key, b, a);
-        if newly_set && key.spend_bearing && !is_wider && key.merge != Merge::Collect {
+        let pins = key.merge != Merge::Collect && !matches!(key.wider, Wider::HigherOrUnset);
+        if newly_set && key.spend_bearing && !is_wider && pins {
             is_wider = narrowest(key).is_none_or(|n| a != Some(&n));
         }
         changes.push(Change {
-            key: key.name.to_owned(),
+            key: base,
             before: b.cloned(),
             after: a.cloned(),
             spend_bearing: key.spend_bearing,
@@ -691,4 +746,20 @@ pub fn is_wider(before: &Resolved, after: &Resolved) -> Vec<Change> {
         });
     }
     changes
+}
+
+/// A change to a mission's own definition. Call it once with the chain of the mission
+/// alone (layers `default` to `mission`), and once per child template, a new template
+/// compared against the mission-alone chain.
+#[must_use]
+pub fn compare_definition(before: &Resolved, after: &Resolved) -> Vec<Change> {
+    compare(before, after, &[Layer::Mission, Layer::Child])
+}
+
+/// The settings a rule's session start carries: `before` resolves the chain without the
+/// start arguments, `after` with them as the `start` layer. They are judged exactly as
+/// the mission's own settings are, so the start layer is no way around the check.
+#[must_use]
+pub fn compare_start(before: &Resolved, after: &Resolved) -> Vec<Change> {
+    compare(before, after, &[Layer::Start])
 }
