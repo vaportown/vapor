@@ -61,7 +61,7 @@ pub use plugins::{
     hex_decode, hex_encode, personal_lens_parent, publisher_from_key, sign_plugin_bundle,
     verify_plugin_bundle_ed25519,
 };
-pub use scrub::{scrub_secrets, scrub_text_secrets};
+pub use scrub::{blank_task_envelope, scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
@@ -906,11 +906,17 @@ impl VaporStore {
              LIMIT ?1",
             &[SqlVal::from(limit as i64)],
         )?;
+        let device = guard.clock.device_hex16();
         let mut ops = Vec::with_capacity(rows.len());
         for row in rows {
             let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
             let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
             scrub_secrets(&mut envelope);
+            // Also covers rows queued by a build that sent these fields readable.
+            if row.get_string(1) == "core" && row.get_string(2) == "core_tasks" {
+                let host = sent_host_name(&guard.conn, &envelope, device)?;
+                blank_task_envelope(&mut envelope, host.as_deref());
+            }
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
                 namespace: row.get_string(1),
@@ -986,6 +992,18 @@ impl VaporStore {
         })
     }
 
+    /// Records the host name sent to the relay, which names this host's sessions on other
+    /// devices ("Session on <name>") in place of their titles.
+    pub fn set_host_display_name(&self, name: &str) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.execute(
+            "INSERT INTO _vapor_meta(key,value) VALUES('host_display_name',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            &[SqlVal::from(name)],
+        )?;
+        Ok(())
+    }
+
     /// Returns the last pulled D1 `server_seq` watermark stored in `_vapor_meta`.
     pub fn sync_watermark_seq(&self) -> Result<i64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1028,6 +1046,7 @@ impl VaporStore {
         }
 
         let fts5_enabled = guard.fts5_enabled;
+        let device = guard.clock.device_hex16();
         guard.conn.with_tx(|conn| {
             conn.execute("UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1", &[])?;
             report.head_watermark_seq=conn.query("SELECT value FROM _vapor_meta WHERE key='sync_watermark_seq'",&[])?.first().and_then(|r|r.get_string(0).parse().ok()).unwrap_or(0);
@@ -1035,7 +1054,7 @@ impl VaporStore {
                 for ch in changes {
                     if ch.server_seq<=report.head_watermark_seq {continue;}
                     report.head_watermark_seq=ch.server_seq;
-                    apply_change(conn,fts5_enabled,ch,&mut report)?;
+                    apply_change(conn,fts5_enabled,device,ch,&mut report)?;
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO _vapor_meta (key, value) VALUES ('sync_watermark_seq', ?1)",
@@ -1934,6 +1953,9 @@ fn write_task(
                 serde_json::to_value(&field_hlcs).map_err(|e| e.to_string())?,
             );
         }
+        let device = hlc.as_str().rsplit('-').next().unwrap_or_default();
+        let host = sent_host_name(conn, &new_val, device)?;
+        blank_task_envelope(&mut new_val, host.as_deref());
         serde_json::to_string(&new_val).map_err(|e| e.to_string())?
     };
 
@@ -1978,9 +2000,37 @@ fn write_task(
     Ok(())
 }
 
+/// The host name a sent session record is titled with: the name this host gives the relay,
+/// which `vapord` records when account sync starts, for a record this host ran; none for
+/// another host's record, which this device cannot name.
+fn sent_host_name(
+    conn: &SqliteConn,
+    envelope: &Value,
+    device: &str,
+) -> Result<Option<String>, String> {
+    let own = match envelope.get("host_id").and_then(Value::as_str) {
+        Some(host) => normalize_device_hex16(host) == device,
+        None => envelope
+            .pointer("/_col_hlcs/id")
+            .and_then(Value::as_str)
+            .is_some_and(|stamp| stamp.ends_with(&format!("-{device}"))),
+    };
+    if !own {
+        return Ok(None);
+    }
+    Ok(conn
+        .query(
+            "SELECT value FROM _vapor_meta WHERE key='host_display_name'",
+            &[],
+        )?
+        .first()
+        .map(|row| row.get_string(0)))
+}
+
 fn apply_change(
     conn: &SqliteConn,
     fts5_enabled: bool,
+    device: &str,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
@@ -2115,7 +2165,7 @@ fn apply_change(
     };
     match (ch.namespace.as_str(), ch.table.as_str()) {
         ("core", "core_tasks") => {
-            apply_remote_core_task(conn, fts5_enabled, ch, report)?;
+            apply_remote_core_task(conn, fts5_enabled, device, ch, report)?;
         }
         ("plugin:forum", "threads") => {
             apply_remote_forum_thread(conn, fts5_enabled, ch, report)?;
@@ -2141,6 +2191,7 @@ fn apply_change(
 fn apply_remote_core_task(
     conn: &SqliteConn,
     fts5_enabled: bool,
+    device: &str,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
@@ -2186,6 +2237,15 @@ fn apply_remote_core_task(
         let mut field_hlcs: BTreeMap<String, HlcStamp> = row.json(1).unwrap_or_default();
         let row_hlc = HlcStamp(row.get_string(2));
         let local_fence = row.get_i64(3);
+        // This host ran the session: it keeps the text the relay never receives. A legacy
+        // row without `host_id` is this host's when its `id` field clock carries this device.
+        let own = match local_obj.get("host_id").and_then(Value::as_str) {
+            Some(host) => normalize_device_hex16(host) == device,
+            None => field_hlcs
+                .get("id")
+                .is_some_and(|stamp| stamp.as_str().ends_with(&format!("-{device}"))),
+        };
+        let pinned_title = remote_obj.get("title_pinned") == Some(&Value::Bool(true));
 
         let candidate_cols: Vec<String> = if ch.changed_cols.is_empty() {
             remote_obj
@@ -2202,6 +2262,15 @@ fn apply_remote_core_task(
         let mut any_applied = false;
         for col in candidate_cols {
             if col == "pid" || col == "id" || col.starts_with('_') {
+                continue;
+            }
+            if own
+                && (matches!(
+                    col.as_str(),
+                    "prompt" | "cwd" | "project" | "rex_session" | "rex_window" | "rex_block"
+                ) || (col == "title" && !pinned_title))
+            {
+                report.skipped_stale_fields += 1;
                 continue;
             }
             let field_stamp = ch.col_hlcs.get(&col).unwrap_or(&ch.hlc);
@@ -2836,6 +2905,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 }
 
 #[cfg(test)]
+mod sent_text_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3390,7 +3462,8 @@ mod tests {
         assert_eq!(db.ack_pushed_ops(old.local_seq).unwrap(), 0);
         let new = second.pending_outbox_ops(1).unwrap().remove(0);
         assert!(new.hlc > old.hlc);
-        assert_eq!(new.changed_cols["title"], "new");
+        // The title is sent as the neutral title, at the newer stamp.
+        assert!(new.changed_cols.contains_key("title"));
         drop(second);
         drop(db);
         std::fs::remove_file(path).unwrap();
@@ -3412,8 +3485,11 @@ mod tests {
         for step in 0..50 {
             let mut t = sample_task("task-000", &format!("Refined {step}"), 2000 + step);
             t.headline = format!("Using key sk-ant-api03-secretsecretsecret123456 on step {step}");
-            t.facets
-                .insert("session-art".into(), serde_json::json!({"step": step}));
+            // Session text is sent empty; the scrub covers what is sent, such as facets.
+            t.facets.insert(
+                "session-art".into(),
+                serde_json::json!({"step": step, "note": t.headline, "dir": t.cwd}),
+            );
             store.upsert_task(&t).unwrap();
         }
 
@@ -3431,7 +3507,8 @@ mod tests {
         );
         assert!(env_str.contains("[REDACTED]"));
         assert!(!env_str.contains("/Users/dev/"));
-        assert_eq!(last.envelope["cwd"], "~/src/vapor");
+        assert_eq!(last.envelope["cwd"], "");
+        assert_eq!(last.envelope["facets"]["session-art"]["dir"], "~/src/vapor");
         assert_eq!(
             store.get_task("task-000").unwrap().unwrap().cwd,
             "/Users/dev/src/vapor"

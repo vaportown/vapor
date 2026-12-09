@@ -66,6 +66,54 @@ const TOKEN_PREFIXES: &[&str] = &[
     "AIzaSy",
 ];
 
+/// Title a session record carries off its host when no person chose one, if the host's
+/// name is unknown.
+pub const UNKNOWN_HOST_TITLE: &str = "Session on another computer";
+
+/// Session record fields that hold a person's words or a path and leave the host empty.
+pub const UNSENT_TASK_TEXT: &[&str] = &["prompt", "cwd", "project", "headline", "rex_session"];
+
+/// The title another device shows for a session from `host_name`.
+#[must_use]
+pub fn neutral_task_title(host_name: Option<&str>) -> String {
+    match host_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("Session on {name}"),
+        None => UNKNOWN_HOST_TITLE.to_owned(),
+    }
+}
+
+/// Empties the prompt, folder, automatic title, project, headline, terminal session
+/// names, and attention message of a `core_tasks` envelope in place, leaving every key
+/// where it was: released decoders require them. A title a person pinned is kept. Apply
+/// it to what leaves the device, never to the local record.
+pub fn blank_task_envelope(envelope: &mut Value, host_name: Option<&str>) {
+    let Some(fields) = envelope.as_object_mut() else {
+        return;
+    };
+    for key in UNSENT_TASK_TEXT {
+        if let Some(value) = fields.get_mut(*key) {
+            *value = Value::String(String::new());
+        }
+    }
+    for key in ["rex_window", "rex_block"] {
+        if let Some(value) = fields.get_mut(key) {
+            *value = Value::Null;
+        }
+    }
+    if fields.get("title_pinned") != Some(&Value::Bool(true))
+        && let Some(title) = fields.get_mut("title")
+    {
+        *title = Value::String(neutral_task_title(host_name));
+    }
+    if let Some(message) = fields
+        .get_mut("attention")
+        .and_then(Value::as_object_mut)
+        .and_then(|attention| attention.get_mut("message"))
+    {
+        *message = Value::String(String::new());
+    }
+}
+
 /// Scrubs secret fields and inline bearer/API tokens from a JSON payload in place.
 /// Returns the number of redactions performed.
 pub fn scrub_secrets(value: &mut Value) -> usize {

@@ -266,7 +266,7 @@ export VAPOR_DAEMON_URL=http://127.0.0.1:17845
 vapor pool status
 ```
 
-`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
+`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. While a host is connected, it sends its session list (prompts, folders, and titles included), project names, harness labels, and usage percentages through `vapor.town` to your signed-in devices, and keeps terminal output and provider credentials local. Account sync (`vapord --sync`) stores session records on `vapor.town` for your other devices with the prompt, folder, automatic title, project, headline, terminal session names, and attention message sent empty. These fields are left out, not encrypted: nothing is sealed for other devices yet. Another device shows such a session as "Session on <computer>", without "Copy prompt", the folder line, or text to dispatch it again; the computer that ran the session keeps every field.
 
 ## Telemetry
 
