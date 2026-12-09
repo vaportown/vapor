@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.0", "LICENSE", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.1", "LICENSE", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -34,10 +34,15 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         package.extractall(root, filter="data")
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
+    executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.3.1")]
     if target == "x86_64-unknown-linux-gnu":
-        subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py",
-                        str(extracted / "vapor"), str(extracted / "vapor-plugin-host"),
-                        str(extracted / "vapor-trail-0.3.0")], check=True)
+        subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
+        # The static check must reject the glibc build, or it would prove nothing for musl.
+        rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
+        assert rejected.returncode != 0, rejected.stdout
+        print(f"check-static-binary.sh rejects the glibc build: {rejected.stderr.strip()}")
+    elif target.endswith("-linux-musl"):
+        subprocess.run(["sh", "scripts/check-static-binary.sh", *executables], check=True)
     subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
     subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
     subprocess.run(["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], check=True, timeout=120)
@@ -45,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
         assert version == f"{name} {tag[1:]}", version
-    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.3.0"
+    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.3.1"
     subprocess.run(["python3", "scripts/test-trail.py", str(extracted)], check=True, timeout=50)
     subprocess.run(["python3", "scripts/test-mission-lifecycle.py", str(extracted)], check=True, timeout=180)
     plugins = root / "plugins"

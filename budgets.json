@@ -2,7 +2,7 @@
   "description": "Code-enforced test-time & hot-path performance budgets for vaportown/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
   "ratchetHeadroomRatio": 0.2,
   "trailExecutableMiB": 6.0,
-  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.0: 5,204,496 bytes on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon (v0.2.0: 5,149,264, 4,410,936, and 4,135,984).",
+  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.1: 5,473,984 bytes on x86_64 musl, 5,204,496 on x86_64 GNU Linux, 4,617,904 on ARM64 musl, 4,185,600 on Apple silicon (v0.3.0: 5,204,496 on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon).",
   "budgets": {
     "workspace_test_ms": {
       "max": 10000,
@@ -98,6 +98,7 @@
       "executablesMiB": 10.65,
       "note": "Raised 6 -> 6.03 MiB image for the Claude, agy and Codex approval readers, by their measured growth on Apple silicon (the #113 release build measured 6,299,216 bytes, over the 6 MiB limit; with the Codex layouts, 6,315,760 bytes). Raised 6.03 -> 6.04 MiB image for the session inbox and landing tables, by their measured growth on Apple silicon (6,315,760 -> 6,332,336 bytes). Raised 6.04 -> 6.08 MiB image for typing the session inbox in the wrapper, by its measured growth on Apple silicon (6,332,400 -> 6,365,680 bytes). Raised 6.08 -> 6.14 MiB image for search.db, by its measured growth on Apple silicon (6,365,680 -> 6,432,272 bytes). Raised 6.14 -> 6.28 MiB image and 10.5 -> 10.58 MiB executables for the landing watcher and `vapor land`, by their measured growth on Apple silicon (image 6,432,272 -> 6,581,776 bytes; executables 10,942,640 -> 11,092,144 bytes). Raised 6.28 -> 6.33 MiB image and 10.58 -> 10.65 MiB executables for two changes on Apple silicon, from image 6,581,776 and executables 11,092,144 bytes: resuming sessions lost to a crash or reboot (alone 6,598,480 and 11,125,424 bytes) and keeping vapord answering on a busy machine (alone 6,598,576 and 11,125,520 bytes; with both, 6,631,760 and 11,158,704 bytes)."
     },
+    "x86_64-unknown-linux-musl": {},
     "aarch64-unknown-linux-musl": {
       "imageMiB": 8.09,
       "executablesMiB": 14.23,

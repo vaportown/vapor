@@ -18,6 +18,9 @@ on:
       - "scripts/check-linux-gnu-abi.py"
       - "scripts/test-release-archive.py"
       - "scripts/test-install*.py"
+      - "scripts/test-install-containers.sh"
+      - "scripts/check-static-binary.sh"
+      - "scripts/pull-image.sh"
       - "scripts/test-runtime-footprint.py"
       - "scripts/test-trail.py"
       - "scripts/runtime-footprint-child.c"
@@ -46,6 +49,9 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             musl: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            musl: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             musl: true
@@ -109,14 +115,14 @@ jobs:
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.3.0" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.3.1" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
 
       - name: Upload release archive artifact
-        if: github.event_name != 'pull_request' || matrix.target == 'x86_64-unknown-linux-gnu'
+        if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
@@ -138,6 +144,23 @@ jobs:
           name: release-x86_64-unknown-linux-gnu
           path: dist
       - run: python3 scripts/test-release-archive.py x86_64-unknown-linux-gnu
+
+  linux-static-consumer:
+    name: Install the static x86-64 archive on Ubuntu 22.04, Debian 12, and Alpine
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+      - name: Install with scripts/install.sh in each container and run the programs
+        run: sh scripts/test-install-containers.sh dist/vapor-*-x86_64-unknown-linux-musl.tar.gz x86_64-unknown-linux-musl
 
   apple-framework:
     if: github.event_name != 'pull_request'
@@ -167,7 +190,7 @@ jobs:
   publish:
     if: github.event_name != 'pull_request'
     name: Publish GitHub Release
-    needs: [build, linux-consumer, apple-framework]
+    needs: [build, linux-consumer, linux-static-consumer, apple-framework]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

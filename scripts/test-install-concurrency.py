@@ -80,7 +80,7 @@ def make_release(root, version, target, pair=None, legacy=False):
         executable(stage / "vapord", f'#!/bin/sh\necho "vapord {version[1:]}"\n')
     else:
         os.link(stage / "vapor", stage / "vapord")
-    (stage / "vapor-trail-0.3.0").write_bytes(b"immutable Trail fixture")
+    (stage / "vapor-trail-0.3.1").write_bytes(b"immutable Trail fixture")
     archive = dest / (name + ".tar.gz")
     with tarfile.open(archive, "w:gz", compresslevel=1) as package:
         package.add(stage, arcname=name)
@@ -148,7 +148,7 @@ def check(installer, pair):
             executable(root / "tools" / command, "#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
         environment = dict(HOME=str(root / "home"), TMPDIR=str(root / "tmp"), TEST_ROOT=str(root),
                            PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
-                           VAPOR_INSTALL_DIR=str(root / "bin"))
+                           VAPOR_INSTALL_DIR=str(root / "bin"), VAPOR_TARGET=target)
         children = []
         def install(tag, run, pause=""):
             child = subprocess.Popen(["sh", str(installer)], env=dict(environment, VAPOR_VERSION=tag,

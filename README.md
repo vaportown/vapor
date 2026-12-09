@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/in
 curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
 ```
 
-Since Vapor 0.7.3, the x86_64 GNU archive has supported Ubuntu 24.04 LTS and 26.04 LTS. It targets glibc 2.39 and uses the system SQLite library. On Linux ARM64, choose the musl archive. [Download the latest CLI release](https://github.com/vaportown/vapor/releases/latest)
+Since Vapor 0.7.3, the x86_64 GNU archive has supported Ubuntu 24.04 LTS and 26.04 LTS. It needs glibc 2.39 or later and the system SQLite library. The release workflow also builds a static `x86_64-unknown-linux-musl` archive with SQLite built in, for Debian 12, Ubuntu 22.04, RHEL 9, Alpine, and other x86-64 Linux systems with an older glibc or with musl. Vapor 0.7.7 and earlier publish only the GNU archive for x86-64. The installer reads `ldd --version`, picks the static archive on those systems when the release has one, and prints the reason; set `VAPOR_TARGET` to choose an archive yourself. On Linux ARM64, the installer picks the static musl archive. [Download the latest CLI release](https://github.com/vaportown/vapor/releases/latest)
 
 The installer places `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` (override with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 

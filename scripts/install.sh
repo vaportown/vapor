@@ -19,19 +19,75 @@ need_cmd() {
     fi
 }
 
+# The x86_64-unknown-linux-gnu archive needs this glibc or later. scripts/check-linux-gnu-abi.py
+# holds every release to the same floor. Other x86-64 Linux systems get the static
+# x86_64-unknown-linux-musl archive, which needs no C library from the system.
+GLIBC_FLOOR=2.39
+
+# True when MAJOR.MINOR version $1 is at least $2.
+version_at_least() {
+    have_major=${1%%.*}
+    have_minor=${1#*.}
+    have_minor=${have_minor%%[!0-9]*}
+    need_major=${2%%.*}
+    need_minor=${2#*.}
+    need_minor=${need_minor%%[!0-9]*}
+    [ "$have_major" -gt "$need_major" ] || { [ "$have_major" -eq "$need_major" ] && [ "$have_minor" -ge "$need_minor" ]; }
+}
+
+# Choose the x86-64 Linux archive from the output of `ldd --version` (empty when there is
+# no ldd). Prints the target, a tab, and the reason.
+linux_x86_64_target() {
+    case "$1" in
+        *musl*)
+            printf '%s\t%s\n' "x86_64-unknown-linux-musl" "the C library is musl"
+            return
+            ;;
+        "")
+            printf '%s\t%s\n' "x86_64-unknown-linux-musl" "no ldd reports the C library"
+            return
+            ;;
+    esac
+    glibc="$(printf '%s\n' "$1" | sed -n '1s/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')"
+    if [ -z "$glibc" ]; then
+        printf '%s\t%s\n' "x86_64-unknown-linux-musl" "ldd reports no glibc version"
+    elif version_at_least "$glibc" "$GLIBC_FLOOR"; then
+        printf '%s\t%s\n' "x86_64-unknown-linux-gnu" "glibc $glibc meets the $GLIBC_FLOOR the glibc build needs"
+    else
+        printf '%s\t%s\n' "x86_64-unknown-linux-musl" "glibc $glibc is older than the $GLIBC_FLOOR the glibc build needs"
+    fi
+}
+
+# Prints the target, a tab, and the reason it was chosen.
 detect_target() {
+    if [ -n "${VAPOR_TARGET:-}" ]; then
+        case "$VAPOR_TARGET" in
+            aarch64-apple-darwin | x86_64-unknown-linux-gnu | x86_64-unknown-linux-musl | aarch64-unknown-linux-musl)
+                printf '%s\t%s\n' "$VAPOR_TARGET" "VAPOR_TARGET is set"
+                return
+                ;;
+            *)
+                err "unsupported VAPOR_TARGET: ${VAPOR_TARGET}"
+                ;;
+        esac
+    fi
     os="$(uname -s)"
     arch="$(uname -m)"
 
     case "${os}/${arch}" in
         Darwin/arm64)
-            printf '%s\n' "aarch64-apple-darwin"
+            printf '%s\t%s\n' "aarch64-apple-darwin" "macOS on Apple silicon"
             ;;
         Linux/x86_64)
-            printf '%s\n' "x86_64-unknown-linux-gnu"
+            ldd_output=""
+            if command -v ldd >/dev/null 2>&1; then
+                # musl's ldd prints its version to stderr and exits with status 1.
+                ldd_output="$(ldd --version 2>&1 || true)"
+            fi
+            linux_x86_64_target "$ldd_output"
             ;;
         Linux/aarch64 | Linux/arm64)
-            printf '%s\n' "aarch64-unknown-linux-musl"
+            printf '%s\t%s\n' "aarch64-unknown-linux-musl" "the only ARM64 Linux build, static"
             ;;
         *)
             err "unsupported platform: ${os}/${arch} (supported: Darwin/arm64, Linux/x86_64, Linux/aarch64)"
@@ -76,7 +132,10 @@ main() {
     need_cmd awk
     need_cmd mktemp
 
-    target="$(detect_target)"
+    tab="$(printf '\t')"
+    choice="$(detect_target)"
+    target="${choice%%"$tab"*}"
+    reason="${choice#*"$tab"}"
     version="$(resolve_version)"
     archive="vapor-${version}-${target}.tar.gz"
     base_url="https://github.com/${REPO}/releases/download/${version}"
@@ -114,9 +173,17 @@ main() {
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
 
-    log "Installing vapor ${version} (${target})..."
-    curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" || \
-        err "failed to download ${base_url}/${archive}"
+    log "Installing vapor ${version} for ${target}: ${reason} (set VAPOR_TARGET to choose another build)..."
+    if ! curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"; then
+        # Releases before the static x86-64 archive publish only the glibc build.
+        [ "$target" = x86_64-unknown-linux-musl ] && [ -z "${VAPOR_TARGET:-}" ] || \
+            err "failed to download ${base_url}/${archive}"
+        target=x86_64-unknown-linux-gnu
+        archive="vapor-${version}-${target}.tar.gz"
+        log "Release ${version} has no static x86-64 archive; installing ${target}, which needs glibc ${GLIBC_FLOOR} or later..."
+        curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" || \
+            err "failed to download ${base_url}/${archive}"
+    fi
     curl -fsSL "${base_url}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS" || \
         err "failed to download ${base_url}/SHA256SUMS"
 
@@ -250,4 +317,7 @@ main() {
     log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
 }
 
-main "$@"
+# The installer tests load the functions above without installing anything.
+if [ "${VAPOR_INSTALL_FUNCTIONS_ONLY:-}" != 1 ]; then
+    main "$@"
+fi
