@@ -28,3 +28,6 @@ pub use ranking::{
 };
 pub use rotation::InPlaceRotation;
 pub use routing_config::{RouteOverride, RoutingConfig, RoutingRule};
+
+#[cfg(test)]
+mod landing_probe { #[test] fn  probe(){ assert_eq!(1,1) } }
