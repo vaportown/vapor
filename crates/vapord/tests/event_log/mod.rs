@@ -288,6 +288,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     assert_eq!(meta.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(meta.daemon_protocol, Some(vapor_events::DAEMON_PROTOCOL));
     assert_eq!(meta.live_sessions, Some(0));
+    assert_eq!(meta.running_jobs, Some(0));
     assert_eq!(meta.log.id.len(), 32);
     assert_eq!(meta.log.head, 1);
     assert_eq!((meta.log.lost, meta.log.last_lost), (0, None));

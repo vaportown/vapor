@@ -62,6 +62,43 @@ pub fn replace_with_symlink(target: &Path, link: &Path) -> io::Result<()> {
     })
 }
 
+/// Waits for an exclusive `flock(2)` lock on `file`, the lock `scripts/install.sh` takes
+/// with `flock`, Perl, or Python on the same file. Closing the file releases it.
+pub fn lock_exclusive(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which outlives the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(crate::unsupported("locking a file"))
+    }
+}
+
+/// Whether this process runs as the superuser. `None` where the platform cannot tell.
+pub fn is_root() -> Option<bool> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        Some(unsafe { libc::geteuid() } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Replaces this process with `command`, keeping its process id. Returns only when that
 /// fails, with the reason.
 pub fn exec(command: &mut Command) -> io::Error {
@@ -90,6 +127,31 @@ mod tests {
         )) {
             assert!(target.is_some());
         }
+    }
+
+    #[test]
+    fn a_held_lock_blocks_a_second_holder_until_it_is_released() {
+        let path = std::env::temp_dir().join(format!("vapor-os-lock-{}", std::process::id()));
+        let first = std::fs::File::create(&path).unwrap();
+        lock_exclusive(&first).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let second = std::fs::File::open(&path).unwrap();
+                lock_exclusive(&second).unwrap();
+                tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(is_root().is_some() || !cfg!(unix));
     }
 
     #[test]

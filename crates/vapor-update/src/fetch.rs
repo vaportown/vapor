@@ -57,21 +57,37 @@ fn failed(url: &str, status: std::process::ExitStatus) -> UpdateError {
 
 impl Fetch for Curl {
     fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
-        let out = self
+        use std::io::Read;
+        let mut child = self
             .command(url, limit)
             .arg(url)
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .map_err(|e| UpdateError::Network(format!("could not run curl: {e}")))?;
-        if !out.status.success() {
-            return Err(failed(url, out.status));
-        }
-        if out.stdout.len() as u64 > limit {
+        // Never hold more than `limit` bytes, whatever the server sends.
+        let mut body = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .map(|out| out.take(limit.saturating_add(1)).read_to_end(&mut body));
+        if body.len() as u64 > limit {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(UpdateError::Network(format!(
                 "{url} is larger than expected"
             )));
         }
-        Ok(out.stdout)
+        let status = child
+            .wait()
+            .map_err(|e| UpdateError::Network(format!("could not run curl: {e}")))?;
+        if !status.success() {
+            return Err(failed(url, status));
+        }
+        if let Some(Err(e)) = read {
+            return Err(UpdateError::Network(format!("could not read {url}: {e}")));
+        }
+        Ok(body)
     }
 
     fn download(&self, url: &str, dest: &Path, limit: u64) -> Result<(), UpdateError> {
@@ -92,12 +108,55 @@ impl Fetch for Curl {
     }
 }
 
+/// A URL split into the parts [`allowed`] compares. `None` for anything it does not
+/// read plainly: credentials, backslashes, spaces or control characters, and path
+/// segments `.` or `..`, written out or percent-encoded.
+struct Parts<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    path: &'a str,
+}
+
+fn parts(url: &str) -> Option<Parts<'_>> {
+    if url.bytes().any(|b| b <= b' ' || b == b'\\' || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    for segment in path.split('/') {
+        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+        if decoded == "." || decoded == ".." || decoded.contains("%2f") || decoded.contains("%5c") {
+            return None;
+        }
+    }
+    Some(Parts { scheme, host, path })
+}
+
 /// Whether the client may download from `url`: a release of `vaportown/vapor` on GitHub,
-/// or the check endpoint's own origin.
+/// or a path on the check endpoint's own origin.
 pub fn allowed(url: &str, base: &str) -> bool {
-    url.starts_with("https://github.com/vaportown/vapor/releases/")
-        || url
-            .strip_prefix(base.trim_end_matches('/'))
+    let Some(url) = parts(url) else {
+        return false;
+    };
+    if url.scheme.eq_ignore_ascii_case("https")
+        && url.host.eq_ignore_ascii_case("github.com")
+        && url.path.starts_with("/vaportown/vapor/releases/")
+    {
+        return true;
+    }
+    let Some(base) = parts(base.trim_end_matches('/')) else {
+        return false;
+    };
+    url.scheme.eq_ignore_ascii_case(base.scheme)
+        && url.host.eq_ignore_ascii_case(base.host)
+        && url
+            .path
+            .strip_prefix(base.path)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -157,5 +216,22 @@ pub(crate) mod tests {
             "http://github.com/vaportown/vapor/releases/x",
             base
         ));
+        for escape in [
+            "https://github.com/vaportown/vapor/releases/../../someone/else/releases/x",
+            "https://github.com/vaportown/vapor/releases/%2e%2E/x",
+            "https://github.com/vaportown/vapor/releases/./x",
+            "https://github.com/vaportown/vapor/releases/a%2fb",
+            "https://github.com@example.com/vaportown/vapor/releases/x",
+            "https://vapor.town@example.com/x",
+            "https://vapor.town/a\\b",
+            "https://vapor.town/a b",
+        ] {
+            assert!(!allowed(escape, base), "{escape}");
+        }
+        // A base with a path allows only paths under it.
+        let base = "https://example.org/vapor/";
+        assert!(allowed("https://example.org/vapor/api/x", base));
+        assert!(!allowed("https://example.org/vaporware/x", base));
+        assert!(!allowed("https://example.org/other/x", base));
     }
 }

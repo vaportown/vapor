@@ -65,6 +65,23 @@ pub async fn live_sessions(state: &DaemonState) -> u32 {
     u32::try_from(tasks.max(leases)).unwrap_or(u32::MAX)
 }
 
+/// Work the daemon itself is doing: trigger runs and landings in progress.
+pub fn running_jobs(state: &DaemonState) -> u32 {
+    let jobs = state.triggers().runs.running() + state.landing_notes().in_progress();
+    u32::try_from(jobs).unwrap_or(u32::MAX)
+}
+
+/// The marker this daemon left in its release folder, so no update removes the folder
+/// while it runs.
+static MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Removes this daemon's release-folder marker; called when it exits or restarts.
+pub fn forget_start() {
+    if let Some(marker) = MARKER.lock().ok().and_then(|mut m| m.take()) {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
 /// Remembers the command this daemon runs as, when it is an installed release: the
 /// installer's link or file, never a build folder. Returns whether it is one.
 fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
@@ -91,6 +108,11 @@ fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
         program.starts_with(&versions) || command.parent() == Some(ctx.layout.bin_dir.as_path());
     if !installed {
         return false;
+    }
+    if let Some(marker) = ctx.layout.mark_running(&program, VERSION)
+        && let Ok(mut slot) = MARKER.lock()
+    {
+        *slot = Some(marker);
     }
     let started = Started {
         stamp: stamp(&program),
@@ -191,7 +213,7 @@ pub fn spawn(
                 idle_since = None;
                 continue;
             }
-            if live_sessions(&state).await > 0 {
+            if live_sessions(&state).await > 0 || running_jobs(&state) > 0 {
                 idle_since = None;
                 continue;
             }
@@ -208,12 +230,18 @@ pub fn spawn(
     })
 }
 
-/// Ends this daemon so the new release starts: under launchd or systemd, by exiting with
-/// [`RESTART_EXIT`], which both restart; otherwise by replacing this process with the
-/// command it was started as, with the same arguments.
+/// Set by the launchd property list and systemd unit `vapor daemon install` writes, so
+/// the daemon knows a supervisor restarts it.
+pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
+
+/// Ends this daemon so the new release starts: under the launchd or systemd service
+/// `vapor daemon install` writes, by exiting with [`RESTART_EXIT`], which both restart;
+/// otherwise by replacing this process with the command it was started as, with the
+/// same arguments.
 pub fn restart_process() -> ExitCode {
-    let supervised = std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == "town.vapor.vapord")
-        || std::env::var_os("INVOCATION_ID").is_some();
+    forget_start();
+    let supervised =
+        std::env::var(SUPERVISOR_ENV).is_ok_and(|s| matches!(s.as_str(), "launchd" | "systemd"));
     if supervised {
         return ExitCode::from(RESTART_EXIT);
     }

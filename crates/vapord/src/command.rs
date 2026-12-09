@@ -614,7 +614,11 @@ pub async fn run_from_env() -> ExitCode {
     }
 
     crate::telemetry::init();
-    match run(cfg).await {
+    let outcome = run(cfg).await;
+    if !matches!(outcome, Ok(true)) {
+        crate::update::forget_start();
+    }
+    match outcome {
         Ok(false) => ExitCode::SUCCESS,
         Ok(true) => crate::update::restart_process(),
         Err(err) => {

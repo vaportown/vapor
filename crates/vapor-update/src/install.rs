@@ -69,6 +69,10 @@ pub struct Receipt {
     pub version: String,
     pub target: String,
     pub installed_at: String,
+    /// `linked` (release folders under the data folder) or `plain` (files in the install
+    /// folder, as root or outside HOME). Receipts from before this field say nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 impl Receipt {
@@ -208,6 +212,7 @@ mod tests {
             version: "0.8.0".into(),
             target: "x86_64-unknown-linux-gnu".into(),
             installed_at: "2026-12-09T00:00:00Z".into(),
+            layout: None,
         };
         // A linked install resolves into the versions folder.
         assert_eq!(

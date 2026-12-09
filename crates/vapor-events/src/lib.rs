@@ -446,6 +446,14 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub live_sessions: Option<u32>,
+    /// Work the daemon itself is doing, such as trigger runs and landings in progress;
+    /// it never restarts for an update while this is above zero either.
+    #[serde(
+        default,
+        rename = "runningJobs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub running_jobs: Option<u32>,
 }
 
 /// The range of daemon protocol versions a release speaks.
@@ -514,6 +522,7 @@ impl Meta {
             daemon_protocol: None,
             update_pending: None,
             live_sessions: None,
+            running_jobs: None,
         }
     }
 

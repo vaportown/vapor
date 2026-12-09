@@ -204,6 +204,8 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
   <dict>
     <key>PATH</key>
     <string>{path_env}</string>
+    <key>VAPOR_SUPERVISOR</key>
+    <string>launchd</string>
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
@@ -487,6 +489,9 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     journalctl --user -u {}", crate::systemd::UNIT);
+        println!(
+            "A user service stops when you log out; run `loginctl enable-linger $USER` to keep vapord running."
+        );
         return Ok(());
     }
 
@@ -688,7 +693,8 @@ pub async fn check_restart_allowed(force: bool) -> Result<(), String> {
         return Ok(());
     };
     let live = daemon.live_sessions.unwrap_or(0);
-    if live == 0 {
+    let jobs = daemon.running_jobs.unwrap_or(0);
+    if live == 0 && jobs == 0 {
         return Ok(());
     }
     let names = VaporClient::from_env()
@@ -708,14 +714,21 @@ pub async fn check_restart_allowed(force: bool) -> Result<(), String> {
     } else {
         format!("\n{}", lines.join("\n"))
     };
+    let busy = match (live, jobs) {
+        (0, j) => format!("{j} trigger run(s) or landing(s) are in progress"),
+        (l, 0) => format!("{l} session(s) are running"),
+        (l, j) => format!(
+            "{l} session(s) are running and {j} trigger run(s) or landing(s) are in progress"
+        ),
+    };
     if force {
         eprintln!(
-            "warning: restarting vapord while {live} session(s) are running. They keep running; vapord picks them up again when it starts.{listing}"
+            "warning: restarting vapord while {busy}. Sessions in your terminals keep running and vapord finds them again when it starts; leases and supervision pause meanwhile, and trigger runs or landings in progress are interrupted.{listing}"
         );
         return Ok(());
     }
     Err(format!(
-        "{live} session(s) are running; run `vapor daemon restart --force` to restart vapord anyway.{listing}"
+        "{busy}; run `vapor daemon restart --force` to restart vapord anyway.{listing}"
     ))
 }
 
@@ -936,7 +949,7 @@ mod tests {
         let xml = render_launch_agent_plist(&cfg);
 
         assert!(xml.contains(
-            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>"
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n    <key>VAPOR_SUPERVISOR</key>\n    <string>launchd</string>\n  </dict>"
         ));
     }
 

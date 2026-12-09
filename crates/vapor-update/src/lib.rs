@@ -56,8 +56,8 @@ pub enum UpdateError {
     Network(String),
     Io(String),
     NotAllowed(String),
-    /// Another update is running.
-    Busy,
+    /// The install keeps plain files in a shared folder, which only the installer changes.
+    PlainLayout(PathBuf),
 }
 
 impl fmt::Display for UpdateError {
@@ -89,7 +89,11 @@ impl fmt::Display for UpdateError {
             Self::NotFound(url) => write!(f, "not found: {url}"),
             Self::Network(why) | Self::Io(why) => write!(f, "{why}"),
             Self::NotAllowed(url) => write!(f, "refusing to download from {url}"),
-            Self::Busy => write!(f, "another update is running"),
+            Self::PlainLayout(dir) => write!(
+                f,
+                "Vapor in {} is installed as plain files (as root, or outside your home folder), which `vapor update` does not change; run the installer again to update it",
+                dir.display()
+            ),
         }
     }
 }
@@ -106,6 +110,9 @@ pub struct Context {
     pub running: Version,
     pub method: InstallMethod,
     pub settings: Settings,
+    /// The install keeps plain files, not links into release folders: the installer's
+    /// layout as root or for an install folder outside HOME.
+    pub plain: bool,
 }
 
 impl Context {
@@ -152,6 +159,16 @@ impl Context {
             .to_string();
         let config = std::fs::read_to_string(folders.config.join("config.toml")).ok();
         let settings = Settings::resolve(env, config.as_deref(), method);
+        let canonical_home = std::fs::canonicalize(&home).unwrap_or(home.clone());
+        let canonical_bin =
+            std::fs::canonicalize(&layout.bin_dir).unwrap_or_else(|_| layout.bin_dir.clone());
+        let plain = receipt
+            .as_ref()
+            .is_some_and(|r| r.layout.as_deref() == Some("plain"))
+            || vapor_os::update::is_root() == Some(true)
+            || home.as_os_str().is_empty()
+            || canonical_home == Path::new("/")
+            || !canonical_bin.starts_with(&canonical_home);
         Ok(Self {
             layout,
             config_dir: folders.config,
@@ -160,6 +177,7 @@ impl Context {
             running,
             method,
             settings,
+            plain,
         })
     }
 
@@ -193,6 +211,8 @@ impl Context {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub decision: Decision,
+    /// The releases the endpoint says are blocked; none when GitHub was read instead.
+    pub blocked: Vec<Version>,
     /// False when vapor.town could not be reached and GitHub's latest release was read.
     pub from_endpoint: bool,
 }
@@ -226,6 +246,11 @@ impl Updater<'_> {
         match answer {
             Ok(answer) => Ok(Checked {
                 decision: check::decide(&installed, &answer, self.ctx.rollout_bucket()),
+                blocked: answer
+                    .blocked
+                    .iter()
+                    .filter_map(|b| Version::parse(b))
+                    .collect(),
                 from_endpoint: true,
             }),
             Err(endpoint_error) => {
@@ -246,6 +271,7 @@ impl Updater<'_> {
                 };
                 Ok(Checked {
                     decision,
+                    blocked: Vec::new(),
                     from_endpoint: false,
                 })
             }
@@ -269,22 +295,21 @@ impl Updater<'_> {
     }
 
     /// Installs the release `manifest` describes and makes it current. Refuses one that
-    /// is not newer than the installed release, and one in `blocked`.
+    /// is not newer than the installed release, and one in `blocked`. The installed
+    /// release is read again once the update lock is held, so an install that finished
+    /// meanwhile is never replaced by an older one.
     pub fn install(
         &self,
         manifest: &Manifest,
         blocked: &[Version],
     ) -> Result<Version, UpdateError> {
         let version = manifest.parsed_version()?;
-        let installed = self.ctx.installed();
         if blocked.contains(&version) {
             return Err(UpdateError::Blocked(version.to_string()));
         }
-        if version <= installed {
-            return Err(UpdateError::Downgrade {
-                installed: installed.to_string(),
-                offered: version.to_string(),
-            });
+        self.newer_than_installed(&version)?;
+        if self.ctx.plain {
+            return Err(UpdateError::PlainLayout(self.ctx.layout.bin_dir.clone()));
         }
         let artifact =
             manifest
@@ -296,8 +321,8 @@ impl Updater<'_> {
             return Err(UpdateError::NotAllowed(artifact.url.clone()));
         }
         let layout = &self.ctx.layout;
-        std::fs::create_dir_all(&layout.data_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
         let _lock = Lock::take(&layout.data_dir)?;
+        self.newer_than_installed(&version)?;
         let download = layout
             .data_dir
             .join(format!(".download-{}.tar.gz", std::process::id()));
@@ -305,8 +330,8 @@ impl Updater<'_> {
             self.fetch
                 .download(&artifact.url, &download, artifact.size.min(ARCHIVE_LIMIT))?;
             manifest::verify_artifact(&download, artifact)?;
-            layout.stage(&version, &download)?;
-            layout.activate(&version)?;
+            let release = layout.stage(&version, &download)?;
+            layout.activate(&release)?;
             Ok(())
         })();
         let _ = std::fs::remove_file(&download);
@@ -315,23 +340,39 @@ impl Updater<'_> {
         Ok(version)
     }
 
-    /// Makes the newest kept release older than the installed one current.
-    pub fn rollback(&self) -> Result<(Version, Version), UpdateError> {
+    fn newer_than_installed(&self, version: &Version) -> Result<(), UpdateError> {
+        let installed = self.ctx.installed();
+        if version <= &installed {
+            return Err(UpdateError::Downgrade {
+                installed: installed.to_string(),
+                offered: version.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Makes the newest kept release older than the installed one, and not in
+    /// `blocked`, current.
+    pub fn rollback(&self, blocked: &[Version]) -> Result<(Version, Version), UpdateError> {
+        if self.ctx.plain {
+            return Err(UpdateError::PlainLayout(self.ctx.layout.bin_dir.clone()));
+        }
         let layout = &self.ctx.layout;
-        let from = self.ctx.installed();
         let _lock = Lock::take(&layout.data_dir)?;
+        let from = self.ctx.installed();
         layout.adopt_plain_install()?;
-        let to = layout.rollback_target(&from).ok_or_else(|| {
+        let to = layout.rollback_target(&from, blocked).ok_or_else(|| {
             UpdateError::Io(format!(
-                "no release older than {from} is kept to roll back to"
+                "no release older than {from} that is not blocked is kept to roll back to"
             ))
         })?;
         layout.activate(&to)?;
-        self.after_switch(&to);
-        Ok((from, to))
+        self.after_switch(&to.version);
+        Ok((from, to.version))
     }
 
-    /// Records the switch in the receipt and removes releases no longer kept.
+    /// Records the switch in the receipt and removes releases no longer kept. Runs
+    /// holding the update lock.
     fn after_switch(&self, version: &Version) {
         let receipt = Receipt {
             install_method: InstallMethod::Script.as_str().to_string(),
@@ -339,6 +380,7 @@ impl Updater<'_> {
             version: version.to_string(),
             target: self.ctx.target.clone(),
             installed_at: rfc3339(now_secs()),
+            layout: Some("linked".into()),
         };
         let _ = receipt.save(&self.ctx.config_dir);
         self.ctx
@@ -371,7 +413,7 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
                 let installed = auto.then(|| {
                     updater
                         .manifest(&manifest_url)
-                        .and_then(|m| updater.install(&m, &[]))
+                        .and_then(|m| updater.install(&m, &checked.blocked))
                 });
                 match installed {
                     Some(Ok(v)) => {
@@ -395,7 +437,7 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
                     }
                 }
             }
-            Decision::RollBack if auto => match updater.rollback() {
+            Decision::RollBack if auto => match updater.rollback(&checked.blocked) {
                 Ok((from, to)) => {
                     state.installed = Some(to.to_string());
                     state.last_result = Some(format!("rolled back from withdrawn {from} to {to}"));
@@ -424,45 +466,22 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Opti
     line
 }
 
-/// Only one update changes the folders at a time. The lock file names the process that
-/// holds it, and a lock whose process has ended is taken over.
-struct Lock(PathBuf);
+/// Only one update changes the folders at a time: an exclusive `flock` on the data
+/// folder's `.update.lock`, the lock `scripts/install.sh` takes too. Closing the file,
+/// including when the process ends, releases it; the file itself stays.
+struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
     fn take(data_dir: &Path) -> Result<Self, UpdateError> {
-        let path = data_dir.join(".update.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let _ = std::io::Write::write_all(
-                        &mut file,
-                        std::process::id().to_string().as_bytes(),
-                    );
-                    return Ok(Self(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|p| p.trim().parse::<u32>().ok());
-                    if holder.is_some_and(|pid| vapor_os::process::is_alive(pid) != Some(false)) {
-                        return Err(UpdateError::Busy);
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => return Err(UpdateError::Io(e.to_string())),
-            }
-        }
-        Err(UpdateError::Busy)
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        std::fs::create_dir_all(data_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(data_dir.join(".update.lock"))
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        vapor_os::update::lock_exclusive(&file)
+            .map_err(|e| UpdateError::Io(format!("could not lock the update: {e}")))?;
+        Ok(Self(file))
     }
 }
 
@@ -552,6 +571,7 @@ mod tests {
             running: v(running),
             method: InstallMethod::Script,
             settings: Settings::resolve(|_| None, None, InstallMethod::Script),
+            plain: false,
         }
     }
 
@@ -610,6 +630,7 @@ mod tests {
         std::fs::create_dir_all(&ctx.layout.bin_dir).unwrap();
         let old = fake_archive(&root, "0.7.9", "vapor-trail-0.3.1");
         let staged = ctx.layout.stage(&v("0.7.9"), &old).unwrap();
+        let staged = ctx.layout.release_dir(&staged);
         for name in ["vapor", "vapor-plugin-host", "vapor-trail-0.3.1"] {
             vapor_test_support::copy_executable(staged.join(name), ctx.layout.bin_dir.join(name));
         }
@@ -656,7 +677,10 @@ mod tests {
             Err(UpdateError::Downgrade { .. })
         ));
 
-        let (from, to) = updater.rollback().unwrap();
+        // A blocked older release is never rolled back to.
+        assert!(updater.rollback(&[v("0.7.9")]).is_err());
+        assert_eq!(ctx.installed(), v("0.8.0"));
+        let (from, to) = updater.rollback(&[]).unwrap();
         assert_eq!((from, to), (v("0.8.0"), v("0.7.9")));
         assert_eq!(
             layout::reported_version(&ctx.layout.bin_dir.join("vapor")),
@@ -845,13 +869,73 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_refuses_a_second_update_and_a_dead_holder_is_taken_over() {
+    fn an_update_waits_for_the_lock_and_then_sees_the_newer_install() {
         let root = temp("lock");
-        let first = Lock::take(&root).unwrap();
-        assert!(matches!(Lock::take(&root), Err(UpdateError::Busy)));
-        drop(first);
-        std::fs::write(root.join(".update.lock"), "4000000000").unwrap();
-        let _again = Lock::take(&root).unwrap();
+        let ctx = context(&root, "0.7.0");
+        let (pair, public) = key(9);
+        let mut fake = Fake::default();
+        let manifest = release(&root, &mut fake, &pair, "0.8.0");
+        // Another updater holds the lock and installs 0.9.0 meanwhile.
+        let held = Lock::take(&ctx.layout.data_dir).unwrap();
+        let newer = ctx.layout.versions_dir().join("0.9.0");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("vapor"), "").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn({
+            let ctx = ctx.clone();
+            let keys = [public.clone()];
+            move || {
+                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let updater = Updater {
+                    ctx: &ctx,
+                    fetch: &fake,
+                    keys: &keys,
+                };
+                tx.send(updater.install(&manifest, &[])).unwrap();
+            }
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        vapor_os::update::replace_with_symlink(
+            Path::new("versions/0.9.0"),
+            &ctx.layout.current_link(),
+        )
+        .unwrap();
+        drop(held);
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(outcome, Err(UpdateError::Downgrade { .. })),
+            "{outcome:?}"
+        );
+        waiter.join().unwrap();
+        assert_eq!(ctx.layout.current_version(), Some(v("0.9.0")));
+    }
+
+    #[test]
+    fn a_plain_file_install_is_left_to_the_installer() {
+        let root = temp("plain");
+        let mut ctx = context(&root, "0.7.0");
+        ctx.plain = true;
+        let (pair, public) = key(10);
+        let mut fake = Fake::default();
+        let manifest = release(&root, &mut fake, &pair, "0.8.0");
+        let keys = [public.as_str()];
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &keys,
+        };
+        assert!(matches!(
+            updater.install(&manifest, &[]),
+            Err(UpdateError::PlainLayout(_))
+        ));
+        assert!(matches!(
+            updater.rollback(&[]),
+            Err(UpdateError::PlainLayout(_))
+        ));
+        assert!(ctx.layout.kept().is_empty());
     }
 
     #[test]

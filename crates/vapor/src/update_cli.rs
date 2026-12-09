@@ -80,14 +80,15 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         );
         return Ok(0);
     }
+    let channel = opts.channel.unwrap_or(ctx.settings.channel);
     if opts.rollback {
-        let (from, to) = blocking(ctx.clone(), |u| u.rollback()).await?;
+        let blocked = blocked_releases(&ctx, channel).await;
+        let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
         println!("Rolled back from Vapor {from} to {to}.");
         report_daemon(&to).await;
         return Ok(0);
     }
     let installed = ctx.installed();
-    let channel = opts.channel.unwrap_or(ctx.settings.channel);
 
     if let Some(version) = opts.version {
         if version <= installed {
@@ -97,6 +98,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             .to_string());
         }
+        let blocked = blocked_releases(&ctx, channel).await;
+        if blocked.contains(&version) {
+            return Err(vapor_update::UpdateError::Blocked(version.to_string()).to_string());
+        }
         if opts.check_only {
             println!("Vapor {version} would replace {installed}.");
             return Ok(0);
@@ -105,7 +110,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         let url = check::github_manifest_url(&version);
         let done = blocking(ctx.clone(), move |u| {
             let manifest = u.manifest(&url)?;
-            u.install(&manifest, &[])
+            u.install(&manifest, &blocked)
         })
         .await?;
         return finish(&ctx, &done).await;
@@ -138,7 +143,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            let (from, to) = blocking(ctx.clone(), |u| u.rollback()).await?;
+            let blocked = checked.blocked.clone();
+            let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
             println!("Rolled back from Vapor {from} to {to}.");
             report_daemon(&to).await;
             Ok(0)
@@ -159,12 +165,26 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             confirm(&version, &installed, opts.yes)?;
+            let blocked = checked.blocked.clone();
             let done = blocking(ctx.clone(), move |u| {
                 let manifest = u.manifest(&manifest_url)?;
-                u.install(&manifest, &[])
+                u.install(&manifest, &blocked)
             })
             .await?;
             finish(&ctx, &done).await
+        }
+    }
+}
+
+/// The releases the check endpoint says are blocked. When it cannot be reached the list
+/// is empty and the command says so; every release is still checked against its signed
+/// manifest.
+async fn blocked_releases(ctx: &Context, channel: vapor_update::settings::Channel) -> Vec<Version> {
+    match blocking(ctx.clone(), move |u| u.check(channel)).await {
+        Ok(checked) if checked.from_endpoint => checked.blocked,
+        _ => {
+            eprintln!("vapor.town did not answer, so its list of withdrawn releases was not read.");
+            Vec::new()
         }
     }
 }
@@ -250,6 +270,8 @@ pub(crate) struct DaemonInfo {
     pub version: String,
     /// `None` for a daemon older than self-update.
     pub live_sessions: Option<u32>,
+    /// Trigger runs and landings the daemon has in progress; `None` for an older daemon.
+    pub running_jobs: Option<u32>,
     pub update_pending: Option<String>,
 }
 
@@ -276,6 +298,7 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
         return Some(DaemonInfo {
             version,
             live_sessions: meta.live_sessions,
+            running_jobs: meta.running_jobs,
             update_pending: meta.update_pending.flatten().map(|p| p.version),
         });
     }
@@ -283,6 +306,7 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
     Some(DaemonInfo {
         version: health.version,
         live_sessions: None,
+        running_jobs: None,
         update_pending: None,
     })
 }

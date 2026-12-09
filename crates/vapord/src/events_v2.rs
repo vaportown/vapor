@@ -874,6 +874,7 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     meta.update_pending =
         Some(crate::update::pending().map(|version| vapor_events::PendingUpdate { version }));
     meta.live_sessions = Some(crate::update::live_sessions(&state).await);
+    meta.running_jobs = Some(crate::update::running_jobs(&state));
     Json(meta)
 }
 

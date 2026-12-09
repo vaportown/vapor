@@ -9,7 +9,10 @@
 //!
 //! Switching releases renames one new `current` link over the old one, so every command
 //! changes together and a reader never sees a missing or half-written program. A process
-//! already running keeps the files it started from.
+//! already running keeps the files it started from. A folder is never changed once made:
+//! installing a version again makes a new folder (`0.8.0+u<time>p<pid>`) and switches to
+//! it. Every change here happens under the data folder's `.update.lock`, which
+//! `scripts/install.sh` takes too.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,15 +31,40 @@ pub struct Layout {
     pub bin_dir: PathBuf,
 }
 
+/// One release folder: the version it holds and the folder's name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Release {
+    pub version: Version,
+    pub name: String,
+}
+
+impl Release {
+    fn from_name(name: &str) -> Option<Self> {
+        if name.starts_with('.') {
+            return None;
+        }
+        Some(Self {
+            version: Version::parse(name)?,
+            name: name.to_string(),
+        })
+    }
+}
+
 fn io(e: std::io::Error) -> UpdateError {
     UpdateError::Io(e.to_string())
 }
 
-/// The names a release folder holds that get a command link: the programs, not the
-/// license or notes beside them.
-fn is_program(name: &str) -> bool {
-    name.starts_with("vapor") && !name.starts_with('.')
+/// The programs a release folder holds that get a command link. Nothing else in the
+/// install folder, such as `vapor-browser`, is ever linked, moved, or removed.
+pub fn is_program(name: &str) -> bool {
+    matches!(name, "vapor" | "vapord" | "vapor-plugin-host")
+        || name
+            .strip_prefix("vapor-trail")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
+
+/// The prefix of the marker a running `vapord` leaves in its release folder.
+const RUNNING_MARKER: &str = ".running.";
 
 impl Layout {
     pub fn versions_dir(&self) -> PathBuf {
@@ -47,42 +75,62 @@ impl Layout {
         self.data_dir.join("current")
     }
 
-    pub fn version_dir(&self, version: &Version) -> PathBuf {
-        self.versions_dir().join(version.to_string())
+    pub fn release_dir(&self, release: &Release) -> PathBuf {
+        self.versions_dir().join(&release.name)
     }
 
     /// The release `current` names, if the linked layout is in place.
-    pub fn current_version(&self) -> Option<Version> {
+    pub fn current(&self) -> Option<Release> {
         let target = std::fs::read_link(self.current_link()).ok()?;
-        Version::parse(target.file_name()?.to_str()?)
+        Release::from_name(target.file_name()?.to_str()?)
+    }
+
+    pub fn current_version(&self) -> Option<Version> {
+        self.current().map(|r| r.version)
     }
 
     /// Every complete release folder, oldest first.
-    pub fn kept(&self) -> Vec<Version> {
-        let mut out: Vec<Version> = std::fs::read_dir(self.versions_dir())
+    pub fn kept(&self) -> Vec<Release> {
+        let mut out: Vec<Release> = std::fs::read_dir(self.versions_dir())
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| Version::parse(e.file_name().to_str()?))
-            .filter(|v| self.version_dir(v).join("vapor").is_file())
+            .filter_map(|e| Release::from_name(e.file_name().to_str()?))
+            .filter(|r| self.release_dir(r).join("vapor").is_file())
             .collect();
         out.sort();
         out
     }
 
-    /// The newest kept release older than `than`.
-    pub fn rollback_target(&self, than: &Version) -> Option<Version> {
-        self.kept().into_iter().filter(|v| v < than).max()
+    /// The newest kept release older than `than` and not in `blocked`.
+    pub fn rollback_target(&self, than: &Version, blocked: &[Version]) -> Option<Release> {
+        self.kept()
+            .into_iter()
+            .filter(|r| &r.version < than && !blocked.contains(&r.version))
+            .max()
     }
 
-    /// Unpacks the verified `archive` of `version` into its release folder and checks
-    /// that the programs are whole and report that version. A complete folder from an
-    /// earlier attempt is kept as it is.
-    pub fn stage(&self, version: &Version, archive: &Path) -> Result<PathBuf, UpdateError> {
-        let dest = self.version_dir(version);
-        if dest.join("vapor").is_file() && check_release_dir(&dest, version).is_ok() {
-            return Ok(dest);
+    /// A folder name for `version` that no folder has: the version itself, or the
+    /// version with a build suffix when a folder of that version exists.
+    fn fresh_name(&self, version: &Version) -> String {
+        let plain = version.to_string();
+        if !self.versions_dir().join(&plain).exists() {
+            return plain;
         }
+        let base = format!("{plain}+u{}p{}", crate::now_secs(), std::process::id());
+        let mut name = base.clone();
+        let mut n = 1;
+        while self.versions_dir().join(&name).exists() {
+            name = format!("{base}.{n}");
+            n += 1;
+        }
+        name
+    }
+
+    /// Unpacks the verified `archive` of `version` into a new release folder and checks
+    /// that the programs are whole and report that version. An existing folder is never
+    /// reused or changed.
+    pub fn stage(&self, version: &Version, archive: &Path) -> Result<Release, UpdateError> {
         let versions = self.versions_dir();
         std::fs::create_dir_all(&versions).map_err(io)?;
         let scratch = versions.join(format!(".stage-{version}-{}", std::process::id()));
@@ -109,20 +157,21 @@ impl Layout {
             };
             let unpacked = top.path();
             check_release_dir(&unpacked, version)?;
-            if dest.exists() {
-                std::fs::remove_dir_all(&dest).map_err(io)?;
-            }
-            std::fs::rename(&unpacked, &dest).map_err(io)?;
-            Ok(dest.clone())
+            let release = Release {
+                version: version.clone(),
+                name: self.fresh_name(version),
+            };
+            std::fs::rename(&unpacked, self.release_dir(&release)).map_err(io)?;
+            Ok(release)
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         result
     }
 
-    /// Makes `version` the one in use: moves a plain-file install into its own release
+    /// Makes `release` the one in use: moves a plain-file install into its own release
     /// folder first, switches `current`, then points each command link through it.
-    pub fn activate(&self, version: &Version) -> Result<(), UpdateError> {
-        let dir = self.version_dir(version);
+    pub fn activate(&self, release: &Release) -> Result<(), UpdateError> {
+        let dir = self.release_dir(release);
         if !dir.join("vapor").is_file() {
             return Err(UpdateError::Io(format!(
                 "{} is not installed",
@@ -131,7 +180,7 @@ impl Layout {
         }
         self.adopt_plain_install()?;
         vapor_os::update::replace_with_symlink(
-            &Path::new("versions").join(version.to_string()),
+            &Path::new("versions").join(&release.name),
             &self.current_link(),
         )
         .map_err(io)?;
@@ -162,12 +211,14 @@ impl Layout {
         }
         // A program an older release had and this one does not (a renamed companion).
         for entry in std::fs::read_dir(&self.bin_dir).map_err(io)?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| is_program(n)) else {
+                continue;
+            };
             let link = entry.path();
             if let Ok(target) = std::fs::read_link(&link)
-                && target.parent() == Some(current.as_path())
-                && !programs
-                    .iter()
-                    .any(|p| target.file_name() == Some(p.as_ref()))
+                && target == current.join(name)
+                && !programs.iter().any(|p| p == name)
             {
                 let _ = std::fs::remove_file(&link);
             }
@@ -175,11 +226,11 @@ impl Layout {
         Ok(())
     }
 
-    /// A plain-file install (the installer before release folders) becomes the release
+    /// A plain-file install (the installer before release folders) becomes a release
     /// folder of the version it reports, so it can be rolled back to. Its files are
     /// linked, not moved: running programs and the old names are left as they are until
     /// [`Layout::activate`] replaces each name with a link.
-    pub fn adopt_plain_install(&self) -> Result<Option<Version>, UpdateError> {
+    pub fn adopt_plain_install(&self) -> Result<Option<Release>, UpdateError> {
         let cli = self.bin_dir.join("vapor");
         let Ok(meta) = std::fs::symlink_metadata(&cli) else {
             return Ok(None);
@@ -190,10 +241,6 @@ impl Layout {
         let Some(version) = reported_version(&cli) else {
             return Ok(None);
         };
-        let dest = self.version_dir(&version);
-        if dest.exists() {
-            return Ok(Some(version));
-        }
         std::fs::create_dir_all(self.versions_dir()).map_err(io)?;
         let scratch = self
             .versions_dir()
@@ -214,30 +261,91 @@ impl Layout {
                 std::fs::copy(&path, &copy).map_err(io)?;
             }
         }
-        std::fs::rename(&scratch, &dest).map_err(io)?;
-        Ok(Some(version))
+        let release = Release {
+            name: self.fresh_name(&version),
+            version,
+        };
+        std::fs::rename(&scratch, self.release_dir(&release)).map_err(io)?;
+        Ok(Some(release))
     }
 
-    /// Removes release folders other than `current`, the ones in `keep`, and the
-    /// [`PREVIOUS_KEPT`] newest older than `current`. Returns the removed versions.
-    pub fn prune(&self, keep: &[Version]) -> Vec<Version> {
-        let Some(current) = self.current_version() else {
+    /// Leaves a marker naming this process in the release folder `program` runs from,
+    /// so [`Layout::prune`] keeps that folder while the process lives. Returns the
+    /// marker, which the process removes when it exits; `None` when `program` is not in
+    /// a release folder.
+    pub fn mark_running(&self, program: &Path, version: &str) -> Option<PathBuf> {
+        let versions = std::fs::canonicalize(self.versions_dir()).ok()?;
+        let program = std::fs::canonicalize(program).ok()?;
+        let folder = program.parent()?;
+        if folder.parent() != Some(versions.as_path()) {
+            return None;
+        }
+        let marker = folder.join(format!("{RUNNING_MARKER}{}", std::process::id()));
+        std::fs::write(&marker, version).ok()?;
+        Some(marker)
+    }
+
+    /// Whether a live process left a marker in `dir`. Markers of ended processes are
+    /// removed.
+    fn in_use(dir: &Path) -> bool {
+        let mut used = false;
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(RUNNING_MARKER))
+                .and_then(|p| p.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if vapor_os::process::is_alive(pid) == Some(false) {
+                let _ = std::fs::remove_file(entry.path());
+            } else {
+                used = true;
+            }
+        }
+        used
+    }
+
+    /// Removes release folders no longer needed and returns them. Kept: the one
+    /// `current` names, every folder of a version in `keep` (the versions running now),
+    /// every folder a running `vapord` marked, every release newer than `current` (one
+    /// rolled back from, or one an installer made and has yet to switch to), and the
+    /// [`PREVIOUS_KEPT`] newest versions older than `current`. Without a `current`
+    /// nothing is removed. Call it holding the update lock.
+    pub fn prune(&self, keep: &[Version]) -> Vec<Release> {
+        let Some(current) = self.current() else {
             return Vec::new();
         };
         let kept = self.kept();
-        let previous: Vec<&Version> = kept
+        let mut previous: Vec<&Version> = kept
             .iter()
-            .filter(|v| *v < &current)
-            .rev()
-            .take(PREVIOUS_KEPT)
+            .map(|r| &r.version)
+            .filter(|v| *v < &current.version)
             .collect();
+        previous.dedup();
+        let previous: Vec<&Version> = previous.into_iter().rev().take(PREVIOUS_KEPT).collect();
         let mut removed = Vec::new();
-        for v in &kept {
-            if v == &current || keep.contains(v) || previous.contains(&v) {
+        for release in &kept {
+            if release == &current
+                || release.version > current.version
+                || keep.contains(&release.version)
+                || previous.contains(&&release.version)
+                || Self::in_use(&self.release_dir(release))
+            {
                 continue;
             }
-            if std::fs::remove_dir_all(self.version_dir(v)).is_ok() {
-                removed.push(v.clone());
+            // An older folder of the current version, or an old release: renamed aside
+            // first, so no reader finds it half removed.
+            let dir = self.release_dir(release);
+            let aside = self.versions_dir().join(format!(
+                ".remove-{}-{}",
+                release.name,
+                std::process::id()
+            ));
+            if std::fs::rename(&dir, &aside).is_ok() {
+                let _ = std::fs::remove_dir_all(&aside);
+                removed.push(release.clone());
             }
         }
         removed
@@ -329,9 +437,9 @@ pub(crate) mod tests {
         let root = temp("activate");
         let layout = layout(&root);
         let archive = fake_archive(&root, "0.8.0", "vapor-trail-0.3.1");
-        let dir = layout.stage(&v("0.8.0"), &archive).unwrap();
-        assert_eq!(dir, layout.version_dir(&v("0.8.0")));
-        layout.activate(&v("0.8.0")).unwrap();
+        let first = layout.stage(&v("0.8.0"), &archive).unwrap();
+        assert_eq!(first.name, "0.8.0");
+        layout.activate(&first).unwrap();
         assert_eq!(layout.current_version(), Some(v("0.8.0")));
         for name in ["vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.1"] {
             let link = layout.bin_dir.join(name);
@@ -347,16 +455,78 @@ pub(crate) mod tests {
         );
 
         // The next release renames its companion: the old link goes, the new one comes.
+        std::fs::write(layout.bin_dir.join("vapor-browser"), "another program").unwrap();
         let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.4.0");
-        layout.stage(&v("0.9.0"), &archive).unwrap();
-        layout.activate(&v("0.9.0")).unwrap();
+        let second = layout.stage(&v("0.9.0"), &archive).unwrap();
+        layout.activate(&second).unwrap();
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapor")),
             Some(v("0.9.0"))
         );
         assert!(layout.bin_dir.join("vapor-trail-0.4.0").exists());
         assert!(std::fs::symlink_metadata(layout.bin_dir.join("vapor-trail-0.3.1")).is_err());
-        assert_eq!(layout.rollback_target(&v("0.9.0")), Some(v("0.8.0")));
+        assert_eq!(
+            std::fs::read_to_string(layout.bin_dir.join("vapor-browser")).unwrap(),
+            "another program"
+        );
+        assert_eq!(
+            layout.rollback_target(&v("0.9.0"), &[]),
+            Some(first.clone())
+        );
+        assert_eq!(layout.rollback_target(&v("0.9.0"), &[v("0.8.0")]), None);
+
+        // The same version again goes in a folder of its own; the one in use is untouched.
+        let held = std::fs::File::open(layout.release_dir(&second).join("vapord")).unwrap();
+        let again = layout.stage(&v("0.9.0"), &archive).unwrap();
+        assert_ne!(again.name, second.name);
+        assert!(again.name.starts_with("0.9.0+"));
+        assert_eq!(layout.current(), Some(second.clone()));
+        layout.activate(&again).unwrap();
+        assert_eq!(layout.current(), Some(again));
+        assert!(layout.release_dir(&second).join("vapord").is_file());
+        drop(held);
+    }
+
+    #[test]
+    fn only_vapor_programs_are_commands() {
+        for name in [
+            "vapor",
+            "vapord",
+            "vapor-plugin-host",
+            "vapor-trail",
+            "vapor-trail-0.3.1",
+            "vapor-trail-0.3.1.pyz",
+        ] {
+            assert!(is_program(name), "{name}");
+        }
+        for name in [
+            "vapor-browser",
+            "vapor-mac",
+            "vaporizer",
+            ".vapor",
+            "vapor-trailer",
+            "LICENSE",
+        ] {
+            assert!(!is_program(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_existing_folder_of_the_version_is_never_trusted() {
+        let root = temp("untrusted");
+        let layout = layout(&root);
+        // A folder planted under the version's name, with programs that report it.
+        let planted = layout.versions_dir().join("0.8.0");
+        std::fs::create_dir_all(&planted).unwrap();
+        let script = "#!/bin/sh\necho \"${0##*/} 0.8.0\" planted\n";
+        for name in ["vapor", "vapord", "vapor-plugin-host"] {
+            vapor_test_support::write_executable(planted.join(name), script, 0o755);
+        }
+        let archive = fake_archive(&root, "0.8.0", "vapor-trail-0.3.1");
+        let staged = layout.stage(&v("0.8.0"), &archive).unwrap();
+        assert_ne!(staged.name, "0.8.0");
+        let unpacked = std::fs::read_to_string(layout.release_dir(&staged).join("vapor")).unwrap();
+        assert!(!unpacked.contains("planted"));
     }
 
     #[test]
@@ -388,16 +558,17 @@ pub(crate) mod tests {
         let held = std::fs::File::open(layout.bin_dir.join("vapord")).unwrap();
 
         let archive = fake_archive(&root, "0.8.0", "vapor-trail-0.3.1");
-        layout.stage(&v("0.8.0"), &archive).unwrap();
-        layout.activate(&v("0.8.0")).unwrap();
+        let staged = layout.stage(&v("0.8.0"), &archive).unwrap();
+        layout.activate(&staged).unwrap();
 
-        assert_eq!(layout.kept(), vec![v("0.7.9"), v("0.8.0")]);
+        let kept: Vec<Version> = layout.kept().into_iter().map(|r| r.version).collect();
+        assert_eq!(kept, vec![v("0.7.9"), v("0.8.0")]);
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapord")),
             Some(v("0.8.0"))
         );
         assert_eq!(
-            reported_version(&layout.version_dir(&v("0.7.9")).join("vapord")),
+            reported_version(&layout.versions_dir().join("0.7.9").join("vapord")),
             Some(v("0.7.9"))
         );
         let mut old = String::new();
@@ -408,8 +579,9 @@ pub(crate) mod tests {
             "keep"
         );
         // Rolling back goes to the adopted release.
-        assert_eq!(layout.rollback_target(&v("0.8.0")), Some(v("0.7.9")));
-        layout.activate(&v("0.7.9")).unwrap();
+        let back = layout.rollback_target(&v("0.8.0"), &[]).unwrap();
+        assert_eq!(back.version, v("0.7.9"));
+        layout.activate(&back).unwrap();
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapor")),
             Some(v("0.7.9"))
@@ -417,23 +589,88 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pruning_keeps_current_the_running_release_and_two_previous() {
+    fn pruning_keeps_current_newer_running_and_two_previous_releases() {
         let root = temp("prune");
         let layout = layout(&root);
-        for version in ["0.5.0", "0.6.0", "0.7.0", "0.7.5", "0.8.0", "0.9.0"] {
-            let dir = layout.version_dir(&v(version));
+        let names = [
+            "0.4.0",
+            "0.5.0",
+            "0.6.0",
+            "0.7.0",
+            "0.7.5",
+            "0.8.0",
+            "0.8.0+u1p1",
+            "0.9.0",
+            "1.0.0",
+        ];
+        for name in names {
+            let dir = layout.versions_dir().join(name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("vapor"), "").unwrap();
         }
-        vapor_os::update::replace_with_symlink(Path::new("versions/0.8.0"), &layout.current_link())
-            .unwrap();
-        // 0.9.0 is newer than current: a release rolled back from, not kept.
-        let removed = layout.prune(&[v("0.5.0")]);
-        assert_eq!(removed, vec![v("0.6.0"), v("0.9.0")]);
+        // A running vapord marked 0.4.0; a marker of an ended process does not count.
+        std::fs::write(
+            layout
+                .versions_dir()
+                .join("0.4.0")
+                .join(format!("{RUNNING_MARKER}{}", std::process::id())),
+            "0.4.0",
+        )
+        .unwrap();
+        let dead = layout
+            .versions_dir()
+            .join("0.6.0")
+            .join(format!("{RUNNING_MARKER}4000000000"));
+        std::fs::write(&dead, "0.6.0").unwrap();
+        vapor_os::update::replace_with_symlink(
+            Path::new("versions/0.8.0+u1p1"),
+            &layout.current_link(),
+        )
+        .unwrap();
+        let removed: Vec<String> = layout
+            .prune(&[v("0.5.0")])
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        // Newer releases (0.9.0, 1.0.0) are kept: one rolled back from or not yet switched to.
+        assert_eq!(removed, vec!["0.6.0", "0.8.0"]);
+        let kept: Vec<String> = layout.kept().into_iter().map(|r| r.name).collect();
         assert_eq!(
-            layout.kept(),
-            vec![v("0.5.0"), v("0.7.0"), v("0.7.5"), v("0.8.0")]
+            kept,
+            vec![
+                "0.4.0",
+                "0.5.0",
+                "0.7.0",
+                "0.7.5",
+                "0.8.0+u1p1",
+                "0.9.0",
+                "1.0.0"
+            ]
         );
+        assert!(
+            !layout
+                .versions_dir()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with('.'))
+        );
+    }
+
+    #[test]
+    fn a_running_daemon_marks_its_release_folder() {
+        let root = temp("mark");
+        let layout = layout(&root);
+        let dir = layout.versions_dir().join("0.8.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        vapor_test_support::write_executable(dir.join("vapord"), "#!/bin/sh\n", 0o755);
+        let marker = layout.mark_running(&dir.join("vapord"), "0.8.0").unwrap();
+        assert!(Layout::in_use(&dir));
+        std::fs::remove_file(marker).unwrap();
+        assert!(!Layout::in_use(&dir));
+        let elsewhere = root.join("vapord");
+        vapor_test_support::write_executable(&elsewhere, "#!/bin/sh\n", 0o755);
+        assert_eq!(layout.mark_running(&elsewhere, "0.8.0"), None);
     }
 
     #[test]
@@ -441,7 +678,7 @@ pub(crate) mod tests {
         let root = temp("atomic");
         let layout = layout(&root);
         for version in ["1.0.0", "1.0.1"] {
-            std::fs::create_dir_all(layout.version_dir(&v(version))).unwrap();
+            std::fs::create_dir_all(layout.versions_dir().join(version)).unwrap();
         }
         let link = layout.current_link();
         vapor_os::update::replace_with_symlink(Path::new("versions/1.0.0"), &link).unwrap();
@@ -451,7 +688,18 @@ pub(crate) mod tests {
             std::thread::spawn(move || {
                 let mut reads = 0u32;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
-                    let target = std::fs::read_link(&link).expect("current was missing mid-swap");
+                    let target = match std::fs::read_link(&link) {
+                        Ok(target) => target,
+                        // APFS can answer a readlink racing a rename with EINVAL; the
+                        // next read finds one link or the other. Missing is never right.
+                        Err(e)
+                            if std::env::consts::OS == "macos"
+                                && e.kind() == std::io::ErrorKind::InvalidInput =>
+                        {
+                            continue;
+                        }
+                        Err(e) => panic!("current was missing mid-swap: {e}"),
+                    };
                     assert!(target.ends_with("1.0.0") || target.ends_with("1.0.1"));
                     reads += 1;
                 }
