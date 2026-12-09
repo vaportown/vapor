@@ -141,11 +141,15 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
     plugins = root / "plugins"
     plugins.mkdir()
     # The parts run together by default. The daemon tests run each part in its own
-    # process at once: they share no state but the payload, which each builds.
+    # process at once: they share no state but the payload, which each builds. The
+    # "staging" part repeats the "running" part's first install, then fails one, so it
+    # starts from the same installed state as the failing install does in "all".
     part = os.environ.get("TEST_INSTALL_PART", "all")
-    assert part in ("all", "running", "blocked"), part
+    assert part in ("all", "running", "staging", "blocked"), part
     fail_stage = "ln" if cli_binary else "cp"
-    if part in ("all", "running"):
+    upgrades = {"all": 2, "running": 2, "staging": 1}.get(part, 0)
+    fails_staging = part in ("all", "staging")
+    if upgrades:
         sock, state = root / "daemon.sock", root / "pool.json"
         with (installed / "vapor").open("rb") as old_cli, (installed / "vapord").open("rb") as old_daemon:
             original_inodes = {"vapor": os.fstat(old_cli.fileno()).st_ino,
@@ -171,7 +175,7 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                 snapshot = request(sock, "GET", "/v1/snapshot")
                 state_bytes = state.read_bytes()
 
-                for attempt in range(2):
+                for attempt in range(upgrades):
                     before = {name: (installed / name).stat().st_ino for name in ("vapor", "vapord")}
                     install()
                     for name in before:
@@ -197,40 +201,41 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                     assert (installed / companion).stat().st_mode & 0o777 == 0o755
                     assert digest(installed / companion) == digest(payload / companion)
 
-                # A failed second staging copy must publish neither binary and clean only owned stages.
-                current = {name: ((installed / name).stat().st_ino, digest(installed / name))
-                           for name in ("vapor", "vapord")}
-                if cli_binary:
-                    executable(tools / "ln", "#!/bin/sh\nexit 23\n")
-                else:
-                    executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
-                    repack()
-                    # A shell cp, like curl above: a Python one started an interpreter per copy.
-                    executable(tools / "cp", r'''#!/bin/sh
-    source=""
-    destination=""
-    for argument; do source="$destination"; destination="$argument"; done
-    [ "${source##*/}" = vapord ] && exit 23
-    exec /bin/cp "$source" "$destination"
-    ''')
-                install(expect_success=False)
-                assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
-                                   for name in current}, "failed staging partially published an upgrade"
-                assert {item.name for item in installed.iterdir()} == expected_names
-                assert sentinel.read_text() == "foreign file must survive installer cleanup"
-                assert daemon.poll() is None and state.read_bytes() == state_bytes
-                if cli_binary:
-                    # Roll back to the separate-image layout while the first process holds its lease.
-                    (tools / fail_stage).unlink()
-                    (payload / "vapor").unlink()
-                    executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
-                    repack()
-                    environment["VAPOR_VERSION"] = "v0.6.6"
-                    install()
-                    assert not (installed / "vapor").samefile(installed / "vapord")
-                    assert digest(installed / "vapord") == digest(shipped_daemon)
-                    assert request(sock, "GET", "/v1/snapshot")["leases"] == snapshot["leases"]
-                    assert state.read_bytes() == state_bytes
+                if fails_staging:
+                    # A failed second staging copy must publish neither binary and clean only owned stages.
+                    current = {name: ((installed / name).stat().st_ino, digest(installed / name))
+                               for name in ("vapor", "vapord")}
+                    if cli_binary:
+                        executable(tools / "ln", "#!/bin/sh\nexit 23\n")
+                    else:
+                        executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
+                        repack()
+                        # A shell cp, like curl above: a Python one started an interpreter per copy.
+                        executable(tools / "cp", r'''#!/bin/sh
+        source=""
+        destination=""
+        for argument; do source="$destination"; destination="$argument"; done
+        [ "${source##*/}" = vapord ] && exit 23
+        exec /bin/cp "$source" "$destination"
+        ''')
+                    install(expect_success=False)
+                    assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
+                                       for name in current}, "failed staging partially published an upgrade"
+                    assert {item.name for item in installed.iterdir()} == expected_names
+                    assert sentinel.read_text() == "foreign file must survive installer cleanup"
+                    assert daemon.poll() is None and state.read_bytes() == state_bytes
+                    if cli_binary:
+                        # Roll back to the separate-image layout while the first process holds its lease.
+                        (tools / fail_stage).unlink()
+                        (payload / "vapor").unlink()
+                        executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
+                        repack()
+                        environment["VAPOR_VERSION"] = "v0.6.6"
+                        install()
+                        assert not (installed / "vapor").samefile(installed / "vapord")
+                        assert digest(installed / "vapord") == digest(shipped_daemon)
+                        assert request(sock, "GET", "/v1/snapshot")["leases"] == snapshot["leases"]
+                        assert state.read_bytes() == state_bytes
             finally:
                 if daemon.poll() is None:
                     daemon.terminate()
@@ -255,7 +260,8 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
         assert {item.name for item in foreign.iterdir()} == {"keep"}
         assert {item.name for item in blocked.iterdir()} == {"vapor", "vapord"}
 print(f"PASS ({part}): " + {
-    "running": "atomic replacement preserves running inode + active lease/state; same-version repeat and failed staging cleanly preserve owned paths",
+    "running": "atomic replacement preserves running inode + active lease/state; a same-version repeat cleanly preserves owned paths",
+    "staging": "failed staging after an upgrade publishes nothing, keeps the running daemon and its state, and cleans only owned paths",
     "blocked": "an install over a linked directory fails and moves nothing into it",
     "all": "atomic replacement preserves running inode + active lease/state; same-version repeat, failed staging, and a linked directory cleanly preserve owned paths",
 }[part])

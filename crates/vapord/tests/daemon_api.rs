@@ -4307,6 +4307,15 @@ fn a_black_box_installer_replaces_paths_without_rewriting_a_running_daemon() {
     run_installer_regression("running");
 }
 
+// The same regression's failed staging: after an upgrade, an install that fails while
+// staging publishes nothing and leaves the running daemon and its state alone. It runs in
+// its own process so it does not wait for the running-daemon part.
+#[cfg(unix)]
+#[test]
+fn a_black_box_installer_that_fails_while_staging_publishes_nothing() {
+    run_installer_regression("staging");
+}
+
 // The same regression's last part: an install into a folder whose `vapord` is a link to
 // a directory fails and moves nothing into that directory. It runs in its own process so
 // it does not wait for the running-daemon part; its name sorts after that part's.

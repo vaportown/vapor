@@ -65,6 +65,9 @@ pub struct Pace {
     pub enter_delay: Duration,
     /// The least time between two reports of the client's window title to the daemon.
     pub title_report_pause: Duration,
+    /// How often the profile is read for the conversation a copy made, after the client
+    /// copied one to this account.
+    pub copy_watch_every: Duration,
 }
 
 impl Default for Pace {
@@ -82,6 +85,7 @@ impl Default for Pace {
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
             title_report_pause: Duration::from_secs(2),
+            copy_watch_every: Duration::from_millis(500),
         }
     }
 }
@@ -104,6 +108,7 @@ impl Pace {
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
             title_report_pause: self.title_report_pause / factor,
+            copy_watch_every: self.copy_watch_every / factor,
         }
     }
 }

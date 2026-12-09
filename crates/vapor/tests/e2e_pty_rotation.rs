@@ -2743,6 +2743,8 @@ mod unix_e2e {
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         let read_key =
             |n: usize| format!("$(dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -d ' \\n')");
+        let found = dir.join("copy-found");
+        let found_at = found.clone();
         let script_b = dir.join("mock_claude_b.sh");
         write_executable_script(
             &script_b,
@@ -2761,9 +2763,10 @@ mod unix_e2e {
                  IFS= read -r line\n\
                  printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
                  cat '{working}'\n\
-                 sleep 1\n\
+                 while [ ! -f '{found}' ]; do sleep 0.02; done\n\
                  cat '{limit}'\n\
                  sleep 30\n",
+                found = found.display(),
                 f0 = frames[0],
                 f1 = frames[1],
                 f2 = frames[2],
@@ -2826,6 +2829,10 @@ mod unix_e2e {
                 spec
             })
             .with_spawn_callback(move |_, _, account, native| {
+                // The session found the copy: the mock on B reaches its limit only then.
+                if native == Some(copy) {
+                    fs::write(&found_at, "").unwrap();
+                }
                 seen.lock()
                     .unwrap()
                     .push((account.0.clone(), native.map(str::to_owned)));
