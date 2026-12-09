@@ -930,7 +930,7 @@ async fn a_cancel_survives_a_step_the_store_could_not_save() {
     assert_eq!(status, 202, "{body}");
 
     // Every write to the landing fails until the trigger is dropped.
-    let other = rusqlite::Connection::open(world.home.join("vapor.db")).unwrap();
+    let other = vapor_store::sqlite_ffi::open_raw_for_tests(world.home.join("vapor.db")).unwrap();
     other
         .execute_batch(
             "CREATE TRIGGER refuse_landing BEFORE UPDATE ON landings

@@ -4081,18 +4081,38 @@ async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
 #[cfg(unix)]
 #[test]
 fn a_black_box_installer_replaces_paths_without_rewriting_a_running_daemon() {
+    run_installer_regression("running");
+}
+
+// The same regression's last part: an install into a folder whose `vapord` is a link to
+// a directory fails and moves nothing into that directory. It runs in its own process so
+// it does not wait for the running-daemon part; its name sorts after that part's.
+#[cfg(unix)]
+#[test]
+fn a_black_box_installer_with_a_linked_directory_moves_nothing_into_it() {
+    run_installer_regression("blocked");
+}
+
+#[cfg(unix)]
+fn run_installer_regression(part: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = std::process::Command::new("python3")
         .arg(root.join("scripts/test-install.py"))
         .arg(root.join("scripts/install.sh"))
         .arg(env!("CARGO_BIN_EXE_vapord"))
+        .env("TEST_INSTALL_PART", part)
         .output()
         .expect("run black-box installer regression");
     assert!(
         output.status.success(),
-        "installer regression failed:\n{}\n{}",
+        "installer regression ({part}) failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("PASS ({part})")),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

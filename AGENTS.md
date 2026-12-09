@@ -72,6 +72,7 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
+- A budget in `budgets.json` that names a `"crate"` is for a crate the timed workspace run leaves out (`vapor-view-peers`). `scripts/verify-repo.sh` fails if such a crate is not a workspace member, is named by two budgets, or is not tested by a `cargo test` command in its runner's script, and if `scripts/check-budgets.sh` leaves out any crate that no budget names.
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
 - When touching `proofs/` or ranking and lease math, also run `cd proofs && lake build` (zero `sorry`).
 - When touching `vapor-vt`, also run `cargo kani -p vapor-vt` when `kani` is available.

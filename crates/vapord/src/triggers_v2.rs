@@ -1396,7 +1396,7 @@ pub(crate) mod tests {
         *first.triggers().after_record.lock().unwrap() = Some(|_| true);
         assert_eq!(first.run_triggers().await.unwrap(), 2);
         drop(first);
-        rusqlite::Connection::open(dir.join("vapor.db"))
+        vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db"))
             .unwrap()
             .execute(
                 r#"UPDATE trigger_records SET spec = json_set(spec, '$.do', json('[{"run": "x"}]')) WHERE id = ?1"#,

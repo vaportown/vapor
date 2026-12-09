@@ -140,112 +140,122 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
     plugins = root / "plugins"
     plugins.mkdir()
-    sock, state = root / "daemon.sock", root / "pool.json"
-    with (installed / "vapor").open("rb") as old_cli, (installed / "vapord").open("rb") as old_daemon:
-        original_inodes = {"vapor": os.fstat(old_cli.fileno()).st_ino,
-                           "vapord": os.fstat(old_daemon.fileno()).st_ino}
-        original_bytes = {"vapor": old_cli.read(), "vapord": old_daemon.read()}
-        daemon = subprocess.Popen([str(installed / "vapord"), "--socket", str(sock),
-                                   "--state", str(state), "--plugins-dir", str(plugins),
-                                   "--probe-interval-secs", "0"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=fixture_env)
-        try:
-            ready = queue.Queue()
-            threading.Thread(target=lambda: ready.put(daemon.stderr.readline()), daemon=True).start()
-            assert "listening on unix://" in ready.get(timeout=10)
-            account = {"id": "claude:fixture", "label": "Installer fixture", "provider": "claude",
-                       "pinned_host": None, "config_dir": None, "readiness": "ready", "usage": None,
-                       "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True}
-            request(sock, "POST", "/v1/accounts", account)
-            lease = request(sock, "POST", "/v1/leases/acquire", {
-                "session_id": "fixture-session", "host_id": "fixture-host", "provider": "claude",
-                "tier": "standard", "exclude_accounts": [], "allow_model_fallback": False,
-                "allow_cross_provider": False, "has_queued_images": False, "ttl_secs": 3600})
-            assert lease and lease["account_id"] == account["id"]
-            snapshot = request(sock, "GET", "/v1/snapshot")
-            state_bytes = state.read_bytes()
+    # The parts run together by default. The daemon tests run each part in its own
+    # process at once: they share no state but the payload, which each builds.
+    part = os.environ.get("TEST_INSTALL_PART", "all")
+    assert part in ("all", "running", "blocked"), part
+    fail_stage = "ln" if cli_binary else "cp"
+    if part in ("all", "running"):
+        sock, state = root / "daemon.sock", root / "pool.json"
+        with (installed / "vapor").open("rb") as old_cli, (installed / "vapord").open("rb") as old_daemon:
+            original_inodes = {"vapor": os.fstat(old_cli.fileno()).st_ino,
+                               "vapord": os.fstat(old_daemon.fileno()).st_ino}
+            original_bytes = {"vapor": old_cli.read(), "vapord": old_daemon.read()}
+            daemon = subprocess.Popen([str(installed / "vapord"), "--socket", str(sock),
+                                       "--state", str(state), "--plugins-dir", str(plugins),
+                                       "--probe-interval-secs", "0"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=fixture_env)
+            try:
+                ready = queue.Queue()
+                threading.Thread(target=lambda: ready.put(daemon.stderr.readline()), daemon=True).start()
+                assert "listening on unix://" in ready.get(timeout=10)
+                account = {"id": "claude:fixture", "label": "Installer fixture", "provider": "claude",
+                           "pinned_host": None, "config_dir": None, "readiness": "ready", "usage": None,
+                           "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True}
+                request(sock, "POST", "/v1/accounts", account)
+                lease = request(sock, "POST", "/v1/leases/acquire", {
+                    "session_id": "fixture-session", "host_id": "fixture-host", "provider": "claude",
+                    "tier": "standard", "exclude_accounts": [], "allow_model_fallback": False,
+                    "allow_cross_provider": False, "has_queued_images": False, "ttl_secs": 3600})
+                assert lease and lease["account_id"] == account["id"]
+                snapshot = request(sock, "GET", "/v1/snapshot")
+                state_bytes = state.read_bytes()
 
-            for attempt in range(2):
-                before = {name: (installed / name).stat().st_ino for name in ("vapor", "vapord")}
-                install()
-                for name in before:
-                    assert (installed / name).stat().st_ino != before[name], (name, "inode overwritten")
-                    assert digest(installed / name) == digest(payload / name)
-                assert (installed / "vapor").samefile(installed / "vapord") == bool(cli_binary)
+                for attempt in range(2):
+                    before = {name: (installed / name).stat().st_ino for name in ("vapor", "vapord")}
+                    install()
+                    for name in before:
+                        assert (installed / name).stat().st_ino != before[name], (name, "inode overwritten")
+                        assert digest(installed / name) == digest(payload / name)
+                    assert (installed / "vapor").samefile(installed / "vapord") == bool(cli_binary)
+                    if cli_binary:
+                        assert not (installed / "vapord").is_symlink()
+                        assert not (installed / "vapor").samefile(installed / "vapor-plugin-host")
+                        for name in ("vapor", "vapord"):
+                            observed = subprocess.check_output([str(installed / name), "--version"], env=fixture_env, text=True, timeout=10)
+                            assert observed.strip() == f"{name} {version}"
+                    assert daemon.poll() is None, "installer stopped the existing daemon"
+                    for name, stream in (("vapor", old_cli), ("vapord", old_daemon)):
+                        assert os.fstat(stream.fileno()).st_ino == original_inodes[name]
+                        stream.seek(0)
+                        assert stream.read() == original_bytes[name], (name, "old inode changed")
+                    live = request(sock, "GET", "/v1/snapshot")
+                    assert live["leases"] == snapshot["leases"] and live["accounts"] == snapshot["accounts"]
+                    assert state.read_bytes() == state_bytes, "installer modified daemon state"
+                    assert {item.name for item in installed.iterdir()} == expected_names
+                    # The native Trail companion must stay executable for vapor and vapord to run it.
+                    assert (installed / companion).stat().st_mode & 0o777 == 0o755
+                    assert digest(installed / companion) == digest(payload / companion)
+
+                # A failed second staging copy must publish neither binary and clean only owned stages.
+                current = {name: ((installed / name).stat().st_ino, digest(installed / name))
+                           for name in ("vapor", "vapord")}
                 if cli_binary:
-                    assert not (installed / "vapord").is_symlink()
-                    assert not (installed / "vapor").samefile(installed / "vapor-plugin-host")
-                    for name in ("vapor", "vapord"):
-                        observed = subprocess.check_output([str(installed / name), "--version"], env=fixture_env, text=True, timeout=10)
-                        assert observed.strip() == f"{name} {version}"
-                assert daemon.poll() is None, "installer stopped the existing daemon"
-                for name, stream in (("vapor", old_cli), ("vapord", old_daemon)):
-                    assert os.fstat(stream.fileno()).st_ino == original_inodes[name]
-                    stream.seek(0)
-                    assert stream.read() == original_bytes[name], (name, "old inode changed")
-                live = request(sock, "GET", "/v1/snapshot")
-                assert live["leases"] == snapshot["leases"] and live["accounts"] == snapshot["accounts"]
-                assert state.read_bytes() == state_bytes, "installer modified daemon state"
+                    executable(tools / "ln", "#!/bin/sh\nexit 23\n")
+                else:
+                    executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
+                    repack()
+                    # A shell cp, like curl above: a Python one started an interpreter per copy.
+                    executable(tools / "cp", r'''#!/bin/sh
+    source=""
+    destination=""
+    for argument; do source="$destination"; destination="$argument"; done
+    [ "${source##*/}" = vapord ] && exit 23
+    exec /bin/cp "$source" "$destination"
+    ''')
+                install(expect_success=False)
+                assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
+                                   for name in current}, "failed staging partially published an upgrade"
                 assert {item.name for item in installed.iterdir()} == expected_names
-                # The native Trail companion must stay executable for vapor and vapord to run it.
-                assert (installed / companion).stat().st_mode & 0o777 == 0o755
-                assert digest(installed / companion) == digest(payload / companion)
+                assert sentinel.read_text() == "foreign file must survive installer cleanup"
+                assert daemon.poll() is None and state.read_bytes() == state_bytes
+                if cli_binary:
+                    # Roll back to the separate-image layout while the first process holds its lease.
+                    (tools / fail_stage).unlink()
+                    (payload / "vapor").unlink()
+                    executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
+                    repack()
+                    environment["VAPOR_VERSION"] = "v0.6.6"
+                    install()
+                    assert not (installed / "vapor").samefile(installed / "vapord")
+                    assert digest(installed / "vapord") == digest(shipped_daemon)
+                    assert request(sock, "GET", "/v1/snapshot")["leases"] == snapshot["leases"]
+                    assert state.read_bytes() == state_bytes
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                daemon.wait(timeout=10)
+                daemon.stderr.close()
+            assert daemon.returncode == 0
 
-            # A failed second staging copy must publish neither binary and clean only owned stages.
-            current = {name: ((installed / name).stat().st_ino, digest(installed / name))
-                       for name in ("vapor", "vapord")}
-            fail_stage = "ln" if cli_binary else "cp"
-            if cli_binary:
-                executable(tools / "ln", "#!/bin/sh\nexit 23\n")
-            else:
-                executable(payload / "vapor", "#!/bin/sh\nprintf 'must not publish\\n'\n")
-                repack()
-                # A shell cp, like curl above: a Python one started an interpreter per copy.
-                executable(tools / "cp", r'''#!/bin/sh
-source=""
-destination=""
-for argument; do source="$destination"; destination="$argument"; done
-[ "${source##*/}" = vapord ] && exit 23
-exec /bin/cp "$source" "$destination"
-''')
-            install(expect_success=False)
-            assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
-                               for name in current}, "failed staging partially published an upgrade"
-            assert {item.name for item in installed.iterdir()} == expected_names
-            assert sentinel.read_text() == "foreign file must survive installer cleanup"
-            assert daemon.poll() is None and state.read_bytes() == state_bytes
-            if cli_binary:
-                # Roll back to the separate-image layout while the first process holds its lease.
-                (tools / fail_stage).unlink()
-                (payload / "vapor").unlink()
-                executable(payload / "vapor", "#!/bin/sh\nprintf 'legacy CLI\\n'\n")
-                repack()
-                environment["VAPOR_VERSION"] = "v0.6.6"
-                install()
-                assert not (installed / "vapor").samefile(installed / "vapord")
-                assert digest(installed / "vapord") == digest(shipped_daemon)
-                assert request(sock, "GET", "/v1/snapshot")["leases"] == snapshot["leases"]
-                assert state.read_bytes() == state_bytes
-        finally:
-            if daemon.poll() is None:
-                daemon.terminate()
-            daemon.wait(timeout=10)
-            daemon.stderr.close()
-        assert daemon.returncode == 0
-
-    # A directory (including a symlink to one) must never turn rename into a move-inside.
-    (tools / fail_stage).unlink(missing_ok=True)
-    blocked = root / "blocked"
-    blocked.mkdir()
-    executable(blocked / "vapor", "#!/bin/sh\nprintf 'preserve me\\n'\n")
-    old_hash = digest(blocked / "vapor")
-    foreign = root / "foreign-directory"
-    foreign.mkdir()
-    (foreign / "keep").write_text("preserve directory contents")
-    (blocked / "vapord").symlink_to(foreign, target_is_directory=True)
-    install(expect_success=False, destination=blocked)
-    assert digest(blocked / "vapor") == old_hash
-    assert (blocked / "vapord").is_symlink()
-    assert {item.name for item in foreign.iterdir()} == {"keep"}
-    assert {item.name for item in blocked.iterdir()} == {"vapor", "vapord"}
-print("PASS: atomic replacement preserves running inode + active lease/state; same-version repeat and failed staging cleanly preserve owned paths")
+    if part in ("all", "blocked"):
+        (tools / fail_stage).unlink(missing_ok=True)
+        # A directory (including a symlink to one) must never turn rename into a move-inside.
+        blocked = root / "blocked"
+        blocked.mkdir()
+        executable(blocked / "vapor", "#!/bin/sh\nprintf 'preserve me\\n'\n")
+        old_hash = digest(blocked / "vapor")
+        foreign = root / "foreign-directory"
+        foreign.mkdir()
+        (foreign / "keep").write_text("preserve directory contents")
+        (blocked / "vapord").symlink_to(foreign, target_is_directory=True)
+        install(expect_success=False, destination=blocked)
+        assert digest(blocked / "vapor") == old_hash
+        assert (blocked / "vapord").is_symlink()
+        assert {item.name for item in foreign.iterdir()} == {"keep"}
+        assert {item.name for item in blocked.iterdir()} == {"vapor", "vapord"}
+print(f"PASS ({part}): " + {
+    "running": "atomic replacement preserves running inode + active lease/state; same-version repeat and failed staging cleanly preserve owned paths",
+    "blocked": "an install over a linked directory fails and moves nothing into it",
+    "all": "atomic replacement preserves running inode + active lease/state; same-version repeat, failed staging, and a linked directory cleanly preserve owned paths",
+}[part])

@@ -598,7 +598,7 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let head = state.vapor_store().unwrap().event_head().unwrap();
     let mut rx = state.subscribe();
-    let other = rusqlite::Connection::open(find_db(&dir)).unwrap();
+    let other = vapor_store::sqlite_ffi::open_raw_for_tests(find_db(&dir)).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     let writer = {
         let db = state.vapor_store().unwrap();
