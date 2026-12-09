@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use vapor_core::landing::{
-    Bucket, Check, Effect, LandingState, MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView,
-    job_ref, next_poll_secs, required_set, sanitize_check_name, step, verify_step,
+    Bucket, CHECK_NAME_MAX, Check, Effect, LandingState, MERGE_ATTEMPTS, NotifyKind, Observation,
+    PrState, PrView, job_ref, next_poll_secs, required_set, sanitize_check_name, step, verify_step,
 };
-use vapor_proto::LandingPhase;
+use vapor_proto::{LandingPhase, MergeRecall};
 
 const NAMES: [&str; 4] = ["build", "test", "docs", "deploy"];
 const SHAS: [&str; 4] = ["aaa1", "bbb2", "ccc3", ""];
@@ -76,12 +76,19 @@ fn arb_observation() -> impl Strategy<Value = Observation> {
         2 => Just(Observation::ForgeError),
         2 => (0..SHAS.len()).prop_map(|i| Observation::MergeFailed { sha: SHAS[i].to_owned() }),
         1 => Just(Observation::Cancelled),
+        2 => prop_oneof![
+            Just(MergeRecall::Recalled),
+            Just(MergeRecall::Merged),
+            Just(MergeRecall::Failed),
+        ]
+        .prop_map(Observation::Recall),
     ]
 }
 
 /// One step of a run: what was seen, how far the clock moved (it may step back),
-/// and whether the daemon flipped the merge setting first.
-fn arb_run() -> impl Strategy<Value = Vec<(Observation, i64, bool)>> {
+/// whether the daemon flipped the merge setting first, and whether the forge
+/// takes a merge the step queues.
+fn arb_run() -> impl Strategy<Value = Vec<(Observation, i64, bool, bool)>> {
     let gap = prop_oneof![
         6 => Just(20i64),
         2 => Just(0i64),
@@ -91,7 +98,13 @@ fn arb_run() -> impl Strategy<Value = Vec<(Observation, i64, bool)>> {
         1 => Just(50_000i64),
         1 => Just(-30i64),
     ];
-    prop::collection::vec((arb_observation(), gap, prop::bool::weighted(0.03)), 0..60)
+    let step = (
+        arb_observation(),
+        gap,
+        prop::bool::weighted(0.03),
+        prop::bool::weighted(0.8),
+    );
+    prop::collection::vec(step, 0..60)
 }
 
 fn failing(seen: &Observation) -> bool {
@@ -102,16 +115,24 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
     #[test]
-    fn any_run_keeps_the_landing_invariants(run in arb_run(), merge in any::<bool>()) {
+    fn any_run_keeps_the_landing_invariants(
+        run in arb_run(),
+        merge in any::<bool>(),
+        merge_queued in any::<bool>(),
+    ) {
         let mut now = 10_000u64;
         let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", merge, now);
+        // A landing the daemon loads may have a merge of its own on the forge.
+        state.merge_queued = merge_queued;
         let mut keys = BTreeSet::new();
         let mut merged_messages = 0;
         let mut stops = 0;
         // Merges queued for the head since it last became the head.
         let mut queued = 0u32;
+        let mut recalls = 0u32;
+        let mut answered = 0u32;
 
-        for (seen, gap, flip) in run {
+        for (seen, gap, flip, taken) in run {
             now = now.saturating_add_signed(gap);
             if flip {
                 state.merge = !state.merge;
@@ -147,6 +168,13 @@ proptest! {
                         prop_assert!(before.phase != LandingPhase::Failed || before.head_sha != *sha);
                         queued += 1;
                         prop_assert!(queued <= MERGE_ATTEMPTS, "queued too often for one head");
+                        // The daemon records a merge the forge took.
+                        state.merge_queued |= taken;
+                    }
+                    Effect::RecallMerge => {
+                        prop_assert!(before.merge_queued, "recalled a merge it never queued");
+                        prop_assert!(state.recalling() && !state.phase.is_final());
+                        recalls += 1;
                     }
                     Effect::Notify { key, kind } => {
                         prop_assert!(keys.insert(key.clone()), "{} was sent twice", key);
@@ -156,6 +184,37 @@ proptest! {
                     Effect::FetchLog { check } => prop_assert!(job_ref(&check.link).is_some()),
                 }
             }
+            // A cancel recalls the landing's own queued merge unless the pull
+            // request merged, and nothing else does.
+            let answer = matches!(seen, Observation::Recall(_));
+            let owed = if before.recalling() {
+                !answer
+            } else {
+                matches!(seen, Observation::Cancelled)
+                    && before.merge_queued
+                    && !before.phase.is_final()
+                    && before.phase != LandingPhase::Advisory
+            };
+            prop_assert_eq!(
+                effects.iter().any(|e| matches!(e, Effect::RecallMerge)),
+                owed
+            );
+            // The answer to a recall ends the landing, and nothing else is
+            // acted on while it is awaited.
+            if before.recalling() {
+                if let Observation::Recall(outcome) = &seen {
+                    prop_assert!(state.phase.is_final());
+                    prop_assert_eq!(state.recall, Some(*outcome));
+                    prop_assert_eq!(
+                        state.phase == LandingPhase::Merged,
+                        *outcome == MergeRecall::Merged
+                    );
+                    answered += 1;
+                } else {
+                    prop_assert_eq!(&state, &before);
+                }
+            }
+            prop_assert!(answered <= 1 && (answered == 0 || recalls > 0));
             // Failed is left only by a new head commit, or by the landing ending.
             if before.phase == LandingPhase::Failed && state.head_sha == before.head_sha {
                 prop_assert!(matches!(
@@ -200,7 +259,7 @@ proptest! {
         // The names the forge called required since the head last changed.
         let mut head = String::new();
         let mut names: BTreeSet<String> = BTreeSet::new();
-        for (seen, gap, _) in run {
+        for (seen, gap, _, _) in run {
             now = now.saturating_add_signed(gap);
             let effects = step(&mut state, seen.clone(), now);
             let Observation::Poll { pr, checks, required } = seen else { continue };
@@ -228,7 +287,7 @@ proptest! {
     #[test]
     fn links_and_names_from_the_forge_never_panic(text in ".{0,200}") {
         let name = sanitize_check_name(&text);
-        prop_assert!(!name.is_empty() && name.len() <= 64);
+        prop_assert!(!name.is_empty() && name.len() <= CHECK_NAME_MAX);
         prop_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
         prop_assert!(!name.starts_with(['-', '.']) && !name.ends_with(['-', '.']));
         let _ = job_ref(&text);
