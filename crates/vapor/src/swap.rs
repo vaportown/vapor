@@ -1264,13 +1264,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
-        // Set when a walk of the pool found no harness to take over. A redraw of the same
-        // limit (the client's own repaint, a resize) is not a new limit: another walk would
-        // retry every harness and hold the terminal again. Cleared once the screen leaves
-        // its limit state.
-        let mut walked_this_limit = false;
         let mut reset_tried_epoch: Option<u64> = None;
-        let mut reset_redeemed_active = false;
+        let mut limit = LimitLatch::default();
         let mut last_resize_check = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
@@ -1366,12 +1361,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
-                    if limit_reason.is_none() {
-                        reset_redeemed_active = false;
-                        walked_this_limit = false;
-                        if tracker.hold_kind() == Some(AttentionKind::Limit) {
-                            tracker.set_hold(None);
+                    match limit.read(cls) {
+                        LimitHold::Release => {
+                            if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                tracker.set_hold(None);
+                            }
                         }
+                        // The same limit, drawn again after a read that was not a limit.
+                        LimitHold::Keep(reason) => {
+                            if tracker.hold_kind().is_none() {
+                                tracker.set_hold(Some(Status::needs_you(
+                                    AttentionKind::Limit,
+                                    rotation_failed_headline(
+                                        reason,
+                                        claude_limited_model(&active.screen).as_ref(),
+                                        &self.switch_misses.borrow(),
+                                    ),
+                                )));
+                            }
+                        }
+                        LimitHold::Leave => {}
                     }
                     // Once the child reports its own status (`OSC 7501`), it is the
                     // authority for working/idle/blocked; Vapor then only reports what the
@@ -1383,7 +1392,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.blocked_handoff.is_none()
                         && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
-                        && !(reset_redeemed_active && status == ProgramStatus::Blocked)
+                        && !(limit.redeemed && status == ProgramStatus::Blocked)
                         && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
                         && !(view.approval.is_some()
                             && status == ProgramStatus::Blocked
@@ -1399,10 +1408,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     if rotation.phase() == RotationPhase::Running
                         && active.blocked_handoff.is_none()
-                        && !reset_redeemed_active
+                        && !limit.redeemed
                         && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
-                        && !walked_this_limit
+                        && !limit.walked
                     {
                         let screen_epoch = active.screen.screen_epoch();
                         self.emit_event(PoolEvent::LimitHit {
@@ -1444,7 +1453,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut last_osc_status,
                                 )?;
                                 suppressed_limit_epoch = Some(screen_epoch);
-                                reset_redeemed_active = true;
+                                limit.redeemed = true;
                                 continue;
                             }
                         }
@@ -1483,7 +1492,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if swapped {
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
-                            reset_redeemed_active = false;
+                            limit.redeemed = false;
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
@@ -1497,7 +1506,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
-                            walked_this_limit = true;
+                            limit.walked = true;
                             // The rotation may have taken in more of the client's output
                             // while it waited.
                             view = ScreenView::read(&active);
@@ -2814,6 +2823,59 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
     }
 }
 
+/// What a session remembers about the limit on its screen until the client moves on from
+/// it. A redraw of the same limit (the client's own repaint, a resize) is not a new limit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LimitLatch {
+    /// A walk of the pool found no harness to take over. Another walk would retry every
+    /// harness and hold the terminal again.
+    walked: bool,
+    /// An earned reset was redeemed for this limit. Another claim could spend another.
+    redeemed: bool,
+}
+
+/// What a read of the screen does to the hold that tells the person a walk found no
+/// harness. The hold follows the screen; the latch outlasts a screen it cannot place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitHold {
+    /// The screen is not a limit: the hold ends.
+    Release,
+    /// The limit a walk was made for is on screen: the hold stands, or is set again
+    /// after a read that ended it.
+    Keep(&'static str),
+    /// Nothing to change.
+    Leave,
+}
+
+impl LimitLatch {
+    /// Takes in one read of the screen, and forgets the limit once the client has moved on
+    /// from it. A limit screen that arrives in two reads leaves a half-drawn screen between
+    /// them, which reads as no state at all and keeps the latch.
+    fn read(&mut self, cls: ScreenClassification) -> LimitHold {
+        if left_the_limit(cls) {
+            *self = Self::default();
+        }
+        match is_limit_state(cls) {
+            None => LimitHold::Release,
+            Some(reason) if self.walked => LimitHold::Keep(reason),
+            Some(_) => LimitHold::Leave,
+        }
+    }
+}
+
+/// Whether the screen shows a state the client reaches after its limit: its prompt, a
+/// turn at work, or another dialog. A screen the classifier cannot place, such as a frame
+/// part-way drawn, has not left the limit.
+fn left_the_limit(cls: ScreenClassification) -> bool {
+    is_limit_state(cls).is_none()
+        && !matches!(
+            cls,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+                | ScreenClassification::Codex(CodexState::Unknown)
+                | ScreenClassification::Antigravity(AntigravityState::Unknown)
+        )
+}
+
 /// Why a harness that a rotation tried did not take over the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchMiss {
@@ -3014,6 +3076,88 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Screens that do not end a limit: the limits themselves and screens the classifier
+    /// cannot place, such as a frame part-way drawn.
+    const STILL_AT_LIMIT: [ScreenClassification; 6] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait),
+        ScreenClassification::Codex(CodexState::UsageLimitRefusal),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+        ScreenClassification::Codex(CodexState::Unknown),
+        ScreenClassification::Antigravity(AntigravityState::Unknown),
+    ];
+
+    /// Screens a client reaches once it has moved on from its limit.
+    const MOVED_ON: [ScreenClassification; 9] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Working),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+        ScreenClassification::Codex(CodexState::EmptyInputBox),
+        ScreenClassification::Codex(CodexState::Working),
+        ScreenClassification::Antigravity(AntigravityState::EmptyInputBox),
+        ScreenClassification::Antigravity(AntigravityState::Working),
+        ScreenClassification::Antigravity(AntigravityState::WorkspaceTrustDialog),
+        ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt),
+    ];
+
+    #[test]
+    fn a_limit_is_kept_through_unplaced_screens_until_the_client_moves_on() {
+        // Every sequence of up to five reads that do not end the limit, then one that does.
+        let set = LimitLatch {
+            walked: true,
+            redeemed: true,
+        };
+        let mut sequences: Vec<Vec<ScreenClassification>> = vec![Vec::new()];
+        for _ in 0..5 {
+            let longer: Vec<_> = sequences
+                .iter()
+                .filter(|seq| seq.len() == sequences.last().map_or(0, Vec::len))
+                .flat_map(|seq| {
+                    STILL_AT_LIMIT.iter().map(move |cls| {
+                        let mut next = seq.clone();
+                        next.push(*cls);
+                        next
+                    })
+                })
+                .collect();
+            sequences.extend(longer);
+        }
+        for seq in &sequences {
+            let mut latch = set;
+            for cls in seq {
+                latch.read(*cls);
+                assert_eq!(latch, set, "{seq:?}");
+            }
+            for moved_on in MOVED_ON {
+                let mut after = latch;
+                assert_eq!(after.read(moved_on), LimitHold::Release, "{seq:?}");
+                assert_eq!(after, LimitLatch::default(), "{seq:?} then {moved_on:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_limit_hold_follows_the_screen_while_the_latch_outlasts_it() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog);
+        let unplaced = ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown);
+        let mut latch = LimitLatch {
+            walked: true,
+            redeemed: false,
+        };
+        // A screen that is not a limit ends the hold at once, however long the latch stays.
+        for _ in 0..3 {
+            assert_eq!(latch.read(unplaced), LimitHold::Release);
+            assert!(latch.walked);
+        }
+        // The same limit drawn again sets the hold again, and starts no walk.
+        assert_eq!(
+            latch.read(limit),
+            LimitHold::Keep("Claude usage limit reached")
+        );
+        // A limit no walk was made for is left to the walk.
+        assert_eq!(LimitLatch::default().read(limit), LimitHold::Leave);
+    }
 
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {

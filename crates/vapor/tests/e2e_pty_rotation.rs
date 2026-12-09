@@ -321,8 +321,8 @@ mod unix_e2e {
     use vapor_core::approval::Verdict;
     use vapor_proto::{
         AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ApprovalRecord, ApprovalState,
-        AttentionKind, InboxMessage, InboxSettle, PoolEvent, ProviderKind, SessionActivity,
-        SessionId, SwapEpoch,
+        AttentionKind, ClaimResetResponse, ClaimResetStatus, InboxMessage, InboxSettle, PoolEvent,
+        ProviderKind, SessionActivity, SessionId, SwapEpoch,
     };
     use vapor_providers::claude::slug_for_cwd;
     use vapor_providers::interrupted::CONTINUE_PROMPT;
@@ -711,6 +711,8 @@ mod unix_e2e {
         }
         let menu = frame_file(&dir, "limit", &fable_limit_menu());
         // The client redraws its menu once later; that is the same limit, not a new one.
+        // The redraw reaches the session in two pieces, so one read shows the screen
+        // cleared with only part of the menu's first line on it.
         let redrawn = frame_file(
             &dir,
             "limit-again",
@@ -731,7 +733,8 @@ mod unix_e2e {
             &original,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{menu}'\n\
-                 IFS= read -r ack < '{}' || exit 2\ncat '{redrawn}'\nsleep 1\nexit 0\n",
+                 IFS= read -r ack < '{}' || exit 2\nhead -c 30 '{redrawn}'\nsleep 0.1\n\
+                 tail -c +31 '{redrawn}'\nsleep 0.9\nexit 0\n",
                 fifo.display()
             ),
         );
@@ -810,6 +813,78 @@ mod unix_e2e {
             1,
             "a redraw of the same limit does not start another walk:\n{captured}"
         );
+        // The half-drawn read in between does not end what the person is told.
+        let last = events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                PoolEvent::SessionStatus { attention, .. } => Some(attention.clone()),
+                _ => None,
+            });
+        assert_eq!(
+            last.flatten().map(|attention| attention.kind),
+            Some(AttentionKind::Limit),
+            "{said:?}"
+        );
+    }
+
+    /// A Codex client at its limit gets one earned reset redeemed in place. The client
+    /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
+    /// again.
+    fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
+        let dir = unique_temp_dir("reset-redrawn");
+        let cfg = dir.join("cfg-a");
+        fs::create_dir_all(&cfg).unwrap();
+        let store = LocalPoolStore::in_memory();
+        let mut account = make_claude_account("codex:a", "Codex A", &cfg);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
+        let script = dir.join("mock_codex.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ncat '{refusal}'\nsleep 0.1\n\
+                 head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.2\n\
+                 printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n"
+            ),
+        );
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-reset-redrawn-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let claims = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&claims);
+        let script = script.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.clone();
+                spec.argv.clear();
+                spec
+            })
+            .with_claim_reset_callback(move |account| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Some(ClaimResetResponse {
+                    account_id: account.id.clone(),
+                    provider: account.provider,
+                    status: ClaimResetStatus::Restored,
+                    reason: None,
+                    claim_url: None,
+                    source: "test".into(),
+                })
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(captured.contains("DONE"), "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(0), "captured:\n{captured}");
+        assert_eq!(claims.load(Ordering::SeqCst), 1, "captured:\n{captured}");
     }
 
     /// A pool that offers `claude:b` again whatever the request excludes.
@@ -2522,6 +2597,7 @@ mod unix_e2e {
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
     ];
 }
