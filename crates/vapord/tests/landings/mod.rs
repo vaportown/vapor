@@ -26,7 +26,7 @@ use vapor_proto::{
     PoolEvent, ProviderKind, SessionId,
 };
 use vapor_store::landings::{InboxRow, LandingSave};
-use vapord::landing::{Forge, ForgeFuture, LandError};
+use vapord::landing::{Forge, ForgeFuture, LandError, MergeFailure, MergeFuture};
 use vapord::state::DaemonState;
 
 const REPO: &str = "vaportown/vapor";
@@ -61,7 +61,14 @@ struct Answers {
     run_head: String,
     log: Result<String, String>,
     merge: Result<(), String>,
+    /// A failed merge got no answer from the forge, as a timeout does.
+    merge_unanswered: bool,
     merges: Vec<(String, u64, String)>,
+    recall: Result<(), String>,
+    /// Every recall asked for: the repository and the pull request.
+    recalls: Vec<(String, u64)>,
+    /// A merge says it began on the first and waits for the second.
+    merge_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// How often the pull request was read.
     reads: usize,
     /// How often the required check names were read.
@@ -104,7 +111,11 @@ impl FakeForge {
             run_head: SHA_A.into(),
             log: Ok(String::new()),
             merge: Ok(()),
+            merge_unanswered: false,
             merges: Vec::new(),
+            recall: Ok(()),
+            recalls: Vec::new(),
+            merge_gate: None,
             reads: 0,
             required_reads: 0,
             repos: Vec::new(),
@@ -126,6 +137,10 @@ impl FakeForge {
 
     fn merges(&self) -> Vec<(String, u64, String)> {
         self.0.lock().unwrap().merges.clone()
+    }
+
+    fn recalls(&self) -> Vec<(String, u64)> {
+        self.0.lock().unwrap().recalls.clone()
     }
 
     fn reads(&self) -> usize {
@@ -179,10 +194,30 @@ impl Forge for FakeForge {
         let answer = self.0.lock().unwrap().log.clone();
         Box::pin(async move { answer })
     }
-    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> ForgeFuture<'a, ()> {
+    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
         let mut answers = self.0.lock().unwrap();
         answers.merges.push((repo.into(), pr, sha.into()));
-        let answer = answers.merge.clone();
+        let failure = if answers.merge_unanswered {
+            MergeFailure::Unanswered
+        } else {
+            MergeFailure::Refused
+        };
+        let (answer, gate) = (
+            answers.merge.clone().map_err(failure),
+            answers.merge_gate.clone(),
+        );
+        Box::pin(async move {
+            if let Some((began, release)) = gate {
+                began.notify_one();
+                release.notified().await;
+            }
+            answer
+        })
+    }
+    fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
+        let mut answers = self.0.lock().unwrap();
+        answers.recalls.push((repo.into(), pr));
+        let answer = answers.recall.clone();
         Box::pin(async move { answer })
     }
 }
@@ -603,6 +638,12 @@ async fn a_refused_merge_goes_back_to_the_reducer_and_is_reported_once() {
             "the merge could not be queued".into()
         )
     );
+    // The facet says the merge is the person's to make, and no merge the forge
+    // refused is recorded as the landing's own.
+    let facet = &world.state.get_task(&record).unwrap().facets["vapor.landing"];
+    assert_eq!(facet["merge_refused"], true);
+    let stored = world.state.vapor_store().unwrap().landing(&id).unwrap();
+    assert_eq!(stored.unwrap().merge_sha, None);
 }
 
 #[tokio::test]
@@ -611,6 +652,10 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     let record = world.session("w1").await;
     let body = json!({"repo": REPO, "pr": PR, "url": "", "session_id": "w1", "merge": false});
     assert_eq!(world.call("POST", "/v1/landings", Some(body)).await.0, 200);
+    // The facet says the landing only watches, from the registration on.
+    let facet =
+        |world: &World| world.state.get_task(&record).unwrap().facets["vapor.landing"].clone();
+    assert_eq!(facet(&world)["merge"], false);
     world.forge.head(SHA_A, Bucket::Pass);
     world.tick().await;
     world.tick().await;
@@ -619,12 +664,14 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
         (LandingPhase::Checking, "checks passed".into())
     );
     assert!(world.forge.merges().is_empty());
+    assert_eq!(facet(&world)["merge"], false);
 
     // Registering again without --no-merge does not switch merging on.
     let id = world.land("w1").await;
     let (_, list) = world.call("GET", "/v1/landings", None).await;
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list[0]["merge"], false);
+    assert_eq!(facet(&world)["merge"], false);
     world.tick().await;
     world.tick().await;
     assert_eq!(world.phase(&record).1, "checks passed");
@@ -635,6 +682,7 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     assert_eq!(world.call("DELETE", &path, None).await.0, 200);
     world.forge.set(|a| a.pr.as_mut().unwrap().draft = true);
     assert_ne!(world.land("w1").await, id);
+    assert_eq!(facet(&world)["merge"], true);
     world.tick().await;
     assert_eq!(world.phase(&record).1, "draft");
     world.forge.set(|a| {
@@ -850,6 +898,7 @@ async fn delete_ends_a_landing_and_a_new_registration_starts_another() {
                     session_id: Some(SessionId("w1".into())),
                     task_id: None,
                     merge: true,
+                    types_lines: false,
                 })
                 .unwrap(),
             ),
@@ -905,6 +954,429 @@ async fn a_cancel_during_a_read_answers_at_once_and_wins_over_what_the_read_foun
     assert_eq!(status, 200, "{body}");
     world.tick().await;
     assert!(world.forge.merges().is_empty() && world.inbox(&record).is_empty());
+}
+
+// The bug: cancelling a landing whose merge was queued left the merge on the
+// forge, and the pull request merged. The cancel answers without a call to the
+// forge, and the supervisor recalls the merge at once and then ends the landing.
+#[tokio::test]
+async fn cancelling_a_landing_recalls_the_merge_it_queued() {
+    let mut world = World::new("cancel-recall").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.forge.merges().len(), 1);
+    assert_eq!(world.phase(&record).0, LandingPhase::Merging);
+    let (_, list) = world.call("GET", "/v1/landings", None).await;
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["merge_queued"], true);
+
+    let path = format!("/v1/landings/{id}");
+    let (status, body) = world.call("DELETE", &path, None).await;
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        world.forge.recalls().is_empty(),
+        "a cancel never waits on the forge"
+    );
+    let pending: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pending["cancelling"], true);
+    // The cancel wins over a registration that comes before it is carried out.
+    let again = json!({"repo": REPO, "pr": PR, "url": "", "session_id": "w1"});
+    let (status, body) = world.call("POST", "/v1/landings", Some(again)).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("is being cancelled"), "{body}");
+    // Due at once: the tick needs no later time. The pull request is read once
+    // after the recall, to see what became of the merge.
+    let reads = world.forge.reads() + 1;
+    world.state.landing_tick(world.now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.forge.reads(),
+        reads,
+        "a cancelled landing is read only after its recall"
+    );
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+    let (status, body) = world.call("DELETE", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let left: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(left["merge_recall"], "recalled");
+    assert_eq!(left.get("merge_queued"), None);
+    assert_eq!(left.get("cancelling"), None);
+    // Over: nothing is recalled, read, or merged again.
+    world.tick().await;
+    world.tick().await;
+    assert_eq!(world.forge.recalls().len(), 1);
+    assert_eq!(
+        (world.forge.merges().len(), world.forge.reads()),
+        (1, reads)
+    );
+
+    // A merge somebody else queued is theirs: the landing ends at once and
+    // recalls nothing.
+    let mut world = World::new("cancel-theirs").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.set(|a| {
+        a.pr = Ok(PrView {
+            auto_merge: true,
+            ..view(SHA_A)
+        });
+    });
+    world.tick().await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let left: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (&left["phase"], &left["detail"]),
+        (&json!("abandoned"), &json!("cancelled"))
+    );
+    assert_eq!(left.get("merge_recall"), None);
+    world.tick().await;
+    assert!(world.forge.recalls().is_empty() && world.forge.merges().is_empty());
+}
+
+// What became of the merge is read from the pull request after the forge was
+// asked, however the asking went. The bug: a recall `gh` answered with success
+// was reported as recalled for a pull request that had merged. Every outcome
+// ends the landing, and a pull request that merged first is a merged landing
+// that says so in one line.
+#[tokio::test]
+async fn a_recall_is_judged_by_the_pull_request_and_always_ends_the_landing() {
+    let merged = PrView {
+        state: PrState::Merged,
+        ..view(SHA_A)
+    };
+    let queued = PrView {
+        auto_merge: true,
+        ..view(SHA_A)
+    };
+    let refusal = || Err("GraphQL: Can't disable auto-merge for this pull request".to_owned());
+    let abandoned = LandingPhase::Abandoned;
+    for (label, answer, after, recall, phase, detail) in [
+        (
+            "ok-merged",
+            Ok(()),
+            Ok(merged.clone()),
+            "merged",
+            LandingPhase::Merged,
+            "cancelled; the pull request merged first",
+        ),
+        (
+            "ok-queued",
+            Ok(()),
+            Ok(queued.clone()),
+            "failed",
+            abandoned,
+            "cancelled; the merge could not be recalled",
+        ),
+        (
+            "ok-unread",
+            Ok(()),
+            Err("HTTP 502".to_owned()),
+            "failed",
+            abandoned,
+            "cancelled; the merge could not be recalled",
+        ),
+        (
+            "merged",
+            refusal(),
+            Ok(merged),
+            "merged",
+            LandingPhase::Merged,
+            "cancelled; the pull request merged first",
+        ),
+        (
+            "gone",
+            refusal(),
+            Ok(view(SHA_A)),
+            "recalled",
+            abandoned,
+            "cancelled; merge recalled",
+        ),
+        (
+            "queued",
+            refusal(),
+            Ok(queued),
+            "failed",
+            abandoned,
+            "cancelled; the merge could not be recalled",
+        ),
+    ] {
+        let mut world = World::new(&format!("recall-{label}")).await;
+        let record = world.session("w1").await;
+        let id = world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.tick().await;
+        assert_eq!(world.forge.merges().len(), 1, "{label}");
+        world.forge.set(|a| {
+            a.recall = answer;
+            a.pr = after;
+        });
+        let path = format!("/v1/landings/{id}");
+        assert_eq!(world.call("DELETE", &path, None).await.0, 202, "{label}");
+        world.state.landing_tick(world.now).await.unwrap();
+        assert_eq!(world.forge.recalls().len(), 1, "{label}");
+        assert_eq!(world.phase(&record), (phase, detail.into()), "{label}");
+        let (status, body) = world.call("DELETE", &path, None).await;
+        let left: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (status, &left["merge_recall"]),
+            (200, &json!(recall)),
+            "{label}"
+        );
+        // Not stuck: the landing is never due again. Only a merge sends a line,
+        // the one any merge sends, and once.
+        let stored = world.state.vapor_store().unwrap().landing(&id).unwrap();
+        assert_eq!(stored.unwrap().next_poll, None, "{label}");
+        world.tick().await;
+        assert_eq!(world.forge.recalls().len(), 1, "{label}");
+        let rows = world.inbox(&record);
+        if phase == LandingPhase::Merged {
+            assert_eq!(rows.len(), 1, "{label}");
+            assert_eq!(rows[0].id, format!("landing/{id}/merged"), "{label}");
+        } else {
+            assert!(rows.is_empty(), "{label}");
+        }
+    }
+}
+
+// The bug: an accepted cancel was kept in memory, so a daemon that stopped
+// before the supervisor acted on it forgot the cancel, and the pull request
+// merged. The cancel is stored with the landing, and a daemon started again
+// carries it out.
+#[tokio::test]
+async fn a_daemon_started_again_carries_out_an_accepted_cancel() {
+    let mut world = World::new("cancel-restart").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.forge.merges().len(), 1);
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+
+    let (forge, now, dir) = (world.forge.clone(), world.now, world.home.clone());
+    drop(world);
+    let world = World::open(&dir, forge).await;
+    let (_, list) = world.call("GET", "/v1/landings", None).await;
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["cancelling"], true);
+    assert!(world.forge.recalls().is_empty());
+    world.state.landing_tick(now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+}
+
+// The bug: the merge was recorded as the landing's own only when its step was
+// stored, so a daemon that stopped between the forge taking the merge and the
+// storing left a merge that no cancel recalled. The head commit is recorded
+// before the forge is asked.
+#[tokio::test]
+async fn a_merge_is_recorded_before_the_forge_is_asked_so_a_cancel_recalls_it() {
+    let mut world = World::new("merge-intent").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world
+        .forge
+        .set(|a| a.merge_gate = Some((began.clone(), release.clone())));
+    world.now += 60;
+    let (state, now) = (world.state.clone(), world.now);
+    let tick = tokio::spawn(async move { state.landing_tick(now).await });
+    began.notified().await;
+    let db = world.state.vapor_store().unwrap();
+    let stored = db.landing(&id).unwrap().unwrap();
+    assert_eq!(
+        (stored.phase.as_str(), stored.merge_sha.as_deref()),
+        ("checking", Some(SHA_A))
+    );
+    // The daemon stops here: the forge took the merge and no step was stored.
+    tick.abort();
+    let _ = tick.await;
+    world.forge.set(|a| a.merge_gate = None);
+    let (forge, dir) = (world.forge.clone(), world.home.clone());
+    drop(world);
+    let world = World::open(&dir, forge).await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.state.landing_tick(now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+}
+
+// The bug: a `gh` that timed out while it queued the merge was taken for a
+// refusal, so the commit was forgotten and a merge GitHub had accepted was not
+// recalled on cancel. The commit is forgotten only when the forge refused.
+#[tokio::test]
+async fn a_merge_call_with_no_answer_keeps_the_commit_so_a_cancel_recalls_it() {
+    let mut world = World::new("merge-unanswered").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.forge.set(|a| {
+        a.merge = Err("gh did not answer within 20 seconds".into());
+        a.merge_unanswered = true;
+    });
+    world.tick().await;
+    let db = world.state.vapor_store().unwrap();
+    let stored = db.landing(&id).unwrap().unwrap();
+    assert_eq!(stored.merge_sha.as_deref(), Some(SHA_A));
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.state.landing_tick(world.now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+}
+
+// A state this build cannot read is never acted on, and the landing ends. A
+// cancel that was accepted for it recalls the merge the landing queued first.
+#[tokio::test]
+async fn a_cancelled_landing_whose_state_cannot_be_read_recalls_its_merge() {
+    let mut world = World::new("cancel-unread").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    let db = world.state.vapor_store().unwrap();
+    let row = db.landing(&id).unwrap().unwrap();
+    let unreadable = LandingSave {
+        id: &id,
+        phase: &row.phase,
+        head_sha: row.head_sha.as_deref(),
+        merge_sha: row.merge_sha.as_deref(),
+        state_json: "{\"phase\":\"from a later build\"}",
+        next_poll: row.next_poll,
+    };
+    assert!(db.landing_save(&unreadable, world.now).unwrap());
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.state.landing_tick(world.now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    let row = db.landing(&id).unwrap().unwrap();
+    assert_eq!((row.phase.as_str(), row.next_poll), ("abandoned", None));
+}
+
+// A cancel arrives while the daemon is queueing the merge. The merge goes
+// through, and the landing is due again at once, so the cancel recalls it
+// without waiting for the next poll.
+#[tokio::test]
+async fn a_cancel_while_the_merge_is_being_queued_recalls_it_at_once() {
+    let mut world = World::new("cancel-queueing").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world
+        .forge
+        .set(|a| a.merge_gate = Some((began.clone(), release.clone())));
+
+    world.now += 60;
+    let (state, now) = (world.state.clone(), world.now);
+    let tick = tokio::spawn(async move { state.landing_tick(now).await });
+    began.notified().await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.forge.set(|a| a.merge_gate = None);
+    release.notify_one();
+    tick.await.unwrap().unwrap();
+    assert_eq!(world.phase(&record).0, LandingPhase::Merging);
+    assert!(world.forge.recalls().is_empty());
+
+    world.state.landing_tick(world.now).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled; merge recalled".into())
+    );
+}
+
+// The bug: a session whose wrapper predates the inbox registered a landing, was
+// told a line would arrive, and never heard of a failed check. A landing says
+// that its session cannot be messaged until that session's wrapper asked for a
+// line once, or said at registration that it types them.
+#[tokio::test]
+async fn a_landing_says_when_its_session_never_asked_for_a_line() {
+    let world = World::new("deaf").await;
+    world.session("w1").await;
+    let land = |wrapper: &'static str, types_lines: bool| {
+        let body = json!({
+            "repo": REPO, "pr": PR, "url": "", "session_id": wrapper, "types_lines": types_lines,
+        });
+        let world = &world;
+        async move {
+            let (status, body) = world.call("POST", "/v1/landings", Some(body)).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["landing"].clone()
+        }
+    };
+    let listed = || async {
+        let (_, body) = world.call("GET", "/v1/landings", None).await;
+        serde_json::from_str::<Value>(&body).unwrap()[0].clone()
+    };
+    // Registered all the same, and marked.
+    let landing = land("w1", false).await;
+    assert_eq!(landing["cannot_message"], true);
+    assert_eq!(landing["phase"], "checking");
+    assert_eq!(listed().await["cannot_message"], true);
+
+    // The wrapper asks for a line once, as a 0.7.8 wrapper does while idle.
+    let (status, _) = world.call("GET", "/v1/sessions/w1/inbox", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed().await.get("cannot_message"), None);
+    assert_eq!(land("w1", false).await.get("cannot_message"), None);
+
+    // A newer session joins. Its wrapper says it types lines, which is believed
+    // before it first asks.
+    let second = world.session("w2").await;
+    assert_eq!(land("w2", true).await.get("cannot_message"), None);
+    // A third joins whose wrapper says nothing and never asked. It is told that
+    // it gets no line. A line goes to the newest session that reads its lines,
+    // so the landing as listed can be messaged.
+    let third = world.session("w3").await;
+    assert_eq!(land("w3", false).await["cannot_message"], true);
+    assert_eq!(listed().await.get("cannot_message"), None);
+    let store = world.state.vapor_store().unwrap();
+    assert!(store.inbox_reader("w1").unwrap() && store.inbox_reader("w2").unwrap());
+    assert!(!store.inbox_reader("w3").unwrap());
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.state.landing_tick(world.now + 60).await.unwrap();
+    assert_eq!(world.inbox(&second).len(), 1);
+    assert!(world.inbox(&third).is_empty());
+
+    // The readers end: the one left reads no line, and the landing says so.
+    // With no session running there is nobody to read, and nothing is claimed
+    // about one.
+    world.end_session("w1");
+    world.end_session("w2");
+    assert_eq!(listed().await["cannot_message"], true);
+    world.end_session("w3");
+    assert_eq!(listed().await.get("cannot_message"), None);
 }
 
 // The store fails while a cancelled read is being saved. The cancel is still
