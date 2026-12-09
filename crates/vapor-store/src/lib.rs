@@ -2834,20 +2834,37 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 mod tests {
     use super::*;
 
-    /// Everything a test store holds, but the event log's identity: the schema, then
-    /// every row of every table.
+    /// Everything a test store holds, but the event log's identity: the header values
+    /// that matter, the schema (temporary objects too), then every row of every table.
     fn contents(store: &VaporStore) -> Vec<String> {
         let inner = store.inner.lock().unwrap();
-        let mut out: Vec<String> = inner
-            .conn
-            .query(
-                "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY type, name",
-                &[],
-            )
-            .unwrap()
-            .iter()
-            .map(|row| row.get_string(0))
-            .collect();
+        let mut out: Vec<String> = [
+            "user_version",
+            "application_id",
+            "page_size",
+            "auto_vacuum",
+            "encoding",
+            "journal_mode",
+            "foreign_keys",
+        ]
+        .iter()
+        .map(|pragma| {
+            let rows = inner.conn.query(&format!("PRAGMA {pragma}"), &[]).unwrap();
+            format!("{pragma} = {:?}", rows[0])
+        })
+        .collect();
+        for schema in ["sqlite_master", "sqlite_temp_master"] {
+            let rows = inner
+                .conn
+                .query(
+                    &format!(
+                        "SELECT '{schema} ' || type || ' ' || name || ' ' || COALESCE(sql, '') FROM {schema} ORDER BY type, name"
+                    ),
+                    &[],
+                )
+                .unwrap();
+            out.extend(rows.iter().map(|row| row.get_string(0)));
+        }
         let tables = inner
             .conn
             .query(
@@ -2884,12 +2901,31 @@ mod tests {
             copied.inner.lock().unwrap().fts5_enabled,
             migrated.inner.lock().unwrap().fts5_enabled
         );
-        let ids = [&migrated, &copied, &other].map(|store| store.event_log_id().unwrap());
-        assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
+        // On disk too: one real migration of a new WAL file, against a copy into a new
+        // file, as `open` makes it in test builds.
+        let dir = std::env::temp_dir().join(format!("vapor-store-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let migrated_file = VaporStore::from_conn(
+            SqliteConn::open_file(&dir.join("migrated.db")).unwrap(),
+            "h",
+        )
+        .unwrap();
+        let copied_file = VaporStore::open(&dir.join("copied.db"), "h").unwrap();
+        let on_disk = contents(&migrated_file);
         assert!(
-            ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
-            "{ids:?}"
+            on_disk
+                .iter()
+                .any(|line| line.starts_with("journal_mode") && line.contains("wal")),
+            "{on_disk:?}"
         );
+        assert_eq!(contents(&copied_file), on_disk);
+        let ids = [&migrated, &copied, &other, &migrated_file, &copied_file]
+            .map(|store| store.event_log_id().unwrap());
+        assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
+        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+        drop((migrated_file, copied_file));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use std::time::Duration;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
