@@ -28,16 +28,16 @@ use vapor_providers::interrupted::{
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
-    AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState, CodexState,
-    FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame, VtScreen,
-    classify, claude_limited_model, encode_osc_7501, offers_paid_usage, read_approval_request,
-    read_folder_question, shows_draft,
+    AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
+    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
+    VtScreen, classify, claude_limited_model, encode_osc_7501, offers_paid_usage,
+    read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
 };
 
 use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
 use crate::autopilot::{
-    Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed, Pace, Status,
-    StatusTracker, TermModes,
+    AccountCopier, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
+    Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
@@ -158,6 +158,44 @@ impl PromptDelivery {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long to wait, once the client has exited, for the reader to deliver the rest of
+/// its output. The reader reaches the end of the output within milliseconds of the exit;
+/// half a second leaves room for a loaded machine. The wait is bounded so that a session
+/// ends even when its reader falls behind.
+const EXIT_OUTPUT_WAIT: Duration = Duration::from_millis(500);
+
+/// The bound on [`output_after_exit`] for this session. Tests shorten it.
+fn exit_output_wait() -> Duration {
+    #[cfg(all(test, unix))]
+    if let Some(wait) = tests::EXIT_WAIT.with(std::cell::Cell::get) {
+        return wait;
+    }
+    EXIT_OUTPUT_WAIT
+}
+
+/// Collects the output a client wrote before it exited that the reader has yet to
+/// deliver. Returns the chunks, and whether the reader reached the end of the output
+/// (`false` when the wait ran out first).
+fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<u8>>, bool) {
+    #[cfg(all(test, unix))]
+    tests::WAITING_FOR_REST.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    let deadline = Instant::now() + wait;
+    let mut chunks = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(PtyEvent::Output(chunk)) => chunks.push(chunk),
+            Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (chunks, true);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return (chunks, false),
+        }
+    }
+}
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -174,6 +212,87 @@ struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
     last_typed_ms: Arc<AtomicU64>,
+    /// Enters by which the person submitted a new turn ([`TurnKeys`]).
+    enters: Arc<AtomicU64>,
+    /// What the person's keys have drafted since the last submit.
+    keys: Arc<Mutex<TurnKeys>>,
+    /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
+    at_limit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reads the person's keys for the one thing the limit latch needs: whether an Enter
+/// submits a new turn.
+///
+/// An Enter submits a new turn only when all three hold:
+/// - the screen is not a limit screen or limit picker of either client (an Enter there
+///   answers the picker, or does nothing);
+/// - something was typed or pasted since the latch was set or the last submit, so a draft
+///   exists (an Enter on an empty editor sends nothing);
+/// - the Enter is not inside a bracketed paste (a newline in pasted text is part of the
+///   draft).
+///
+/// Arrow keys, function keys, and other escape sequences draft nothing.
+/// [`TurnKeys::escape`] after `ESC O`: one more byte ends the sequence.
+const SS3: u8 = u8::MAX;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TurnKeys {
+    drafted: bool,
+    in_paste: bool,
+    /// Bytes of an escape sequence read so far: 0 outside one.
+    escape: u8,
+    /// The CSI parameters read so far, to find the paste markers `200~` and `201~`.
+    csi: [u8; 4],
+}
+
+impl TurnKeys {
+    /// Reads `bytes` from the person and returns how many Enters in them submit a turn.
+    fn read(&mut self, bytes: &[u8], at_limit: bool) -> u64 {
+        let mut submits = 0;
+        for &b in bytes {
+            match self.escape {
+                0 => match b {
+                    0x1b => self.escape = 1,
+                    b'\r' | b'\n' if self.in_paste => self.drafted = true,
+                    b'\r' | b'\n' => {
+                        if self.drafted && !at_limit {
+                            submits += 1;
+                        }
+                        self.drafted = false;
+                    }
+                    0x20..=0x7e | 0x80..=0xff | b'\t' => self.drafted = true,
+                    _ => {}
+                },
+                1 => {
+                    self.escape = match b {
+                        b'[' => 2,
+                        b'O' => SS3,
+                        _ => 0,
+                    };
+                    self.csi = [0; 4];
+                }
+                SS3 => self.escape = 0,
+                _ => {
+                    if (0x40..=0x7e).contains(&b) {
+                        let params = &self.csi[..usize::from(self.escape - 2).min(4)];
+                        if b == b'~' && params == b"200" {
+                            self.in_paste = true;
+                        } else if b == b'~' && params == b"201" {
+                            self.in_paste = false;
+                        }
+                        self.escape = 0;
+                    } else {
+                        let at = usize::from(self.escape - 2);
+                        if at < self.csi.len() {
+                            self.csi[at] = b;
+                        }
+                        self.escape = self.escape.saturating_add(1).min(SS3 - 1);
+                    }
+                }
+            }
+        }
+        submits
+    }
 }
 
 impl InputRouter {
@@ -182,6 +301,22 @@ impl InputRouter {
             target: Arc::new(Mutex::new(target)),
             started: Instant::now(),
             last_typed_ms: Arc::new(AtomicU64::new(0)),
+            enters: Arc::new(AtomicU64::new(0)),
+            keys: Arc::new(Mutex::new(TurnKeys::default())),
+            at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Records whether the screen just read is a limit screen or a limit picker.
+    fn set_at_limit(&self, at_limit: bool) {
+        self.at_limit.store(at_limit, Ordering::Relaxed);
+    }
+
+    /// Forgets the person's draft: called when the limit latch is set, so only what is
+    /// typed after it makes a draft.
+    fn forget_draft(&self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.drafted = false;
         }
     }
 
@@ -195,6 +330,10 @@ impl InputRouter {
         if !is_terminal_report(bytes) {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
+            if let Ok(mut keys) = self.keys.lock() {
+                let submitted = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                self.enters.fetch_add(submitted, Ordering::Relaxed);
+            }
         }
         let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
             return;
@@ -203,6 +342,11 @@ impl InputRouter {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         };
+    }
+
+    /// How many times a person has pressed Enter in the session.
+    fn enters(&self) -> u64 {
+        self.enters.load(Ordering::Relaxed)
     }
 
     /// Time since a person last typed into the session, or `None` if they never have.
@@ -214,6 +358,11 @@ impl InputRouter {
         let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Some(Duration::from_millis(now.saturating_sub(at)))
     }
+}
+
+/// Whether `bytes` Vapor sends to submit a turn hold its Enter.
+fn submits(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
 /// Returns `true` when `bytes` holds only replies a terminal generates by itself: answers
@@ -316,6 +465,18 @@ fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
         spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
         spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
     }
+}
+
+/// Tells a client whether its wrapper types the lines the daemon holds for the
+/// session. `vapor land` reads it: a wrapper from before the session inbox sets
+/// nothing, and a landing registered under one would message nobody. A wrapper
+/// that types none sets it empty, in place of any it inherited.
+pub const SESSION_LINES_ENV: &str = "VAPOR_SESSION_LINES";
+
+fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
+    spec.env.retain(|(k, _)| k != SESSION_LINES_ENV);
+    let value = if types { "1" } else { "" };
+    spec.env.push((SESSION_LINES_ENV.into(), value.into()));
 }
 
 /// The session token the daemon issued for this session, once the wrapper holds one.
@@ -445,6 +606,31 @@ struct LivePty {
     reported: Option<Status>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    /// Enters Vapor has written to this client.
+    enters_written: std::cell::Cell<u64>,
+    /// Answers Claude Code's questions about a conversation another account started.
+    copier: AccountCopier,
+    /// Looks for the conversation the client made when it copied one to this account.
+    copy_watch: Option<CopyWatch>,
+    /// The conversations the profile held for this folder at launch, for a launch that
+    /// resumes one: the copy is the one that was not there.
+    known_conversations: Option<std::collections::BTreeSet<String>>,
+}
+
+/// How long after the copy its new conversation is looked for, and how often.
+const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
+const COPY_WATCH_EVERY: Duration = Duration::from_millis(500);
+
+/// The search for the conversation Claude Code made when it copied `original` to this
+/// account's profile.
+struct CopyWatch {
+    profile: PathBuf,
+    original: String,
+    known: std::collections::BTreeSet<String>,
+    since: SystemTime,
+    until: Instant,
+    next: Instant,
+    found: bool,
 }
 
 impl LivePty {
@@ -517,10 +703,18 @@ impl LivePty {
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
         let (tx, rx) = mpsc::channel();
+        #[cfg(all(test, unix))]
+        let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
-                match reader.read(&mut buf) {
+                let read = reader.read(&mut buf);
+                // A test holds what the reader read until the session waits for it.
+                #[cfg(all(test, unix))]
+                if let Some(gate) = &gate {
+                    let _ = gate.recv();
+                }
+                match read {
                     Ok(0) => {
                         let _ = tx.send(PtyEvent::Eof);
                         break;
@@ -581,7 +775,67 @@ impl LivePty {
             native_status: false,
             reported: None,
             blocked_handoff: None,
+            enters_written: std::cell::Cell::new(0),
+            copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
+            copy_watch: None,
+            known_conversations: None,
         })
+    }
+
+    /// Answers the client's questions about a conversation another account started.
+    fn answer_copy(
+        &mut self,
+        now: Instant,
+        question: Option<&AccountCopyQuestion>,
+        person_typed: bool,
+    ) {
+        if let Some(key) = self.copier.observe(
+            now,
+            question,
+            now.duration_since(self.last_output),
+            person_typed,
+            &self.modes,
+        ) {
+            let _ = self.send_keys(key);
+        }
+    }
+
+    /// Once the client copied a conversation to this account, looks for the copy's id.
+    /// Returns that id when it is found: from then on it is the conversation this client
+    /// continues.
+    fn find_copy(&mut self, now: Instant, cwd: &str) -> Option<String> {
+        if self.copy_watch.is_none()
+            && let Some(at) = self.copier.copied_at()
+            && let Some(original) = self.native_id.clone()
+            && let Some(profile) = provider_config_dir(&self.account, ProviderKind::Claude)
+            && let Some(known) = self.known_conversations.take()
+        {
+            self.copy_watch = Some(CopyWatch {
+                profile,
+                original,
+                known,
+                // A file system that keeps whole seconds can date the copy before Enter.
+                since: at.checked_sub(Duration::from_secs(2)).unwrap_or(at),
+                until: now + COPY_WATCH_FOR,
+                next: now,
+                found: false,
+            });
+        }
+        let watch = self.copy_watch.as_mut()?;
+        if watch.found || now < watch.next || now > watch.until {
+            return None;
+        }
+        watch.next = now + COPY_WATCH_EVERY;
+        let copy = claude::find_copied_conversation(
+            &watch.profile,
+            cwd,
+            &watch.original,
+            &watch.known,
+            watch.since,
+        )?;
+        watch.found = true;
+        self.native_id = Some(copy.clone());
+        Some(copy)
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -659,6 +913,9 @@ impl LivePty {
     /// and the answer is `false`. Every automated key goes through here.
     ///
     /// A frame part-way drawn is not read, so nothing is sent then either.
+    ///
+    /// Keys sent here never count as submitting a turn: answers to a folder question or an
+    /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
@@ -667,6 +924,17 @@ impl LivePty {
             return Ok(false);
         }
         self.write_bytes(bytes).map(|()| true)
+    }
+
+    /// Sends keys that type and submit a turn on the person's behalf (a handoff, a
+    /// continue sentence, a queued message), as [`Self::send_keys`] does. An Enter among
+    /// them that is written counts as a submitted turn for the limit latch.
+    fn send_turn(&self, bytes: &[u8]) -> io::Result<bool> {
+        let sent = self.send_keys(bytes)?;
+        if sent && submits(bytes) {
+            self.enters_written.set(self.enters_written.get() + 1);
+        }
+        Ok(sent)
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
@@ -808,7 +1076,7 @@ impl LivePty {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self
-                .send_keys(b"\r")
+                .send_turn(b"\r")
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
                 return Ok(PromptDelivery::Withheld { typed: true });
@@ -984,6 +1252,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     switch_reason: RefCell<Option<String>>,
     /// The harnesses the current rotation tried that did not take over, and why.
     switch_misses: RefCell<Vec<(String, SwitchMiss)>>,
+    /// The Claude conversation a launch that resumes one continues, once the client copied
+    /// it to another account under a new id, and the harness that holds the copy.
+    copied: RefCell<Option<ResumeConversation>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -1010,6 +1281,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             mission_route: RefCell::new(None),
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
+            copied: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -1264,13 +1536,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
-        // Set when a walk of the pool found no harness to take over. A redraw of the same
-        // limit (the client's own repaint, a resize) is not a new limit: another walk would
-        // retry every harness and hold the terminal again. Cleared once the screen leaves
-        // its limit state.
-        let mut walked_this_limit = false;
         let mut reset_tried_epoch: Option<u64> = None;
-        let mut reset_redeemed_active = false;
+        let mut limit = LimitLatch::default();
         let mut last_resize_check = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
@@ -1366,12 +1633,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
-                    if limit_reason.is_none() {
-                        reset_redeemed_active = false;
-                        walked_this_limit = false;
-                        if tracker.hold_kind() == Some(AttentionKind::Limit) {
-                            tracker.set_hold(None);
+                    router.set_at_limit(limit_reason.is_some());
+                    match limit.read(cls, router.enters() + active.enters_written.get()) {
+                        LimitHold::Release => {
+                            if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                tracker.set_hold(None);
+                            }
                         }
+                        LimitHold::Keep(reason) => {
+                            if tracker.hold_kind().is_none() {
+                                tracker.set_hold(Some(Status::needs_you(
+                                    AttentionKind::Limit,
+                                    rotation_failed_headline(
+                                        reason,
+                                        claude_limited_model(&active.screen).as_ref(),
+                                        &self.switch_misses.borrow(),
+                                    ),
+                                )));
+                            }
+                        }
+                        LimitHold::Leave => {}
                     }
                     // Once the child reports its own status (`OSC 7501`), it is the
                     // authority for working/idle/blocked; Vapor then only reports what the
@@ -1383,7 +1664,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.blocked_handoff.is_none()
                         && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
-                        && !(reset_redeemed_active && status == ProgramStatus::Blocked)
+                        && !(limit.redeemed && status == ProgramStatus::Blocked)
                         && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
                         && !(view.approval.is_some()
                             && status == ProgramStatus::Blocked
@@ -1399,10 +1680,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     if rotation.phase() == RotationPhase::Running
                         && active.blocked_handoff.is_none()
-                        && !reset_redeemed_active
+                        && !limit.redeemed
                         && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
-                        && !walked_this_limit
+                        && !limit.walked
                     {
                         let screen_epoch = active.screen.screen_epoch();
                         self.emit_event(PoolEvent::LimitHit {
@@ -1444,7 +1725,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut last_osc_status,
                                 )?;
                                 suppressed_limit_epoch = Some(screen_epoch);
-                                reset_redeemed_active = true;
+                                router.forget_draft();
+                                limit.set_redeemed(router.enters() + active.enters_written.get());
                                 continue;
                             }
                         }
@@ -1465,6 +1747,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                         self.switch_reason.replace(Some(reason.to_string()));
                         self.switch_misses.borrow_mut().clear();
+                        // An Enter sent while the walk ran begins a new turn.
+                        router.forget_draft();
+                        let enters_before = router.enters() + active.enters_written.get();
                         let swapped = self.drive_rotation_effects(
                             effects,
                             &mut rotation,
@@ -1483,7 +1768,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if swapped {
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
-                            reset_redeemed_active = false;
+                            limit = LimitLatch::default();
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
@@ -1497,10 +1782,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
-                            walked_this_limit = true;
+                            limit.set_walked(enters_before);
                             // The rotation may have taken in more of the client's output
-                            // while it waited.
+                            // while it waited: a turn that began meanwhile ends the latch.
                             view = ScreenView::read(&active);
+                            router.set_at_limit(is_limit_state(view.classification).is_some());
+                            let _ = limit.read(
+                                view.classification,
+                                router.enters() + active.enters_written.get(),
+                            );
                             // Nothing to switch to: only a person can get this moving.
                             if is_limit_state(view.classification).is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
@@ -1526,11 +1816,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Check if the child exited without closing yet.
                     if let Ok(Some(status)) = active.child.try_wait() {
-                        // Drain remaining buffered output before exiting.
-                        while let Ok(PtyEvent::Output(chunk)) = active.rx.try_recv() {
+                        // The reader may not have read the client's last output yet, so
+                        // wait for it to reach the end of the terminal's output. What it
+                        // delivers goes where the live output goes, in the same order.
+                        let wait = exit_output_wait();
+                        let (rest, ended) = output_after_exit(&active.rx, wait);
+                        for chunk in rest {
                             let _ = host_out.write_all(&chunk);
                             let _ = host_out.flush();
                             active.absorb(&chunk, false);
+                            titles.feed(&chunk);
+                        }
+                        if !ended {
+                            let _ = write!(
+                                host_out,
+                                "\r\n[vapor] The client exited, but its last output did not \
+                                 arrive within {} ms and may be missing.\r\n",
+                                wait.as_millis()
+                            );
+                            let _ = host_out.flush();
                         }
                         break i32::try_from(status.exit_code()).unwrap_or(1);
                     }
@@ -1557,6 +1861,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ) {
                 let _ = active.send_keys(key);
             }
+            active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
+            if let Some(copy) = active.find_copy(now, &self.config.cwd) {
+                // The copy is the conversation from here on: a later switch resumes it,
+                // and the daemon is told, so `vapor sessions resume` does too.
+                self.copied.replace(Some(ResumeConversation {
+                    id: copy.clone(),
+                    account: active.account.id.clone(),
+                }));
+                if let Some(cb) = &self.on_spawn {
+                    cb(
+                        std::process::id(),
+                        &self.config.session_id,
+                        &active.account.id,
+                        Some(&copy),
+                    );
+                }
+            }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((approval_id, result)) = judged_rx.try_recv() {
@@ -1566,6 +1887,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             if active.blocked_handoff.is_none()
                 && view.folder_question.is_none()
+                && view.account_copy.is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
@@ -1610,7 +1932,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
                 }
             }
-            let answering = answerer.answering(now) || approver.engaged();
+            let answering =
+                answerer.answering(now) || approver.engaged() || active.copier.answering(now);
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if let Some(status) = active.supervision_status(&view) {
@@ -1638,27 +1961,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 tracker.set_base(status);
             }
-            // A folder question nobody is going to answer waits on the person, whatever
+            // A launch question nobody is going to answer waits on the person, whatever
             // else the client reports.
-            let folder_waits =
-                active.blocked_handoff.is_none() && view.folder_question.is_some() && !answering;
+            let question_waits = if active.blocked_handoff.is_some() || answering {
+                None
+            } else if view.folder_question.is_some() {
+                Some("Asking whether to work in this folder")
+            } else if view.account_copy.is_some() {
+                Some("Asking whether to copy this conversation from another account")
+            } else {
+                None
+            };
             let approval_waits = approver.waiting_on_person();
-            if folder_waits
+            if let Some(question) = question_waits
                 && !active.native_status
                 && last_osc_status != Some(ProgramStatus::Blocked)
             {
                 emit_osc(
                     &mut host_out,
                     ProgramStatus::Blocked,
-                    "Asking whether to work in this folder",
+                    question,
                     &mut last_osc_status,
                 )?;
             }
             match tracker.hold_kind() {
-                None if folder_waits => tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Permission,
-                    "Asking whether to work in this folder",
-                ))),
+                None if let Some(question) = question_waits => {
+                    tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
+                }
                 None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Permission,
                     approval_waits.clone().unwrap_or_default(),
@@ -1666,7 +1995,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // Not while the screen is waiting to be redrawn at a new width: the
                 // question is unreadable then, not gone.
                 Some(AttentionKind::Permission)
-                    if !folder_waits
+                    if question_waits.is_none()
                         && approval_waits.is_none()
                         && active.screen.drawn_since_resize() =>
                 {
@@ -1697,6 +2026,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 working: tracker.is_working(),
                 last_typed_ms,
                 clear_to_submit: view.folder_question.is_none()
+                    && view.account_copy.is_none()
                     && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
                     && tracker.is_idle()
                     && tracker.hold_kind().is_none()
@@ -1727,7 +2057,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let _ = active.send_keys(&bytes);
+                    let _ = active.send_turn(&bytes);
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
@@ -1753,7 +2083,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut draft_shown =
                     |text: &str| view.approval.is_none() && active.shows_prompt(text);
                 match inbox.tick(seen, &active.modes, &mut draft_shown) {
-                    InboxAction::Type(bytes) => match active.send_keys(&bytes) {
+                    InboxAction::Type(bytes) => match active.send_turn(&bytes) {
                         Ok(true) => {}
                         Ok(false) => inbox.withheld(),
                         Err(_) => inbox.write_failed(),
@@ -1778,6 +2108,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
+        // A title the client set shortly before it exited is its last name.
+        if let Some(title) = titles.take_last() {
+            self.emit_event(PoolEvent::SessionTitle {
+                session_id: self.config.session_id.clone(),
+                title,
+            });
+        }
         drop(inbox);
         drop(heartbeat);
 
@@ -2319,6 +2656,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &mut spec,
             self.session_token.as_ref().and_then(|token| token()),
         );
+        mark_session_lines(&mut spec, self.inbox.is_some());
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -2329,7 +2667,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map_err(|e| e.to_string())?;
             crate::trail::mission_segment_started(run, lease.token).map_err(|e| e.to_string())?;
         }
-        LivePty::spawn(
+        // Only a launch that resumes a conversation is asked about copying one. The
+        // profile's record of its login can be large, so it is read for those alone.
+        let resumes = lease.provider == ProviderKind::Claude
+            && claude::resumed_conversation(&spec.argv).is_some();
+        let login = resumes.then(|| claude_login(&account)).flatten();
+        // Taken before the client starts, so a copy made by this launch is the one id the
+        // profile did not hold.
+        let known = resumes
+            .then(|| provider_config_dir(&account, ProviderKind::Claude))
+            .flatten()
+            .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
+        let mut pty = LivePty::spawn(
             &spec,
             account,
             lease.provider,
@@ -2337,7 +2686,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.size.get().cols,
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
-        )
+        )?;
+        // Copying a conversation from another account is part of resuming it here, and is
+        // answered with the client's other launch questions.
+        pty.copier = AccountCopier::new(
+            self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
+            login,
+            pty.started,
+            self.config.pace,
+        );
+        pty.known_conversations = known;
+        Ok(pty)
     }
 
     /// Reports a change to an approval request: the event for the daemon, and for a client
@@ -2390,13 +2749,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return Err("A Claude conversation resumes only on a Claude harness".into());
         }
         let profile = |account: &AccountRecord| {
-            account
-                .config_dir
-                .as_deref()
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+            provider_config_dir(account, ProviderKind::Claude)
                 .ok_or_else(|| format!("Cannot locate the profile of `{}`", account.id.0))
         };
         let target = profile(leased)?;
@@ -2413,6 +2766,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             now_secs(),
         )
         .map(|_| ())
+    }
+
+    /// The harness whose profile holds the newest copy of Claude conversation `id` of this
+    /// session's folder, if any does.
+    fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
+        self.transport
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .filter(|account| account.provider == ProviderKind::Claude)
+            .filter_map(|account| {
+                let profile = provider_config_dir(&account, ProviderKind::Claude)?;
+                let path = claude::conversation_path(&profile, &self.config.cwd, id);
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                meta.file_type().is_file().then(|| {
+                    (
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        account.id,
+                    )
+                })
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, account)| ResumeConversation {
+                id: id.to_string(),
+                account,
+            })
     }
 
     fn build_spawn_spec(
@@ -2444,6 +2823,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.place_resumed_conversation(resume, account)?;
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
             extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
+        } else if account.provider == ProviderKind::Claude
+            && let Some((_, named)) = claude::resumed_conversation(&extra)
+        {
+            // A command line that resumes a conversation by id resumes it on whichever
+            // harness is leased, and after the client copied it to another account, resumes
+            // the copy.
+            let copied = self.copied.borrow().clone();
+            let resume = match copied {
+                Some(copy) => {
+                    claude::resume_instead(&mut extra, &copy.id);
+                    Some(copy)
+                }
+                None => self.holder_of(&named),
+            };
+            if let Some(resume) = resume {
+                self.place_resumed_conversation(&resume, account)?;
+            }
         }
         let mut spec = adapter.build_spawn_spec(
             account,
@@ -2509,6 +2905,14 @@ fn wait_for_replacement_admission(
         ) {
             let _ = rep.send_keys(key);
         }
+        rep.answer_copy(now, view.account_copy.as_ref(), false);
+        if view.account_copy.is_some() {
+            // Nobody else will answer it: a replacement left to wait cannot take over.
+            if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
+                return AdmissionResult::TimedOut;
+            }
+            continue;
+        }
         if view.folder_question.is_some() {
             continue;
         }
@@ -2529,6 +2933,8 @@ struct ScreenView {
     folder_question: Option<FolderQuestion>,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
+    /// Claude Code's question about a conversation another account started.
+    account_copy: Option<AccountCopyQuestion>,
     at_empty_prompt: bool,
 }
 
@@ -2538,6 +2944,7 @@ impl Default for ScreenView {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
             approval: None,
+            account_copy: None,
             at_empty_prompt: false,
         }
     }
@@ -2551,6 +2958,9 @@ impl ScreenView {
             classification,
             folder_question: read_folder_question(provider, &pty.screen),
             approval: read_approval_request(provider, &pty.screen),
+            account_copy: (pty.provider == ProviderKind::Claude)
+                .then(|| read_account_copy_question(&pty.screen))
+                .flatten(),
             at_empty_prompt: is_admitted_state(classification),
         }
     }
@@ -2814,6 +3224,70 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
     }
 }
 
+/// What a session remembers about the limit on its screen until a new turn begins. A
+/// redraw of the same limit (the client's own repaint, a resize) is not a new limit, and a
+/// redraw can pass through screens that read as no state or even as a prompt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LimitLatch {
+    /// A walk of the pool found no harness to take over. Another walk would retry every
+    /// harness and hold the terminal again.
+    walked: bool,
+    /// An earned reset was redeemed for this limit. Another claim could spend another.
+    redeemed: bool,
+    /// The Enters sent to the client when the latch was set.
+    enters_at: u64,
+}
+
+/// What a read of the screen does to the hold that tells the person a walk found no
+/// harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitHold {
+    /// No walk is remembered: a Limit hold ends.
+    Release,
+    /// The limit a walk was made for is on screen: the hold stands, or is set again.
+    Keep(&'static str),
+    /// Nothing to change.
+    Leave,
+}
+
+impl LimitLatch {
+    fn set_walked(&mut self, enters: u64) {
+        self.walked = true;
+        self.enters_at = enters;
+    }
+
+    fn set_redeemed(&mut self, enters: u64) {
+        self.redeemed = true;
+        self.enters_at = enters;
+    }
+
+    /// Takes in one read of the screen and the count of Enters sent to the client so far.
+    /// The limit is forgotten only on evidence that a new turn began: a screen at work,
+    /// or an Enter sent since the latch was set. While a walk is remembered the hold
+    /// stays, whatever the screen reads, so the person is told once per limit.
+    fn read(&mut self, cls: ScreenClassification, enters: u64) -> LimitHold {
+        if (self.walked || self.redeemed) && (at_work(cls) || enters != self.enters_at) {
+            *self = Self::default();
+        }
+        match is_limit_state(cls) {
+            Some(reason) if self.walked => LimitHold::Keep(reason),
+            _ if self.walked => LimitHold::Leave,
+            Some(_) => LimitHold::Leave,
+            None => LimitHold::Release,
+        }
+    }
+}
+
+/// Whether the screen shows a turn at work. No part of a limit screen reads as one.
+fn at_work(cls: ScreenClassification) -> bool {
+    matches!(
+        cls,
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Working)
+            | ScreenClassification::Codex(CodexState::Working)
+            | ScreenClassification::Antigravity(AntigravityState::Working)
+    )
+}
+
 /// Why a harness that a rotation tried did not take over the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchMiss {
@@ -2960,6 +3434,18 @@ fn default_handoff_dir() -> PathBuf {
         .join("handoffs")
 }
 
+/// The email address a Claude harness's profile is signed in to, when it can be read.
+fn claude_login(account: &AccountRecord) -> Option<String> {
+    let dir = account
+        .config_dir
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude::signed_in_email(dir.as_deref(), home.as_deref())
+}
+
 /// The directory a client keeps its conversations under for `account`.
 fn provider_config_dir(account: &AccountRecord, provider: ProviderKind) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -3014,6 +3500,381 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Every state a screen can read as, but a turn at work.
+    const NOT_AT_WORK: [ScreenClassification; 12] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+        ScreenClassification::Codex(CodexState::UsageLimitRefusal),
+        ScreenClassification::Codex(CodexState::EmptyInputBox),
+        ScreenClassification::Codex(CodexState::Unknown),
+        ScreenClassification::Antigravity(AntigravityState::WorkspaceTrustDialog),
+        ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt),
+        ScreenClassification::Antigravity(AntigravityState::EmptyInputBox),
+        ScreenClassification::Antigravity(AntigravityState::Unknown),
+    ];
+
+    const AT_WORK: [ScreenClassification; 3] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Working),
+        ScreenClassification::Codex(CodexState::Working),
+        ScreenClassification::Antigravity(AntigravityState::Working),
+    ];
+
+    const SET: LimitLatch = LimitLatch {
+        walked: true,
+        redeemed: true,
+        enters_at: 3,
+    };
+
+    #[test]
+    fn a_limit_is_kept_until_a_turn_is_at_work_or_an_enter_is_sent() {
+        // Any run of up to four reads that show no work, with no Enter sent, keeps it.
+        let mut runs: Vec<Vec<ScreenClassification>> = vec![Vec::new()];
+        for len in 0..4 {
+            let longer: Vec<_> = runs
+                .iter()
+                .filter(|run| run.len() == len)
+                .flat_map(|run| {
+                    NOT_AT_WORK.iter().map(move |cls| {
+                        let mut next = run.clone();
+                        next.push(*cls);
+                        next
+                    })
+                })
+                .collect();
+            runs.extend(longer);
+        }
+        for run in &runs {
+            let mut latch = SET;
+            for cls in run {
+                latch.read(*cls, 3);
+                assert_eq!(latch, SET, "{run:?}");
+            }
+            // A turn at work ends it.
+            for work in AT_WORK {
+                let mut after = latch;
+                after.read(work, 3);
+                assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
+            }
+            // So does an Enter, even when no screen at work is ever read: the next limit
+            // is a new one, and is walked and claimed for.
+            let mut after = latch;
+            let limit = ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+            assert_eq!(after.read(limit, 4), LimitHold::Leave);
+            assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
+        }
+    }
+
+    #[test]
+    fn the_limit_hold_stands_while_a_walk_is_remembered_whatever_the_screen_reads() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog);
+        let mut latch = LimitLatch {
+            walked: true,
+            redeemed: false,
+            enters_at: 0,
+        };
+        for cls in NOT_AT_WORK {
+            let expected = match is_limit_state(cls) {
+                Some(reason) => LimitHold::Keep(reason),
+                None => LimitHold::Leave,
+            };
+            assert_eq!(latch.read(cls, 0), expected, "{cls:?}");
+        }
+        assert_eq!(
+            latch.read(limit, 0),
+            LimitHold::Keep("Claude usage limit reached")
+        );
+        // Once a turn begins, the hold ends at the first screen that is not a limit.
+        latch.read(AT_WORK[0], 0);
+        assert_eq!(
+            latch.read(
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+                0
+            ),
+            LimitHold::Release
+        );
+        // A limit no walk was made for is left to the walk.
+        assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+    }
+
+    #[test]
+    fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
+        let submits = |chunks: &[&[u8]], at_limit: bool| {
+            let mut keys = TurnKeys::default();
+            chunks.iter().map(|c| keys.read(c, at_limit)).sum::<u64>()
+        };
+        assert_eq!(submits(&[b"go\r"], false), 1);
+        assert_eq!(submits(&[b"g", b"o", b"\r"], false), 1);
+        // An empty editor, arrows, and function keys draft nothing.
+        assert_eq!(submits(&[b"\r"], false), 0);
+        assert_eq!(submits(&[b"\x1b[A\x1b[B\x1bOP\x1b[15~\r"], false), 0);
+        // Newlines inside a bracketed paste, even split across reads, are the draft.
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[2", b"01~"], false), 0);
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[201~", b"\r"], false), 1);
+        // On a limit screen or picker, an Enter answers it.
+        assert_eq!(submits(&[b"go\r"], true), 0);
+        assert_eq!(submits(&[b"\x1b[B\r"], true), 0);
+        // One Enter submits once; the next needs a new draft.
+        assert_eq!(submits(&[b"go\r\r\r"], false), 1);
+    }
+
+    /// The latch after the person's `keys` on the screen `before`, then a redraw of
+    /// `limit` in two reads split at every byte, as the read handler takes them.
+    fn after_keys_and_a_redraw(
+        provider: vapor_vt::ProviderKind,
+        before: &str,
+        keys: &[u8],
+        limit: &str,
+    ) -> Vec<LimitLatch> {
+        let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
+        drawn.feed(before.as_bytes());
+        let at_limit = is_limit_state(classify(provider, &drawn)).is_some();
+        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit);
+        let bytes = limit.as_bytes();
+        (0..=bytes.len())
+            .map(|split| {
+                let mut screen = drawn.clone();
+                let mut latch = SET;
+                for part in [&bytes[..split], &bytes[split..]] {
+                    screen.feed(part);
+                    latch.read(classify(provider, &screen), enters);
+                }
+                latch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_that_submit_no_turn_leave_one_walk_and_one_claim_for_a_redrawn_limit() {
+        use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let paste: &[u8] = b"\x1b[200~first line\rsecond line\n\x1b[201~";
+        let no_turn: [&[u8]; 5] = [b"\r", paste, b"2\r", b"\x1b[B\r", b"\x1b[B\x1b[B\r"];
+        for (provider, first, redraw) in limit_redraws() {
+            let idle = match provider {
+                vapor_vt::ProviderKind::Codex => CODEX_IDLE,
+                _ => CLAUDE_IDLE,
+            };
+            // On the limit screen or its picker, any keys; at the prompt, an Enter on an
+            // empty editor, a paste with newlines, or arrows.
+            let at_prompt = [no_turn[0], no_turn[1], no_turn[3]];
+            let cases = no_turn
+                .iter()
+                .map(|k| (first, *k))
+                .chain(at_prompt.map(|k| (idle, k)));
+            for (before, keys) in cases {
+                for latch in after_keys_and_a_redraw(provider, before, keys, &redraw) {
+                    assert_eq!(latch, SET, "{provider:?} {keys:?} on {before:?}");
+                }
+            }
+            // A drafted turn submitted away from the limit makes the next limit a new one.
+            for latch in after_keys_and_a_redraw(provider, idle, b"go\r", &redraw) {
+                assert_eq!(latch, LimitLatch::default(), "{provider:?}");
+            }
+        }
+    }
+
+    /// A limit screen, and redraws of it in the orders a client may paint it.
+    fn limit_redraws() -> Vec<(vapor_vt::ProviderKind, &'static str, String)> {
+        use vapor_vt::samples::{CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_WAIT, CODEX_USAGE_LIMIT};
+        let claude = vapor_vt::ProviderKind::ClaudeCode;
+        let codex = vapor_vt::ProviderKind::Codex;
+        // The editor and its footer first, then the notice above them.
+        let (notice, editor) = CODEX_USAGE_LIMIT
+            .strip_prefix("\x1b[2J\x1b[H")
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        let editor_first = format!("\x1b[2J\x1b[3;1H{editor}\x1b[1;1H{notice}");
+        // Over the old frame without clearing it, top to bottom.
+        let menu_over = CLAUDE_LIMIT_MENU.replacen("\x1b[2J", "", 1);
+        let wait_over = CLAUDE_LIMIT_WAIT.replacen("\x1b[2J", "", 1);
+        vec![
+            (claude, CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_MENU.to_string()),
+            (claude, CLAUDE_LIMIT_MENU, menu_over),
+            (claude, CLAUDE_LIMIT_WAIT, CLAUDE_LIMIT_WAIT.to_string()),
+            (claude, CLAUDE_LIMIT_WAIT, wait_over),
+            (codex, CODEX_USAGE_LIMIT, CODEX_USAGE_LIMIT.to_string()),
+            (codex, CODEX_USAGE_LIMIT, editor_first),
+        ]
+    }
+
+    #[test]
+    fn a_limit_redraw_split_at_any_byte_starts_no_second_walk_or_claim() {
+        // The read handler: the screen model, its classification, then the latch, once
+        // per read. The redraw arrives as two reads split at every byte.
+        let mut seen = std::collections::HashSet::new();
+        for (provider, first, redraw) in limit_redraws() {
+            let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
+            drawn.feed(first.as_bytes());
+            assert!(is_limit_state(classify(provider, &drawn)).is_some());
+            let bytes = redraw.as_bytes();
+            for split in 0..=bytes.len() {
+                let mut screen = drawn.clone();
+                let mut latch = SET;
+                for part in [&bytes[..split], &bytes[split..]] {
+                    screen.feed(part);
+                    let cls = classify(provider, &screen);
+                    seen.insert(cls);
+                    assert!(!at_work(cls), "{provider:?} split at {split}: {cls:?}");
+                    latch.read(cls, 3);
+                    assert_eq!(
+                        latch, SET,
+                        "{provider:?} {redraw:?} split at {split}: {cls:?}"
+                    );
+                }
+                // The whole redraw is the limit again, which the latch keeps from a walk
+                // or a claim.
+                assert!(
+                    is_limit_state(classify(provider, &screen)).is_some(),
+                    "{redraw:?}"
+                );
+            }
+        }
+        // Half-drawn limit screens that read as a prompt are among them.
+        assert!(seen.contains(&ScreenClassification::ClaudeCode(
+            ClaudeCodeState::EmptyInputBox
+        )));
+        assert!(seen.contains(&ScreenClassification::Codex(CodexState::EmptyInputBox)));
+    }
+
+    thread_local! {
+        /// Runs once when the session loop, having seen the client exit, starts waiting
+        /// for the rest of its output.
+        pub(super) static WAITING_FOR_REST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        /// Taken by the next client started on this thread: its reader holds each read
+        /// until the gate lets it through.
+        pub(super) static READER_GATE: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
+            const { std::cell::RefCell::new(None) };
+        /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
+        pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn output_the_reader_delivers_after_the_exit_is_seen_reaches_the_screen() {
+        // The reader holds the client's last output until the loop has seen the exit:
+        // the order a loaded machine produces.
+        let (tx, rx) = mpsc::channel();
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        WAITING_FOR_REST.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || seen_tx.send(()).unwrap()));
+        });
+        let reader = std::thread::spawn(move || {
+            seen_rx.recv().unwrap();
+            tx.send(PtyEvent::Output(b"last line\r\n".to_vec()))
+                .unwrap();
+            tx.send(PtyEvent::Eof).unwrap();
+        });
+        let (chunks, ended) = output_after_exit(&rx, Duration::from_secs(10));
+        reader.join().unwrap();
+        assert_eq!(chunks, [b"last line\r\n".to_vec()]);
+        assert!(ended);
+    }
+
+    #[test]
+    fn output_after_exit_stops_waiting_when_the_reader_never_ends() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(PtyEvent::Output(b"before".to_vec())).unwrap();
+        let (chunks, ended) = output_after_exit(&rx, Duration::from_millis(1));
+        assert_eq!(chunks, [b"before".to_vec()]);
+        assert!(!ended);
+        drop(tx);
+    }
+
+    /// Runs a session whose client is `body`, with its reader holding every read until
+    /// the session waits for the rest of the output after the exit (`release`), or until
+    /// the session has ended. Returns the outcome, what reached the terminal, and the
+    /// titles the session reported.
+    fn run_with_held_reader(
+        label: &str,
+        body: &str,
+        release: bool,
+    ) -> (SessionOutcome, String, Vec<String>) {
+        let dir = unique_temp_dir(label);
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:a",
+                &dir.join("a"),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let script = dir.join("client.sh");
+        write_script(&script, body);
+        let program = script.to_string_lossy().into_owned();
+        let (open, gate) = mpsc::channel::<()>();
+        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+        // Dropping the last sender opens the gate for every read after it.
+        let mut open = Some(open);
+        if release {
+            let opener = open.take();
+            WAITING_FOR_REST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || drop(opener)));
+            });
+        }
+        let titles: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&titles);
+        let out = BufWriter::default();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = Pace::default().faster(10);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec.argv.clear();
+                spec.env.clear();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionTitle { title, .. } = event {
+                    seen.lock().unwrap().push(title);
+                }
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("session runs");
+        // Lets a reader that was never released finish.
+        drop(open);
+        WAITING_FOR_REST.with(|hook| hook.borrow_mut().take());
+        let _ = fs::remove_dir_all(&dir);
+        let titles = titles.lock().unwrap().clone();
+        (outcome, out.text(), titles)
+    }
+
+    #[test]
+    fn a_clients_last_output_reaches_the_screen_when_its_exit_is_seen_first() {
+        // The reader delivers nothing until the session has seen the exit and waits for
+        // the rest: the order a loaded machine can produce.
+        let (outcome, shown, titles) = run_with_held_reader(
+            "exit-before-output",
+            "#!/bin/sh\nprintf '\\033]0;Last topic\\007last line\\r\\n'\nexit 7\n",
+            true,
+        );
+        assert_eq!(outcome.exit_code, 7);
+        assert!(shown.contains("last line"), "{shown}");
+        assert!(!shown.contains("may be missing"), "{shown}");
+        assert_eq!(titles, ["Last topic"]);
+    }
+
+    #[test]
+    fn a_session_ends_at_the_bound_when_the_rest_of_the_output_never_arrives() {
+        EXIT_WAIT.with(|wait| wait.set(Some(Duration::from_millis(2))));
+        let (outcome, shown, _) = run_with_held_reader(
+            "exit-output-bound",
+            "#!/bin/sh\nprintf 'last line\\r\\n'\nexit 3\n",
+            false,
+        );
+        EXIT_WAIT.with(|wait| wait.set(None));
+        assert_eq!(outcome.exit_code, 3);
+        assert!(!shown.contains("last line"), "{shown}");
+        assert_eq!(
+            shown.matches("[vapor] The client exited, but its last output did not arrive within 2 ms and may be missing.").count(),
+            1,
+            "{shown}"
+        );
+    }
 
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
@@ -3151,6 +4012,13 @@ mod tests {
             spec.env,
             [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
         );
+        // A wrapper that types the session's lines says so, and one that types
+        // none blanks a marker the client would inherit from an outer session.
+        spec.env = vec![(SESSION_LINES_ENV.into(), "1".into())];
+        mark_session_lines(&mut spec, false);
+        assert_eq!(spec.env, [(SESSION_LINES_ENV.into(), String::new())]);
+        mark_session_lines(&mut spec, true);
+        assert_eq!(spec.env, [(SESSION_LINES_ENV.into(), "1".into())]);
     }
 
     fn claude_account(id: &str, config_dir: &Path, readiness: AccountReadiness) -> AccountRecord {
