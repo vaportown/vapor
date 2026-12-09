@@ -484,13 +484,22 @@ pub(crate) fn check(t: &Tables, seen: &mut Seen) -> Result<(), String> {
 
 /// The states the pairwise test starts from: a kept mission with a running
 /// restartable child, the same not kept, and one whose child is lost.
-fn bases(config: Config) -> Vec<(&'static str, World)> {
-    let mut out = Vec::new();
-    for (label, kept, lost) in [
-        ("kept", true, false),
-        ("ephemeral", false, false),
-        ("lost", true, true),
-    ] {
+#[derive(Debug, Clone, Copy)]
+enum Base {
+    Kept,
+    Ephemeral,
+    Lost,
+}
+
+/// The starting state: a running restartable child, in a kept mission, a mission
+/// that is not kept, or a kept mission whose child is lost.
+fn base(which: Base, config: Config) -> (&'static str, World) {
+    let (label, kept, lost) = match which {
+        Base::Kept => ("kept", true, false),
+        Base::Ephemeral => ("ephemeral", false, false),
+        Base::Lost => ("lost", true, true),
+    };
+    {
         let mut w = World::new(kept, config);
         w.apply(Op::Message(0));
         w.rest();
@@ -501,9 +510,8 @@ fn bases(config: Config) -> Vec<(&'static str, World)> {
         if lost {
             w.apply(Op::Lost(false));
         }
-        out.push((label, w));
+        (label, w)
     }
-    out
 }
 
 fn clone_world(w: &World) -> World {
@@ -515,9 +523,11 @@ fn clone_world(w: &World) -> World {
 }
 
 /// Runs every pair: the failures, one line each.
-fn interleavings(config: Config) -> Vec<String> {
+/// With `first_only`, it stops at the first failure.
+fn interleavings(which: Base, config: Config, first_only: bool) -> Vec<String> {
     let mut failures = Vec::new();
-    for (label, base) in bases(config) {
+    let (label, base) = base(which, config);
+    {
         for entry_op in PAIR_OPS {
             for other in PAIR_OPS {
                 let mut w = clone_world(&base);
@@ -550,18 +560,17 @@ fn interleavings(config: Config) -> Vec<String> {
                         "{label} {entry_op:?} then {other:?} (at rest): {e}"
                     ));
                 }
+                if first_only && !failures.is_empty() {
+                    return failures;
+                }
             }
         }
     }
     failures
 }
 
-/// A step prepared before any other operation and committed after it writes nothing
-/// stale: for every pair of operations and every base state, the invariants hold
-/// after the commit and after everything comes to rest.
-#[test]
-fn a_step_interleaved_with_every_operation_keeps_the_invariants() {
-    let failures = interleavings(Config::default());
+fn assert_pairs_hold(which: Base) {
+    let failures = interleavings(which, Config::default(), false);
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
@@ -570,14 +579,32 @@ fn a_step_interleaved_with_every_operation_keeps_the_invariants() {
     );
 }
 
+/// A step prepared before any other operation and committed after it writes nothing
+/// stale: for every pair of operations, the invariants hold after the commit and
+/// after everything comes to rest. One test per starting state.
+#[test]
+fn interleaving_from_a_kept_mission_keeps_the_invariants() {
+    assert_pairs_hold(Base::Kept);
+}
+
+#[test]
+fn interleaving_from_an_ephemeral_mission_keeps_the_invariants() {
+    assert_pairs_hold(Base::Ephemeral);
+}
+
+#[test]
+fn interleaving_from_a_lost_child_keeps_the_invariants() {
+    assert_pairs_hold(Base::Lost);
+}
+
 /// The same pairs find the commit that ignores the revision.
 #[test]
 fn the_interleaving_finds_an_unconditional_commit() {
-    let failures = interleavings(Config::without(crate::Rule::ConditionalCommit));
-    assert!(
-        !failures.is_empty(),
-        "the pairs do not tell a stale commit apart"
-    );
+    let off = Config::without(crate::Rule::ConditionalCommit);
+    let found = [Base::Kept, Base::Ephemeral, Base::Lost]
+        .into_iter()
+        .any(|which| !interleavings(which, off, true).is_empty());
+    assert!(found, "the pairs do not tell a stale commit apart");
 }
 
 fn op() -> impl Strategy<Value = Op> {
