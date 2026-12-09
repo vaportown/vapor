@@ -1,0 +1,65 @@
+-- Notification records, their deliveries, and the requests that changed them.
+-- Host-local like the event log: nothing here feeds the replication outbox.
+-- Additive only: an older daemon that opens this file ignores these tables.
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('needs_you', 'report', 'problem')),
+    need TEXT,
+    -- origin.how: declared, detected, or extracted; the signal is beside it.
+    origin TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    urgency TEXT NOT NULL,
+    session TEXT,
+    mission TEXT,
+    harness TEXT,
+    title TEXT NOT NULL,
+    body TEXT,
+    detail TEXT,
+    -- JSON: the request, the references, and the group a turn's items share.
+    request TEXT,
+    refs TEXT NOT NULL,
+    grp TEXT,
+    state TEXT NOT NULL CHECK(state IN ('open', 'acknowledged', 'resolved')),
+    snoozed_until INTEGER,
+    resolution TEXT,
+    count INTEGER NOT NULL CHECK(count > 0),
+    round INTEGER NOT NULL CHECK(round >= 0),
+    remind_at INTEGER,
+    -- When the record next needs the clock: expiry, snooze end, or reminder.
+    due INTEGER,
+    opened INTEGER NOT NULL,
+    -- When the content last changed: the version an answer's seen_updated names.
+    updated INTEGER NOT NULL,
+    -- When anything about the record last changed.
+    changed INTEGER NOT NULL
+);
+-- One unresolved record per key.
+CREATE UNIQUE INDEX IF NOT EXISTS notifications_one_open ON notifications(key) WHERE state <> 'resolved';
+CREATE INDEX IF NOT EXISTS notifications_due ON notifications(due) WHERE due IS NOT NULL;
+CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session, key) WHERE state <> 'resolved';
+CREATE INDEX IF NOT EXISTS notifications_resolved ON notifications(changed) WHERE state = 'resolved';
+-- Each write through a route names a request id, so a repeat answers as the first did.
+-- The writer is `user` or `session/<id>`: a repeat from another writer is refused.
+CREATE TABLE IF NOT EXISTS notification_commands (
+    request_id TEXT PRIMARY KEY,
+    writer TEXT NOT NULL,
+    notification TEXT NOT NULL,
+    verb TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS notification_commands_created ON notification_commands(created);
+-- One showing of a record on one surface. A round is one time the record was due
+-- to be shown: its opening, then each reminder or snooze that ended.
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    notification TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    device TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'suppressed')),
+    reason TEXT,
+    firing TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY(notification, surface, device, round)
+) WITHOUT ROWID;

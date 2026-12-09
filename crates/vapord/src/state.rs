@@ -145,6 +145,12 @@ const CREATED_WINDOW_SECS: u64 = 10;
 /// The most finished panes checked for reuse on one dispatch.
 const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
+/// How old a listing of Rex's sessions may be for the project list and host summary.
+pub(crate) const REX_SESSIONS_FRESH: Duration = Duration::from_secs(1);
+/// How long `POST /v1/probe` waits for the usage pass before it answers with what the pool
+/// holds. Shorter than the 45 seconds the apps give the request, so a slow pass is an
+/// answer and not a timeout; the pass goes on, and its readings reach clients as events.
+pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -408,12 +414,26 @@ struct RuntimeNotes {
     event_log: crate::events_v2::EventLogNotes,
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
+    notifications: crate::notifications_v2::NotificationNotes,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
+    /// The usage pass `POST /v1/probe` starts or joins.
+    usage_pass: crate::shared_pass::SharedPass,
+    /// Rex's sessions as last listed, for reads that can be a moment old.
+    rex_sessions: Mutex<Option<RecentRexSessions>>,
+    /// Counts the panes vapord opened. A listing taken before the latest one is old.
+    rex_launches: AtomicU64,
+}
+
+struct RecentRexSessions {
+    at: tokio::time::Instant,
+    /// `rex_launches` when the listing started.
+    launches: u64,
+    sessions: Vec<RexSessionInfo>,
 }
 
 impl Default for RuntimeNotes {
@@ -441,9 +461,13 @@ impl Default for RuntimeNotes {
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
+            notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             landing: crate::landing::LandingNotes::default(),
+            usage_pass: crate::shared_pass::SharedPass::default(),
+            rex_sessions: Mutex::default(),
+            rex_launches: AtomicU64::new(0),
         }
     }
 }
@@ -946,6 +970,11 @@ impl DaemonState {
         &self.inner.runtime.tokens
     }
 
+    /// What the notification records remember of each session's reported need.
+    pub(crate) fn notifications(&self) -> &crate::notifications_v2::NotificationNotes {
+        &self.inner.runtime.notifications
+    }
+
     /// The lock one wrapper report holds while it is checked and applied.
     pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner
@@ -1064,6 +1093,8 @@ impl DaemonState {
             {
                 self.mission_wake().notify_one();
             }
+            // The session's need is a record before any reader hears of the change.
+            crate::notifications_v2::session_changed(self, &task);
             self.before_session_publish(&task.id);
             if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
@@ -1879,14 +1910,58 @@ impl DaemonState {
         .map_err(|e| e.to_string())?
     }
 
+    /// Rex's sessions for a read that can be a moment old: the project list and the host
+    /// summary, which the apps ask for often and several at a time. Callers that arrive
+    /// together wait for one listing and share it; each listing starts a `rex` process
+    /// per session. A dispatch never reads this: it places a pane by what Rex has open
+    /// at that moment.
+    async fn recent_rex_sessions(&self) -> Vec<RexSessionInfo> {
+        let mut recent = self.inner.runtime.rex_sessions.lock().await;
+        let launches = self.inner.runtime.rex_launches.load(Ordering::SeqCst);
+        if let Some(listed) = recent.as_ref()
+            && listed.launches == launches
+            && listed.at.elapsed() < REX_SESSIONS_FRESH
+        {
+            return listed.sessions.clone();
+        }
+        let rex = Arc::clone(&self.inner.rex_client);
+        let listed = crate::blocking::run(move || rex.list_sessions())
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let sessions = match listed {
+            Ok(sessions) => sessions,
+            // `rex` ran out of time. What Rex had a moment ago is closer to the truth
+            // than an empty list, which would read as every session having closed.
+            Err(why) if crate::rex_client::rex_no_answer_error(&why) => recent
+                .take()
+                .map(|listed| listed.sessions)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        *recent = Some(RecentRexSessions {
+            at: tokio::time::Instant::now(),
+            launches,
+            sessions: sessions.clone(),
+        });
+        sessions
+    }
+
+    /// Marks the recent listing old after vapord itself changed what Rex has open. A
+    /// dispatch calls this between opening a pane and recording it, so it must not wait
+    /// for a listing in flight: that one is stored under the count it started with, and
+    /// the next read lists again.
+    pub(crate) fn forget_recent_rex_sessions(&self) {
+        self.inner
+            .runtime
+            .rex_launches
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Lists known local git repositories under `~/src` merged with active Rex sessions.
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let home = self.effective_home_dir();
         let host_id = self.inner.host_id.clone();
-        let rex = Arc::clone(&self.inner.rex_client);
-        let sessions = crate::blocking::run(move || rex.list_sessions().unwrap_or_default())
-            .await
-            .unwrap_or_default();
+        let sessions = self.recent_rex_sessions().await;
         let host_for_scan = host_id.clone();
         let scanned = crate::blocking::run(move || scan_src_git_repos(&home, &host_for_scan))
             .await
@@ -1983,7 +2058,14 @@ impl DaemonState {
             if needs_claim {
                 rex_for_list.check_launch_available()?;
             }
-            Ok::<_, String>(rex_for_list.list_sessions().unwrap_or_default())
+            match rex_for_list.list_sessions() {
+                // Without the list, a project that has a session would get a second one.
+                Err(why) if crate::rex_client::rex_no_answer_error(&why) => Err(
+                    "Rex did not answer in time, so nothing was opened. Send the prompt again."
+                        .to_string(),
+                ),
+                listed => Ok(listed.unwrap_or_default()),
+            }
         })
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?
@@ -2274,6 +2356,7 @@ impl DaemonState {
         })
         .await
         .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
+        self.forget_recent_rex_sessions();
 
         match spawn_result {
             Ok(spawned) => {
@@ -2392,6 +2475,14 @@ impl DaemonState {
             .read()
             .map(|store| store.list())
             .unwrap_or_default()
+    }
+
+    /// The session record a wrapper session id names, as the log last heard or as
+    /// the table holds it now.
+    pub(crate) fn task_id_for_session(&self, wrapper: &str) -> Option<String> {
+        self.event_log()
+            .session_record(wrapper)
+            .or_else(|| self.inner.tasks.read().ok()?.id_for_session(wrapper))
     }
 
     /// Looks up a tracked task by ID.
@@ -3321,6 +3412,32 @@ impl DaemonState {
     pub async fn probe_local_usage(&self) -> io::Result<PoolSnapshot> {
         let home_dir = self.effective_home_dir();
         self.probe_local_usage_with_home(&home_dir).await
+    }
+
+    /// Asks for a usage pass on behalf of a client, and waits up to `wait` for it. The
+    /// pass belongs to the daemon, not the request: it starts at once or follows the one in
+    /// flight, and runs to its end if the client stops waiting. A pass run inside the
+    /// request is dropped half done when its client gives up, and on a busy machine none
+    /// ever finishes.
+    /// `Ok(false)` when the wait ended first.
+    pub async fn probe_local_usage_shared(&self, wait: Duration) -> io::Result<bool> {
+        use crate::shared_pass::Joined;
+        let state = self.clone();
+        let pass = move || {
+            let state = state.clone();
+            async move {
+                state
+                    .probe_local_usage()
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match self.inner.runtime.usage_pass.join(wait, pass).await {
+            Joined::Finished => Ok(true),
+            Joined::StillRunning => Ok(false),
+            Joined::Failed(why) => Err(io::Error::other(why)),
+        }
     }
 
     /// Like [`Self::probe_local_usage`], using an explicit `home_dir`.

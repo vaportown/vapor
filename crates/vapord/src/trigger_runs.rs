@@ -1280,6 +1280,12 @@ impl DaemonState {
                     results.push(json!({ "notify": title, "recorded": true }));
                     continue;
                 }
+                Action::Deliver { surfaces } => {
+                    results.push(crate::notifications_v2::deliver(
+                        self, &db, &firing, surfaces,
+                    )?);
+                    continue;
+                }
                 Action::Start {
                     prompt,
                     project,

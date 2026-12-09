@@ -307,6 +307,19 @@ pub struct ResumeConversation {
     pub account: AccountId,
 }
 
+/// Gives a client the session's own token, when the wrapper holds one: what the
+/// client writes through it is the session's, and it cannot answer a notification.
+/// Never the local token.
+fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
+    if let Some(token) = token {
+        spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
+        spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
+    }
+}
+
+/// The session token the daemon issued for this session, once the wrapper holds one.
+pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -977,6 +990,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_claim_reset: Option<ClaimResetCallback>,
     inbox: Option<InboxLink>,
     on_spawn: Option<SpawnCallback>,
+    session_token: Option<SessionTokenSource>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -1000,6 +1014,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_claim_reset: None,
             inbox: None,
             on_spawn: None,
+            session_token: None,
             size_source: None,
             size: Cell::new(size),
         }
@@ -1093,6 +1108,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync + 'static,
     {
         self.on_spawn = Some(Arc::new(f));
+        self
+    }
+
+    /// Where each client this session starts gets the session's token from. A client
+    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN`.
+    pub fn with_session_token_source<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.session_token = Some(Arc::new(f));
         self
     }
 
@@ -2241,7 +2266,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
-        let spec = self.build_spawn_spec(&account, initial)?;
+        let mut spec = self.build_spawn_spec(&account, initial)?;
+        give_session_token(
+            &mut spec,
+            self.session_token.as_ref().and_then(|token| token()),
+        );
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -2990,6 +3019,26 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    // A client the wrapper starts while it holds the session's token gets it, in
+    // place of any it inherited; without one, its environment is left alone.
+    #[test]
+    fn the_client_gets_the_session_token_the_wrapper_holds() {
+        let mut spec = SpawnSpec {
+            program: "client".into(),
+            argv: Vec::new(),
+            env: vec![("VAPOR_SESSION_TOKEN".into(), "outer".into())],
+            cwd: "/".into(),
+            initial_prompt_via_queue: false,
+        };
+        give_session_token(&mut spec, None);
+        assert_eq!(spec.env, [("VAPOR_SESSION_TOKEN".into(), "outer".into())]);
+        give_session_token(&mut spec, Some("vapor-session-0.s".into()));
+        assert_eq!(
+            spec.env,
+            [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
+        );
     }
 
     fn claude_account(id: &str, config_dir: &Path, readiness: AccountReadiness) -> AccountRecord {

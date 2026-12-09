@@ -22,6 +22,9 @@ USAGE:
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor trigger --help                    Run actions when events happen on this host
+  vapor notification --help               Read and answer what needs you on this host
+  vapor ask <question...>                 From a session: ask the person and wait for the answer
+  vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]

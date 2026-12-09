@@ -31,7 +31,11 @@ Two controllers can admit, claim, launch, lose their volatile state, and restart
 
 The SQLite tests exercise these transitions with real connections in `mission_pause_concurrent_with_claim_respects_transaction_order` and `mission_competing_connections_claim_once_reopen_and_reconcile`. The model uses fixed fuel so that reservations and corrections have an exact conservation law. The `mission_*refund*` tests additionally exercise accrual, grants and savings caps. The packaged `mission-lifecycle` journey runs the daemon and wrapper.
 
-### 4. Sync and devices
+### 4. `NotificationRecord.tla` (`NotificationRecord.cfg`)
+
+Reports open or update notification records by key while surfaces answer, acknowledge, and resolve them in any order. TLC checks that a key names at most one unresolved record, that a record takes at most one answer, that an answer naming a version applies only to that version, and that a resolved record never changes. The `vapor-notify` property tests drive the same rules through the state machine, and the `vapor-store` tests through the table's unique index.
+
+### 5. Sync and devices
 
 `SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, and `GroupChain.tla` model the sync merge, clock skew and its repair, a host's own record, the removal freeze and re-judging, and the device group as a chain with its re-founding. `tamarin/join.spthy` and `tamarin/group.spthy` prove the device join and the group chain against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
 

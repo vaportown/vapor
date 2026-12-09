@@ -1,0 +1,16 @@
+[package]
+name = "vapor-notify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Notification records without I/O: the record's shape and its checks, the
+# lifecycle as one state machine, the answer rules, and the reminder schedule. The
+# store keeps the rows and the daemon serves them.
+[dependencies]
+vapor-events = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

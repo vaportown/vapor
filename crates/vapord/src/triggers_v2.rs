@@ -361,6 +361,8 @@ fn effects(
             Action::Notify { title } => {
                 results.push(json!({ "notify": title, "recorded": true }));
             }
+            // Written by `finish` before the firing ends; this holds its place.
+            Action::Deliver { surfaces } => results.push(json!({ "deliver": surfaces })),
             Action::Run { .. } | Action::Start { .. } => {
                 return Err("a command or a session start runs only on its own task".into());
             }
@@ -400,9 +402,17 @@ pub(crate) fn finish(
             Some("the trigger changed before its actions ran".to_owned()),
         )
     } else {
-        match Definition::parse(&trigger.definition)
-            .and_then(|definition| effects(&state.host_id().0, firing, &definition))
-        {
+        match Definition::parse(&trigger.definition).and_then(|definition| {
+            let (appends, mut result) = effects(&state.host_id().0, firing, &definition)?;
+            // Deliveries are keyed by record, surface, and round, so a finish that a
+            // crash interrupts writes them again as nothing.
+            for (index, action) in definition.actions.iter().enumerate() {
+                if let Action::Deliver { surfaces } = action {
+                    result[index] = crate::notifications_v2::deliver(state, db, firing, surfaces)?;
+                }
+            }
+            Ok((appends, result))
+        }) {
             Ok((appends, result)) => (appends, result, None),
             Err(err) => (
                 Vec::new(),
@@ -623,7 +633,7 @@ impl DaemonState {
 }
 
 /// A refused request: its status and the message the body carries.
-struct Refusal(StatusCode, String);
+pub(crate) struct Refusal(StatusCode, String);
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
@@ -955,13 +965,42 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
 // or with the operator's `--auth-token` value when the daemon runs with one. The
 // operator chose that token rather than Vapor issuing it; the pull request lists
 // this as an open point against the statement.
-fn command(
+pub(crate) fn command(
     state: &DaemonState,
     db: &VaporStore,
     writer: &Writer,
     body: &Bytes,
 ) -> Result<Value, Refusal> {
     let (cmd, warnings) = parse_command(writer, body)?;
+    // Built-in triggers keep their names and definitions: a person enables or
+    // disables one, and copies it under another name to change it.
+    let built_in = |name: &str| name.starts_with(vapor_notify::BUILT_IN_PREFIX);
+    match &cmd.change {
+        TriggerChange::Create { name, .. } | TriggerChange::Update { name, .. }
+            if built_in(name) =>
+        {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "names that start with core. belong to built-in triggers; choose another name",
+            ));
+        }
+        TriggerChange::Update { .. } | TriggerChange::Remove => {
+            let target = cmd.target.as_deref().unwrap_or("");
+            // A trigger of another owner that holds a `core.` name, written by a
+            // daemon that allowed the name, can still be removed, so the built-in
+            // trigger it blocks is written at the next start.
+            let removing = matches!(cmd.change, TriggerChange::Remove);
+            if let Ok(Some(row)) = db.trigger(target)
+                && (row.owner == vapor_store::triggers::CORE || (built_in(&row.name) && !removing))
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "a built-in trigger is enabled or disabled, never edited or removed; copy it under another name to change it",
+                ));
+            }
+        }
+        _ => {}
+    }
     // Enabling a trigger that runs a command or starts a session lets it act as
     // the person, so only the person does it, as only the person writes or fires
     // one. Disable and remove stop it and follow the ordinary owner rule.

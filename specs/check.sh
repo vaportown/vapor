@@ -98,6 +98,7 @@ PASS=(
     "InPlaceRotation.tla InPlaceRotation.cfg"
     "PoolLease.tla PoolLease.cfg"
     "MissionPass.tla MissionPass.cfg"
+    "NotificationRecord.tla NotificationRecord.cfg"
     "SyncMerge.tla SyncMerge.cfg"
     "ClockSkew.tla ClockSkew.cfg"
     "ClockSkew.tla ClockSkewAllNew.cfg"
@@ -182,6 +183,7 @@ FAIL=(
     "GroupChain.tla|GroupChainGhVOnly.cfg|SplitShown|<Exchange"
     "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
     "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
+    "NotificationRecord.tla|NotificationRecordMutant.cfg|RequestIdIsOneWriters|<(Report|Resend)\\(.*<(Report|Resend)\\("
     # Witnesses.
     "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
     "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"

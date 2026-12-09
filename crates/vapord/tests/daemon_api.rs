@@ -5,6 +5,7 @@ mod support;
 
 mod event_log;
 mod landings;
+mod notifications;
 mod reports;
 mod triggers;
 

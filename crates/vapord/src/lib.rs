@@ -13,10 +13,12 @@ pub mod inbox;
 pub mod landing;
 mod missions;
 mod routing_preview;
+mod shared_pass;
 
 #[cfg(test)]
 mod forum_search_fixture;
 mod local_auth;
+mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;
 pub mod probe;

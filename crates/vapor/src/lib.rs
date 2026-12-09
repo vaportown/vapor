@@ -17,6 +17,7 @@ pub mod land_cli;
 mod media;
 pub mod mission;
 pub mod mission_checkpoint;
+pub mod notification_cli;
 pub mod plugin_scaffold;
 pub mod rex;
 pub mod surface_session;
