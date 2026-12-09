@@ -193,8 +193,23 @@ mod harness {
 
     /// Runs `trials`, and `long_run` only when asked with `--ignored` (those alone) or
     /// `--include-ignored` (both), as libtest does with ignored tests.
+    /// This file cannot hold a test of its own harness, so the harness checks, before
+    /// each run, that its registry refuses a test named in both lists.
+    fn registry_refuses_a_test_in_both_lists() -> Result<(), String> {
+        fn nothing() {}
+        let one: &[Trial] = &[("unix_e2e::twice", nothing)];
+        match check_registry(one, one) {
+            Err(problem) if problem.contains("named in both TRIALS and LONG_RUN") => Ok(()),
+            other => Err(format!(
+                "the registry check let a test in both lists through: {other:?}"
+            )),
+        }
+    }
+
     pub fn run(trials: &'static [Trial], long_run: &'static [Trial]) -> i32 {
-        if let Err(problem) = check_registry(trials, long_run) {
+        if let Err(problem) =
+            registry_refuses_a_test_in_both_lists().and_then(|()| check_registry(trials, long_run))
+        {
             eprintln!("e2e_pty_rotation: {problem}");
             return 101;
         }
