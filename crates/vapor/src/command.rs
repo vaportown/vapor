@@ -139,6 +139,7 @@ enum Command {
     Doctor {
         json: bool,
     },
+    Telemetry(Vec<String>),
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -226,6 +227,7 @@ where
             Ok(Command::Logout)
         }
         "cloud" => parse_cloud_args(iter),
+        "telemetry" => Ok(Command::Telemetry(iter.collect())),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -1027,6 +1029,9 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
+  vapor telemetry [status | enable | disable | reset]
+      Usage data and crash reports, on by default in release builds after a one-time
+      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
   vapor --help | --version
 
 ENVIRONMENT:
@@ -1050,18 +1055,24 @@ pub async fn run_from_env() -> ExitCode {
     {
         eprintln!("{hint}");
     }
+    let telemetry = crate::telemetry::begin(&args);
     let cmd = match parse_args(args) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
+            telemetry.finish(crate::telemetry::Outcome::Usage);
             return ExitCode::from(2);
         }
     };
 
     match run_command(cmd).await {
-        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
+        Ok(code) => {
+            telemetry.finish(crate::telemetry::Outcome::Exit(code));
+            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+        }
         Err(err) => {
             eprintln!("error: {err}");
+            telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
     }
@@ -1086,6 +1097,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
+        Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Tui { override_graphics } => {
             let client = VaporClient::from_env()?;
             let mut feed = client.surface_feed().await;

@@ -75,6 +75,9 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
+  vapor telemetry [status | enable | disable | reset]
+      Usage data and crash reports, on by default in release builds after a one-time
+      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
   vapor --help | --version
 
 ENVIRONMENT:

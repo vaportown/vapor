@@ -30,6 +30,7 @@ pub mod rex_client;
 pub mod state;
 pub mod sync;
 pub mod tasks;
+mod telemetry;
 mod tokens;
 mod trail;
 mod trigger_runs;
