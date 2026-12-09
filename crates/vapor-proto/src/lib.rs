@@ -630,6 +630,15 @@ pub struct TaskLanding {
     /// A short reason, omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Whether `vapord` queues the merge once the required checks pass. `false`
+    /// for a landing that only watches (`vapor land --no-merge`). Always sent. A
+    /// facet written before this field reads as `true`.
+    #[serde(default = "default_true")]
+    pub merge: bool,
+    /// The forge refused the merge of the head commit too often for `vapord` to
+    /// ask again, so the merge is the person's to make. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_refused: bool,
 }
 
 impl TaskRecord {
@@ -656,10 +665,38 @@ pub struct LandRequest {
     /// Queue the merge once the required checks pass. `false` only watches.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// The wrapper of the session that asked types the lines `vapord` holds for
+    /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub types_lines: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// What became of the merge a landing had queued when it was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeRecall {
+    /// The forge holds no queued merge for the pull request.
+    Recalled,
+    /// The pull request had merged before the merge could be recalled.
+    Merged,
+    /// The forge could not be asked, or refused. The merge may still be queued.
+    Failed,
+}
+
+impl MergeRecall {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recalled => "recalled",
+            Self::Merged => "merged",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One landing as `vapord` lists it.
@@ -684,6 +721,19 @@ pub struct LandingRecord {
     /// The session records registered on it, the newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+    /// A merge the landing queued is on the forge, as far as `vapord` knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_queued: bool,
+    /// What became of that merge when the landing was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_recall: Option<MergeRecall>,
+    /// A cancel was accepted and `vapord` has not ended the landing yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelling: bool,
+    /// The running session a line would go to has a wrapper that never asked
+    /// `vapord` for one, so the landing's lines reach nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_message: bool,
     pub created_at_secs: u64,
     pub updated_at_secs: u64,
 }
@@ -2212,12 +2262,24 @@ mod tests {
         let facet = serde_json::json!({
             "repo": "vaportown/vapor", "pr": 84,
             "url": "https://github.com/vaportown/vapor/pull/84",
-            "phase": "checking", "checks_passed": 3, "checks_total": 5
+            "phase": "checking", "checks_passed": 3, "checks_total": 5, "merge": false
         });
         task.facets.insert(LANDING_FACET.to_string(), facet.clone());
         let landing = task.landing().unwrap();
         assert_eq!(landing.phase, LandingPhase::Checking);
         assert_eq!((landing.checks_passed, landing.checks_total), (3, 5));
+        assert!(!landing.merge && !landing.merge_refused);
+        let mut refused = facet.clone();
+        refused["merge_refused"] = true.into();
+        let read: TaskLanding = serde_json::from_value(refused.clone()).unwrap();
+        assert!(read.merge_refused);
+        assert_eq!(serde_json::to_value(&read).unwrap(), refused);
+        // A facet from before the merge setting was sent is one that merges.
+        let mut older = facet.clone();
+        older.as_object_mut().unwrap().remove("merge");
+        let older: TaskLanding = serde_json::from_value(older).unwrap();
+        assert!(older.merge);
+        assert_eq!(serde_json::to_value(&older).unwrap()["merge"], true);
         // An empty detail stays off the wire, so the facet reads back byte for byte.
         assert_eq!(serde_json::to_value(&landing).unwrap(), facet);
         let decoded: TaskRecord =
@@ -2254,11 +2316,12 @@ mod tests {
             "session_id": "wrapper-1"
         }))
         .unwrap();
-        assert!(request.merge);
+        assert!(request.merge && !request.types_lines);
         assert_eq!(request.session_id, Some(SessionId("wrapper-1".into())));
         assert_eq!(request.task_id, None);
         let encoded = serde_json::to_value(&request).unwrap();
         assert_eq!(encoded.get("task_id"), None);
+        assert_eq!(encoded.get("types_lines"), None);
         assert_eq!(
             serde_json::from_value::<LandRequest>(encoded).unwrap(),
             request
@@ -2277,12 +2340,19 @@ mod tests {
                 merge: true,
                 head_sha: Some("0123abcd".into()),
                 sessions: vec!["record-1".into()],
+                merge_queued: false,
+                merge_recall: Some(MergeRecall::Recalled),
+                cancelling: false,
+                cannot_message: true,
                 created_at_secs: 10,
                 updated_at_secs: 20,
             },
             created: true,
         };
         let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["landing"]["merge_recall"], "recalled");
+        assert_eq!(encoded["landing"]["cannot_message"], true);
+        assert_eq!(encoded["landing"].get("merge_queued"), None);
         assert_eq!(encoded["landing"]["phase"], "failed");
         assert_eq!(encoded["landing"]["detail"], "build failed");
         assert_eq!(encoded["landing"]["pr"], 84);

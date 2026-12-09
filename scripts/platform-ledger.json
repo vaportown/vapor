@@ -32,7 +32,7 @@
     "crates/vapor/src/media.rs": 1,
     "crates/vapor/src/plugin_scaffold.rs": 3,
     "crates/vapor/src/rex.rs": 4,
-    "crates/vapor/src/swap.rs": 1,
+    "crates/vapor/src/swap.rs": 5,
     "crates/vapor/src/trail.rs": 7,
     "crates/vapord/Cargo.toml": 1,
     "crates/vapord/src/approvals.rs": 1,

@@ -14,9 +14,22 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 pub const INBOX_CLAIM_SECS: u64 = 120;
 /// Messages older than this are deleted, whatever became of them.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+/// A wrapper session recorded as asking for its messages is forgotten after this
+/// long. The daemon records each one again when it next starts and the session asks.
+pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, phase, head_sha, merge_sha, \
-    state_json, created, updated, next_poll";
+    state_json, created, updated, next_poll, cancel_requested";
+
+/// Adds the `cancel_requested` column to a `landings` table made before it.
+/// Another process opening the same file may add it first, between the check and
+/// this: the column is there either way.
+pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    match conn.exec_batch("ALTER TABLE landings ADD COLUMN cancel_requested INTEGER") {
+        Err(err) if err.contains("duplicate column") => Ok(()),
+        other => other,
+    }
+}
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
 
@@ -52,6 +65,9 @@ pub struct LandingRow {
     pub updated: u64,
     /// When to read the forge next. `None` once the landing is over.
     pub next_poll: Option<u64>,
+    /// When a cancel was accepted that the daemon has yet to carry out. Kept
+    /// here and not in memory, so a daemon started again carries it out.
+    pub cancel_requested: Option<u64>,
     /// The registered session records, the newest last.
     pub sessions: Vec<LandingSession>,
 }
@@ -158,6 +174,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         created: row.get_u64(10),
         updated: row.get_u64(11),
         next_poll: opt_u64(row, 12),
+        cancel_requested: opt_u64(row, 13),
         sessions,
     })
 }
@@ -200,20 +217,39 @@ impl VaporStore {
     /// asked for that: one that asks to only watch makes it watch only for good.
     /// A landing that is over is replaced by a new one under `new.id`, with only
     /// this session.
+    ///
+    /// Fails for a running landing with a cancel that waits to be carried out;
+    /// [`Self::landing_join`] tells that case apart.
     pub fn landing_register(
         &self,
         new: &NewLanding<'_>,
         now: u64,
     ) -> Result<(LandingRow, bool), String> {
+        self.landing_join(new, now)?
+            .ok_or_else(|| "the landing of this pull request is being cancelled".to_owned())
+    }
+
+    /// [`Self::landing_register`], with `None` and nothing changed when the pull
+    /// request's running landing has a cancel that waits to be carried out. The
+    /// cancel wins: nothing joins that landing. Decided in the transaction that
+    /// registers, so a cancel stored at the same moment is not missed.
+    pub fn landing_join(
+        &self,
+        new: &NewLanding<'_>,
+        now: u64,
+    ) -> Result<Option<(LandingRow, bool)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
-                "SELECT id, next_poll IS NOT NULL FROM landings \
+                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL FROM landings \
                  WHERE host = ?1 AND repo = ?2 AND pr = ?3",
                 &key,
             )?;
             let running = existing.first().filter(|row| row.get_i64(1) != 0);
+            if running.is_some_and(|row| row.get_i64(2) != 0) {
+                return Ok(None);
+            }
             let (id, created) = match running {
                 Some(row) => {
                     let id = row.get_string(0);
@@ -267,7 +303,7 @@ impl VaporStore {
             let row = landing_rows(conn, "WHERE id = ?1", &[id.into()])?
                 .pop()
                 .ok_or("the registered landing is missing")?;
-            Ok((row, created))
+            Ok(Some((row, created)))
         })
     }
 
@@ -303,6 +339,31 @@ impl VaporStore {
                 opt(save.next_poll),
                 now.into(),
             ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records a cancel of a running landing for the daemon to carry out, and
+    /// makes the landing due at `now`. Returns `false` for a landing that is over
+    /// or gone. [`Self::landing_save`] leaves the record alone, so a step that is
+    /// stored while the cancel waits does not lose it.
+    pub fn landing_cancel(&self, id: &str, now: u64) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.execute(
+            "UPDATE landings SET cancel_requested = COALESCE(cancel_requested, ?2), \
+             next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
+            &[id.into(), now.into()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records the head commit a merge is about to be queued for, or was last
+    /// queued for, apart from a step. Returns `false` when the landing is gone.
+    pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.execute(
+            "UPDATE landings SET merge_sha = ?2 WHERE id = ?1",
+            &[id.into(), opt_text(merge_sha)],
         )?;
         Ok(changed > 0)
     }
@@ -469,6 +530,34 @@ impl VaporStore {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Records that a wrapper session asks for its messages, and forgets those
+    /// last recorded more than [`INBOX_READER_KEEP_SECS`] ago.
+    pub fn inbox_reader_put(&self, wrapper_session: &str, now: u64) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            conn.execute(
+                "DELETE FROM session_inbox_readers WHERE seen < ?1",
+                &[now.saturating_sub(INBOX_READER_KEEP_SECS).into()],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO session_inbox_readers (wrapper_session, seen) \
+                 VALUES (?1, ?2)",
+                &[wrapper_session.into(), now.into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether a wrapper session was recorded as asking for its messages.
+    pub fn inbox_reader(&self, wrapper_session: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT 1 FROM session_inbox_readers WHERE wrapper_session = ?1",
+            &[wrapper_session.into()],
+        )?;
+        Ok(!rows.is_empty())
     }
 
     /// Every stored message for one session record, the oldest first.
@@ -802,6 +891,82 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, ["kept", "new"]);
+    }
+
+    #[test]
+    fn a_cancel_is_stored_until_the_landing_ends_and_a_step_does_not_lose_it() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .landing_register(&new("l1", 84, "record-1"), 100)
+            .unwrap();
+        store
+            .landing_save(&save("l1", "merging", Some(500)), 110)
+            .unwrap();
+        assert_eq!(store.landing("l1").unwrap().unwrap().cancel_requested, None);
+        assert!(store.landing_cancel("l1", 200).unwrap());
+        // Asked twice: the first time stands, and the landing is due again.
+        assert!(store.landing_cancel("l1", 300).unwrap());
+        let row = store.landing("l1").unwrap().unwrap();
+        assert_eq!(
+            (row.cancel_requested, row.next_poll),
+            (Some(200), Some(300))
+        );
+        // A step stored meanwhile keeps the cancel, and the merge it recorded
+        // apart from the step is the step's to keep or replace.
+        assert!(store.landing_merge_sha("l1", Some("bbb2")).unwrap());
+        store
+            .landing_save(&save("l1", "merging", Some(900)), 310)
+            .unwrap();
+        let row = store.landing("l1").unwrap().unwrap();
+        assert_eq!((row.cancel_requested, row.merge_sha), (Some(200), None));
+        // The cancel wins over a registration: nothing joins, nothing changes.
+        let before = store.landing("l1").unwrap();
+        assert_eq!(
+            store.landing_join(&new("l2", 84, "record-2"), 330).unwrap(),
+            None
+        );
+        assert!(
+            store
+                .landing_register(&new("l2", 84, "record-2"), 330)
+                .is_err()
+        );
+        assert_eq!(store.landing("l1").unwrap(), before);
+        // Over: nothing is left to cancel, and the pull request has none running.
+        store
+            .landing_save(&save("l1", "abandoned", None), 320)
+            .unwrap();
+        assert!(!store.landing_cancel("l1", 400).unwrap());
+        assert!(!store.landing_cancel("unknown", 400).unwrap());
+        assert!(!store.landing_merge_sha("unknown", None).unwrap());
+        // A landing that is over is replaced as before.
+        let (row, created) = store
+            .landing_join(&new("l2", 84, "record-2"), 410)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.id.as_str(), created, row.cancel_requested),
+            ("l2", true, None)
+        );
+        // The column is added once, however often the file is opened.
+        let guard = store.inner.lock().unwrap();
+        migrate(&guard.conn).unwrap();
+        migrate(&guard.conn).unwrap();
+    }
+
+    #[test]
+    fn a_wrapper_session_that_asked_for_messages_is_remembered() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        assert!(!store.inbox_reader("wrapper-1").unwrap());
+        store.inbox_reader_put("wrapper-1", 100).unwrap();
+        store.inbox_reader_put("wrapper-1", 200).unwrap();
+        assert!(store.inbox_reader("wrapper-1").unwrap());
+        assert!(!store.inbox_reader("wrapper-2").unwrap());
+        // A later put forgets the ones last recorded long before it.
+        store
+            .inbox_reader_put("wrapper-2", 201 + INBOX_READER_KEEP_SECS)
+            .unwrap();
+        assert!(!store.inbox_reader("wrapper-1").unwrap());
+        assert!(store.inbox_reader("wrapper-2").unwrap());
     }
 
     #[test]
