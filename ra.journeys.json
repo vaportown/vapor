@@ -73,7 +73,7 @@
       "start": "The terminal composer receives synthetic keys and recorder events. No microphone or helper runs. Each step saves the frame at 80, 60, and 30 columns.",
       "steps": [
         {"action":"Type /voice and press Enter.","expect":"The voice row shows the hint to hold Space, narrowing to F2 talk at 30 columns.","image":"voice-idle-80.svg"},
-        {"action":"Press Space twice as a key repeat would.","expect":"The voice row reads keep holding….","image":"voice-warmup-80.svg"},
+        {"action":"Press Space, then two Space repeats at a steady rate.","expect":"The voice row reads keep holding…; irregular typed spaces never show it.","image":"voice-warmup-80.svg"},
         {"action":"Press F2.","expect":"The voice row reads Starting… until the recorder reports that it listens.","image":"voice-arming-80.svg"},
         {"action":"Let the recorder listen for 42 seconds.","expect":"A dot, Listening, and 0:42 show. The words heard so far are drawn dimmed.","image":"voice-listening-80.svg"},
         {"action":"Press F2 to pause.","expect":"The voice row reads Finishing… while the last words arrive.","image":"voice-finishing-80.svg"},

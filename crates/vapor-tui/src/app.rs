@@ -398,6 +398,9 @@ impl TuiState {
                         self.browser.set_query("");
                         self.present();
                     }
+                    if self.editor == InputMode::Composer {
+                        self.voice_closing();
+                    }
                     self.editor = InputMode::Normal;
                     self.draft.clear();
                 }
@@ -433,7 +436,7 @@ impl TuiState {
                             Some("session.rename") => self.begin_rename(),
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
-                                self.draft.clear();
+                                self.draft = self.voice_reopen();
                             }
                             _ => {}
                         }
@@ -499,7 +502,7 @@ impl TuiState {
                 self.draft = if self.editor == InputMode::Search {
                     self.browser.query().to_string()
                 } else {
-                    String::new()
+                    self.voice_reopen()
                 };
                 return None;
             }

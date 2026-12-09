@@ -232,13 +232,15 @@ fn voice_states() {
         state
     };
     let warmup = {
+        // A press, the first-repeat delay, and two steady repeats: not yet a hold.
         let mut state = on();
-        key(&mut state, KeyCode::Char(' '), t0);
-        key(
-            &mut state,
-            KeyCode::Char(' '),
-            t0 + Duration::from_millis(400),
-        );
+        for at in [0, 400, 430, 460] {
+            key(
+                &mut state,
+                KeyCode::Char(' '),
+                t0 + Duration::from_millis(at),
+            );
+        }
         state
     };
     let arming = {

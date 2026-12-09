@@ -123,10 +123,70 @@ where
 }
 
 /// Paints already-received session events on each input tick; network I/O stays off the terminal thread.
+///
+/// SIGHUP and SIGTERM end the loop like a quit, so an open recording's helper is stopped
+/// before the process ends with the signal's usual result.
 pub fn run_tui_with_updates<F, U>(
+    config: TuiConfig,
+    on_tick_or_action: F,
+    apply_updates: U,
+) -> io::Result<()>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
+{
+    let signals = ExitSignals::watch()?;
+    let result = run_loop(config, on_tick_or_action, apply_updates, &signals);
+    // Everything the loop owned, the recorder's helper included, is gone by now.
+    if let Some(signal) = signals.received() {
+        drop(signals);
+        signal_hook::low_level::emulate_default_handler(signal)?;
+    }
+    result
+}
+
+/// SIGHUP (the terminal closed) and SIGTERM, recorded for the run loop to end on.
+pub(crate) struct ExitSignals {
+    received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl ExitSignals {
+    pub(crate) fn watch() -> io::Result<Self> {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for signal in [SIGHUP, SIGTERM] {
+            ids.push(signal_hook::flag::register_usize(
+                signal,
+                received.clone(),
+                signal as usize,
+            )?);
+        }
+        Ok(Self { received, ids })
+    }
+
+    pub(crate) fn received(&self) -> Option<i32> {
+        match self.received.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            signal => i32::try_from(signal).ok(),
+        }
+    }
+}
+
+impl Drop for ExitSignals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+fn run_loop<F, U>(
     config: TuiConfig,
     mut on_tick_or_action: F,
     mut apply_updates: U,
+    signals: &ExitSignals,
 ) -> io::Result<()>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
@@ -146,9 +206,9 @@ where
     );
     state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
-    let program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    state.voice.terminal_app = voice::terminal_app(&raw_program).map(str::to_owned);
+    let program = raw_program.to_ascii_lowercase();
     state.terminal_links = term != "dumb"
         && (state.graphics_mode == GraphicsMode::KittyGraphics
             || matches!(
@@ -161,12 +221,13 @@ where
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
     let mut previous_link = None;
+    let releases = _guard.key_releases;
 
-    while !state.should_quit {
+    while !state.should_quit && signals.received().is_none() {
+        // Time the loop spends on other work is not time a held key could have repeated.
+        let busy = Instant::now();
         apply_updates(&mut state);
-        for action in recorder.poll(&mut state, Instant::now()) {
-            on_tick_or_action(Some(action), &mut state);
-        }
+        state.voice_stall(busy.elapsed());
         render_synchronized_frame(
             &mut terminal,
             &state,
@@ -179,60 +240,28 @@ where
             at.saturating_duration_since(Instant::now())
                 .min(config.tick_rate)
         });
-        if event::poll(wait)? {
-            match event::read()? {
-                Event::Mouse(mouse) if !state.voice.recording() => {
-                    if let Some(action) = state.handle_mouse(mouse) {
-                        on_tick_or_action(Some(action), &mut state);
-                    }
-                }
-                Event::Paste(text) if state.editor == vapor_app_core::InputMode::Composer => {
-                    match state.voice_paste(&text) {
-                        Some(outs) => {
-                            for action in recorder.run(&mut state, outs) {
-                                on_tick_or_action(Some(action), &mut state);
-                            }
-                        }
-                        None => state.paste_draft(&text),
-                    }
-                }
-                Event::Key(key) => {
-                    let composer = state.editor == vapor_app_core::InputMode::Composer;
-                    if composer
-                        && key.code == KeyCode::Enter
-                        && voice::parse_command(&state.draft).is_some()
-                    {
-                        state.voice.host = recorder.check();
-                    }
-                    let step = if composer {
-                        state.voice_key(key, Instant::now(), _guard.key_releases)
-                    } else {
-                        voice::VoiceStep::Pass
-                    };
-                    if let voice::VoiceStep::Took(outs) = step {
-                        for action in recorder.run(&mut state, outs) {
-                            on_tick_or_action(Some(action), &mut state);
-                        }
-                    } else if key.kind != KeyEventKind::Press {
-                        // Only voice reads key repeats and releases.
-                    } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('c')
-                    {
-                        state.should_quit = true;
-                    } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers)
-                    {
-                        if matches!(action, TuiAction::Dispatch(_)) {
-                            state.voice_sent();
-                        }
-                        on_tick_or_action(Some(action), &mut state);
-                    }
-                }
-
-                _ => {}
+        let mut ready = event::poll(wait)?;
+        while ready && !state.should_quit {
+            let event = event::read()?;
+            let busy = Instant::now();
+            for action in handle_event(&mut state, &mut recorder, event, releases) {
+                on_tick_or_action(Some(action), &mut state);
             }
+            state.voice_stall(busy.elapsed());
+            ready = event::poll(Duration::ZERO)?;
         }
+        // Voice decides that a hold ended only after every pending key was read.
+        let busy = Instant::now();
+        for action in recorder.poll(&mut state, Instant::now()) {
+            on_tick_or_action(Some(action), &mut state);
+        }
+        state.voice_stall(busy.elapsed());
 
-        if !state.should_quit && last_refresh.elapsed() >= config.refresh_interval {
+        // The refresh blocks on the daemon, so it waits while a recording is open.
+        if !state.should_quit
+            && !state.voice.recording()
+            && last_refresh.elapsed() >= config.refresh_interval
+        {
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
@@ -262,6 +291,58 @@ where
     }
 
     Ok(())
+}
+
+/// One terminal event, voice first in the composer. Returns the actions for the caller.
+fn handle_event(
+    state: &mut TuiState,
+    recorder: &mut dictation::VoiceDriver,
+    event: Event,
+    releases: bool,
+) -> Vec<TuiAction> {
+    let composer = state.editor == vapor_app_core::InputMode::Composer;
+    match event {
+        Event::Mouse(mouse) if !state.voice.recording() => {
+            state.handle_mouse(mouse).into_iter().collect()
+        }
+        Event::Paste(text) if composer => match state.voice_paste(&text) {
+            Some(outs) => recorder.run(state, outs),
+            None => {
+                state.paste_draft(&text);
+                vec![]
+            }
+        },
+        Event::Key(key) => {
+            if composer
+                && key.code == KeyCode::Enter
+                && voice::parse_command(&state.draft).is_some()
+            {
+                state.voice.host = recorder.check();
+            }
+            let step = if composer {
+                state.voice_key(key, Instant::now(), releases)
+            } else {
+                voice::VoiceStep::Pass
+            };
+            if let voice::VoiceStep::Took(outs) = step {
+                return recorder.run(state, outs);
+            }
+            if key.kind != KeyEventKind::Press {
+                // Only voice reads key repeats and releases.
+                return vec![];
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
+                return vec![];
+            }
+            let action = state.handle_modified_key(key.code, key.modifiers);
+            if matches!(action, Some(TuiAction::Dispatch(_))) {
+                state.voice_sent();
+            }
+            action.into_iter().collect()
+        }
+        _ => vec![],
+    }
 }
 
 fn render_synchronized_frame(

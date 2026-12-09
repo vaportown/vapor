@@ -1,10 +1,11 @@
 //! Voice in the terminal composer.
 //!
-//! `/voice [hold|tap|off]` chooses how Space talks, as in Claude Code, and F2 always toggles
-//! listening. Words from the recorder go into the prompt when listening pauses, as one edit
-//! that one undo removes. No gesture sends the prompt: only Enter does, and Enter while
-//! listening sends after the words are in. Typing, Escape, and Ctrl-C pause and keep the
-//! words. Everything here is pure: keys, recorder events, and the clock arrive as values,
+//! `/voice [hold|tap|off]` chooses how Space talks, and F2 always toggles listening. Words
+//! from the recorder go into the prompt when listening pauses, as one edit that one undo
+//! removes. No gesture sends the prompt: only Enter does, and Enter while listening sends
+//! after the words are in. Typing, Escape, and Ctrl-C pause and keep the words. A person's
+//! typed characters are never lost: spaces a Space hold took come back when it hears
+//! nothing. Everything here is pure: keys, recorder events, and the clock arrive as values,
 //! and requests for the recorder leave as [`VoiceOut`]. The run loop owns the helper.
 
 use crate::{TuiAction, TuiState, dictation::SpeechEvent};
@@ -13,33 +14,110 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use vapor_app_core::InputMode;
 
-/// Without key-release events, two Space repeats this close together mark a hold.
-pub const REPEAT_GAP: Duration = Duration::from_millis(150);
-/// The longest wait for the first key repeat after a Space press (the slowest system setting).
+/// Without key-release events, a hold is a run of this many Space presses at a steady rate.
+pub const HOLD_RUN: usize = 4;
+/// The fastest key repeat a hold is read from; gaps below it are a burst, not a key repeat.
+pub const REPEAT_MIN: Duration = Duration::from_millis(20);
+/// The slowest key repeat a hold is read from.
+pub const REPEAT_MAX: Duration = Duration::from_millis(600);
+/// Gaps of a key repeat agree within this share of the longest gap; typing does not.
+pub const REPEAT_SPREAD_PERCENT: u32 = 20;
+/// The longest system delay before the first repeat, so the press that began a hold counts.
 pub const FIRST_REPEAT_WAIT: Duration = Duration::from_millis(2_000);
-/// Without key-release events, a hold ends when no repeat has arrived for this long.
+/// Without key-release events, a hold ends after no repeat for this long, or for twice the
+/// key-repeat interval if that is longer.
 pub const HOLD_END_GAP: Duration = Duration::from_millis(250);
+/// After this many Space presses in a row with no steady rate, Space says once that F2 works.
+pub const HINT_RUN: usize = 8;
 /// Where the terminal reports releases, F2 held this long or longer is push-to-talk.
 pub const F2_HOLD: Duration = Duration::from_millis(350);
+/// Without release events, F2 presses this close together are the key's own repeat.
+pub const F2_REPEAT_GAP: Duration = Duration::from_millis(150);
+/// A recorder that has not started listening this long after it was asked is given up.
+pub const ARMING_WAIT: Duration = Duration::from_secs(10);
 /// The recorder stops each piece after two minutes.
 pub const PIECE_CAP: Duration = Duration::from_secs(120);
 /// A recorder that has not returned its words this long after a pause is given up.
 pub const FINISH_WAIT: Duration = Duration::from_secs(10);
 /// After this much speech in one piece, the newest words show as a one-line caption.
 pub const CAPTION_AFTER: Duration = Duration::from_secs(60);
+/// The most text one piece puts in the prompt, the same as one paste.
+pub const PIECE_TEXT_CAP: usize = 64 * 1024;
 const UNDO_DEPTH: usize = 32;
 
 pub const USAGE: &str = "Usage: /voice [hold|tap|off]";
-pub const FIRST_USE: &str = "Speech becomes text on this Mac through the Vapor app. Escape pauses and keeps your words (Claude Code's Escape discards them); Enter sends. /voice lasts until you quit.";
+pub const FIRST_USE: &str = "Speech becomes text on this Mac through the Vapor app. Escape pauses and keeps your words (Claude Code's Escape discards them), and a draft with dictated words stays when the prompt closes; Enter sends. /voice lasts until you quit.";
 pub const OVER_SSH: &str =
     "Voice is not available over SSH: the microphone is on the other computer.";
 pub const NOT_MAC: &str = "Voice needs Vapor for Mac. This computer has no speech recognition yet.";
 pub const NO_APP: &str = "Voice needs Vapor for Mac. Install it to dictate here.";
 pub const OLD_APP: &str = "Update Vapor for Mac to dictate here.";
-pub const MIC_OFF: &str =
-    "Microphone access is off. Turn it on in System Settings, Privacy & Security, Microphone.";
+pub const NO_HOLD: &str =
+    "Holding Space is not recognized in this terminal: press F2, or type /voice tap.";
+pub const CUT: &str = "The dictated words were cut at 64 KiB.";
+pub const LATE_KEYS: &str = "Here is what you typed after the last Enter.";
+const NO_START: &str = "The recorder did not start listening within 10 seconds.";
+const NO_FINISH: &str = "The recorder did not return its words in time.";
 const CAP_FIRST: &str =
     "Paused at 2:00: the recorder takes two minutes at a time. F2 continues with a new piece.";
+
+/// The line for a recorder that has no microphone access. On this path macOS asks about the
+/// terminal application, so it is named when the environment says which one it is.
+pub fn mic_off(terminal: Option<&str>) -> String {
+    format!(
+        "Microphone access is off. Turn it on for {} in System Settings, Privacy & Security, Microphone.",
+        terminal.unwrap_or("your terminal app")
+    )
+}
+
+/// The terminal application's name from `TERM_PROGRAM`, for the ones known by name.
+pub fn terminal_app(term_program: &str) -> Option<&'static str> {
+    Some(match term_program {
+        "Apple_Terminal" => "Terminal",
+        "iTerm.app" => "iTerm2",
+        "WezTerm" => "WezTerm",
+        "ghostty" => "Ghostty",
+        "vscode" => "Visual Studio Code",
+        "WarpTerminal" => "Warp",
+        "Hyper" => "Hyper",
+        "Tabby" => "Tabby",
+        _ => return None,
+    })
+}
+
+/// The recorder's text is untrusted: escape sequences and control characters never reach
+/// the prompt or the screen. Line breaks and tabs become spaces.
+pub fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: parameters and intermediates, then one final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, DCS, SOS, PM, APC: up to BEL or ST.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// What the host offers. The run loop reads these; tests inject them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,11 +219,66 @@ enum Queued {
     Paste(String),
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Warmup {
-    count: u8,
-    typed: usize,
-    last: Instant,
+/// Consecutive Space presses with nothing typed between them, on a terminal without
+/// release events. `base` is the draft's length before the first of them.
+#[derive(Debug, Clone)]
+struct Run {
+    times: Vec<Instant>,
+    base: usize,
+}
+
+const RUN_KEEP: usize = 16;
+
+/// Whether these gaps are a key repeat: each within the repeat range, and all within
+/// [`REPEAT_SPREAD_PERCENT`] of the longest.
+fn steady(gaps: &[Duration]) -> bool {
+    let (Some(min), Some(max)) = (gaps.iter().min(), gaps.iter().max()) else {
+        return false;
+    };
+    *min >= REPEAT_MIN
+        && *max <= REPEAT_MAX
+        && (max.as_micros() - min.as_micros()) * 100
+            <= u128::from(REPEAT_SPREAD_PERCENT) * max.as_micros()
+}
+
+impl Run {
+    fn gaps(&self) -> Vec<Duration> {
+        self.times
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .collect()
+    }
+
+    /// Two steady gaps in a row, the last one recent: a repeat has begun, so "keep
+    /// holding…" may show.
+    fn warming(&self, now: Instant) -> bool {
+        let gaps = self.gaps();
+        gaps.len() >= 2
+            && steady(&gaps[gaps.len() - 2..])
+            && self
+                .times
+                .last()
+                .is_some_and(|t| now.saturating_duration_since(*t) <= REPEAT_MAX)
+    }
+
+    /// When the last [`HOLD_RUN`] presses are a key repeat, the index of the press that
+    /// began the hold: the first steady press, or the one before it when the gap after it
+    /// is longer than the repeat (the system's first-repeat delay, which every setting
+    /// makes longer than the repeat interval). Earlier presses were typing.
+    fn hold_start(&self) -> Option<(usize, Duration)> {
+        let gaps = self.gaps();
+        let need = HOLD_RUN - 1;
+        if gaps.len() < need || !steady(&gaps[gaps.len() - need..]) {
+            return None;
+        }
+        let interval = gaps[gaps.len() - need..].iter().max().copied()?;
+        // Detection happens at the first steady window, so the window starts the repeats.
+        let mut first = gaps.len() - need;
+        if first > 0 && gaps[first - 1] >= interval && gaps[first - 1] <= FIRST_REPEAT_WAIT {
+            first -= 1;
+        }
+        Some((first, interval))
+    }
 }
 
 /// The run's voice setting and the open recording, if any.
@@ -159,10 +292,14 @@ pub struct Voice {
     releases: bool,
     f2_down: Option<Instant>,
     last_f2: Option<Instant>,
-    warmup: Option<Warmup>,
+    run: Option<Run>,
+    /// Release terminals: the Space press that may become a hold.
+    pressed: bool,
     held: Option<Instant>,
+    interval: Duration,
     removed: usize,
     since: Option<Instant>,
+    armed_at: Option<Instant>,
     spoken: Duration,
     finishing: Option<Instant>,
     capped: bool,
@@ -171,14 +308,20 @@ pub struct Voice {
     /// Words heard since the last insertion; drawn dimmed, never part of the draft.
     pub live: String,
     undo: Vec<(usize, String)>,
+    dictated: bool,
+    /// A draft the composer closed with, restored when it opens again.
+    kept: Option<(String, bool)>,
     pub now: Instant,
     told_first: bool,
     told_cap: bool,
+    told_hold: bool,
     /// One line for the composer's status row.
     pub notice: Option<String>,
     /// Whether voice can work here, refreshed by the run loop before `/voice` is read.
     pub host: Result<(), String>,
     pub no_color: bool,
+    /// The terminal application, named in the microphone line when known.
+    pub terminal_app: Option<String>,
 }
 
 impl Default for Voice {
@@ -192,10 +335,13 @@ impl Default for Voice {
             releases: false,
             f2_down: None,
             last_f2: None,
-            warmup: None,
+            run: None,
+            pressed: false,
             held: None,
+            interval: Duration::ZERO,
             removed: 0,
             since: None,
+            armed_at: None,
             spoken: Duration::ZERO,
             finishing: None,
             capped: false,
@@ -203,12 +349,16 @@ impl Default for Voice {
             queued: VecDeque::new(),
             live: String::new(),
             undo: Vec::new(),
+            dictated: false,
+            kept: None,
             now: Instant::now(),
             told_first: false,
             told_cap: false,
+            told_hold: false,
             notice: None,
             host: Ok(()),
             no_color: false,
+            terminal_app: None,
         }
     }
 }
@@ -221,18 +371,20 @@ impl Voice {
         )
     }
 
-    /// "keep holding…": Space repeats have started but are not yet a hold.
+    /// "keep holding…": a steady run of Space repeats has begun but is not yet a hold.
     pub fn warming(&self) -> bool {
-        self.warmup.is_some_and(|w| w.count >= 2)
+        self.run.as_ref().is_some_and(|r| r.warming(self.now))
             || (self.phase == VoicePhase::Arming && self.gesture == Gesture::SpaceHold)
+    }
+
+    /// Whether Enter was pressed while the words were finishing, so they send on arrival.
+    pub fn send_armed(&self) -> bool {
+        self.send_at.is_some()
     }
 
     /// Speech time: it runs while listening and stops while paused.
     pub fn elapsed(&self) -> Duration {
-        self.spoken
-            + self
-                .since
-                .map_or(Duration::ZERO, |s| self.now.saturating_duration_since(s))
+        self.spoken + self.piece()
     }
 
     /// Speech in the current piece, which decides when live words become a caption.
@@ -241,22 +393,32 @@ impl Voice {
             .map_or(Duration::ZERO, |s| self.now.saturating_duration_since(s))
     }
 
+    fn hold_gap(&self) -> Duration {
+        HOLD_END_GAP.max(self.interval * 2)
+    }
+
+    fn hold_watched(&self) -> bool {
+        self.gesture == Gesture::SpaceHold
+            && !self.releases
+            && matches!(self.phase, VoicePhase::Arming | VoicePhase::Listening)
+    }
+
     /// The next moment a tick has work to do, so the loop can wake for it.
     pub fn deadline(&self) -> Option<Instant> {
-        let warm = self.warmup.map(|w| {
-            w.last
-                + if w.count >= 2 {
-                    REPEAT_GAP
-                } else {
-                    FIRST_REPEAT_WAIT
-                }
-        });
-        let hold = (self.gesture == Gesture::SpaceHold
-            && !self.releases
-            && matches!(self.phase, VoicePhase::Arming | VoicePhase::Listening))
-        .then_some(self.held)
-        .flatten()
-        .map(|h| h + HOLD_END_GAP);
+        let warm = self
+            .run
+            .as_ref()
+            .and_then(|r| r.times.last())
+            .map(|t| *t + REPEAT_MAX);
+        let hold = self
+            .hold_watched()
+            .then_some(self.held)
+            .flatten()
+            .map(|h| h + self.hold_gap());
+        let arming = (self.phase == VoicePhase::Arming)
+            .then_some(self.armed_at)
+            .flatten()
+            .map(|a| a + ARMING_WAIT);
         let cap = (self.phase == VoicePhase::Listening)
             .then_some(self.since)
             .flatten()
@@ -265,7 +427,10 @@ impl Voice {
             .then_some(self.finishing)
             .flatten()
             .map(|f| f + FINISH_WAIT);
-        [warm, hold, cap, finish].into_iter().flatten().min()
+        [warm, hold, arming, cap, finish]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -367,54 +532,27 @@ impl TuiState {
                 match key.kind {
                     KeyEventKind::Press => {
                         v.notice = None;
-                        v.warmup = Some(Warmup {
-                            count: 1,
-                            typed: 1,
-                            last: now,
-                        });
+                        v.pressed = true;
                         return VoiceStep::Pass;
                     }
                     KeyEventKind::Repeat => {
-                        return match v.warmup.take() {
-                            Some(w) => VoiceStep::Took(self.voice_hold(w.typed, now)),
-                            None => VoiceStep::Pass,
+                        return if std::mem::take(&mut v.pressed) {
+                            VoiceStep::Took(self.voice_hold(1, Duration::ZERO, now))
+                        } else {
+                            VoiceStep::Pass
                         };
                     }
                     KeyEventKind::Release => {
-                        v.warmup = None;
+                        v.pressed = false;
                         return VoiceStep::Pass;
                     }
                 }
             } else if press {
-                let since = |w: &Warmup| now.saturating_duration_since(w.last);
-                v.warmup = match v.warmup {
-                    Some(w) if w.count >= 2 && since(&w) <= REPEAT_GAP => {
-                        v.warmup = None;
-                        return VoiceStep::Took(self.voice_hold(w.typed, now));
-                    }
-                    Some(w) if w.count == 1 && since(&w) <= FIRST_REPEAT_WAIT => Some(Warmup {
-                        count: 2,
-                        typed: w.typed + 1,
-                        last: now,
-                    }),
-                    _ => Some(Warmup {
-                        count: 1,
-                        typed: 1,
-                        last: now,
-                    }),
-                };
-                v.notice = None;
-                return VoiceStep::Pass;
+                return self.voice_space_press(now);
             }
         }
-        if space && v.mode == VoiceMode::Tap && press {
-            let ready = match v.phase {
-                VoicePhase::Paused => self.cursor_after_words(),
-                _ => self.draft.is_empty(),
-            };
-            if ready {
-                return VoiceStep::Took(self.voice_start(Gesture::SpaceTap));
-            }
+        if space && v.mode == VoiceMode::Tap && press && self.draft.is_empty() {
+            return VoiceStep::Took(self.voice_start(Gesture::SpaceTap));
         }
         let v = &mut self.voice;
         if press
@@ -427,16 +565,65 @@ impl TuiState {
         }
         if press {
             if !space {
-                v.warmup = None;
+                v.run = None;
+                v.pressed = false;
             }
             v.notice = None;
         }
         VoiceStep::Pass
     }
 
+    /// A Space press where the terminal reports no releases. A steady run of presses is the
+    /// key's own repeat, so a hold; anything irregular is typing and types.
+    fn voice_space_press(&mut self, now: Instant) -> VoiceStep {
+        let len = self.draft.len();
+        let v = &mut self.voice;
+        let run = match v.run.take() {
+            Some(mut run)
+                if run.base + run.times.len() == len
+                    && run.times.last().is_some_and(|t| {
+                        now.saturating_duration_since(*t) <= FIRST_REPEAT_WAIT
+                    }) =>
+            {
+                run.times.push(now);
+                run
+            }
+            _ => Run {
+                times: vec![now],
+                base: len,
+            },
+        };
+        let all_spaces = self
+            .draft
+            .get(run.base..)
+            .is_some_and(|tail| tail.bytes().all(|b| b == b' '));
+        if all_spaces && let Some((first, interval)) = run.hold_start() {
+            // Presses before `first` were typing; this press is consumed.
+            let typed = run.times.len() - 1 - first;
+            return VoiceStep::Took(self.voice_hold(typed, interval, now));
+        }
+        let v = &mut self.voice;
+        if run.times.len() >= HINT_RUN && !v.told_hold {
+            v.told_hold = true;
+            v.notice = Some(NO_HOLD.to_owned());
+        } else {
+            v.notice = None;
+        }
+        let mut run = run;
+        if run.times.len() > RUN_KEEP {
+            // Keep the base pointing at the first kept press's space.
+            let drop = run.times.len() - RUN_KEEP;
+            run.times.drain(..drop);
+            run.base += drop;
+        }
+        v.run = Some(run);
+        VoiceStep::Pass
+    }
+
     fn voice_f2(&mut self, kind: KeyEventKind, now: Instant, releases: bool) -> Vec<VoiceOut> {
         let v = &mut self.voice;
-        v.warmup = None;
+        v.run = None;
+        v.pressed = false;
         match kind {
             KeyEventKind::Repeat => vec![],
             KeyEventKind::Release => {
@@ -459,7 +646,7 @@ impl TuiState {
                 // Without release events a held F2 arrives as fast presses: not new taps.
                 let repeat = !releases
                     && v.last_f2
-                        .is_some_and(|t| now.saturating_duration_since(t) < REPEAT_GAP);
+                        .is_some_and(|t| now.saturating_duration_since(t) < F2_REPEAT_GAP);
                 v.last_f2 = Some(now);
                 if repeat {
                     return vec![];
@@ -481,16 +668,18 @@ impl TuiState {
         }
     }
 
-    /// A detected Space hold: the spaces typed during warmup come out, and listening starts.
-    fn voice_hold(&mut self, typed: usize, now: Instant) -> Vec<VoiceOut> {
+    /// A detected Space hold: the spaces this gesture typed come out, and listening starts.
+    fn voice_hold(&mut self, typed: usize, interval: Duration, now: Instant) -> Vec<VoiceOut> {
         let mut removed = 0;
         while removed < typed && self.draft.ends_with(' ') {
             self.draft.pop();
             removed += 1;
         }
         let out = self.voice_start(Gesture::SpaceHold);
-        self.voice.removed = removed;
-        self.voice.held = Some(now);
+        let v = &mut self.voice;
+        v.removed = removed;
+        v.held = Some(now);
+        v.interval = interval;
         out
     }
 
@@ -504,16 +693,30 @@ impl TuiState {
         };
         v.phase = VoicePhase::Arming;
         v.gesture = gesture;
+        v.run = None;
+        v.pressed = false;
         v.live.clear();
         v.since = None;
+        v.armed_at = Some(v.now);
         v.finishing = None;
         v.capped = false;
         v.send_at = None;
         v.queued.clear();
         v.removed = 0;
+        v.interval = Duration::ZERO;
         v.notice = (!v.told_first).then(|| FIRST_USE.to_owned());
         v.told_first = true;
         vec![VoiceOut::Start]
+    }
+
+    /// Puts back the spaces a Space hold took when the hold heard nothing.
+    fn voice_restore_spaces(&mut self, words: usize) {
+        let removed = std::mem::take(&mut self.voice.removed);
+        if words == 0 {
+            for _ in 0..removed {
+                self.draft.push(' ');
+            }
+        }
     }
 
     /// The recorder could not start: say why, put back any spaces the hold took, and let
@@ -521,9 +724,7 @@ impl TuiState {
     pub fn voice_start_failed(&mut self, line: String) {
         let v = &mut self.voice;
         v.phase = v.back.clone();
-        for _ in 0..std::mem::take(&mut v.removed) {
-            self.draft.push(' ');
-        }
+        self.voice_restore_spaces(0);
         let v = &mut self.voice;
         v.mode = VoiceMode::Off;
         if v.notice.as_deref() == Some(FIRST_USE) {
@@ -534,7 +735,8 @@ impl TuiState {
 
     fn voice_cancel(&mut self) -> Vec<VoiceOut> {
         let kept = std::mem::take(&mut self.voice.live);
-        self.voice_insert(&kept);
+        let words = self.voice_insert(&kept);
+        self.voice_restore_spaces(words);
         let v = &mut self.voice;
         v.phase = v.back.clone();
         v.since = None;
@@ -552,9 +754,12 @@ impl TuiState {
         vec![VoiceOut::Finish]
     }
 
-    /// Typing or a paste while listening pauses first and is applied after the words.
+    /// A paste while listening pauses first and is applied after the words. A paste never
+    /// counts toward a Space hold.
     pub fn voice_paste(&mut self, text: &str) -> Option<Vec<VoiceOut>> {
         let v = &mut self.voice;
+        v.run = None;
+        v.pressed = false;
         if !v.recording() {
             return None;
         }
@@ -563,6 +768,17 @@ impl TuiState {
             VoicePhase::Finishing => vec![],
             _ => self.voice_finish(),
         })
+    }
+
+    /// The loop was blocked for `stalled`: a Space hold's end is measured in time the loop
+    /// could read input, so a busy loop never reads as a released key.
+    pub fn voice_stall(&mut self, stalled: Duration) {
+        let v = &mut self.voice;
+        if v.hold_watched()
+            && let Some(held) = v.held.as_mut()
+        {
+            *held += stalled;
+        }
     }
 
     pub fn voice_event(&mut self, event: SpeechEvent, now: Instant) -> Vec<VoiceOut> {
@@ -580,7 +796,7 @@ impl TuiState {
                 vec![]
             }
             SpeechEvent::Preview(text) => {
-                v.live = text.trim().to_owned();
+                v.live = clean(&text).trim().to_owned();
                 vec![]
             }
             SpeechEvent::Final(text) => {
@@ -592,7 +808,9 @@ impl TuiState {
                     v.spoken += now.saturating_duration_since(s);
                 }
                 v.live.clear();
+                let (text, cut) = cap_piece(&clean(&text));
                 let words = self.voice_insert(&text);
+                self.voice_restore_spaces(words);
                 if words > 0 && self.editor != InputMode::Composer {
                     // The composer closed while the words were finishing: bring it back
                     // with them rather than lose them.
@@ -606,7 +824,9 @@ impl TuiState {
                     v.notice = None;
                 } else {
                     v.phase = VoicePhase::Paused;
-                    v.notice = Some(if v.capped && !v.told_cap {
+                    v.notice = Some(if cut {
+                        CUT.to_owned()
+                    } else if v.capped && !v.told_cap {
                         v.told_cap = true;
                         CAP_FIRST.to_owned()
                     } else if v.capped {
@@ -633,9 +853,14 @@ impl TuiState {
             v.spoken += v.now.saturating_duration_since(s);
         }
         let kept = std::mem::take(&mut v.live);
-        self.voice_insert(&kept);
+        let words = self.voice_insert(&kept);
+        self.voice_restore_spaces(words);
+        let message = clean(message);
         let (line, short) = if message.contains("Microphone access") {
-            (MIC_OFF.to_owned(), "Microphone access is off".to_owned())
+            (
+                mic_off(self.voice.terminal_app.as_deref()),
+                "Microphone access is off".to_owned(),
+            )
         } else {
             let line = message.trim().to_owned();
             let short = line.trim_end_matches('.').to_owned();
@@ -651,42 +876,64 @@ impl TuiState {
             v.mode = VoiceMode::Off;
             format!("{line} Voice is off; F2 tries again.")
         });
-        if self.editor != InputMode::Composer && !kept.trim().is_empty() {
+        if self.editor != InputMode::Composer && words > 0 {
             self.editor = InputMode::Composer;
         }
         out
     }
 
     /// Applies the keys that arrived while the words were finishing, in order. When Enter
-    /// was among them, the prompt is sent after the keys typed before it.
+    /// was among them, the prompt is sent with the keys typed before it, and the keys typed
+    /// after it are kept for the next prompt.
     fn voice_drain(&mut self, send_at: Option<usize>) -> Vec<VoiceOut> {
         let mut out = Vec::new();
         let queued: Vec<_> = self.voice.queued.drain(..).collect();
-        let count = queued.len();
-        for (i, item) in queued.into_iter().enumerate() {
-            if send_at == Some(i) {
-                self.voice_send(&mut out);
-            }
-            match item {
-                Queued::Paste(text) => self.paste_draft(&text),
-                Queued::Key(KeyCode::Char('z'), m)
-                    if m.contains(KeyModifiers::CONTROL) && !self.voice.undo.is_empty() =>
-                {
-                    self.voice_undo()
-                }
-                Queued::Key(code, m) => {
-                    if let Some(action) = self.handle_modified_key(code, m)
-                        && !matches!(action, TuiAction::Dispatch(_))
-                    {
-                        out.push(VoiceOut::Action(Box::new(action)));
-                    }
-                }
-            }
+        let split = send_at.map_or(queued.len(), |at| at.min(queued.len()));
+        let (before, after) = queued.split_at(split);
+        for item in before {
+            self.voice_apply(item, &mut out);
         }
-        if send_at.is_some_and(|at| at >= count) {
+        if send_at.is_some() {
             self.voice_send(&mut out);
         }
+        if after.is_empty() {
+            return out;
+        }
+        if out.iter().any(is_dispatch) {
+            let mut next = self.clone();
+            next.draft.clear();
+            next.voice.undo.clear();
+            let mut ignored = Vec::new();
+            for item in after {
+                next.voice_apply(item, &mut ignored);
+            }
+            if !next.draft.is_empty() {
+                self.voice.kept = Some((next.draft, false));
+            }
+        } else {
+            for item in after {
+                self.voice_apply(item, &mut out);
+            }
+        }
         out
+    }
+
+    fn voice_apply(&mut self, item: &Queued, out: &mut Vec<VoiceOut>) {
+        match item {
+            Queued::Paste(text) => self.paste_draft(text),
+            Queued::Key(KeyCode::Char('z'), m)
+                if m.contains(KeyModifiers::CONTROL) && !self.voice.undo.is_empty() =>
+            {
+                self.voice_undo()
+            }
+            Queued::Key(code, m) => {
+                if let Some(action) = self.handle_modified_key(*code, *m)
+                    && !matches!(action, TuiAction::Dispatch(_))
+                {
+                    out.push(VoiceOut::Action(Box::new(action)));
+                }
+            }
+        }
     }
 
     fn voice_send(&mut self, out: &mut Vec<VoiceOut>) {
@@ -698,6 +945,8 @@ impl TuiState {
             out.push(VoiceOut::Action(Box::new(TuiAction::Dispatch(
                 text.to_owned(),
             ))));
+            self.voice.undo.clear();
+            self.voice.dictated = false;
         }
     }
 
@@ -707,7 +956,9 @@ impl TuiState {
         if self.editor != InputMode::Composer {
             let v = &mut self.voice;
             v.notice = None;
-            v.warmup = None;
+            v.run = None;
+            v.pressed = false;
+            v.undo.clear();
             match v.phase {
                 VoicePhase::Paused | VoicePhase::Failed(_) => v.phase = VoicePhase::Idle,
                 VoicePhase::Arming | VoicePhase::Listening => out.extend(self.voice_finish()),
@@ -715,24 +966,24 @@ impl TuiState {
             }
         }
         let v = &mut self.voice;
-        if let Some(w) = v.warmup {
-            let limit = if w.count >= 2 {
-                REPEAT_GAP
-            } else {
-                FIRST_REPEAT_WAIT
-            };
-            if now.saturating_duration_since(w.last) > limit {
-                v.warmup = None;
-            }
+        if v.run
+            .as_ref()
+            .and_then(|r| r.times.last())
+            .is_some_and(|t| now.saturating_duration_since(*t) > FIRST_REPEAT_WAIT)
+        {
+            v.run = None;
         }
         let past = |t: Option<Instant>, d: Duration| {
             t.is_some_and(|t| now.saturating_duration_since(t) >= d)
         };
+        let gap = v.hold_gap();
         match v.phase {
-            VoicePhase::Arming | VoicePhase::Listening
-                if v.gesture == Gesture::SpaceHold && !v.releases && past(v.held, HOLD_END_GAP) =>
-            {
+            VoicePhase::Arming | VoicePhase::Listening if v.hold_watched() && past(v.held, gap) => {
                 out.extend(self.voice_finish())
+            }
+            VoicePhase::Arming if past(v.armed_at, ARMING_WAIT) => {
+                out.push(VoiceOut::Cancel);
+                out.extend(self.voice_fail(NO_START));
             }
             VoicePhase::Listening if past(v.since, PIECE_CAP) => {
                 v.capped = true;
@@ -740,20 +991,47 @@ impl TuiState {
             }
             VoicePhase::Finishing if past(v.finishing, FINISH_WAIT) => {
                 out.push(VoiceOut::Cancel);
-                out.extend(self.voice_fail("The recorder did not return its words in time."));
+                out.extend(self.voice_fail(NO_FINISH));
             }
             _ => {}
         }
         out
     }
 
-    /// Enter sent the draft: the recording, if one was paused, is over.
+    /// Enter sent the draft: the recording, if one was paused, is over, and its undo
+    /// history does not carry into the next prompt.
     pub fn voice_sent(&mut self) {
         let v = &mut self.voice;
         if matches!(v.phase, VoicePhase::Paused | VoicePhase::Failed(_)) {
             v.phase = VoicePhase::Idle;
         }
         v.notice = None;
+        v.undo.clear();
+        v.dictated = false;
+    }
+
+    /// The composer is closing with Escape. A draft that holds dictated words is kept and
+    /// comes back when the composer opens again.
+    pub(crate) fn voice_closing(&mut self) {
+        if self.voice.dictated && !self.draft.trim().is_empty() {
+            self.voice.kept = Some((std::mem::take(&mut self.draft), true));
+        }
+        self.voice.undo.clear();
+        self.voice.dictated = false;
+    }
+
+    /// The draft for a composer that is opening: one kept from before, or empty.
+    pub(crate) fn voice_reopen(&mut self) -> String {
+        match self.voice.kept.take() {
+            Some((draft, dictated)) => {
+                self.voice.dictated = dictated;
+                if !dictated {
+                    self.voice.notice = Some(LATE_KEYS.to_owned());
+                }
+                draft
+            }
+            None => String::new(),
+        }
     }
 
     pub(crate) fn voice_command(&mut self, command: Result<VoiceCommand, ()>) {
@@ -813,10 +1091,11 @@ impl TuiState {
         edit.push_str(words);
         let start = self.draft.len();
         self.draft.push_str(&edit);
-        let undo = &mut self.voice.undo;
-        undo.push((start, edit));
-        if undo.len() > UNDO_DEPTH {
-            undo.remove(0);
+        let v = &mut self.voice;
+        v.dictated = true;
+        v.undo.push((start, edit));
+        if v.undo.len() > UNDO_DEPTH {
+            v.undo.remove(0);
         }
         words.split_whitespace().count()
     }
@@ -833,13 +1112,18 @@ impl TuiState {
             "The dictated words were edited, so undo left them.".to_owned()
         });
     }
+}
 
-    fn cursor_after_words(&self) -> bool {
-        self.voice.undo.last().is_some_and(|(start, edit)| {
-            start + edit.len() == self.draft.len()
-                && self.draft.get(*start..) == Some(edit.as_str())
-        })
+/// At most [`PIECE_TEXT_CAP`] bytes, cut at a character boundary.
+fn cap_piece(text: &str) -> (String, bool) {
+    if text.len() <= PIECE_TEXT_CAP {
+        return (text.to_owned(), false);
     }
+    let mut end = PIECE_TEXT_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
 }
 
 #[cfg(test)]
@@ -866,6 +1150,18 @@ mod tests {
 
     fn ev(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
         KeyEvent::new_with_kind(code, KeyModifiers::empty(), kind)
+    }
+
+    /// What the caller does with a sent prompt: the composer closes and the draft goes.
+    fn accept(state: &mut TuiState) {
+        state.editor = InputMode::Normal;
+        state.draft.clear();
+    }
+
+    /// Opens the composer as the `composer.open` key does.
+    fn reopen(state: &mut TuiState) {
+        state.editor = InputMode::Composer;
+        state.draft = state.voice_reopen();
     }
 
     /// Feeds one key the way the run loop does and returns what was sent, if anything.
@@ -924,6 +1220,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Space presses at these offsets in milliseconds on a terminal without releases.
+    /// Returns whether listening started, and at which press.
+    fn spaces(state: &mut TuiState, t0: Instant, at: &[u64]) -> Option<usize> {
+        let mut started = None;
+        for (i, t) in at.iter().enumerate() {
+            let (outs, _) = tap(state, KeyCode::Char(' '), ms(t0, *t));
+            if outs.contains(&VoiceOut::Start) {
+                started.get_or_insert(i);
+            }
+        }
+        started
     }
 
     #[test]
@@ -988,10 +1297,13 @@ mod tests {
         let first = state.voice.notice.clone().unwrap();
         assert!(first.contains("on this Mac through the Vapor app"));
         assert!(first.contains("Escape pauses and keeps your words"));
+        assert!(first.contains("stays when the prompt closes"));
         assert!(first.contains("Enter sends") && first.contains("until you quit"));
         state.draft = "/voice tap".into();
         state.handle_key(KeyCode::Enter);
-        assert!(!state.voice.notice.clone().unwrap().contains(FIRST_USE));
+        let tap_line = state.voice.notice.clone().unwrap();
+        assert!(!tap_line.contains(FIRST_USE));
+        assert!(tap_line.contains("on an empty prompt"));
         let mut f2 = composer(VoiceMode::Off);
         tap(&mut f2, KeyCode::F(2), Instant::now());
         assert_eq!(f2.voice.notice.as_deref(), Some(FIRST_USE));
@@ -1080,7 +1392,10 @@ mod tests {
         assert_eq!(state.draft, "fix  ");
         let (outs, _) = feed(&mut state, space(KeyEventKind::Repeat), ms(t0, 900), true);
         assert_eq!(outs, vec![VoiceOut::Start]);
-        assert_eq!(state.draft, "fix ", "the hold's space is removed");
+        assert_eq!(
+            state.draft, "fix ",
+            "only this hold's space is removed, not the earlier one"
+        );
         assert!(state.voice.warming());
         state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 950));
         feed(&mut state, space(KeyEventKind::Repeat), ms(t0, 990), true);
@@ -1105,43 +1420,125 @@ mod tests {
     }
 
     #[test]
-    fn a_held_space_without_release_events_is_read_from_repeat_timing() {
+    fn a_held_space_without_release_events_is_a_steady_run_of_repeats() {
+        let t0 = Instant::now();
+        // Typing: irregular gaps, however many spaces, type and never listen.
+        let mut state = composer(VoiceMode::Hold);
+        type_text(&mut state, "go", t0);
+        assert_eq!(spaces(&mut state, t0, &[0, 120, 300, 390, 560, 800]), None);
+        assert_eq!(state.draft, "go      ");
+        // A press, the first-repeat delay, and three repeats are not yet a hold: four
+        // repeats with three agreeing gaps are.
+        let mut state = composer(VoiceMode::Hold);
+        type_text(&mut state, "go ", t0);
+        assert_eq!(spaces(&mut state, t0, &[5_000, 5_400, 5_430, 5_460]), None);
+        assert_eq!(state.draft, "go     ");
+        assert_eq!(spaces(&mut state, t0, &[5_490]), Some(0));
+        assert_eq!(
+            state.draft, "go ",
+            "the hold's own spaces come out; the one typed before stays"
+        );
+        // Repeats while listening type nothing; the hold ends after the gap.
+        state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 5_470));
+        let mut last = 5_490;
+        for _ in 0..20 {
+            last += 30;
+            tap(&mut state, KeyCode::Char(' '), ms(t0, last));
+        }
+        assert_eq!(state.draft, "go ");
+        let end = HOLD_END_GAP.as_millis() as u64;
+        assert!(state.voice_tick(ms(t0, last + end - 1)).is_empty());
+        assert_eq!(state.voice.deadline(), Some(ms(t0, last + end)));
+        assert_eq!(state.voice_tick(ms(t0, last + end)), vec![VoiceOut::Finish]);
+        // Nothing heard: the spaces the hold took come back.
+        state.voice_event(SpeechEvent::Final(String::new()), ms(t0, last + end + 50));
+        assert_eq!(state.draft, "go     ");
+        // Every rate in range reads as a hold: slow repeats too, with a longer end gap.
+        for interval in [20, 83, 300, 600] {
+            let mut state = composer(VoiceMode::Hold);
+            let at: Vec<u64> = std::iter::once(0)
+                .chain((0..HOLD_RUN as u64).map(|i| interval * 2 + i * interval))
+                .collect();
+            assert_eq!(spaces(&mut state, t0, &at), Some(4), "{interval} ms");
+            assert_eq!(state.draft, "");
+            let last = *at.last().unwrap();
+            assert!(state.voice_tick(ms(t0, last + interval * 2 - 1)).is_empty());
+        }
+        // Gaps faster than any key repeat (a burst) or slower are typing.
+        for gap in [5, 700] {
+            let mut state = composer(VoiceMode::Hold);
+            let at: Vec<u64> = (0..6).map(|i| i * gap).collect();
+            assert_eq!(spaces(&mut state, t0, &at), None, "{gap} ms");
+        }
+    }
+
+    #[test]
+    fn keep_holding_shows_only_once_the_run_is_steady() {
         let t0 = Instant::now();
         let mut state = composer(VoiceMode::Hold);
-        tap(&mut state, KeyCode::Char(' '), t0);
-        assert_eq!(state.draft, " ", "a single tap types a space");
-        assert!(state.voice_tick(ms(t0, 10_000)).is_empty());
-        // Two repeats further apart than REPEAT_GAP are typing, not a hold.
-        let t1 = ms(t0, 20_000);
-        tap(&mut state, KeyCode::Char(' '), t1);
-        tap(&mut state, KeyCode::Char(' '), ms(t1, 400));
-        assert!(
-            state.voice.warming(),
-            "keep holding… after the first repeat"
-        );
-        let gap = REPEAT_GAP.as_millis() as u64;
-        tap(&mut state, KeyCode::Char(' '), ms(t1, 400 + gap + 1));
-        assert_eq!(state.draft, "    ");
-        assert_eq!(state.voice.phase, VoicePhase::Idle);
-        // System delay, then repeats within REPEAT_GAP: the typed spaces come out.
-        let t2 = ms(t0, 40_000);
-        state.draft = "go".into();
-        tap(&mut state, KeyCode::Char(' '), t2);
-        tap(&mut state, KeyCode::Char(' '), ms(t2, 500));
-        assert_eq!(state.draft, "go  ");
-        let (outs, _) = tap(&mut state, KeyCode::Char(' '), ms(t2, 500 + gap));
-        assert_eq!(outs, vec![VoiceOut::Start]);
-        assert_eq!(state.draft, "go");
-        state.voice_event(SpeechEvent::Recording(String::new()), ms(t2, 600));
-        for i in 1..=20 {
-            tap(&mut state, KeyCode::Char(' '), ms(t2, 500 + gap + 30 * i));
+        for (i, t) in [0u64, 180, 260, 470, 540, 800, 850, 1_100]
+            .iter()
+            .enumerate()
+        {
+            tap(&mut state, KeyCode::Char(' '), ms(t0, *t));
+            state.voice.now = ms(t0, *t);
+            assert!(!state.voice.warming(), "typing flickered at press {i}");
         }
-        assert_eq!(state.draft, "go", "repeats while holding type nothing");
-        let last = 500 + gap + 600;
-        let end = HOLD_END_GAP.as_millis() as u64;
-        assert!(state.voice_tick(ms(t2, last + end - 1)).is_empty());
-        assert_eq!(state.voice.deadline(), Some(ms(t2, last + end)));
-        assert_eq!(state.voice_tick(ms(t2, last + end)), vec![VoiceOut::Finish]);
+        let mut state = composer(VoiceMode::Hold);
+        spaces(&mut state, t0, &[0, 400, 450]);
+        state.voice.now = ms(t0, 450);
+        assert!(!state.voice.warming(), "one gap is not a rate");
+        spaces(&mut state, t0, &[500]);
+        state.voice.now = ms(t0, 500);
+        assert!(state.voice.warming(), "two steady gaps: keep holding…");
+        state.voice_tick(ms(t0, 500 + REPEAT_MAX.as_millis() as u64 + 1));
+        assert!(!state.voice.warming(), "and it goes when the repeats stop");
+    }
+
+    #[test]
+    fn a_paste_never_counts_toward_a_hold() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Hold);
+        spaces(&mut state, t0, &[0, 400, 430, 460]);
+        assert!(state.voice_paste("   ").is_none());
+        state.paste_draft("   ");
+        assert_eq!(spaces(&mut state, t0, &[490, 520]), None);
+        assert_eq!(state.draft, "         ", "every space stays typed");
+    }
+
+    #[test]
+    fn a_terminal_that_never_shows_a_hold_says_once_that_f2_works() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Hold);
+        let at: Vec<u64> = (0..HINT_RUN as u64)
+            .map(|i| i * i * 37 % 701 + i * 800)
+            .collect();
+        assert_eq!(spaces(&mut state, t0, &at), None);
+        assert_eq!(state.voice.notice.as_deref(), Some(NO_HOLD));
+        type_text(&mut state, "x", ms(t0, 20_000));
+        let more: Vec<u64> = (0..HINT_RUN as u64).map(|i| 30_000 + i * 900).collect();
+        spaces(&mut state, t0, &more);
+        assert_eq!(state.voice.notice, None, "said once");
+    }
+
+    #[test]
+    fn a_busy_loop_never_reads_as_a_released_space() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Hold);
+        assert_eq!(spaces(&mut state, t0, &[0, 400, 430, 460, 490]), Some(4));
+        state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 495));
+        // The loop is blocked for three seconds; the held key's repeats wait in the terminal.
+        state.voice_stall(Duration::from_secs(3));
+        assert!(state.voice_tick(ms(t0, 3_460)).is_empty());
+        // The run loop reads every pending repeat before it lets time end the hold.
+        for t in [3_461, 3_462, 3_463] {
+            tap(&mut state, KeyCode::Char(' '), ms(t0, t));
+        }
+        assert!(state.voice_tick(ms(t0, 3_470)).is_empty());
+        assert_eq!(state.voice.phase, VoicePhase::Listening);
+        assert_eq!(state.draft, "");
+        let end = 3_463 + HOLD_END_GAP.as_millis() as u64;
+        assert_eq!(state.voice_tick(ms(t0, end)), vec![VoiceOut::Finish]);
     }
 
     #[test]
@@ -1200,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn tap_mode_starts_on_an_empty_prompt_and_the_next_tap_pauses() {
+    fn tap_mode_starts_only_on_an_empty_prompt_and_f2_resumes_mid_draft() {
         let t0 = Instant::now();
         let mut state = composer(VoiceMode::Tap);
         assert_eq!(
@@ -1214,18 +1611,28 @@ mod tests {
         );
         state.voice_event(SpeechEvent::Final("hello".into()), ms(t0, 3_100));
         assert_eq!(state.draft, "hello", "Space never typed while it talked");
-        // Right after the inserted words, Space talks again; elsewhere it types.
+        // With words in the prompt Space types, even right after them.
+        assert!(
+            tap(&mut state, KeyCode::Char(' '), ms(t0, 4_000))
+                .0
+                .is_empty()
+        );
+        assert_eq!(state.draft, "hello ");
+        assert_eq!(state.voice.phase, VoicePhase::Paused);
+        // F2 resumes mid-draft.
         assert_eq!(
-            tap(&mut state, KeyCode::Char(' '), ms(t0, 4_000)).0,
+            tap(&mut state, KeyCode::F(2), ms(t0, 5_000)).0,
             vec![VoiceOut::Start]
         );
-        state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 4_000));
-        tap(&mut state, KeyCode::Char(' '), ms(t0, 5_000));
-        state.voice_event(SpeechEvent::Final("world".into()), ms(t0, 5_100));
-        type_text(&mut state, "!", ms(t0, 6_000));
-        tap(&mut state, KeyCode::Char(' '), ms(t0, 6_100));
-        assert_eq!(state.draft, "hello world! ");
-        assert_eq!(state.voice.phase, VoicePhase::Paused);
+        state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 5_000));
+        assert_eq!(
+            tap(&mut state, KeyCode::Char(' '), ms(t0, 6_000)).0,
+            vec![VoiceOut::Finish],
+            "Space pauses a listening tap mode wherever the prompt is"
+        );
+        state.voice_event(SpeechEvent::Final("world".into()), ms(t0, 6_100));
+        type_text(&mut state, "!", ms(t0, 7_000));
+        assert_eq!(state.draft, "hello world!");
     }
 
     #[test]
@@ -1257,7 +1664,7 @@ mod tests {
             assert_eq!(
                 state.editor,
                 InputMode::Composer,
-                "Escape does not close the composer"
+                "Escape while listening pauses; it does not close the composer"
             );
             assert!(!state.should_quit);
             state.voice_event(SpeechEvent::Final("the tests".into()), ms(t0, 200));
@@ -1271,6 +1678,39 @@ mod tests {
     }
 
     #[test]
+    fn escape_on_a_dictated_draft_closes_the_composer_and_keeps_the_draft() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Off);
+        type_text(&mut state, "Check", t0);
+        listen(&mut state, t0);
+        tap(&mut state, KeyCode::Esc, ms(t0, 500));
+        state.voice_event(SpeechEvent::Final("the logs".into()), ms(t0, 600));
+        assert_eq!(state.editor, InputMode::Composer, "the first Escape paused");
+        tap(&mut state, KeyCode::Esc, ms(t0, 700));
+        assert_eq!(
+            state.editor,
+            InputMode::Normal,
+            "the second closes as before"
+        );
+        assert!(state.voice_tick(ms(t0, 800)).is_empty());
+        reopen(&mut state);
+        assert_eq!(state.draft, "Check the logs");
+        // A draft with no dictated words is cleared on Escape as before.
+        tap(&mut state, KeyCode::Esc, ms(t0, 900));
+        reopen(&mut state);
+        assert_eq!(
+            state.draft, "Check the logs",
+            "still dictated after reopening"
+        );
+        state.draft = "typed only".into();
+        let mut typed = composer(VoiceMode::Off);
+        typed.draft = "typed only".into();
+        tap(&mut typed, KeyCode::Esc, t0);
+        reopen(&mut typed);
+        assert_eq!(typed.draft, "");
+    }
+
+    #[test]
     fn enter_while_listening_sends_once_the_words_are_in() {
         let t0 = Instant::now();
         let mut state = composer(VoiceMode::Off);
@@ -1280,7 +1720,7 @@ mod tests {
         let (outs, action) = tap(&mut state, KeyCode::Enter, ms(t0, 20));
         assert!(sent(&outs).is_empty() && action.is_none());
         assert_eq!(state.voice.phase, VoicePhase::Finishing);
-        type_text(&mut state, "late", ms(t0, 30));
+        assert!(state.voice.send_armed());
         let outs = state.voice_event(SpeechEvent::Final("ship it".into()), ms(t0, 40));
         assert_eq!(sent(&outs), vec!["Please ship it,".to_owned()]);
         // A recorder that fails after Enter sends nothing.
@@ -1294,6 +1734,130 @@ mod tests {
         assert_eq!(
             state.voice.phase,
             VoicePhase::Failed("Recognition failed".into())
+        );
+    }
+
+    #[test]
+    fn keys_typed_after_enter_wait_for_the_next_prompt_in_order() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Off);
+        type_text(&mut state, "Deploy", t0);
+        listen(&mut state, t0);
+        tap(&mut state, KeyCode::Enter, ms(t0, 20));
+        type_text(&mut state, "and", ms(t0, 30));
+        state.voice_paste(" then");
+        type_text(&mut state, " test", ms(t0, 35));
+        let outs = state.voice_event(SpeechEvent::Final("it".into()), ms(t0, 40));
+        assert_eq!(sent(&outs), vec!["Deploy it".to_owned()]);
+        accept(&mut state);
+        state.voice_tick(ms(t0, 50));
+        reopen(&mut state);
+        assert_eq!(state.draft, "and then test");
+        assert_eq!(state.voice.notice.as_deref(), Some(LATE_KEYS));
+        let undo = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            state.voice_key(undo, ms(t0, 60), false),
+            VoiceStep::Pass,
+            "the sent prompt's undo history is gone"
+        );
+        assert_eq!(state.draft, "and then test");
+    }
+
+    #[test]
+    fn undo_history_ends_with_the_prompt_it_belongs_to() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Off);
+        listen(&mut state, t0);
+        tap(&mut state, KeyCode::F(2), ms(t0, 500));
+        state.voice_event(SpeechEvent::Final("first prompt".into()), ms(t0, 600));
+        let (_, action) = tap(&mut state, KeyCode::Enter, ms(t0, 700));
+        assert_eq!(action, Some(TuiAction::Dispatch("first prompt".into())));
+        accept(&mut state);
+        reopen(&mut state);
+        type_text(&mut state, "first prompt", ms(t0, 800));
+        let undo = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.voice_key(undo, ms(t0, 900), false), VoiceStep::Pass);
+        assert_eq!(
+            state.draft, "first prompt",
+            "nothing of the new prompt is undone"
+        );
+    }
+
+    #[test]
+    fn helper_text_is_cleaned_and_capped_before_the_prompt_or_the_screen() {
+        assert_eq!(clean("a\u{1b}[31mred\u{1b}[0m b"), "ared b");
+        assert_eq!(
+            clean("x\u{1b}]8;;https://e.test\u{7}link\u{1b}]8;;\u{1b}\\y"),
+            "xlinky"
+        );
+        assert_eq!(clean("one\ntwo\r\tthree\u{7}\u{0}\u{9b}"), "one two  three");
+        assert_eq!(clean("看\u{200b}这个"), "看\u{200b}这个");
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Off);
+        listen(&mut state, t0);
+        state.voice_event(SpeechEvent::Preview("\u{1b}[2Jwiped".into()), t0);
+        assert_eq!(state.voice.live, "wiped");
+        tap(&mut state, KeyCode::F(2), ms(t0, 100));
+        let long = format!("{}é", "w".repeat(PIECE_TEXT_CAP - 1));
+        state.voice_event(SpeechEvent::Final(format!("\u{1b}[1m{long}")), ms(t0, 200));
+        assert_eq!(
+            state.draft.len(),
+            PIECE_TEXT_CAP - 1,
+            "cut at a character boundary"
+        );
+        assert!(!state.draft.contains('\u{1b}'));
+        assert_eq!(state.voice.notice.as_deref(), Some(CUT));
+        let mut failed = composer(VoiceMode::Off);
+        listen(&mut failed, t0);
+        failed.voice_event(SpeechEvent::Error("Bad\u{1b}[5m news.".into()), t0);
+        assert_eq!(failed.voice.phase, VoicePhase::Failed("Bad news".into()));
+    }
+
+    #[test]
+    fn a_recorder_that_never_starts_listening_fails_after_ten_seconds() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Hold);
+        assert_eq!(tap(&mut state, KeyCode::F(2), t0).0, vec![VoiceOut::Start]);
+        let wait = ARMING_WAIT.as_millis() as u64;
+        assert_eq!(state.voice.deadline(), Some(ms(t0, wait)));
+        assert!(state.voice_tick(ms(t0, wait - 1)).is_empty());
+        assert_eq!(state.voice_tick(ms(t0, wait)), vec![VoiceOut::Cancel]);
+        assert_eq!(
+            state.voice.phase,
+            VoicePhase::Failed("The recorder did not start listening within 10 seconds".into())
+        );
+        assert!(
+            state
+                .voice
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("The recorder did not start listening within 10 seconds.")
+        );
+    }
+
+    #[test]
+    fn the_microphone_line_names_the_terminal_when_it_is_known() {
+        assert_eq!(terminal_app("iTerm.app"), Some("iTerm2"));
+        assert_eq!(terminal_app("Apple_Terminal"), Some("Terminal"));
+        assert_eq!(terminal_app("something-new"), None);
+        assert!(mic_off(Some("iTerm2")).contains("Turn it on for iTerm2 in System Settings"));
+        assert!(mic_off(None).contains("for your terminal app"));
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Off);
+        state.voice.terminal_app = Some("Terminal".into());
+        listen(&mut state, t0);
+        state.voice_event(
+            SpeechEvent::Error("Microphone access is required for dictation.".into()),
+            t0,
+        );
+        assert!(
+            state
+                .voice
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Turn it on for Terminal")
         );
     }
 
@@ -1403,15 +1967,21 @@ mod tests {
         Key(u8, u8, bool),
         Heard(u8),
         Wait(u16),
+        /// The next start of the recorder fails, as a missing app would.
         StartFails,
+        Paste,
+        /// The composer closes and opens again.
+        Reopen,
     }
 
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
-            6 => (0u8..10, 0u8..3, any::<bool>()).prop_map(|(k, kind, r)| Step::Key(k, kind, r)),
+            8 => (0u8..10, 0u8..3, any::<bool>()).prop_map(|(k, kind, r)| Step::Key(k, kind, r)),
             3 => (0u8..5).prop_map(Step::Heard),
             2 => (0u16..3_000).prop_map(Step::Wait),
             1 => Just(Step::StartFails),
+            1 => Just(Step::Paste),
+            1 => Just(Step::Reopen),
         ]
     }
 
@@ -1429,36 +1999,44 @@ mod tests {
         KeyEvent::new(code, mods)
     }
 
+    /// A gap between Space presses: steady key-repeat rates, typing, and bursts.
+    fn gap() -> impl Strategy<Value = (u64, u8)> {
+        prop_oneof![
+            (20u64..=600, 0u8..=4),
+            (1u64..2_500, Just(0u8)),
+            (0u64..20, Just(0u8)),
+        ]
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(192))]
 
-        /// spec: no voice gesture sends a prompt; only Enter does.
+        /// spec: no voice gesture sends a prompt; only Enter does, at the Enter itself or
+        /// when the words it waited for arrive. Each run sends at most what it typed.
         #[test]
         fn no_input_sequence_sends_the_prompt_without_enter(
             mode in prop_oneof![Just(VoiceMode::Off), Just(VoiceMode::Hold), Just(VoiceMode::Tap)],
-            steps in prop::collection::vec(step(), 0..60),
+            steps in prop::collection::vec(step(), 0..80),
+            gaps in prop::collection::vec(1u64..400, 80),
         ) {
             let t0 = Instant::now();
             let mut now = t0;
             let mut state = composer(mode);
             let mut running = false;
+            let mut fail_next = false;
             let mut heard = 0u32;
-            let mut enters = 0usize;
-            for step in steps {
+            for (i, step) in steps.into_iter().enumerate() {
                 let mut outs = Vec::new();
                 let mut action = None;
+                let armed = state.voice.send_armed();
+                let mut enter = false;
                 match step {
                     Step::Key(k, kind, releases) => {
                         let mut key = key_of(k);
                         key.kind = [KeyEventKind::Press, KeyEventKind::Repeat, KeyEventKind::Release][kind as usize];
-                        if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
-                            enters += 1;
-                        }
-                        now += Duration::from_millis(40);
+                        enter = key.code == KeyCode::Enter && key.kind == KeyEventKind::Press;
+                        now += Duration::from_millis(gaps[i]);
                         (outs, action) = feed(&mut state, key, now, releases);
-                        if state.editor != InputMode::Composer {
-                            state.editor = InputMode::Composer;
-                        }
                     }
                     Step::Heard(kind) if running => {
                         heard += 1;
@@ -1478,26 +2056,140 @@ mod tests {
                         now += Duration::from_millis(u64::from(gap));
                         outs = state.voice_tick(now);
                     }
-                    Step::StartFails => {}
+                    Step::StartFails => fail_next = true,
+                    Step::Paste => {
+                        if let Some(o) = state.voice_paste("pasted ") {
+                            outs = o;
+                        } else {
+                            state.paste_draft("pasted ");
+                        }
+                    }
+                    Step::Reopen => {
+                        if state.editor == InputMode::Composer {
+                            tap(&mut state, KeyCode::Esc, now);
+                        }
+                        outs.extend(state.voice_tick(now));
+                        if state.editor != InputMode::Composer {
+                            reopen(&mut state);
+                        }
+                    }
                 }
                 for out in &outs {
                     match out {
-                        VoiceOut::Start if matches!(step, Step::StartFails) => {}
+                        VoiceOut::Start if fail_next => {
+                            fail_next = false;
+                            running = false;
+                            state.voice_start_failed(NO_APP.into());
+                            prop_assert!(!state.voice.recording());
+                            prop_assert_eq!(state.voice.mode, VoiceMode::Off);
+                        }
                         VoiceOut::Start => running = true,
                         VoiceOut::Cancel => running = false,
                         _ => {}
                     }
                 }
-                if outs.contains(&VoiceOut::Start) && heard % 5 == 4 {
-                    running = false;
-                    state.voice_start_failed(NO_APP.into());
+                let texts: Vec<String> = sent(&outs)
+                    .into_iter()
+                    .chain(match &action {
+                        Some(TuiAction::Dispatch(text)) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                prop_assert!(texts.len() <= 1);
+                if let Some(text) = texts.first() {
+                    prop_assert!(
+                        enter || armed,
+                        "sent {:?} without Enter at step {}", text, i
+                    );
+                    prop_assert!(!text.trim().is_empty());
+                    accept(&mut state);
+                    outs = state.voice_tick(now);
+                    if outs.contains(&VoiceOut::Finish) {
+                        running = true;
+                    }
+                    reopen(&mut state);
                 }
-                let sends = sent(&outs).len() + usize::from(matches!(action, Some(TuiAction::Dispatch(_))));
-                if sends > 0 {
-                    prop_assert!(enters > 0, "sent without Enter: {:?}", state.voice.phase);
-                    enters = 0;
+                if state.editor != InputMode::Composer {
+                    reopen(&mut state);
                 }
-                prop_assert!(sends <= 1);
+                prop_assert!(!state.draft.contains('\x1b'), "an escape reached the draft");
+            }
+        }
+
+        /// spec: on a terminal without release events, a timed run of Space presses either
+        /// typed every space, or was a hold that removed exactly its own spaces (never one
+        /// typed before it) and added the words; a hold that heard nothing puts them back.
+        #[test]
+        fn a_space_run_types_its_spaces_or_trades_only_its_own_for_words(
+            prefix in "[ab ]{0,6}",
+            typed in prop::collection::vec(700u64..1_500, 0..4),
+            hold in prop::option::of((21u64..=570, 1u64..2_000, 3usize..12, 0u8..=5)),
+            noise in prop::collection::vec(gap(), 0..12),
+            words in prop_oneof![Just(String::new()), "zq[0-9]{1,3}( zq[0-9])?"],
+        ) {
+            let t0 = Instant::now();
+            let mut state = composer(VoiceMode::Off);
+            state.draft = prefix.clone();
+            state.voice.mode = VoiceMode::Hold;
+            // Typed spaces far apart, then perhaps a held Space: a press, the system's
+            // first-repeat delay (longer than the repeat), and repeats with jitter.
+            let mut at = vec![];
+            let mut t = 0;
+            for g in &typed {
+                at.push(t);
+                t += g;
+            }
+            let mut held_from = at.len();
+            let mut expect_hold = false;
+            if let Some((interval, extra, repeats, jitter)) = hold {
+                let delay = interval + interval * 3 / 10 + extra;
+                expect_hold = repeats >= HOLD_RUN;
+                // A delay longer than any system's first-repeat delay leaves the press typed.
+                held_from += usize::from(delay > FIRST_REPEAT_WAIT.as_millis() as u64);
+                at.push(t);
+                t += delay;
+                for r in 0..repeats {
+                    at.push(t);
+                    let wobble = interval * u64::from(jitter) / 100;
+                    t += if r % 2 == 0 { interval + wobble } else { interval - wobble };
+                }
+            } else {
+                for (g, _) in &noise {
+                    at.push(t);
+                    t += g;
+                }
+            }
+            let started = spaces(&mut state, t0, &at);
+            let n = at.len();
+            if started.is_some() {
+                state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, t));
+                state.voice_tick(ms(t0, t + 2_000));
+                prop_assert_eq!(&state.voice.phase, &VoicePhase::Finishing);
+                state.voice_event(SpeechEvent::Final(words.clone()), ms(t0, t + 2_100));
+            }
+            match started {
+                None => {
+                    prop_assert!(!expect_hold, "a steady hold was missed");
+                    prop_assert_eq!(&state.draft, &format!("{prefix}{}", " ".repeat(n)));
+                }
+                Some(at_press) => {
+                    // The draft is the prefix, the spaces typed before the hold, and the
+                    // words with the one space the insertion adds after a word.
+                    let draft_for = |j: usize| {
+                        let base = format!("{prefix}{}", " ".repeat(j));
+                        let sep = if !words.is_empty() && base.chars().last().is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+                        format!("{base}{sep}{words}")
+                    };
+                    prop_assert!(
+                        (0..=at_press).any(|j| state.draft == draft_for(j)),
+                        "an earlier character went: {:?}", state.draft
+                    );
+                    if words.is_empty() {
+                        prop_assert_eq!(&state.draft, &draft_for(at_press), "the hold's spaces come back");
+                    } else if hold.is_some() {
+                        prop_assert_eq!(&state.draft, &draft_for(held_from), "exactly the hold's own spaces went");
+                    }
+                }
             }
         }
 
