@@ -14,9 +14,11 @@ A heuristic over the text. It fails:
   with permissions taken from another file's metadata;
 - in test code only, `fs::copy`, which writes the destination in the test process and
   keeps the source's mode (tests use `vapor_test_support::copy_executable`), and `chmod`
-  run as a command. Test code is a file under `tests/` or `benches/`, the test support
-  crate, and the lines of any other file from its first `#[cfg(test)]` or
-  `#[cfg(all(test` on, where Rust code keeps its test module.
+  run as a command. Test code is a file under a `tests/` or `benches/` folder (a test
+  module's own folder included), a file named `tests.rs`, the test support crate, and
+  the lines of any other file from the first `#[cfg(test)]` or `#[cfg(all(test` that
+  opens a module (`mod name {`), where Rust code keeps its test module. A `#[cfg(test)]`
+  on anything else, such as a test-only function or field, does not start test code.
 Lines that make folders are skipped, and so is `plugin_scaffold.rs`, which writes a
 plugin's files for a person and runs none.
 
@@ -37,15 +39,23 @@ CHMOD = re.compile(r'"chmod"')
 WINDOW = 40
 CONSTANT = re.compile(r"\bconst\s+(\w+)\s*:\s*\w+\s*=\s*((?:0o|0x|0b)?[0-9a-fA-F_]+)\s*;")
 FOLDER = re.compile(r"\bDirBuilder\b|\bcreate_dir")
-TEST_FILE = re.compile(r"(^|/)(tests|benches)/|^crates/vapor-test-support/")
+TEST_FILE = re.compile(r"(^|/)(tests|benches)/|(^|/)tests\.rs$|^crates/vapor-test-support/")
 TEST_START = re.compile(r"^\s*#\[cfg\((test|all\(test)\b")
+ATTRIBUTE_OR_COMMENT = re.compile(r"^\s*(#\[|//|$)")
+OPENS_MODULE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{")
 
 
 def test_code_from(path, lines):
     """The index of the first line of test code in a file, or its length when it has none."""
     if TEST_FILE.search(path):
         return 0
-    return next((i for i, line in enumerate(lines) if TEST_START.search(line)), len(lines))
+    for i, line in enumerate(lines):
+        if not TEST_START.search(line):
+            continue
+        item = next((l for l in lines[i + 1:] if not ATTRIBUTE_OR_COMMENT.match(l)), "")
+        if OPENS_MODULE.match(item):
+            return i
+    return len(lines)
 
 
 def executable(arg, constants):
