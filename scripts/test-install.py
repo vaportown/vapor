@@ -51,9 +51,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
     # Release archives ship stripped binaries. Exercise the real executable and
     # its leases while avoiding repeated packaging of test-only symbol tables.
     shipped_daemon = payload / "vapord"
-    shutil.copy2(daemon_binary, shipped_daemon)
     if sys.platform.startswith("linux") and cli_binary is None:
-        subprocess.run(["strip", "--strip-all", str(shipped_daemon)], check=True)
+        # Strip straight into the payload: a copy of the debug binary first cost a
+        # read and a write of all its symbol tables.
+        subprocess.run(["strip", "--strip-all", "-o", str(shipped_daemon), str(daemon_binary)], check=True)
+        shipped_daemon.chmod(0o755)
+    else:
+        shutil.copy2(daemon_binary, shipped_daemon)
     shutil.copy2(shipped_daemon, installed / "vapord")
     executable(installed / "vapor", "#!/bin/sh\nprintf 'previous CLI\\n'\n")
     if cli_binary:

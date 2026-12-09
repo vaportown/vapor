@@ -220,13 +220,36 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
     let mut forge_errors = 0;
     let mut pushes = 0;
     let mut kinds = std::collections::BTreeMap::new();
-    for seed in 0..400u64 {
-        let faults = if seed % 4 == 0 {
-            LandingFaults::none()
-        } else {
-            LandingFaults::aggressive()
-        };
-        let report = run_landing_seed(seed, faults);
+    // The seeds are independent, so they run on several threads, as in
+    // dst_100_seeds_fast; one thread was the longest test in this binary.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4) as u64;
+    let reports: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                s.spawn(move || {
+                    (worker..400)
+                        .step_by(workers as usize)
+                        .map(|seed| {
+                            let faults = if seed % 4 == 0 {
+                                LandingFaults::none()
+                            } else {
+                                LandingFaults::aggressive()
+                            };
+                            (seed, run_landing_seed(seed, faults))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("landing seed worker panicked"))
+            .collect()
+    });
+    assert_eq!(reports.len(), 400);
+    for (seed, report) in reports {
         match report.final_phase {
             LandingPhase::Merged => {
                 merged += 1;

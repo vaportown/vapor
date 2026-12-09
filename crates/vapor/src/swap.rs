@@ -3041,20 +3041,21 @@ fi
         );
         write_script(
             &home.join("agy"),
-            r#"#!/usr/bin/env python3
-import os, signal, sys, termios
-if sys.argv[1] == "models":
-    print("gemini-22-neon-xhigh\tNeon\ngemini-22-carbon-high\tCarbon")
-else:
-    signal.alarm(4)
-    attrs = termios.tcgetattr(0)
-    attrs[3] &= ~termios.ECHO
-    termios.tcsetattr(0, termios.TCSANOW, attrs)
-    with open(os.path.join(os.environ["HOME"],"actual-agy"),"w") as f:
-        f.write("\n".join(sys.argv[1:]))
-    sys.stdout.buffer.write(open(os.path.join(os.environ["HOME"],"ready.frame"),"rb").read())
-    sys.stdout.flush()
-    sys.exit(0 if "json" in sys.stdin.readline() else 1)
+            // A shell script: a Python one cost an interpreter start inside the
+            // session's three-second admission wait.
+            r#"#!/bin/sh
+if [ "$1" = models ]; then
+    printf 'gemini-22-neon-xhigh\tNeon\ngemini-22-carbon-high\tCarbon\n'
+    exit 0
+fi
+( sleep 4; kill -KILL $$ ) </dev/null >/dev/null 2>&1 &
+watchdog=$!
+trap 'kill $watchdog 2>/dev/null' EXIT
+stty -echo
+printf '%s\n' "$@" > "$HOME/actual-agy"
+cat "$HOME/ready.frame"
+IFS= read -r line
+case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
 "#,
         );
         let store = LocalPoolStore::in_memory();

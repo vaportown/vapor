@@ -1432,28 +1432,38 @@ mod tests {
     #[test]
     fn onboarding_missing_limits_id_retains_subject_but_conflicting_id_declines() {
         let dir = unique_temp_dir("onboard-subject");
+        // A shell script, not Python: the test starts it three times, and on a loaded
+        // runner a Python start alone outlasted the deadline. Requests arrive as compact
+        // JSON with sorted keys, so `id` comes first and `params` last. An `account/read`
+        // that asks for a token refresh ends the mock, which fails the lookup.
         let bin = write_mock_codex(
             &dir,
             "fake-codex",
-            r#"#!/usr/bin/env python3
-import json, pathlib, sys
-for line in sys.stdin:
-    msg=json.loads(line)
-    if 'id' not in msg: continue
-    kind=msg.get('method')
-    if kind=='initialize': out={}
-    elif kind=='account/read':
-        assert msg['params']['refreshToken'] is False
-        out={'account':{'type':'chatgpt','email':'test@example.test','accountId':'expected'}}
-    elif kind=='account/rateLimits/read':
-        if pathlib.Path('notify').exists():
-            print(json.dumps({'method':'account/updated','params':{}}), flush=True)
-        out={'accountId':'conflict'} if pathlib.Path('conflict').exists() else ({'accountId':'expected'} if pathlib.Path('notify').exists() else {'rateLimits': {}})
-    else: break
-    print(json.dumps({'id':msg['id'],'result':out}), flush=True)
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read","params":{"refreshToken":false}}') out='{"account":{"type":"chatgpt","email":"test@example.test","accountId":"expected"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        out='{"rateLimits":{}}'
+        if [ -f notify ]; then
+            echo '{"method":"account/updated","params":{}}'
+            out='{"accountId":"expected"}'
+        fi
+        [ -f conflict ] && out='{"accountId":"conflict"}' ;;
+    *) exit 1 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$out}"
+done
 "#,
         );
-        let lookup = || onboarding_login(bin.to_str().unwrap(), &dir, true, Duration::from_secs(2));
+        // Each lookup ends as soon as the mock answers, so the deadline only bounds a
+        // broken mock; it is long enough that a slow process start cannot reach it.
+        let lookup =
+            || onboarding_login(bin.to_str().unwrap(), &dir, true, Duration::from_secs(20));
         let observed = lookup().unwrap();
         assert_eq!(observed.email, "test@example.test");
         assert!(observed.identity.is_none());
@@ -1488,20 +1498,23 @@ for line in sys.stdin:
         let bin = write_mock_codex(
             &dir,
             "mock-codex",
-            r#"#!/usr/bin/env python3
-import json, sys
-req = json.loads(sys.stdin.readline())
-assert req["method"] == "initialize"
-print(json.dumps({"id": req["id"], "error": {"code": -32600, "message": "initialization rejected"}}), flush=True)
+            r#"#!/bin/sh
+IFS= read -r line
+case "$line" in '{"id":'[0-9]*',"jsonrpc":"2.0","method":"initialize",'*) ;; *) exit 1 ;; esac
+id=${line#'{"id":'}
+id=${id%%,*}
+echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"initialization rejected\"}}"
 # Any account request after a rejected handshake is a protocol violation.
-assert not sys.stdin.readline()
+IFS= read -r line && exit 1
+exit 0
 "#,
         );
+        // The deadline only bounds a broken mock: the rejection arrives at once.
         let probe_error = probe_codex_usage_sync(
             bin.to_str().unwrap(),
             None,
             1_764_870_000,
-            Duration::from_secs(2),
+            Duration::from_secs(20),
         )
         .expect_err("rejected initialization must stop probing");
         assert!(probe_error.contains("`initialize` failed"));
@@ -1512,7 +1525,7 @@ assert not sys.stdin.readline()
             "codex:test",
             &journal_path,
             1_764_870_000,
-            Duration::from_secs(2),
+            Duration::from_secs(20),
         )
         .expect_err("rejected initialization must stop reset claiming");
         assert!(claim_error.contains("`initialize` failed"));
