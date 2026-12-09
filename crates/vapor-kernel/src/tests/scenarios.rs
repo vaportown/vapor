@@ -88,7 +88,7 @@ fn poke(t: &mut Tables, m: &MissionId, tag: &str, config: &Config) {
 }
 
 /// One step of `m` that runs `effects` for a poke.
-fn act(
+pub(super) fn act(
     t: &mut Tables,
     m: &MissionId,
     effects: Vec<Proposed>,

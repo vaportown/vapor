@@ -138,15 +138,21 @@ impl fmt::Display for ChildRef {
     }
 }
 
-/// An effect's positional key: index `index` of committed step `step`, `n.i`.
+/// An effect's positional key: index `index` of committed step `step`, `c:n.i`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EffectKey {
+    /// The number of the mission's current claim by a host; 1 until a mission can
+    /// move between hosts. Two hosts that run the same step under different claims
+    /// give different keys.
+    pub claim: u64,
     pub step: u64,
     pub index: u32,
 }
 
 impl EffectKey {
-    /// The full address, `mission/<id>#fx=n.i`, which outside paths take as their key.
+    /// The full address, `mission/<id>#fx=c:n.i`, which outside paths take as their
+    /// key. `:` is allowed in a fragment value (RFC 3986 `pchar`), so the address
+    /// needs no escaping.
     #[must_use]
     pub fn address(&self, mission: &MissionId) -> String {
         format!("{}#fx={self}", mission.address())
@@ -155,7 +161,7 @@ impl EffectKey {
 
 impl fmt::Display for EffectKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.step, self.index)
+        write!(f, "{}:{}.{}", self.claim, self.step, self.index)
     }
 }
 

@@ -53,6 +53,9 @@ pub struct MissionRecord {
     pub outcome: Option<Outcome>,
     pub pause_reason: Option<PauseReason>,
     pub revision: u64,
+    /// The number of the mission's current claim by a host; 1 until a mission can
+    /// move between hosts. Steps and effect keys carry it.
+    pub claim: u64,
     pub step: u64,
     pub definition_hash: String,
     pub state: Map<String, Value>,
@@ -86,6 +89,7 @@ impl MissionRecord {
             outcome: None,
             pause_reason: None,
             revision: 0,
+            claim: 1,
             step: 0,
             definition_hash: "core/default@1".to_owned(),
             state: Map::new(),
@@ -201,6 +205,7 @@ pub enum StepOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRow {
     pub mission: MissionId,
+    pub claim: u64,
     pub step: Option<u64>,
     pub entry: u64,
     pub entry_key: String,
@@ -223,7 +228,8 @@ pub struct Tables {
     pub next_seq: u64,
     pub children: BTreeMap<(MissionId, ChildName), ChildRow>,
     pub stays: Vec<Stay>,
-    pub steps: BTreeMap<(MissionId, u64), StepRow>,
+    /// Keyed by mission, claim, and step.
+    pub steps: BTreeMap<(MissionId, u64, u64), StepRow>,
     pub aborts: Vec<StepRow>,
     pub effects: BTreeMap<(MissionId, EffectKey), EffectRow>,
     pub once: BTreeMap<(MissionId, OnceKey), EffectKey>,

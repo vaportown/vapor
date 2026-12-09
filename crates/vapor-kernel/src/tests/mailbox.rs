@@ -286,13 +286,14 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
     /// Any sequence of operations: nothing panics, revisions rise by one per step,
-    /// every key names one entry, no started row lacks a planned past, and a mission
+    /// every key names one entry, no child generation goes down, no started row lacks a planned past, and a mission
     /// that ended has no live child under it.
     #[test]
     fn random_operations_keep_the_basic_invariants(ops in prop::collection::vec(op(), 1..80)) {
         let config = Config::default();
         let mut t = world(true, &config);
         let m = mid(1);
+        let mut generations = std::collections::BTreeMap::new();
         for op in &ops {
             let before = t.missions[&m].revision;
             let steps_before = t.steps.len();
@@ -307,6 +308,10 @@ proptest! {
             }
             if t.missions[&m].status == Status::Ended {
                 prop_assert!(t.live_children(&m).next().is_none());
+            }
+            for (k, row) in &t.children {
+                let last = generations.insert(k.clone(), row.generation).unwrap_or(0);
+                prop_assert!(row.generation >= last, "a generation is never reset");
             }
             let claims = t.once.len();
             prop_assert!(claims <= t.effects.len());

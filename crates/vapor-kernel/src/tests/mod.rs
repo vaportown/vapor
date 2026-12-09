@@ -2,6 +2,7 @@
 //! mutation check: every scenario passes with every rule on, and turning any one rule
 //! off makes at least one scenario fail.
 
+mod claims;
 mod grants_props;
 mod mailbox;
 mod scenarios;
@@ -134,6 +135,15 @@ pub(crate) fn last_key(t: &Tables, m: &MissionId) -> EffectKey {
         .map(|(_, k)| *k)
         .max()
         .unwrap()
+}
+
+pub(crate) fn scenarios_act(
+    t: &mut Tables,
+    m: &MissionId,
+    effects: Vec<Proposed>,
+    config: &Config,
+) {
+    scenarios::act(t, m, effects, config);
 }
 
 pub(crate) fn scenarios_launch(t: &mut Tables, m: &MissionId, child: &str, config: &Config) {

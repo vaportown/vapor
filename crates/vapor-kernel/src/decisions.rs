@@ -105,7 +105,7 @@ pub struct Decision {
     pub concerns: MissionId,
     pub asked_by: Asker,
     pub kind: DecisionKind,
-    /// What it is about, e.g. `mission/<id>#fx=3.0` or `session/<id>`.
+    /// What it is about, e.g. `mission/<id>#fx=1:3.0` or `session/<id>`.
     pub about: String,
     pub choices: Vec<Choice>,
     pub stages: Vec<Stage>,

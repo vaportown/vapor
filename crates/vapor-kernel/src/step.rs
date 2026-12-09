@@ -214,6 +214,7 @@ pub struct Prepared {
     pub mission: MissionId,
     pub entry_seq: u64,
     pub revision: u64,
+    pub claim: u64,
     pub step: u64,
     pub input: StepInput,
     pub output: HandlerOutput,
@@ -276,6 +277,7 @@ pub fn prepare(
         .map(|(i, p)| {
             (
                 EffectKey {
+                    claim: record.claim,
                     step,
                     index: u32::try_from(i).unwrap_or(u32::MAX),
                 },
@@ -311,6 +313,7 @@ pub fn prepare(
         mission: mission.clone(),
         entry_seq: entry.seq,
         revision: record.revision,
+        claim: record.claim,
         step,
         input,
         output,
@@ -747,6 +750,7 @@ pub fn commit(
     }
     for proposed in extra {
         let key = EffectKey {
+            claim: prepared.claim,
             step: prepared.step,
             index: u32::try_from(keys.len()).unwrap_or(u32::MAX),
         };
@@ -844,9 +848,10 @@ pub fn commit(
     r.step = prepared.step;
     let revision_after = r.revision;
     tables.steps.insert(
-        (mission.clone(), prepared.step),
+        (mission.clone(), prepared.claim, prepared.step),
         StepRow {
             mission,
+            claim: prepared.claim,
             step: Some(prepared.step),
             entry: prepared.entry_seq,
             entry_key: prepared.input.entry.key,
@@ -880,6 +885,7 @@ fn abort(
     };
     let definition = record.definition_hash.clone();
     let revision = record.revision;
+    let claim = record.claim;
     let mut attempts = 0;
     let mut key = String::new();
     if let Some(e) = tables.mailbox.get_mut(&seq) {
@@ -893,6 +899,7 @@ fn abort(
     }
     tables.aborts.push(StepRow {
         mission: mission.clone(),
+        claim,
         step: None,
         entry: seq,
         entry_key: key,
@@ -1280,7 +1287,11 @@ fn carry_out_local(
                     window_secs: 0,
                     restarts: 0,
                     window_start: 0,
-                    generation: 1,
+                    // A name used before keeps counting; a generation is never reset.
+                    generation: tables
+                        .children
+                        .get(&(mission.clone(), name.clone()))
+                        .map_or(1, |old| old.generation.saturating_add(1)),
                     status: ChildStatus::Running,
                     exit_reason: None,
                     start_fx: Some(key),

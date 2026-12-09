@@ -671,8 +671,10 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, at: u64, c
 }
 
 fn parse_key(text: &str) -> Option<EffectKey> {
-    let (step, index) = text.split_once('.')?;
+    let (claim, rest) = text.split_once(':')?;
+    let (step, index) = rest.split_once('.')?;
     Some(EffectKey {
+        claim: claim.parse().ok()?,
         step: step.parse().ok()?,
         index: index.parse().ok()?,
     })
