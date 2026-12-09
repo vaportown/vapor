@@ -282,18 +282,13 @@ impl VaporStore {
     // spec[impl event.envelope.identity]
     pub fn event_id_known(&self, source: &str, id: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        id_known(&guard.conn, source, id)
-    }
-
-    /// [`Self::event_id_known`], giving up at `deadline` when other work holds the
-    /// store.
-    pub fn event_id_known_until(
-        &self,
-        source: &str,
-        id: &str,
-        deadline: &Deadline,
-    ) -> Result<bool, String> {
-        id_known(&lock_until(&self.inner, deadline)?.conn, source, id)
+        Ok(!guard
+            .conn
+            .query(
+                "SELECT 1 FROM event_ids WHERE source = ?1 AND id = ?2",
+                &[source.into(), id.into()],
+            )?
+            .is_empty())
     }
 
     /// Returns retained events after `after`, in position order, at most `limit`.
@@ -613,15 +608,6 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
         .first()
         .and_then(SqlVal::as_i64)
         .map(|seq| seq.max(0) as u64)
-}
-
-fn id_known(conn: &SqliteConn, source: &str, id: &str) -> Result<bool, String> {
-    Ok(!conn
-        .query(
-            "SELECT 1 FROM event_ids WHERE source = ?1 AND id = ?2",
-            &[source.into(), id.into()],
-        )?
-        .is_empty())
 }
 
 /// Takes the store's lock, giving up at `deadline`.

@@ -994,39 +994,27 @@ impl DaemonState {
     /// with that origin's trust mark, and the session record change it causes directly
     /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
     pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
-        self.emit_event_with(event, origin, None, None);
+        self.emit_event_with(event, origin, None);
     }
 
     /// [`Self::emit_event`] for a lifecycle report from Vapor's own wrapper, which
     /// arrived with a wrapper token or the person's local token. Its log event is
     /// `internal` and carries `id`, so the log records it at most once however often
-    /// the wrapper repeats it. `deadline` is the one the report took when the route
-    /// began recording it, which its lookups and append share.
-    pub(crate) fn emit_report(
-        &self,
-        event: PoolEvent,
-        id: &str,
-        deadline: &vapor_store::Deadline,
-    ) -> (Option<u64>, Option<String>) {
-        self.emit_event_with(
-            event,
-            vapor_events::Origin::INTERNAL,
-            Some(id),
-            Some(deadline),
-        )
+    /// the wrapper repeats it.
+    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) -> (Option<u64>, Option<String>) {
+        self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id))
     }
 
     /// Records the log event of a report already applied to the session table and
     /// broadcast, whose append the store did not take, under the session record it was
-    /// filed under then, within the report's `deadline`. Changes nothing else.
-    /// Returns its position when recorded.
+    /// filed under then. Changes nothing else. Returns its position when recorded.
     pub(crate) fn record_report(
         &self,
         event: &PoolEvent,
         record: Option<&str>,
         id: &str,
-        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
+        let deadline = self.event_log().deadline();
         crate::events_v2::record_with(
             self,
             event,
@@ -1034,20 +1022,18 @@ impl DaemonState {
             record,
             Some(id),
             true,
-            deadline,
+            &deadline,
         )
     }
 
     /// [`Self::emit_event_as`], giving the event the broadcast stands for the
     /// producer id `id` when there is one. Returns the event's position in the log,
-    /// when the log took it, and the session record it was filed under. `deadline`
-    /// bounds the log's hold on the event when the caller took one already.
+    /// when the log took it, and the session record it was filed under.
     fn emit_event_with(
         &self,
         event: PoolEvent,
         origin: vapor_events::Origin,
         id: Option<&str>,
-        deadline: Option<&vapor_store::Deadline>,
     ) -> (Option<u64>, Option<String>) {
         let updated_task = if matches!(
             event,
@@ -1058,6 +1044,8 @@ impl DaemonState {
                 | PoolEvent::SessionEnded { .. }
                 | PoolEvent::SessionStatus { .. }
         ) {
+            #[cfg(test)]
+            self.event_log().note_wait("tasks");
             self.inner
                 .tasks
                 .write()
@@ -1099,11 +1087,14 @@ impl DaemonState {
                 event,
                 PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
             ))
-        .then(|| self.publish_order());
-        // One deadline for the lookup and the append together.
-        let deadline = deadline
-            .cloned()
-            .unwrap_or_else(|| self.event_log().deadline());
+        .then(|| {
+            #[cfg(test)]
+            self.event_log().note_wait("order");
+            self.publish_order()
+        });
+        // One deadline for the lookup and the append together. It starts after the
+        // wait on the session table above for the same reason.
+        let deadline = self.event_log().deadline();
         // The origin the event is recorded with, which the change it causes follows:
         // a started session's events lead back to the firing that started it.
         let origin =
@@ -1190,6 +1181,12 @@ impl DaemonState {
         )
         .then(|| self.publish_order());
         self.broadcast(event, origin, session, id)
+    }
+
+    /// Holds the session table's write lock, as a persist of it does. For tests.
+    #[cfg(test)]
+    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+        self.inner.tasks.write().unwrap()
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {

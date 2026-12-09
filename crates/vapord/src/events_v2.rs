@@ -71,6 +71,9 @@ pub(crate) struct EventLogNotes {
     /// What each append was given of its deadline, zero for one it skipped.
     #[cfg(test)]
     pub(crate) granted: StdMutex<Vec<Duration>>,
+    /// The waits an emit has reached, by name, so a test knows it is held there.
+    #[cfg(test)]
+    pub(crate) waits: StdMutex<Vec<&'static str>>,
 }
 
 #[derive(Clone)]
@@ -112,6 +115,8 @@ impl Default for EventLogNotes {
             clock: StdMutex::new(EventClock(Arc::new(SystemClock))),
             #[cfg(test)]
             granted: StdMutex::new(Vec::new()),
+            #[cfg(test)]
+            waits: StdMutex::new(Vec::new()),
         }
     }
 }
@@ -134,6 +139,15 @@ impl EventLogNotes {
             .0
             .clone();
         Deadline::after(clock, APPEND_BUSY)
+    }
+
+    /// Notes that an emit reached the wait `name`. For tests.
+    #[cfg(test)]
+    pub(crate) fn note_wait(&self, name: &'static str) {
+        self.waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name);
     }
 
     /// Ends every page wait and stream, so the server's graceful shutdown never
@@ -1340,6 +1354,14 @@ pub(crate) mod tests {
         record_with(state, &event, Origin::INTERNAL, None, None, true, &deadline)
     }
 
+    /// Returns once an emit has reached the wait `name`. It has not read the clock
+    /// for its deadline yet, whether or not it is blocked there already.
+    fn held_at(state: &DaemonState, name: &str) {
+        while !state.event_log().waits.lock().unwrap().contains(&name) {
+            std::thread::yield_now();
+        }
+    }
+
     fn granted(state: &DaemonState) -> Vec<Duration> {
         state.event_log().granted.lock().unwrap().clone()
     }
@@ -1435,24 +1457,49 @@ pub(crate) mod tests {
         let clock = Stepping::new(None, None);
         state.set_event_clock(clock.clone());
         let order = state.event_log().order.lock().unwrap();
-        let (started_tx, started) = std::sync::mpsc::channel();
         let emitter = {
             let state = state.clone();
-            std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                state.emit_event(PoolEvent::TaskUpdated(task));
-            })
+            std::thread::spawn(move || state.emit_event(PoolEvent::TaskUpdated(task)))
         };
-        started.recv().unwrap();
-        for _ in 0..60 {
-            clock.advance(Duration::from_millis(1));
-            std::thread::yield_now();
-        }
+        held_at(&state, "order");
+        clock.advance(Duration::from_millis(60));
         drop(order);
         emitter.join().unwrap();
         assert_eq!(granted(&state), vec![APPEND_BUSY]);
         assert_eq!(state.event_log().lost().0, 0);
         assert!(state.vapor_store().unwrap().event_head().unwrap() > head);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A wrapper report waits more than 50 ms for the session table, which a save of
+    // it holds while `vapor.db` is busy. That wait is not the log's: the append still
+    // gets the whole deadline, and the event is recorded.
+    #[test]
+    fn a_wait_for_the_session_table_does_not_spend_the_deadline() {
+        let (state, dir, _) = with_started("table");
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let table = state.hold_tasks();
+        let emitter = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let started = PoolEvent::SessionStarted {
+                    session_id: vapor_proto::SessionId("table".into()),
+                    account_id: AccountId("claude:a".into()),
+                    provider: vapor_proto::ProviderKind::Claude,
+                    cwd: "/w".into(),
+                    started_at_secs: 1,
+                };
+                state.emit_report(started, "report/table/r1")
+            })
+        };
+        held_at(&state, "tasks");
+        clock.advance(Duration::from_millis(60));
+        drop(table);
+        let (seq, _) = emitter.join().unwrap();
+        assert_eq!(granted(&state), vec![APPEND_BUSY]);
+        assert!(seq.is_some_and(|seq| seq > head));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
