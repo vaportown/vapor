@@ -165,6 +165,8 @@ pub(crate) fn untracked_memory() {
 /// process's lock, or a write the store's API refuses). Test builds only.
 #[cfg(any(test, feature = "test-template"))]
 pub fn open_raw_for_tests(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
+    #[cfg(target_env = "musl")]
+    crate::sqlite_alloc::install();
     untracked_memory();
     Connection::open(path)
 }
@@ -186,6 +188,8 @@ impl SqliteConn {
     }
 
     pub fn open_file(path: &Path) -> Result<Self, String> {
+        #[cfg(target_env = "musl")]
+        crate::sqlite_alloc::install();
         #[cfg(any(test, feature = "test-template"))]
         untracked_memory();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -223,6 +227,8 @@ impl SqliteConn {
         )
     }
     pub fn open_in_memory() -> Result<Self, String> {
+        #[cfg(target_env = "musl")]
+        crate::sqlite_alloc::install();
         #[cfg(any(test, feature = "test-template"))]
         untracked_memory();
         Self::configure(Connection::open_in_memory().map_err(|e| e.to_string())?)

@@ -16,8 +16,10 @@ ring = { workspace = true }
 rusqlite = { version = "0.41", features = ["blob"] }
 
 # The static Linux release carries its own SQLite. GNU/Linux and Apple use the system library.
+# There SQLite allocates through mimalloc (src/sqlite_alloc.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
 rusqlite = { version = "0.41", features = ["bundled"] }
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 
 [features]
 # Test builds only: every new store is a copy of one migrated database (see `template`).
