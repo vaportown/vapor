@@ -1056,7 +1056,7 @@ impl DaemonState {
         if let PoolEvent::ApprovalUpdated(approval) = &event {
             self.inner.runtime.approvals.record(approval);
             if tokio::runtime::Handle::try_current().is_ok() {
-                spawn_background(crate::approvals::append_to_trail(approval.clone()));
+                self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
         // The log names a session by its record; a wrapper report names the wrapper's
