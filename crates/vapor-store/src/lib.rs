@@ -19,6 +19,8 @@ pub mod notifications;
 mod offers;
 mod registry_store;
 pub mod replication;
+#[cfg(target_env = "musl")]
+pub mod sqlite_alloc;
 pub use events::EventFilter;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
