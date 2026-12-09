@@ -1,0 +1,28 @@
+name: Measure test time (temporary, removed before review)
+on:
+  push:
+    branches: [test-time-three-measure]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build as check-budgets.sh does
+        run: |
+          cargo test --workspace --exclude vapor-view-peers --doc --quiet
+          cargo test --workspace --exclude vapor-view-peers --all-targets --no-run --quiet
+      - name: The PTY tests at 2, 3, and 4 per CPU, 60 runs each
+        run: |
+          echo "CPU: $(lscpu | sed -n 's/^Model name:[[:space:]]*//p') ($(nproc) CPUs)"
+          PTY_CAPS="2 3 4" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $PWD/.github/measure/pty-runner.py" cargo test -p vapor --test e2e_pty_rotation
