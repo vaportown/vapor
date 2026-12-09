@@ -58,6 +58,14 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 | **`vapor-os`** | Home of platform conditionals (`cfg(unix)`, `cfg(target_os = ...)`, and the like): `scripts/check-platform-cfg.py` fails when another file gains one, and `scripts/platform-ledger.json` holds the counts that may only fall. A unit test per interface (`paths`, `private_file`, `process` and its watchdog, `sandbox` profiles), where a platform with no answer returns `None` or an `Unsupported` error, never a guess. `crates/vapord/tests/native_helper.rs` runs a helper under the plugin sandbox | TLA+, Lean 4, Kani |
 | **`vapor-sim`** | Seeded DST (`FaultConfig::aggressive()`, determinism check, and `specs/validate_trace.py` trace validation against TLA+) | None |
 
+### Verifiers evaluated and not adopted
+
+**Anneal** ([`google/anneal`](https://github.com/google/anneal)), evaluated on 2026-12-09 at `anneal-v0.2.0-alpha.16`. Not adopted in any Vapor repository. Do not add Anneal jobs, specs, or proof modules until the revisit conditions below hold.
+
+- **What it would offer.** Anneal proves properties of the compiled MIR of Rust functions against Lean 4 specifications. That would close one gap in this matrix: the Lean 4 models in `proofs/` restate `ranking.rs` and `lease.rs` by hand, and nothing checks that the Rust matches them.
+- **Why not today.** Its main target is `unsafe` code, and these crates contain none. Profile v1 admits only scalars and fieldless enums (no structs, references, `String`, `Vec`, `Option`, or floats), and experimental Profile v2 does not admit `String`, so every ranking and lease entry point is refused: each takes a reference to a struct with `String` fields (the `vapor-proto` record types, or `PoolLedger`). Whole-crate checks refuse crates with normal dependencies (`vapor-core` depends on `serde`). It runs only on `x86_64-unknown-linux-gnu` from a Nix-built pinned toolchain, and its authors state that alpha results are not a production guarantee. It checks sequential functions, so it does not replace TLA+, DST, PBT, or Kani.
+- **Revisit when** Anneal reaches its Stage 1 milestone ([`google/anneal#27`](https://github.com/google/anneal/issues/27)), admits `String` and references to structs that hold it, and verifies selected functions in crates with ordinary Cargo dependencies. The first target then is replacing the hand-written Lean models of `rank_key` and lease conservation with proofs about the Rust itself, in a path-gated Linux CI job.
+
 ---
 
 ## Crate ownership and parallel swarm rules
