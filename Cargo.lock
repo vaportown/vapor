@@ -948,9 +948,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -4149,8 +4149,10 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-telemetry",
  "vapor-test-support",
  "vapor-tui",
+ "vapor-update",
  "vapor-vt",
 ]
 
@@ -4205,6 +4207,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-device"
+version = "0.7.10"
+dependencies = [
+ "proptest",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "vapor-events"
 version = "0.7.10"
 dependencies = [
@@ -4212,6 +4223,16 @@ dependencies = [
  "serde",
  "serde_json",
  "vapor-proto",
+]
+
+[[package]]
+name = "vapor-kernel"
+version = "0.7.10"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4314,6 +4335,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-telemetry"
+version = "0.7.10"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+]
+
+[[package]]
 name = "vapor-test-support"
 version = "0.7.10"
 dependencies = [
@@ -4345,6 +4377,19 @@ dependencies = [
  "vapor-app-core",
  "vapor-core",
  "vapor-proto",
+]
+
+[[package]]
+name = "vapor-update"
+version = "0.7.10"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+ "vapor-test-support",
 ]
 
 [[package]]
@@ -4422,8 +4467,10 @@ dependencies = [
  "vapor-providers",
  "vapor-search",
  "vapor-store",
+ "vapor-telemetry",
  "vapor-test-support",
  "vapor-triggers",
+ "vapor-update",
  "webpki-roots 0.26.11",
 ]
 

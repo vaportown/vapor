@@ -25,6 +25,7 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor-proto" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-events" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-triggers" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-kernel" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-notify" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-core" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-vt" },
@@ -40,6 +41,9 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor-view" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-view-peers" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-os" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-device" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-telemetry" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-update" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-test-support" },
 ]
 
