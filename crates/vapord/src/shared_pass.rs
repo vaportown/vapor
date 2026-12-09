@@ -283,4 +283,78 @@ mod tests {
         );
         assert_eq!(shared.join(LONG, pass).await, Joined::Finished);
     }
+    #[tokio::test(start_paused = true)]
+    async fn review_panic_strands_queued_callers() {
+        let shared = SharedPass::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let pass = {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
+                async move {
+                    gate.acquire().await.unwrap().forget();
+                    assert!(n > 0, "first pass panics");
+                    Ok(())
+                }
+            }
+        };
+        let first = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(Duration::from_secs(30), pass).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        // queued caller during the pass that will panic
+        let queued = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(Duration::from_secs(30), pass).await }
+        });
+        until(|| shared.flight().again).await;
+        gate.add_permits(1); // pass 1 panics
+        until(|| !shared.flight().running).await;
+        eprintln!("after panic: finished={} again={}", shared.flight().finished, shared.flight().again);
+        // a fresh caller starts a pass strictly after `queued` called; it completes
+        gate.add_permits(1);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(shared.join(LONG, pass.clone()).await, Joined::Finished);
+        eprintln!("fresh caller finished after {:?}; passes started={}", t0.elapsed(), calls.load(Ordering::SeqCst));
+        let q = queued.await.unwrap();
+        let f = first.await.unwrap();
+        eprintln!("queued={q:?} after {:?}; first={f:?}", t0.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_failure_overwritten_by_next_pass() {
+        let shared = SharedPass::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let pass = {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
+                async move {
+                    if n == 0 {
+                        gate.acquire().await.unwrap().forget();
+                        Err("pass one failed".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        let first = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        let second = tokio::spawn({
+            let (shared, pass) = (shared.clone(), pass.clone());
+            async move { shared.join(LONG, pass).await }
+        });
+        until(|| shared.flight().again).await;
+        gate.add_permits(1);
+        eprintln!("first={:?} second={:?}", first.await.unwrap(), second.await.unwrap());
+    }
 }

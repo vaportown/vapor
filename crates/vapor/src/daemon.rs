@@ -621,7 +621,7 @@ pub async fn status_daemon() -> Result<i32, String> {
 
     if plist_installed
         && let Some(ref plist) = plist_path
-        && fs::read_to_string(plist)
+        && std::fs::read_to_string(plist)
             .ok()
             .is_some_and(|xml| upgrade_launch_agent_plist(&xml).is_some())
     {
