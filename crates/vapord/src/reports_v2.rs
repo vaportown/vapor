@@ -290,6 +290,7 @@ mod tests {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: None,
                 session_id: SessionId("s1".into()),
@@ -394,6 +395,7 @@ mod tests {
         let (state, dir) = file_state("unlogged");
         state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: None,
                 session_id: SessionId("s1".into()),

@@ -90,6 +90,13 @@ fn process_age_secs(_pid: u32) -> Option<u64> {
     None
 }
 
+/// Whether a session last heard from at `updated_at` went down with the machine: it
+/// started again (at `booted_at`) since. Its pane is then gone because Rex restarted,
+/// not because a person closed it, so the session was lost, not closed.
+fn lost_in_restart(updated_at: u64, booted_at: Option<u64>) -> bool {
+    booted_at.is_some_and(|booted| updated_at < booted)
+}
+
 /// Parses the elapsed time `ps` prints, `[[dd-]hh:]mm:ss`, into seconds.
 fn parse_elapsed(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -279,6 +286,10 @@ pub(crate) struct Keyed {
     pub(crate) id: String,
     pub(crate) facets: BTreeMap<String, serde_json::Value>,
     pub(crate) record: RecordKeyed,
+    /// Launch exactly where the request says (its cwd and provider): no routing rule or
+    /// `route_dispatch` plugin may move it. A resumed conversation lives in one folder
+    /// and runs on one client.
+    pub(crate) fixed_route: bool,
 }
 
 /// Error returned by [`DaemonState::dispatch_task`].
@@ -2059,7 +2070,8 @@ impl DaemonState {
                 .unwrap_or_default();
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
-        let mut routing_config = if mission.is_some() {
+        let fixed_route = keyed.is_some_and(|k| k.fixed_route);
+        let mut routing_config = if mission.is_some() || fixed_route {
             RoutingConfig::default()
         } else {
             load_routing_config(&home).1
@@ -2116,6 +2128,7 @@ impl DaemonState {
         let mut provider_pinned = resolved.provider_pinned;
 
         if mission.is_none()
+            && !fixed_route
             && self
                 .inner
                 .plugins
@@ -2485,6 +2498,19 @@ impl DaemonState {
             task.state = TaskState::Failed;
             task.headline = "Could not start the session. Open its terminal for details.".into();
             task.updated_at_secs = Self::now_secs();
+            // A resume that never started leaves its conversation untouched: it can be
+            // resumed again.
+            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+                task.facets.insert(
+                    vapor_proto::LOST_FACET.to_owned(),
+                    serde_json::json!({"at": task.updated_at_secs}),
+                );
+                task.headline = format!(
+                    "Could not resume. Open its terminal for details, or try again with \
+                     `vapor sessions resume {}`",
+                    task.id
+                );
+            }
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
@@ -2573,6 +2599,112 @@ impl DaemonState {
         .map_err(|e| format!("focus task panicked: {e}"))??;
 
         Ok(Some(resp))
+    }
+
+    /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost
+    /// session `id` was running, in the same folder, on whichever Claude account leases (its
+    /// wrapper copies the conversation over when that is not the one it last ran on). The
+    /// lost record then says which session took over. Asking again, or twice at once, for
+    /// the same lost session returns the one session opened for it.
+    pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        let Some(lost) = self.get_task(id) else {
+            return Ok(None);
+        };
+        if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
+            return Err(DispatchError::BadRequest(
+                "resume this session on its owning host".into(),
+            ));
+        }
+        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
+        let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
+        if let Some(resumed) = self.get_task(&new_id) {
+            return self.settle_resumed(&lost, resumed).await.map(Some);
+        }
+        let (Some(conversation), Some(account)) =
+            (lost.resumable_conversation(), lost.conversation_account())
+        else {
+            return Err(DispatchError::BadRequest(
+                "only a Claude session lost to a crash or reboot, whose conversation Vapor \
+                 recorded, can be resumed"
+                    .into(),
+            ));
+        };
+        let native = serde_json::json!({
+            "provider": ProviderKind::Claude, "id": conversation, "account_id": account,
+        });
+        let resume = serde_json::json!({
+            "from": lost.id, "id": conversation, "account_id": account,
+        });
+        let record: RecordKeyed = {
+            let (state, cwd) = (self.clone(), lost.cwd.clone());
+            Arc::new(move |task: &TaskRecord| {
+                // The conversation lives under its folder and runs on Claude: a launch
+                // anywhere else could not find it.
+                if task.cwd != cwd || task.provider != ProviderKind::Claude {
+                    return Err(format!(
+                        "the resumed session would open in {} on {}, not {cwd} on Claude",
+                        task.cwd,
+                        task.provider.as_str()
+                    ));
+                }
+                let db = state.vapor_store().map_err(|e| e.to_string())?;
+                if db.get_task(&task.id)?.is_some() {
+                    return Ok(false);
+                }
+                db.upsert_task(task)?;
+                Ok(true)
+            })
+        };
+        let keyed = Keyed {
+            id: new_id.clone(),
+            // The conversation goes with the new record, so a resume that never starts
+            // can itself be resumed.
+            facets: [
+                (vapor_proto::RESUME_FACET.to_owned(), resume),
+                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
+            ]
+            .into(),
+            record,
+            fixed_route: true,
+        };
+        let request = DispatchRequest {
+            prompt: format!("Resume {}", lost.title),
+            project: None,
+            cwd: Some(lost.cwd.clone()),
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        let resumed = match self.dispatch_keyed(request, None, Some(&keyed)).await {
+            Ok(response) => response.task,
+            // Another request opened it first.
+            Err(err) => match self.get_task(&new_id) {
+                Some(resumed) if resumed.facets.contains_key(vapor_proto::RESUME_FACET) => resumed,
+                _ => return Err(err),
+            },
+        };
+        self.settle_resumed(&lost, resumed).await.map(Some)
+    }
+
+    /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
+    async fn settle_resumed(
+        &self,
+        lost: &TaskRecord,
+        resumed: TaskRecord,
+    ) -> Result<TaskRecord, DispatchError> {
+        let note = format!("Resumed as {}", resumed.id);
+        let closed = self
+            .inner
+            .tasks
+            .write()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+            .close(&lost.id, &note, Self::now_secs());
+        if let Some(closed) = closed {
+            self.publish_if_present(closed);
+        }
+        self.persist_tasks()
+            .await
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+        Ok(resumed)
     }
 
     /// Closes a session's pane in Rex and lists the session as closed. A working session is
@@ -4149,6 +4281,16 @@ impl DaemonState {
             .await
             .unwrap_or_default()
         };
+        // When the machine last started: pid 1 has run since then.
+        let booted_at = if closed_panes.is_empty() {
+            None
+        } else {
+            crate::blocking::run(|| process_age_secs(1))
+                .await
+                .ok()
+                .flatten()
+                .map(|age| now.saturating_sub(age))
+        };
         let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
@@ -4170,7 +4312,8 @@ impl DaemonState {
                     let pane_closed = current
                         .rex_block
                         .as_ref()
-                        .is_some_and(|b| closed_panes.contains(b));
+                        .is_some_and(|b| closed_panes.contains(b))
+                        && !lost_in_restart(current.updated_at_secs, booted_at);
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
                     } else {
@@ -4649,6 +4792,7 @@ mod tests {
             .unwrap();
         let record = state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: vapor_proto::SessionId(wrapper.into()),
@@ -4880,6 +5024,22 @@ mod tests {
                 .facets
                 .contains_key("vapor-trail-runway")
         );
+    }
+
+    #[test]
+    fn a_pane_gone_after_the_machine_restarted_was_lost_not_closed() {
+        // Last heard from before the machine started again: lost with it.
+        assert!(lost_in_restart(1_000, Some(2_000)));
+        // Heard from since the restart: a pane gone now was closed by someone.
+        assert!(!lost_in_restart(3_000, Some(2_000)));
+        // When the start time is unknown, a gone pane counts as closed, as before.
+        assert!(!lost_in_restart(1_000, None));
+        // The machine's start, read from pid 1, is in the past.
+        let now = DaemonState::now_secs();
+        let age = process_age_secs(1);
+        if cfg!(unix) {
+            assert!(age.is_some_and(|a| a > 0 && a < now), "{age:?}");
+        }
     }
 
     #[test]

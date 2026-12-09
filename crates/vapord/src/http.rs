@@ -151,6 +151,7 @@ fn scoped_router(
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/tasks/{id}/close", post(close_task))
+        .route("/v1/tasks/{id}/resume", post(resume_task))
         .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
@@ -717,6 +718,18 @@ async fn focus_task(
     {
         Some(resp) => Ok(Json(resp)),
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+    }
+}
+
+async fn resume_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<vapor_proto::ResumeTaskResponse>, (StatusCode, String)> {
+    match state.resume_task(&id).await {
+        Ok(Some(task)) => Ok(Json(vapor_proto::ResumeTaskResponse { task })),
+        Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+        Err(DispatchError::BadRequest(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(DispatchError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
     }
 }
 
