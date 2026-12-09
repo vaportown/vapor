@@ -47,14 +47,15 @@
 //!
 //! # Determinism, and what depends on the build
 //!
-//! For one build ([`build_id`]: engine version, target, this crate's Rust profile, and
-//! the depth a caught stack overflow reaches), the same program and input give the same
+//! For one build ([`build_id`]: engine version, target, this crate's Rust profile, the C
+//! compiler, and a fingerprint of how deep native recursion goes), the same program and input give the same
 //! poll count, peak bytes, kind, and output every time. Stack depth is per build and per
 //! target: the engine raises a stack overflow as an ordinary `RangeError`, so a program
 //! can catch it and observe how deep it got, and [`RunKind::StackLimit`] is only a
 //! classification of an uncaught error by its engine message, which a program can also
 //! throw itself. The workspace builds the engine at one pinned optimisation level
-//! ([`ENGINE_OPT_LEVEL`]) in every profile, but the id does not rely on that pin.
+//! ([`ENGINE_OPT_LEVEL`]) in every profile, and a repository check refuses any other
+//! profile setting for it; the id does not rely on that pin alone.
 //!
 //! # Where the engine may run
 //!
@@ -71,9 +72,11 @@
 //! process** (one line on stderr, then an abort), because refusing it is the unsafe case.
 //! A worker ended this way has crashed and is charged as a crash. The worker's
 //! operating-system memory limit must sit at or above [`Limits::worker_memory_floor`]
-//! (the ceiling, what runtimes already retained, and [`WORKER_RESERVE_BYTES`]), so the
-//! system never refuses an allocation inside the compiler first. Ordinary programs need
-//! far less: the largest compile measured for an ordinary 64 KiB source is about 14.1 MB
+//! (twice the ceiling plus what runtimes already retained), so the
+//! system never refuses an allocation inside the compiler first, and its core-dump limit
+//! must be zero, so a deliberate abort never writes program state to disk. Ordinary
+//! programs need
+//! far less: the largest compile measured for an ordinary 64 KiB source is about 14.5 MB
 //! (see [`MIN_COMPILE_CEILING_BYTES`]), well under the default ceiling of 64 MiB.
 //!
 //! The engine is meant to run only inside the confined worker, never in the daemon; a
@@ -119,23 +122,66 @@ pub const ENGINE_OPT_LEVEL: &str = "z";
 /// - this crate's Rust optimisation level, read from the build, and whether debug
 ///   assertions are on: Rust frames of this crate and the engine's bindings sit between
 ///   the stack top and the program, so they change how deep a program can go;
-/// - how deep a fixed recursion gets before its stack overflow is caught, under
-///   [`Limits::PRODUCTION`], measured once per process in this build. The engine's own
-///   optimisation level and its C compiler decide that depth, and no other crate's build
-///   can read them, so the id carries what they decide instead.
+/// - `cc-`: a hash of the C compiler as this crate's build script finds it (the
+///   compiler's `--version` line and the `CC` and `CFLAGS` variables it reads); see
+///   [`engine_c_compiler`];
+/// - `stack-`: a hash of how deep seven native recursion paths get before their stack
+///   overflow is caught, under [`Limits::PRODUCTION`]; see [`stack_depths`].
 ///
-/// Two builds whose caught-overflow output differs at the production stack have
-/// different ids.
+/// The engine's own optimisation level cannot be read by another crate's build, so the
+/// id carries what it decides instead, and a repository check refuses any profile
+/// override for the engine's binding crate. The fingerprint samples paths: it does not
+/// prove that every path recurses equally deep in two builds with the same id. Replay
+/// across hosts compares ids, and a mismatch means "re-run the step; do not trust the
+/// recorded one".
+///
+/// The probe runs once per process, on the first thread that asks, with the production
+/// stack limit whatever the engine's own limits say: that thread needs more than about
+/// 256 KiB of stack plus its own frames.
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
+        let depths: String = stack_depths()
+            .iter()
+            .map(|(path, depth)| format!("{path}={depth};"))
+            .collect();
         format!(
-            "quickjs-ng-0.18.0/{}/{}/stack-{}",
+            "quickjs-ng-0.18.0/{}/{}/cc-{}/stack-{}",
             vapor_os::process::target(),
             rust_profile(),
-            engine::caught_overflow_depth()
+            short_hash(engine_c_compiler()),
+            short_hash(&depths)
         )
     })
+}
+
+/// The depth, in the program's own calls or nesting levels, that each recursion path the
+/// build id samples reaches before its stack overflow is caught: a plain call, a callback
+/// through `Array.prototype.map`, a getter, a constructor, a to-string coercion,
+/// `JSON.parse` nesting, and regular expression nesting. Measured once per process.
+pub fn stack_depths() -> &'static [(&'static str, u64)] {
+    static DEPTHS: std::sync::OnceLock<Vec<(&'static str, u64)>> = std::sync::OnceLock::new();
+    DEPTHS.get_or_init(|| {
+        engine::STACK_PATHS
+            .into_iter()
+            .map(|(path, _)| path)
+            .zip(engine::stack_depths())
+            .collect()
+    })
+}
+
+/// The C compiler as this crate's build script found it: its `--version` line, and the
+/// `CC` and `CFLAGS` variables set for the build.
+pub fn engine_c_compiler() -> &'static str {
+    env!("VAPOR_PROGRAM_CC")
+}
+
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// This crate's Rust optimisation level and debug-assertion setting, as built.
@@ -169,7 +215,7 @@ pub const MIN_POLLS: u32 = 10;
 pub const MAX_POLLS: u32 = 100_000;
 /// The smallest heap [`Limits::new`] accepts. Most full-size programs compile well within
 /// it, but not every shape: the largest measured compile of an ordinary 64 KiB source is
-/// about 14.1 MB (see [`MIN_COMPILE_CEILING_BYTES`]), and such a program ends as
+/// about 14.5 MB (see [`MIN_COMPILE_CEILING_BYTES`]), and such a program ends as
 /// [`RunKind::MemoryLimit`] under this floor. [`Limits::PRODUCTION`] holds every measured
 /// shape.
 pub const MIN_HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -183,7 +229,8 @@ pub const MAX_STACK_BYTES: usize = 1024 * 1024;
 
 /// The smallest compile ceiling [`Limits::with_compile_ceiling_bytes`] accepts: more than
 /// twice the largest compile measured for an ordinary full-size source. Measured peaks for
-/// 64 KiB of one shape repeated: about 14.1 MB for curried arrow functions sixteen deep
+/// 64 KiB of one shape repeated: about 14.5 MB for a short case-insensitive Unicode
+/// character-class regular expression, 14.1 MB for curried arrow functions sixteen deep
 /// (`a=>b=>...=>0;`), 8.31 MB for nested arrow functions, 6.71 MB for classes with
 /// fields, 5.9 MB for classes with methods, and 2 MB or less for functions, literals,
 /// blocks, and plain regular expressions. Regular expressions with a large compiled size
@@ -194,9 +241,12 @@ pub const MIN_COMPILE_CEILING_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_COMPILE_CEILING_BYTES: usize = 64 * 1024 * 1024;
 /// The largest compile ceiling accepted: twice [`MAX_HEAP_BYTES`].
 pub const MAX_COMPILE_CEILING_BYTES: usize = 2 * MAX_HEAP_BYTES;
-/// What the process that runs the engine needs beyond the engine's heaps: its own code,
-/// threads, and the allocator's overhead. See [`Limits::worker_memory_floor`].
-pub const WORKER_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+/// The factor [`Limits::worker_memory_floor`] applies to requested bytes. An
+/// operating-system limit counts real memory, which runs above requested bytes: the
+/// allocator's headers and rounding, and the process's own code and threads. Measured
+/// compiles took 1.15 times (large blocks) to 1.6 times (small blocks) their requested
+/// bytes.
+pub const WORKER_MEMORY_FACTOR: u64 = 2;
 
 /// The limits for one run, validated by [`Limits::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,12 +398,13 @@ impl Limits {
     }
 
     /// The smallest operating-system memory limit the worker that runs the engine may
-    /// have: the compile ceiling, the bytes runtimes already retained, and
-    /// [`WORKER_RESERVE_BYTES`]. Below it the system could refuse an allocation inside
-    /// the compiler before the ceiling ends the process, which is the unsafe case the
-    /// ceiling exists to prevent.
+    /// have: [`WORKER_MEMORY_FACTOR`] times the compile ceiling plus the bytes runtimes
+    /// already retained. Below it the system could refuse an allocation inside the
+    /// compiler before the ceiling ends the process, which is the unsafe case the ceiling
+    /// exists to prevent. The worker also sets its core-dump limit to zero, so a
+    /// deliberate abort never writes the program's state to disk.
     pub const fn worker_memory_floor(&self, retained: Retained) -> u64 {
-        self.compile_ceiling_bytes as u64 + retained.bytes + WORKER_RESERVE_BYTES
+        WORKER_MEMORY_FACTOR * (self.compile_ceiling_bytes as u64 + retained.bytes)
     }
 
     /// Thread CPU time after which a run is stopped as [`RunKind::Backstop`]. Read only at

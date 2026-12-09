@@ -9,6 +9,7 @@ mod corpus;
 mod long_run;
 mod meter;
 mod props;
+mod stack;
 mod tasks;
 
 use vapor_program::{Engine, Function, Limits, Request, StepKind, StepOutcome};

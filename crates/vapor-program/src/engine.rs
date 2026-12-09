@@ -154,25 +154,65 @@ impl Engine {
     }
 }
 
-/// A program that recurses until the stack overflows, catches it, and returns how deep
-/// it got.
-const DEPTH_PROBE: &str = "function step(s) {\n  let d = 0;\n  const down = () => { d++; down(); };\n  try { down(); } catch (e) {}\n  return { state: { d }, effects: [] };\n}";
+/// The native recursion paths the build id samples, each a step body that leaves in `d`
+/// how deep it got before its stack overflow was caught: a plain arrow call, a callback
+/// through `Array.prototype.map`, a getter, a constructor, a to-string coercion, and, by
+/// bisection, the deepest nesting `JSON.parse` and the regular expression compiler
+/// accept. Each runs as its own program, exactly as a program would write it.
+pub(crate) const STACK_PATHS: [(&str, &str); 7] = [
+    (
+        "plain",
+        "let d = 0; const f = () => { d++; f(); }; try { f(); } catch (e) {}",
+    ),
+    (
+        "map",
+        "let d = 0; const f = () => { d++; [0].map(f); }; try { f(); } catch (e) {}",
+    ),
+    (
+        "getter",
+        "let d = 0; const o = { get x() { d++; return o.x; } }; try { o.x; } catch (e) {}",
+    ),
+    (
+        "constructor",
+        "let d = 0; class C { constructor() { d++; new C(); } } try { new C(); } catch (e) {}",
+    ),
+    (
+        "coercion",
+        "let d = 0; const o = { toString() { d++; return `${o}`; } }; try { `${o}`; } catch (e) {}",
+    ),
+    (
+        "json",
+        "let d = 0; const ok = (n) => { try { JSON.parse('['.repeat(n) + ']'.repeat(n)); return true; } catch (e) { return false; } }; \
+      let hi = 65536; while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
+    ),
+    (
+        "regexp",
+        "let d = 0; const ok = (n) => { try { new RegExp('(?:'.repeat(n) + 'a' + ')'.repeat(n)); return true; } catch (e) { return false; } }; \
+      let hi = 65536; while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
+    ),
+];
 
-/// How deep [`DEPTH_PROBE`] gets under the production limits in this build: what the
-/// engine's optimisation level, its C compiler, and the Rust frames below the program
-/// decide together.
-pub(crate) fn caught_overflow_depth() -> u64 {
+/// How deep each of [`STACK_PATHS`] gets under the production limits in this build:
+/// what the engine's optimisation level, its C compiler, and the Rust frames below the
+/// program decide together. Their runtimes are forgotten like any other, but belong to
+/// no engine, so no [`crate::Retained`] counts them.
+pub(crate) fn stack_depths() -> [u64; 7] {
     let limits = Limits::PRODUCTION.with_cpu_backstop(None);
-    let run = Engine::new(limits).run_once(&Request {
-        source: DEPTH_PROBE,
-        function: crate::Function::Step,
-        input: "[{},{},{}]",
-    });
-    run.output
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .and_then(|value| value["state"]["d"].as_u64())
-        .unwrap_or_else(|| panic!("the depth probe returns its depth: {:?}", run.summary()))
+    let mut engine = Engine::new(limits);
+    STACK_PATHS.map(|(path, body)| {
+        let source =
+            format!("function step(s) {{ {body} return {{ state: {{ d }}, effects: [] }}; }}");
+        let run = engine.run_once(&Request {
+            source: &source,
+            function: crate::Function::Step,
+            input: "[{},{},{}]",
+        });
+        run.output
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .and_then(|value| value["state"]["d"].as_u64())
+            .unwrap_or_else(|| panic!("the {path} probe returns its depth: {:?}", run.summary()))
+    })
 }
 
 /// Refusals that need no runtime: the source or input is past its limit or malformed.

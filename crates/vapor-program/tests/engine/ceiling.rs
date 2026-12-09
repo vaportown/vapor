@@ -10,6 +10,7 @@ use super::PLAIN_INPUT;
 /// Past the compile ceiling the process ends: it never refuses inside the compiler and
 /// never returns. The child compiles regular expressions with a large compiled size,
 /// which need far more than the smallest ceiling; they use much memory and nothing else.
+#[cfg(unix)]
 #[test]
 #[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn a_compile_past_the_ceiling_ends_the_process() {

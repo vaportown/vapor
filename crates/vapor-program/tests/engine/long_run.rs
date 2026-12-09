@@ -25,6 +25,7 @@ const LONG_RUN: &[&str] = &[
     "meter::a_second_run_after_many_kept_runtimes_reads_like_the_first",
     "meter::a_backstop_in_either_run_is_a_backstop_and_never_nondeterministic",
     "meter::without_a_cpu_backstop_no_clock_is_read",
+    "stack::each_recorded_depth_is_what_a_program_observes",
 ];
 
 /// The command in `scripts/check-budgets.sh` that runs them.

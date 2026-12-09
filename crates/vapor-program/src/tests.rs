@@ -213,10 +213,10 @@ fn every_profile_builds_the_engine_at_the_level_the_build_id_names() {
 }
 
 /// The build id names this crate's Rust profile as built, so a build with debug
-/// assertions (dev) and one without (release) never share an id; and it names the depth a
-/// caught overflow reaches, which is what a program observes.
+/// assertions (dev) and one without (release) never share an id; and it carries hashes of
+/// the C compiler and of the probe's recursion depths.
 #[test]
-fn the_build_id_names_the_rust_profile_and_the_caught_overflow_depth() {
+fn the_build_id_names_the_rust_profile_the_compiler_and_the_stack_fingerprint() {
     let id = crate::build_id();
     let level = env!("VAPOR_PROGRAM_OPT_LEVEL");
     let profile = if cfg!(debug_assertions) {
@@ -225,17 +225,24 @@ fn the_build_id_names_the_rust_profile_and_the_caught_overflow_depth() {
         format!("/rust-opt-{level}/")
     };
     assert!(id.contains(&profile), "{id}");
-
-    let source = "function step(s) {\n  let d = 0;\n  const down = () => { d++; down(); };\n  try { down(); } catch (e) {}\n  return { state: { d }, effects: [] };\n}";
-    let outcome =
-        Engine::new(Limits::PRODUCTION.with_cpu_backstop(None)).run_step(&request(source));
-    assert_eq!(outcome.build, id);
-    let depth: serde_json::Value = serde_json::from_str(outcome.output().unwrap()).unwrap();
-    let depth = depth["state"]["d"].as_u64().unwrap();
-    assert!(depth > 100, "{depth}");
+    let compiler = crate::short_hash(crate::engine_c_compiler());
+    assert!(id.contains(&format!("/cc-{compiler}/")), "{id}");
+    let depths: String = crate::stack_depths()
+        .iter()
+        .map(|(path, depth)| format!("{path}={depth};"))
+        .collect();
     assert!(
-        id.ends_with(&format!("/stack-{depth}")),
-        "{id} for depth {depth}"
+        id.ends_with(&format!("/stack-{}", crate::short_hash(&depths))),
+        "{id}"
+    );
+    let paths: Vec<&str> = crate::stack_depths()
+        .iter()
+        .map(|(path, _)| *path)
+        .collect();
+    assert_eq!(paths, crate::engine::STACK_PATHS.map(|(path, _)| path));
+    assert!(
+        crate::stack_depths().iter().all(|(_, depth)| *depth > 10),
+        "{depths}"
     );
 }
 
@@ -281,7 +288,7 @@ fn limits_are_refused_below_their_floors_and_the_built_in_ones_obey_them() {
     });
     assert_eq!(
         floor,
-        crate::DEFAULT_COMPILE_CEILING_BYTES as u64 + 1000 + crate::WORKER_RESERVE_BYTES
+        2 * (crate::DEFAULT_COMPILE_CEILING_BYTES as u64 + 1000)
     );
     for limits in [Limits::PRODUCTION, Limits::SCALED] {
         assert_eq!(
