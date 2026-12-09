@@ -21,9 +21,9 @@
 use crate::browser::{BrowserTransport, TabGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -108,20 +108,33 @@ impl Signer {
         })
     }
 
-    /// The new expiry when `after` is the same account, signed in, with a later
-    /// expiry than before.
-    pub fn renewed_by(&self, after: Option<&Value>) -> Result<u64, String> {
+    /// The new expiry when `after` is the same email and organization, signed in,
+    /// with an expiry later than before and outside the renewal window at `now`.
+    pub fn renewed_by(&self, after: Option<&Value>, now_secs: u64) -> Result<u64, String> {
         let Some(next) = after.and_then(Self::from_status) else {
-            return Err("Claude Code does not report a sign-in after the renewal.".into());
+            return Err(
+                "Claude Code reports no sign-in after the renewal. Run /login in a Claude Code session on this harness."
+                    .into(),
+            );
         };
-        if next.email != self.email || next.org_id != self.org_id {
-            return Err("Claude Code reports a different account after the renewal.".into());
+        if next.email != self.email {
+            return Err(
+                "Claude Code reports a different email after the renewal. Run /login in a Claude Code session on this harness to fix it."
+                    .into(),
+            );
         }
-        match (next.expires_at_secs, self.expires_at_secs) {
-            (Some(new), Some(old)) if new > old => Ok(new),
-            (Some(new), None) => Ok(new),
-            _ => Err("The sign-in expiry did not move after the renewal.".into()),
+        if next.org_id != self.org_id {
+            return Err(ORG_CHANGED.into());
         }
+        let new = match (next.expires_at_secs, self.expires_at_secs) {
+            (Some(new), Some(old)) if new > old => new,
+            (Some(new), None) => new,
+            _ => return Err("The sign-in expiry did not move after the renewal.".into()),
+        };
+        if new <= now_secs.saturating_add(RENEW_WITHIN_SECS) {
+            return Err(SHORT_SIGN_IN.into());
+        }
+        Ok(new)
     }
 }
 
@@ -335,16 +348,7 @@ impl CliLogin {
             part = quoted(&login.dir.join("url.part")),
             url = quoted(&login.dir.join("url")),
         );
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&helper)
-                .map_err(|e| format!("Vapor could not write the sign-in helper: {e}"))?;
-            file.write_all(script.as_bytes())
-                .map_err(|e| format!("Vapor could not write the sign-in helper: {e}"))?;
-        }
+        write_helper(&helper, &script)?;
         let child = Command::new(bin)
             .args(["auth", "login", "--claudeai", "--email", email])
             .env("CLAUDE_CONFIG_DIR", profile)
@@ -388,6 +392,36 @@ impl CliLogin {
     }
 }
 
+/// Writes the helper from a child shell, so no descriptor of the file open for
+/// writing is ever held in this process. Another thread that forks while one is open
+/// would carry it into its child, and running the helper would then fail with "Text
+/// file busy" on Linux.
+fn write_helper(path: &Path, script: &str) -> Result<(), String> {
+    let failed =
+        |e: &dyn std::fmt::Display| format!("Vapor could not write the sign-in helper: {e}");
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077 && set -C && cat > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| failed(&e))?;
+    let written = child
+        .stdin
+        .take()
+        .map(|mut input| input.write_all(script.as_bytes()));
+    let status = child.wait().map_err(|e| failed(&e))?;
+    match written {
+        Some(Ok(())) if status.success() => Ok(()),
+        _ => Err(failed(&"the shell did not finish")),
+    }
+}
+
 impl LoginProcess for CliLogin {
     fn try_wait(&mut self) -> Option<bool> {
         if self.exited.is_none()
@@ -427,9 +461,13 @@ pub struct Renewal<'a> {
     pub label: &'a str,
     /// The email `claude auth status` reports for the profile.
     pub email: &'a str,
-    /// Open the page only when the browser profile exists. Automatic renewals set
-    /// this, so a profile that was never signed in does not open a window by itself.
-    pub require_profile: bool,
+    /// The person asked for this renewal, with `vapor harness renew` or the Renew
+    /// action. Only then may Vapor show the sign-in page for the person to sign in;
+    /// an automatic renewal brings a window forward only to click Authorize, and
+    /// needs an existing browser profile.
+    pub interactive: bool,
+    /// Whether to stop now, because the daemon is shutting down.
+    pub cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// Why a renewal stopped, and whether the person has to sign in to Claude in the
@@ -472,6 +510,31 @@ pub fn sign_in_message(email: &str) -> String {
 }
 
 pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
+/// Claude chooses the organization on its own; the authorize page offers no choice.
+pub const ORG_CHANGED: &str = "Claude Code reports a different organization after the renewal, so this harness may now be signed in to a different organization. Run /login in a Claude Code session on this harness to fix it.";
+pub const SHORT_SIGN_IN: &str = "Claude issued a sign-in that expires within 3 days.";
+pub const NOT_RUNNING: &str = "Vapor Browser is not running. Open it and try again.";
+pub const NOT_OPENED: &str = "Vapor Browser could not open the sign-in page.";
+pub const NOT_SHOWN: &str = "Vapor Browser could not show the sign-in window.";
+pub const SIGNED_OUT_PROFILE: &str =
+    "The Vapor Browser profile for this harness is not signed in to Claude.";
+pub const STOPPED: &str = "Vapor stopped the renewal because the daemon is shutting down.";
+
+/// Checks, before Claude Code starts, that Vapor Browser answers and, for an
+/// automatic renewal, that the harness's profile exists. Browser error text is
+/// never copied into a reason: it can quote the sign-in URL.
+pub fn preflight<T: BrowserTransport + ?Sized>(
+    client: &T,
+    who: &Renewal<'_>,
+) -> Result<(), Failure> {
+    let profiles = client
+        .list_connected_profiles(client.now() + PAGE_TIMEOUT)
+        .map_err(|_| Failure::new(NOT_RUNNING))?;
+    if !who.interactive && !profiles.iter().any(|p| p == who.profile) {
+        return Err(Failure::sign_in(SIGNED_OUT_PROFILE));
+    }
+    Ok(())
+}
 
 /// Hides the window Vapor showed, on every exit path.
 struct Shown<'a, T: BrowserTransport + ?Sized> {
@@ -500,25 +563,11 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
 ) -> Result<(), Failure> {
     let start = client.now();
     let deadline = start + LOGIN_TIMEOUT;
-    let unavailable = |e: String| {
-        Failure::new(format!(
-            "Vapor Browser is unavailable ({e}). Open it and try again."
-        ))
-    };
-    if who.require_profile {
-        let profiles = client
-            .list_connected_profiles(start + PAGE_TIMEOUT)
-            .map_err(unavailable)?;
-        if !profiles.iter().any(|p| p == who.profile) {
-            return Err(Failure::sign_in(format!(
-                "Vapor Browser has no {} profile signed in to Claude.",
-                who.profile
-            )));
-        }
-    }
+    // Browser errors are dropped, never quoted: Vapor Browser's navigation errors
+    // include the URL, which carries OAuth state.
     let tab = client
         .open_tab(url, who.profile, start + PAGE_TIMEOUT)
-        .map_err(unavailable)?;
+        .map_err(|_| Failure::new(NOT_OPENED))?;
     let _tab = TabGuard::new(client, tab.clone());
     // Dropped before the tab guard: the window hides, then the tab closes.
     let mut shown = Shown {
@@ -539,6 +588,9 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                     "Claude Code exited before the sign-in finished.",
                 ))
             };
+        }
+        if (who.cancelled)() {
+            return Err(Failure::new(STOPPED));
         }
         let now = client.now();
         if now >= deadline {
@@ -567,12 +619,15 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
             PageState::WrongAccount => return Err(Failure::sign_in(WRONG_ACCOUNT)),
             PageState::Refused(reason) => return Err(Failure::new(reason)),
             PageState::SignIn => {
+                if !who.interactive {
+                    return Err(Failure::sign_in(SIGNED_OUT_PROFILE));
+                }
                 known = true;
                 authorize_since = None;
                 if !sign_in_shown {
                     client
                         .show_window(&tab, true, Some(&sign_in_message(who.email)), deadline)
-                        .map_err(unavailable)?;
+                        .map_err(|_| Failure::new(NOT_SHOWN))?;
                     sign_in_shown = true;
                     shown.on = true;
                     progress(Progress::NeedsSignIn);
@@ -583,7 +638,7 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                 if !shown.on {
                     client
                         .show_window(&tab, true, Some(&renew_message(who.label)), deadline)
-                        .map_err(unavailable)?;
+                        .map_err(|_| Failure::new(NOT_SHOWN))?;
                     shown.on = true;
                 }
                 let since = *authorize_since.get_or_insert(now);
@@ -676,19 +731,33 @@ mod tests {
         .unwrap();
         assert_eq!(before.email, EMAIL);
         let after = |email: &str, org: &str, at: &str| json!({"loggedIn": true, "email": email, "orgId": org, "loginExpiresAt": at});
+        let now = 1_797_000_000;
         assert_eq!(
-            before.renewed_by(Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z"))),
+            before.renewed_by(Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z")), now),
             Ok(1_799_483_655)
         );
+        // A sign-in that lands inside the window again would renew on every pass.
+        assert_eq!(
+            before.renewed_by(
+                Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z")),
+                1_799_483_655 - 86_400
+            ),
+            Err(SHORT_SIGN_IN.into())
+        );
+        assert_eq!(
+            before.renewed_by(Some(&after(EMAIL, "org-2", "2027-01-09T08:34:15Z")), now),
+            Err(ORG_CHANGED.into())
+        );
+        assert!(ORG_CHANGED.contains("/login"));
         for wrong in [
             after("other@example.org", "org-1", "2027-01-09T08:34:15Z"),
             after(EMAIL, "org-2", "2027-01-09T08:34:15Z"),
             after(EMAIL, "org-1", "2026-12-12T08:34:15Z"),
             json!({"loggedIn": false}),
         ] {
-            assert!(before.renewed_by(Some(&wrong)).is_err(), "{wrong}");
+            assert!(before.renewed_by(Some(&wrong), now).is_err(), "{wrong}");
         }
-        assert!(before.renewed_by(None).is_err());
+        assert!(before.renewed_by(None, now).is_err());
         assert!(Signer::from_status(&json!({"loggedIn": true, "email": "no-at"})).is_none());
     }
 
@@ -777,6 +846,8 @@ mod tests {
         shown: RefCell<Vec<(bool, Option<String>)>>,
         opened: Cell<usize>,
         closed: Cell<usize>,
+        down: bool,
+        open_error: bool,
     }
 
     impl MockBrowser {
@@ -789,6 +860,8 @@ mod tests {
                 shown: RefCell::default(),
                 opened: Cell::new(0),
                 closed: Cell::new(0),
+                down: false,
+                open_error: false,
             }
         }
     }
@@ -801,11 +874,19 @@ mod tests {
             self.now.set(self.now.get() + duration);
         }
         fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
+            if self.down {
+                return Err("failed connecting to vapor-browser at 127.0.0.1:7846: refused".into());
+            }
             Ok(self.profiles.clone())
         }
         fn open_tab(&self, url: &str, profile: &str, _: Instant) -> Result<String, String> {
             assert_eq!(profile, "claude:work");
             assert!(url.starts_with("https://claude.com/"));
+            if self.open_error {
+                return Err(format!(
+                    "Navigation timed out while loading '{url}&state=secret'"
+                ));
+            }
             self.opened.set(self.opened.get() + 1);
             Ok("tab-1".into())
         }
@@ -856,12 +937,16 @@ mod tests {
         }
     }
 
-    fn who(require_profile: bool) -> Renewal<'static> {
+    const AUTO: bool = false;
+    const PERSON: bool = true;
+
+    fn who(interactive: bool) -> Renewal<'static> {
         Renewal {
             profile: "claude:work",
             label: "Work",
             email: EMAIL,
-            require_profile,
+            interactive,
+            cancelled: &|| false,
         }
     }
 
@@ -880,7 +965,7 @@ mod tests {
             exits_after_click: true,
         };
         let mut reported = Vec::new();
-        let result = drive(&browser, &mut login, URL, &who(true), &mut |p| {
+        let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |p| {
             reported.push(p)
         });
         assert_eq!(result, Ok(()));
@@ -907,7 +992,7 @@ mod tests {
             browser: &browser,
             exits_after_click: true,
         };
-        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |_| {});
         assert_eq!(
             result,
             Err(Failure::new(
@@ -932,7 +1017,7 @@ mod tests {
             browser: &browser,
             exits_after_click: true,
         };
-        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |_| {});
         assert_eq!(result, Err(Failure::sign_in(WRONG_ACCOUNT)));
         assert_eq!(browser.clicks.get(), 0);
         assert!(browser.shown.borrow().is_empty());
@@ -957,7 +1042,7 @@ mod tests {
             exits_after_click: true,
         };
         let mut reported = Vec::new();
-        let result = drive(&browser, &mut login, URL, &who(false), &mut |p| {
+        let result = drive(&browser, &mut login, URL, &who(PERSON), &mut |p| {
             reported.push(p)
         });
         assert_eq!(result, Ok(()));
@@ -976,13 +1061,74 @@ mod tests {
     fn an_automatic_renewal_needs_an_existing_profile() {
         let mut browser = MockBrowser::new(vec![authorize(EMAIL, false)]);
         browser.profiles.clear();
+        let failure = preflight(&browser, &who(AUTO)).unwrap_err();
+        assert_eq!(failure, Failure::sign_in(SIGNED_OUT_PROFILE));
+        assert_eq!(preflight(&browser, &who(PERSON)), Ok(()));
+        assert_eq!(browser.opened.get(), 0);
+        let mut down = MockBrowser::new(vec![]);
+        down.down = true;
+        assert_eq!(
+            preflight(&down, &who(PERSON)),
+            Err(Failure::new(NOT_RUNNING)),
+            "no socket error text"
+        );
+    }
+
+    // Regression: an automatic renewal never brings a sign-in page forward; only a
+    // renewal the person asked for does.
+    #[test]
+    fn an_automatic_renewal_never_shows_a_sign_in_page() {
+        let login_page = PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: "/login".into(),
+            is_login_page: true,
+            ..PageObservation::default()
+        };
+        let browser = MockBrowser::new(vec![login_page]);
         let mut login = MockLogin {
             browser: &browser,
             exits_after_click: true,
         };
-        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
-        assert!(result.unwrap_err().sign_in);
-        assert_eq!(browser.opened.get(), 0);
+        let mut reported = Vec::new();
+        let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |p| {
+            reported.push(p)
+        });
+        assert_eq!(result, Err(Failure::sign_in(SIGNED_OUT_PROFILE)));
+        assert!(browser.shown.borrow().is_empty());
+        assert!(reported.is_empty());
+        assert_eq!(browser.closed.get(), 1);
+    }
+
+    // Regression: Vapor Browser's navigation errors quote the URL, which carries
+    // OAuth state. No reason may repeat them.
+    #[test]
+    fn a_browser_error_never_reaches_the_reason() {
+        let mut browser = MockBrowser::new(vec![authorize(EMAIL, false)]);
+        browser.open_error = true;
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let failure = drive(&browser, &mut login, URL, &who(PERSON), &mut |_| {}).unwrap_err();
+        assert_eq!(failure.reason, NOT_OPENED);
+        assert!(!failure.reason.contains("state="));
+    }
+
+    #[test]
+    fn a_shutdown_stops_the_renewal_and_closes_the_tab() {
+        let browser = MockBrowser::new(vec![authorize(EMAIL, true)]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let stop = Renewal {
+            cancelled: &|| true,
+            ..who(AUTO)
+        };
+        let result = drive(&browser, &mut login, URL, &stop, &mut |_| {});
+        assert_eq!(result, Err(Failure::new(STOPPED)));
+        assert_eq!(browser.closed.get(), 1);
+        assert_eq!(browser.clicks.get(), 0);
     }
 
     #[test]
@@ -992,7 +1138,7 @@ mod tests {
             browser: &browser,
             exits_after_click: false,
         };
-        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |_| {});
         assert!(result.is_err());
         assert_eq!(browser.clicks.get(), 1);
     }

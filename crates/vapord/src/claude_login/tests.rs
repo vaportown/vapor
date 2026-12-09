@@ -58,6 +58,11 @@ fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
     assert_eq!(plan(soon, now, false, false, None, None), Plan::Notify);
     assert_eq!(plan(soon, now, false, false, None, soon), Plan::Wait);
     assert_eq!(
+        plan(soon, now, false, true, None, soon),
+        Plan::Wait,
+        "a dismissal holds automatic renewal for that expiry too"
+    );
+    assert_eq!(
         plan(soon, now, false, false, None, Some(now + DAY)),
         Plan::Notify,
         "a dismissal holds only for the expiry it was given for"
@@ -225,6 +230,8 @@ struct Browser {
     clicks: Arc<AtomicUsize>,
     shown: Arc<StdMutex<Vec<bool>>>,
     closed: Arc<AtomicUsize>,
+    /// `down`, `open-error`, or `panic` to fail that way; empty for a working browser.
+    mode: &'static str,
 }
 
 impl BrowserTransport for Browser {
@@ -232,11 +239,19 @@ impl BrowserTransport for Browser {
         std::thread::sleep(duration.min(Duration::from_millis(5)));
     }
     fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
-        Ok(vec!["claude:work".into()])
+        match self.mode {
+            "down" => Err("failed connecting to vapor-browser at 127.0.0.1:7846".into()),
+            "panic" => panic!("fixture browser failure"),
+            _ => Ok(vec!["claude:work".into()]),
+        }
     }
     fn open_tab(&self, url: &str, profile: &str, _: Instant) -> Result<String, String> {
         assert_eq!(profile, "claude:work");
         assert_eq!(url, "https://claude.com/cai/oauth/authorize?state=fixture");
+        if self.mode == "open-error" {
+            // Vapor Browser's own wording, which quotes the URL.
+            return Err(format!("Navigation timed out while loading '{url}'"));
+        }
         Ok("tab-1".into())
     }
     fn eval_js(&self, _: &str, expression: &str, _: Instant) -> Result<serde_json::Value, String> {
@@ -290,7 +305,7 @@ async fn fixture() -> Fixture {
             .to_string()
     };
     std::fs::write(profile.join("status"), status("2026-12-12T08:34:15.921Z")).unwrap();
-    std::fs::write(profile.join("renewed"), status("2027-01-09T08:34:15.921Z")).unwrap();
+    std::fs::write(profile.join("renewed"), status("2099-01-01T00:00:00.000Z")).unwrap();
     let bin = dir.path().join("claude");
     vapor_test_support::write_executable(
         &bin,
@@ -299,6 +314,7 @@ case "$1 $2" in
 "auth status") cat "$CLAUDE_CONFIG_DIR/status"; exit 0 ;;
 "auth login")
     [ "$3 $4 $5" = "--claudeai --email builder@example.org" ] || exit 9
+    : > "$CLAUDE_CONFIG_DIR/login-started"
     "$BROWSER" "https://claude.com/cai/oauth/authorize?state=fixture"
     i=0
     while [ ! -f "$CLAUDE_CONFIG_DIR/clicked" ]; do
@@ -335,6 +351,10 @@ type Seen = (
 );
 
 fn browser_for(f: &Fixture, email: &'static str) -> Seen {
+    browser_with(f, email, "")
+}
+
+fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
     let clicks = Arc::new(AtomicUsize::new(0));
     let shown = Arc::new(StdMutex::new(Vec::new()));
     let closed = Arc::new(AtomicUsize::new(0));
@@ -351,6 +371,7 @@ fn browser_for(f: &Fixture, email: &'static str) -> Seen {
             clicks: c.clone(),
             shown: s.clone(),
             closed: d.clone(),
+            mode,
         })
     });
     (factory, clicks, shown, closed)
@@ -374,7 +395,7 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
         .unwrap();
     assert_eq!(response.reason, None);
     assert!(response.renewed);
-    assert_eq!(response.expires_at_secs, Some(1_799_483_655));
+    assert_eq!(response.expires_at_secs, Some(4_070_908_800));
     assert_eq!(clicks.load(Ordering::SeqCst), 1);
     assert_eq!(*shown.lock().unwrap(), vec![true, false]);
     assert_eq!(closed.load(Ordering::SeqCst), 1);
@@ -385,7 +406,7 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
             .reading(&f.id)
             .unwrap()
             .expires_at_secs,
-        1_799_483_655
+        4_070_908_800
     );
     assert!(
         begin(&f.state, &f.id).is_some(),
@@ -401,7 +422,7 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
             .reading(&f.id)
             .unwrap()
             .expires_at_secs,
-        1_799_483_655
+        4_070_908_800
     );
     assert!(records(&f.state, false).is_empty());
 }
@@ -441,7 +462,10 @@ async fn a_different_browser_login_aborts_without_a_click_and_opens_the_record()
 #[tokio::test]
 async fn a_renewal_refuses_a_profile_two_harnesses_share() {
     let f = fixture().await;
-    let mut twin = claude_row("claude:twin", Some(&f.profile));
+    // A second harness names the same folder through a symlink.
+    let alias = f.profile.parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(&f.profile, &alias).unwrap();
+    let mut twin = claude_row("claude:twin", Some(&alias));
     twin.label = "Twin".into();
     f.state.upsert_account(twin).await.unwrap();
     let (browser, clicks, ..) = browser_for(&f, EMAIL);
@@ -453,6 +477,26 @@ async fn a_renewal_refuses_a_profile_two_harnesses_share() {
         .unwrap();
     assert!(!response.renewed);
     assert_eq!(clicks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn one_profile_folder_runs_one_login_at_a_time() {
+    let f = fixture().await;
+    let held = hold_profile(&f.state, &f.profile.canonicalize().unwrap()).unwrap();
+    let (browser, clicks, ..) = browser_for(&f, EMAIL);
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert_eq!(response.reason.as_deref(), Some(PROFILE_BUSY));
+    assert_eq!(clicks.load(Ordering::SeqCst), 0);
+    assert!(
+        !lock(&f.state.claude_logins().failed).contains_key(&f.id),
+        "a busy folder is a refusal, not a failure"
+    );
+    drop(held);
 }
 
 #[tokio::test]
@@ -522,4 +566,109 @@ async fn the_renew_action_starts_a_renewal() {
     let reopened = records(&state, false);
     assert_eq!(reopened.len(), 1);
     assert_ne!(reopened[0].id, record.id);
+
+    // Replaying the same request id returns the first response and starts nothing.
+    lock(&state.claude_logins().failed).clear();
+    let replay = crate::notifications_v2::change(
+        axum::extract::State(state.clone()),
+        axum::Extension(crate::tokens::Writer::Person),
+        axum::Extension(crate::events_v2::HostRule::Socket),
+        axum::extract::Path((record.id.clone(), "answer".into())),
+        r#"{"request_id": "renew-1", "action": "approve"}"#.into(),
+    )
+    .await;
+    assert_eq!(replay.status(), axum::http::StatusCode::OK);
+    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    tokio::task::yield_now().await;
+    assert!(!lock(&state.claude_logins().failed).contains_key(&id));
+}
+
+// Regression: Vapor Browser's navigation errors quote the sign-in URL, which carries
+// OAuth state. Neither the response nor the record may repeat them.
+#[tokio::test]
+async fn a_browser_error_never_reaches_the_response_or_the_record() {
+    let f = fixture().await;
+    let (browser, ..) = browser_with(&f, EMAIL, "open-error");
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert_eq!(response.reason.as_deref(), Some(login::NOT_OPENED));
+    let wire = serde_json::to_string(&response).unwrap();
+    let record = serde_json::to_string(&records(&f.state, false)[0].to_json()).unwrap();
+    for text in [
+        &wire,
+        &record,
+        &lock(&f.state.claude_logins().failed)[&f.id].1,
+    ] {
+        assert!(!text.contains("state="), "{text}");
+        assert!(!text.contains("https://claude.com"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_lands_inside_the_window_counts_as_a_failure() {
+    let f = fixture().await;
+    let status = |at: &str| {
+        json!({"loggedIn": true, "email": EMAIL, "orgId": "org-1", "loginExpiresAt": at})
+            .to_string()
+    };
+    std::fs::write(f.profile.join("status"), status("2020-01-01T00:00:00Z")).unwrap();
+    std::fs::write(f.profile.join("renewed"), status("2020-01-29T00:00:00Z")).unwrap();
+    let (browser, clicks, ..) = browser_for(&f, EMAIL);
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, false, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+    assert!(!response.renewed);
+    assert_eq!(response.reason.as_deref(), Some(login::SHORT_SIGN_IN));
+    assert!(lock(&f.state.claude_logins().failed).contains_key(&f.id));
+}
+
+#[tokio::test]
+async fn an_unreachable_browser_stops_before_claude_code_starts() {
+    let f = fixture().await;
+    let (browser, ..) = browser_with(&f, EMAIL, "down");
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert_eq!(response.reason.as_deref(), Some(login::NOT_RUNNING));
+    assert!(!f.profile.join("login-started").exists());
+}
+
+#[tokio::test]
+async fn a_panicking_renewal_is_a_failure_with_the_retry_wait() {
+    let f = fixture().await;
+    let (browser, ..) = browser_with(&f, EMAIL, "panic");
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, false, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert!(!response.renewed);
+    assert!(lock(&f.state.claude_logins().failed).contains_key(&f.id));
+    assert!(lock(&f.state.claude_logins().profiles).is_empty());
+}
+
+#[tokio::test]
+async fn the_same_reading_does_not_rewrite_the_record() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let id = AccountId("claude:work".into());
+    state.upsert_account(claude_row(&id.0, None)).await.unwrap();
+    let at = DaemonState::now_secs() + DAY + 1_800;
+    state.note_claude_logins(vec![(id.clone(), Some(at))]).await;
+    let first = records(&state, false).remove(0);
+    state.note_claude_logins(vec![(id.clone(), Some(at))]).await;
+    let second = records(&state, false).remove(0);
+    assert_eq!(first.life.count, second.life.count);
+    assert_eq!(first.life.updated, second.life.updated);
 }

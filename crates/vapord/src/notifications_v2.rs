@@ -914,7 +914,11 @@ pub(crate) async fn change(
         match done {
             Ok(Some(value)) => {
                 // The person's answer to a sign-in record is theirs to act on now.
-                if let Some(action) = &answered {
+                // A repeated request id replays the first response: the record it
+                // read was resolved already, and nothing starts again.
+                if let Some(action) = &answered
+                    && row.life.resolution.is_none()
+                {
                     crate::claude_login::answered(state, &row.key, action);
                 }
                 Ok(value)

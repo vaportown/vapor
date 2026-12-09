@@ -3479,8 +3479,6 @@ mod tests {
         }
     }
 
-    /// `tests/golden/help.txt` holds the root help with the version left as `{VERSION}`.
-    /// Run with `UPDATE_FIXTURES=1` to rewrite it after a deliberate change.
     #[test]
     fn a_sign_in_note_shows_only_inside_a_week() {
         let mut row = AccountRecord {
@@ -3517,6 +3515,8 @@ mod tests {
         assert_eq!(at(1_000 + 8 * 86_400), None);
     }
 
+    /// `tests/golden/help.txt` holds the root help with the version left as `{VERSION}`.
+    /// Run with `UPDATE_FIXTURES=1` to rewrite it after a deliberate change.
     #[test]
     fn help_matches_golden_file() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/help.txt");

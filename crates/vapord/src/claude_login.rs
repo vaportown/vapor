@@ -58,6 +58,9 @@ pub(crate) type BrowserFactory = Arc<dyn Fn() -> Box<dyn BrowserTransport> + Sen
 pub(crate) struct LoginNotes {
     readings: StdMutex<BTreeMap<AccountId, Reading>>,
     renewing: StdMutex<BTreeSet<AccountId>>,
+    /// The canonical profile folders a renewal holds, so two harness ids that name
+    /// one folder never run two logins in it.
+    profiles: StdMutex<BTreeSet<PathBuf>>,
     /// When renewal last failed for each harness, and why.
     failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
     /// The expiry the person dismissed a harness's record for.
@@ -75,6 +78,7 @@ impl Default for LoginNotes {
         Self {
             readings: StdMutex::default(),
             renewing: StdMutex::default(),
+            profiles: StdMutex::default(),
             failed: StdMutex::default(),
             dismissed: StdMutex::default(),
             auto: AtomicBool::new(auto),
@@ -120,9 +124,10 @@ pub(crate) enum Plan {
     Wait,
 }
 
-/// The pure rule: renew automatically inside the window, at most once every six
-/// hours after a failure; otherwise keep the record open unless the person
-/// dismissed it for this expiry; clear it once the expiry leaves the window.
+/// The pure rule: clear the record once the expiry leaves the window; hold off
+/// entirely when the person dismissed the record for this expiry; otherwise renew
+/// automatically, at most once every six hours after a failure, and keep the record
+/// open between tries.
 pub(crate) fn plan(
     expires_at: Option<u64>,
     now: u64,
@@ -137,14 +142,11 @@ pub(crate) fn plan(
     if at > now.saturating_add(RENEW_WITHIN_SECS) {
         return Plan::Clear;
     }
-    if renewing {
+    if renewing || dismissed == Some(at) {
         return Plan::Wait;
     }
     if auto && failed_at.is_none_or(|t| now.saturating_sub(t) >= RETRY_AFTER_SECS) {
         return Plan::Renew;
-    }
-    if dismissed == Some(at) {
-        return Plan::Wait;
     }
     Plan::Notify
 }
@@ -167,6 +169,27 @@ fn begin(state: &DaemonState, id: &AccountId) -> Option<RenewGuard> {
         .then(|| RenewGuard {
             state: state.clone(),
             id: id.clone(),
+        })
+}
+
+/// Holds a canonical profile folder for one renewal until dropped.
+struct ProfileGuard {
+    state: DaemonState,
+    profile: PathBuf,
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        lock(&self.state.claude_logins().profiles).remove(&self.profile);
+    }
+}
+
+fn hold_profile(state: &DaemonState, profile: &Path) -> Option<ProfileGuard> {
+    lock(&state.claude_logins().profiles)
+        .insert(profile.to_owned())
+        .then(|| ProfileGuard {
+            state: state.clone(),
+            profile: profile.to_owned(),
         })
 }
 
@@ -241,20 +264,23 @@ pub(crate) fn content(
     }
 }
 
-/// Opens the harness's record, or updates the one open.
+/// Opens the harness's record, or updates the one open when its title or body
+/// would change; a probe pass that reads the same expiry writes nothing.
 fn notify(state: &DaemonState, id: &AccountId, label: &str, expires_at: u64, reason: Option<&str>) {
     let Ok(db) = state.vapor_store() else {
         return;
     };
     let now = DaemonState::now_secs();
+    let next = content(id, label, expires_at, now, reason);
+    if let Ok(Some(open)) = db.unresolved_notification(&key(id))
+        && open.content.title == next.title
+        && open.content.body == next.body
+    {
+        return;
+    }
     let written = fresh_id().and_then(|new_id| {
-        db.open_notification(
-            internal(state),
-            &new_id,
-            &key(id),
-            content(id, label, expires_at, now, reason),
-        )
-        .map(|r| r.map_err(|refused| format!("{refused:?}")))
+        db.open_notification(internal(state), &new_id, &key(id), next)
+            .map(|r| r.map_err(|refused| format!("{refused:?}")))
     });
     match written {
         Ok(_) => crate::notifications_v2::note_written(state, &db),
@@ -290,27 +316,37 @@ fn clear(state: &DaemonState, id: &AccountId) {
     }
 }
 
-/// Whether the account is a Claude profile on this machine that one harness owns.
+/// The canonical folder of a Claude profile on this machine that one harness owns.
+/// Paths are compared canonical, so a symlink or a trailing slash cannot hide a
+/// second owner.
 async fn local_profile(state: &DaemonState, account: &AccountRecord) -> Option<PathBuf> {
     let host = state.host_id();
+    let canonical = |dir: Option<&String>| -> Option<PathBuf> {
+        let path = Path::new(dir?);
+        path.is_absolute()
+            .then(|| path.canonicalize().ok())
+            .flatten()
+    };
+    let profile = canonical(account.config_dir.as_ref())?;
     let owners = state
         .accounts()
         .await
         .into_iter()
         .filter(|other| {
             other.provider == ProviderKind::Claude
-                && other.config_dir == account.config_dir
                 && crate::trail::local_enrollment(other, host)
+                && canonical(other.config_dir.as_ref()).as_ref() == Some(&profile)
         })
         .count();
-    let profile = PathBuf::from(account.config_dir.as_ref()?);
     (account.provider == ProviderKind::Claude
         && crate::trail::local_enrollment(account, host)
         && owners == 1
-        && profile.is_absolute()
         && profile.is_dir())
     .then_some(profile)
 }
+
+/// Why the renewal of a harness did not start: a refusal that records nothing.
+const PROFILE_BUSY: &str = "A renewal for this Claude profile is already running.";
 
 fn default_browser() -> BrowserFactory {
     Arc::new(|| {
@@ -452,7 +488,10 @@ impl DaemonState {
                 "Only a Claude Code harness has a sign-in Vapor renews.",
             ));
         }
-        let (result, expires_before) = self.attempt(&account, manual, &bin, browser).await?;
+        let (result, expires_before) = match self.attempt(&account, manual, &bin, browser).await {
+            Err(busy) if busy == PROFILE_BUSY => return Ok(refused(id, PROFILE_BUSY)),
+            other => other.unwrap_or_else(|reason| (Err(reason), None)),
+        };
         let now = Self::now_secs();
         let notes = self.claude_logins();
         match result {
@@ -502,7 +541,7 @@ impl DaemonState {
         manual: bool,
         bin: &str,
         browser: BrowserFactory,
-    ) -> io::Result<(Result<u64, String>, Option<u64>)> {
+    ) -> Result<(Result<u64, String>, Option<u64>), String> {
         let Some(profile) = local_profile(self, account).await else {
             return Ok((
                 Err(
@@ -511,6 +550,9 @@ impl DaemonState {
                 ),
                 None,
             ));
+        };
+        let Some(_profile_guard) = hold_profile(self, &profile) else {
+            return Err(PROFILE_BUSY.into());
         };
         let before = crate::trail::claude_status(bin, &profile).await;
         let Some(signer) = before.as_ref().and_then(Signer::from_status) else {
@@ -529,18 +571,20 @@ impl DaemonState {
                 bin.to_owned(),
             );
             let expires = signer.expires_at_secs;
+            // A panic in the blocking job is a failure too, with the same retry
+            // wait, so a broken renewal cannot start again on every pass.
             crate::blocking::run(move || {
                 drive_login(
-                    &state, &id, &label, &email, &profile, &bin, expires, !manual, browser,
+                    &state, &id, &label, &email, &profile, &bin, expires, manual, browser,
                 )
             })
             .await
-            .map_err(io::Error::other)?
+            .unwrap_or_else(|_| Err("The renewal stopped unexpectedly.".into()))
         };
         let result = match driven {
             Ok(()) => {
                 let after = crate::trail::claude_status(bin, &profile).await;
-                signer.renewed_by(after.as_ref())
+                signer.renewed_by(after.as_ref(), Self::now_secs())
             }
             Err(reason) => Err(reason),
         };
@@ -605,18 +649,25 @@ fn drive_login(
     profile: &Path,
     bin: &str,
     expires_at: Option<u64>,
-    automatic: bool,
+    interactive: bool,
     browser: BrowserFactory,
 ) -> Result<(), String> {
-    let mut cli = CliLogin::start(bin, profile, email)?;
-    let url = cli.wait_for_url()?;
+    let cancelled = {
+        let state = state.clone();
+        move || state.event_log().is_closing()
+    };
     let client = browser();
     let who = Renewal {
         profile: &id.0,
         label,
         email,
-        require_profile: automatic,
+        interactive,
+        cancelled: &cancelled,
     };
+    // Vapor Browser answers, and the profile exists, before Claude Code starts.
+    login::preflight(client.as_ref(), &who).map_err(|failure| failure.reason)?;
+    let mut cli = CliLogin::start(bin, profile, email)?;
+    let url = cli.wait_for_url()?;
     login::drive(
         client.as_ref(),
         &mut cli,

@@ -18,24 +18,30 @@ Each usage pass runs `claude auth status --json` for every Claude profile on thi
 
 Within 3 days of expiry, Vapor renews the sign-in on its own. `vapor harness renew <harness-id>` does the same at any time.
 
-1. Vapor runs `claude auth login --claudeai --email <email>` for the harness's profile, with the email `claude auth status` reports.
-2. Claude Code hands its sign-in page to Vapor instead of your default browser. Vapor opens it in the harness's Vapor Browser profile, the profile named after the harness id, such as `claude:work`.
-3. When the page shows "Logged in as" with the harness's own email, Vapor brings the window to the front, clicks Authorize once, and hides the window again.
-4. Claude Code finishes the sign-in. Vapor reads the status again and counts the renewal only when the email and organization match and the expiry moved later.
+1. Vapor checks that Vapor Browser is running and, for an automatic renewal, that the harness's browser profile exists.
+2. Vapor runs `claude auth login --claudeai --email <email>` for the harness's profile, with the email `claude auth status` reports.
+3. Claude Code hands its sign-in page to Vapor instead of your default browser. Vapor opens it in the harness's Vapor Browser profile, the profile named after the harness id, such as `claude:work`.
+4. When the page shows "Logged in as" with the harness's own email, Vapor brings the window to the front, clicks Authorize once, and hides the window again.
+5. Claude Code finishes the sign-in. Vapor reads the status again and counts the renewal only when the email and organization match and the new expiry is more than 3 days away.
 
-Vapor never clicks Decline, the button that switches to another login, or anything about plans or billing. While a renewal is pending, and after one is stopped, the old sign-in stays valid.
+Vapor never clicks Decline, the button that switches to another login, or anything about plans or billing. While a renewal is pending, and after one is stopped before Authorize, the old sign-in stays valid. When the daemon shuts down, it stops a renewal in progress, hides the window, and closes the tab.
 
-The sign-in page carries a one-time code. Vapor keeps its address in a file only you can read, in a private folder it removes when the renewal ends, and never writes it to a log.
+The authorize page offers no choice of organization: Claude picks it. When the status after a renewal names a different organization, the harness may now be signed in to that organization. Vapor reports it in the notification; run `/login` in a Claude Code session on that harness to fix it.
+
+The sign-in page address carries a one-time code. Vapor keeps it in a file only you can read, in a private folder it removes when the renewal ends. It never writes the address to a log, a notification, or command output, and drops Vapor Browser's error text, which can quote it.
 
 ## When Vapor cannot renew
 
 Vapor stops and opens a notification when:
 
 - The Vapor Browser profile is signed in to Claude with a different email. Vapor does not click anything.
-- The profile is not signed in to Claude. When you asked for the renewal, Vapor shows the window with "Sign in to Claude as <email>, then click Authorize." An automatic renewal opens nothing for a profile Vapor Browser does not have.
-- Authorize stays disabled for 15 seconds, the page does not load, or Claude Code does not finish within 10 minutes.
+- The profile is not signed in to Claude. When you asked for the renewal, with `vapor harness renew` or the Renew sign-in action, Vapor shows the window with "Sign in to Claude as <email>, then click Authorize." An automatic renewal never shows a sign-in page: it closes the tab and opens the notification.
+- Vapor Browser is not running or cannot open the page, Authorize stays disabled for 15 seconds, the page does not load, or Claude Code does not finish within 10 minutes.
+- Claude issues a sign-in that expires within 3 days, or one for a different email or organization.
 
-The notification is one `needs_you` record with need `auth` and the key `claude-login-expiry:<harness-id>`. It says why the renewal failed and offers two actions: Renew sign-in starts another renewal now, and Dismiss quiets the record until the expiry changes. After a failure, automatic renewal waits 6 hours before it tries that harness again. The record resolves as `cleared` once the expiry is more than 3 days away, whether Vapor renewed the sign-in or you ran `/login` in Claude Code, and when you remove the harness.
+An automatic renewal brings a window to the front only on the authorize page, to click Authorize, and hides it again.
+
+The notification is one `needs_you` record with need `auth` and the key `claude-login-expiry:<harness-id>`. It says why the renewal failed and offers two actions: Renew sign-in starts another renewal now, and Dismiss quiets the record and holds automatic renewal until the expiry changes. After a failure, automatic renewal waits 6 hours before it tries that harness again. The record resolves as `cleared` once the expiry is more than 3 days away, whether Vapor renewed the sign-in or you ran `/login` in Claude Code, and when you remove the harness.
 
 ## Settings
 
