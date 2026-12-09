@@ -23,8 +23,8 @@ need_cmd() {
 # holds every release to the same floor. Other x86-64 Linux systems get the static
 # x86_64-unknown-linux-musl archive, which needs no C library from the system.
 GLIBC_FLOOR=2.39
-# The newest release that publishes only the glibc build for x86-64 Linux.
-LAST_GLIBC_ONLY_RELEASE=v0.7.7
+# The glibc archive also loads the system's SQLite library.
+SQLITE_LIBRARY=libsqlite3.so.0
 
 # True when MAJOR.MINOR version $1 is at least $2.
 version_at_least() {
@@ -44,10 +44,26 @@ glibc_version() {
         sed -n '1s/^.*[^0-9.]\([0-9]\{1,4\}\.[0-9]\{1,4\}\)\(\.[0-9]\{1,6\}\)*$/\1/p'
 }
 
+# True when the system has the SQLite library the glibc archive loads: from `ldconfig -p`
+# output ($1) when there is any, otherwise by looking in the library folders named after it.
+# Never runs the downloaded program to find out.
+system_sqlite_present() {
+    if [ -n "$1" ]; then
+        printf '%s\n' "$1" | grep -q "^[[:space:]]*${SQLITE_LIBRARY} (.*x86-64"
+        return
+    fi
+    shift
+    for folder in "$@"; do
+        [ -e "$folder/$SQLITE_LIBRARY" ] && return 0
+    done
+    return 1
+}
+
 # Choose the x86-64 Linux archive from the output of `getconf GNU_LIBC_VERSION` ($1) and
-# of `ldd --version` ($2), either empty when the command is missing or fails. Prints the
-# target, a tab, "sure" or "unsure", a tab, and the reason. "unsure" means no C library
-# was identified, so the glibc build may still run.
+# of `ldd --version` ($2), either empty when the command is missing or fails, and whether
+# the system SQLite library is present ($3: yes or no). Prints the target, a tab, "sure" or
+# "unsure", a tab, and the reason. "unsure" means no C library was identified, so the glibc
+# build may still run.
 linux_x86_64_target() {
     glibc="$(glibc_version "$1")"
     if [ -z "$glibc" ]; then
@@ -65,10 +81,12 @@ linux_x86_64_target() {
     fi
     if [ -z "$glibc" ]; then
         printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" unsure "ldd reports no glibc version"
-    elif version_at_least "$glibc" "$GLIBC_FLOOR"; then
-        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-gnu" sure "glibc $glibc meets the $GLIBC_FLOOR the glibc build needs"
-    else
+    elif ! version_at_least "$glibc" "$GLIBC_FLOOR"; then
         printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" sure "glibc $glibc is older than the $GLIBC_FLOOR the glibc build needs"
+    elif [ "$3" = no ]; then
+        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" sure "glibc $glibc, but the system SQLite library is missing"
+    else
+        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-gnu" sure "glibc $glibc meets the $GLIBC_FLOOR the glibc build needs"
     fi
 }
 
@@ -107,7 +125,18 @@ detect_target() {
             if command -v ldd >/dev/null 2>&1; then
                 ldd_output="$(ldd --version 2>&1 || true)"
             fi
-            linux_x86_64_target "$getconf_output" "$ldd_output"
+            ldconfig_output=""
+            for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+                command -v "$ldconfig" >/dev/null 2>&1 || continue
+                ldconfig_output="$("$ldconfig" -p 2>/dev/null || true)"
+                break
+            done
+            sqlite=no
+            if system_sqlite_present "$ldconfig_output" /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu \
+                /lib64 /usr/lib64 /lib /usr/lib /usr/local/lib; then
+                sqlite=yes
+            fi
+            linux_x86_64_target "$getconf_output" "$ldd_output" "$sqlite"
             ;;
         *)
             printf '%s\t%s\t%s\n' "aarch64-unknown-linux-musl" sure "the only ARM64 Linux build, static"
@@ -118,11 +147,23 @@ detect_target() {
 # Downloads URL $1 to $2, trying three times: curl's own --retry skips a reset connection.
 fetch() {
     attempt=1
-    until curl -fsSL "$1" -o "$2"; do
+    until curl -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2"; do
         [ "$attempt" -lt 3 ] || err "failed to download $1 after 3 attempts"
         sleep "$attempt"
         attempt=$((attempt + 1))
     done
+}
+
+# Stops unless SHA256SUMS file $1 of release $2 is whole: not empty, ending in a newline,
+# every line a lowercase SHA-256 digest, two spaces, and a file name, and no name twice.
+check_sums() {
+    damaged="SHA256SUMS for $2 is damaged; the download may be incomplete, so run the installer again"
+    [ -s "$1" ] || err "$damaged (it is empty)"
+    [ -z "$(tail -c 1 "$1")" ] || err "$damaged (its last line is cut off)"
+    bad="$(grep -Evn '^[0-9a-f]{64}  [^ /]+$' "$1" | head -n 1 | cut -d: -f1)" || true
+    [ -z "$bad" ] || err "$damaged (line $bad is not a digest and a file name)"
+    twice="$(awk '{ print $2 }' "$1" | sort | uniq -d | head -n 1)"
+    [ -z "$twice" ] || err "$damaged (it lists $twice more than once)"
 }
 
 resolve_version() {
@@ -209,11 +250,17 @@ main() {
     # SHA256SUMS says which archives the release carries; a failed download never
     # changes the choice.
     fetch "${base_url}/SHA256SUMS" "${tmpdir}/SHA256SUMS"
+    check_sums "${tmpdir}/SHA256SUMS" "$version"
     expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"
     if [ -z "$expected" ] && [ "$target" = x86_64-unknown-linux-musl ] && [ -z "${VAPOR_TARGET:-}" ]; then
-        # Releases through LAST_GLIBC_ONLY_RELEASE publish only the glibc build for x86-64.
-        [ "$certainty" = unsure ] || \
-            err "release ${version} has no build for this system (${reason}). Releases after ${LAST_GLIBC_ONLY_RELEASE} add a static x86-64 build: install a later release (VAPOR_VERSION selects one), or set VAPOR_TARGET=x86_64-unknown-linux-gnu to install this release's glibc build anyway."
+        # Releases without the static archive publish only the glibc build for x86-64.
+        if [ "$certainty" = sure ]; then
+            hint=""
+            case "$reason" in
+                *SQLite*) hint=" Or install the system's SQLite runtime library (${SQLITE_LIBRARY}) and run the installer again." ;;
+            esac
+            err "release ${version} has no build for this system (${reason}). A later release may have one: set VAPOR_VERSION to its tag (releases are listed at https://github.com/${REPO}/releases), or set VAPOR_TARGET=x86_64-unknown-linux-gnu to install this release's glibc build anyway, which may not start here.${hint}"
+        fi
         target=x86_64-unknown-linux-gnu
         archive="vapor-${version}-${target}.tar.gz"
         expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"

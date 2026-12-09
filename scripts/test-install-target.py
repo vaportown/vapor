@@ -83,10 +83,40 @@ def run(snippet, *args, **env):
 
 try:
     for name, getconf, ldd, target, sure, reason in CASES:
-        done = run('linux_x86_64_target "$1" "$2"', getconf, ldd)
+        done = run('linux_x86_64_target "$1" "$2" yes', getconf, ldd)
         assert done.returncode == 0, (name, done.stderr)
         assert done.stdout == f"{target}\t{sure}\t{reason}\n", (name, done.stdout)
         print(f"{name}: {target}, {sure} ({reason})")
+
+    # glibc 2.39 or later without the system SQLite library gets the static build; older glibc
+    # and musl choose as before.
+    for getconf, target, reason in (
+            ("glibc 2.39\n", STATIC, "glibc 2.39, but the system SQLite library is missing"),
+            ("glibc 2.36\n", STATIC, "glibc 2.36 is older than the 2.39 the glibc build needs")):
+        done = run('linux_x86_64_target "$1" "" no', getconf)
+        assert done.stdout == f"{target}\tsure\t{reason}\n", done.stdout
+        print(f"{getconf.strip()}, no SQLite library: {target} ({reason})")
+
+    # The SQLite library is found from `ldconfig -p`, or without ldconfig in the library folders.
+    LDCONFIG = ("1203 libs found in cache `/etc/ld.so.cache'\n"
+                "\tlibsqlite3.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libsqlite3.so.0\n"
+                "\tlibc.so.6 (libc6,x86-64, OS ABI: Linux 3.2.0) => /lib/x86_64-linux-gnu/libc.so.6\n")
+    WITHOUT = "".join(line + "\n" for line in LDCONFIG.splitlines() if "sqlite" not in line)
+    I386_ONLY = "1 libs found in cache\n\tlibsqlite3.so.0 (libc6) => /usr/lib/i386-linux-gnu/libsqlite3.so.0\n"
+    with tempfile.TemporaryDirectory() as folders:
+        with_library, without_library = Path(folders, "with"), Path(folders, "without")
+        with_library.mkdir()
+        without_library.mkdir()
+        (with_library / "libsqlite3.so.0").write_bytes(b"")
+        for name, ldconfig, folder, present in (
+                ("ldconfig lists it", LDCONFIG, without_library, True),
+                ("ldconfig does not list it", WITHOUT, with_library, False),
+                ("ldconfig lists only a 32-bit copy", I386_ONLY, with_library, False),
+                ("no ldconfig, library in a folder", "", with_library, True),
+                ("no ldconfig, no library", "", without_library, False)):
+            done = run('system_sqlite_present "$1" "$2"', ldconfig, str(folder))
+            assert (done.returncode == 0) == present, (name, done)
+            print(f"SQLite library, {name}: {'present' if present else 'missing'}")
 
     # An explicit target wins over detection; an unknown one, or one for another system, stops the install.
     done = run("detect_target", VAPOR_TARGET=GLIBC)

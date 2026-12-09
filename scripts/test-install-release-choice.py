@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the whole installer for an x86-64 Linux system against stand-in releases; no network.
 
-Stand-in `uname`, `getconf`, `ldd`, and `curl` come first in PATH; `curl` serves a
+Stand-in `uname`, `getconf`, `ldd`, `ldconfig`, and `curl` come first in PATH; `curl` serves a
 temporary release folder and can fail a named asset. Every failure must exit nonzero and
 leave a working install byte for byte as it was.
 """
@@ -46,7 +46,7 @@ def archive(target):
     return data.getvalue()
 
 
-def release(folder, targets, corrupt=None):
+def release(folder, targets, corrupt=None, sums_text=None):
     folder.mkdir()
     sums = []
     for target in targets:
@@ -54,20 +54,26 @@ def release(folder, targets, corrupt=None):
         body = archive(target)
         (folder / name).write_bytes(body + b"tampered" if target == corrupt else body)
         sums.append(f"{hashlib.sha256(body).hexdigest()}  {name}\n")
-    (folder / "SHA256SUMS").write_text("".join(sums))
+    text = "".join(sums)
+    (folder / "SHA256SUMS").write_text(sums_text(text) if sums_text else text)
 
 
 def snapshot(folder):
     return {path.name: path.read_bytes() for path in sorted(folder.iterdir())}
 
 
-def run(root, release_folder, getconf="", ldd="", fail="", target=""):
+LDCONFIG = "\tlibsqlite3.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libsqlite3.so.0\n"
+NO_SQLITE = "\tlibc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"
+
+
+def run(root, release_folder, getconf="", ldd="", fail="", target="", ldconfig=LDCONFIG):
     tools = root / "tools"
     tools.mkdir(exist_ok=True)
     executable(tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n')
     # An empty answer is a command that fails, as on a system without it.
     executable(tools / "getconf", f"#!/bin/sh\nprintf '%s' '{getconf}'\n[ -n '{getconf}' ]\n")
     executable(tools / "ldd", f"#!/bin/sh\nprintf '%s' '{ldd}' >&2\nexit 1\n")
+    executable(tools / "ldconfig", f"#!/bin/sh\nprintf '{ldconfig}'\n")
     executable(tools / "curl", r"""#!/bin/sh
 url=""
 out=""
@@ -115,12 +121,25 @@ def installed_target(root):
 
 DEBIAN_12_LDD = "ldd (Debian GLIBC 2.36-9+deb12u10) 2.36"
 MUSL_LDD = "musl libc (x86_64)\nVersion 1.2.5"
-NO_BUILD = (f"vapor install error: release {VERSION} has no build for this system ({{}}). Releases after v0.7.7 "
-            "add a static x86-64 build: install a later release (VAPOR_VERSION selects one), or set "
-            f"VAPOR_TARGET={GLIBC} to install this release's glibc build anyway.")
+NO_BUILD = (f"vapor install error: release {VERSION} has no build for this system ({{}}). A later release may have "
+            "one: set VAPOR_VERSION to its tag (releases are listed at https://github.com/vaportown/vapor/releases), "
+            f"or set VAPOR_TARGET={GLIBC} to install this release's glibc build anyway, which may not start here.")
+DAMAGED = f"vapor install error: SHA256SUMS for {VERSION} is damaged; the download may be incomplete, so run the installer again"
+STATIC_NAME = f"vapor-{VERSION}-{STATIC}.tar.gz"
+
+
+def duplicate(text):
+    """The static archive again, with a different digest."""
+    return text + "0" * 64 + "  " + STATIC_NAME + "\n"
+
+
+def substring(text):
+    """Only longer names that contain the static archive's name."""
+    return "".join(line.replace(STATIC_NAME, STATIC_NAME + ".sig") + line.replace(STATIC_NAME, "old-" + STATIC_NAME)
+                   if STATIC_NAME in line else line for line in text.splitlines(keepends=True))
 
 FAILURES = [
-    # (name, release targets, getconf, ldd, failing asset, corrupt target, error line)
+    # (name, release targets, getconf, ldd, failing asset, corrupt target, error line[, SHA256SUMS edit, ldconfig])
     ("(b) release without the static build, glibc 2.36", [GLIBC], "glibc 2.36", "", "", None,
      NO_BUILD.format("glibc 2.36 is older than the 2.39 the glibc build needs")),
     ("(b) release without the static build, glibc 2.36 from ldd", [GLIBC], "", DEBIAN_12_LDD, "", None,
@@ -137,19 +156,36 @@ FAILURES = [
      f"{VERSION}/SHA256SUMS after 3 attempts"),
     ("VAPOR_TARGET names a build the release lacks", [GLIBC], "glibc 2.36", "", "", None,
      f"vapor install error: release {VERSION} has no vapor-{VERSION}-{STATIC}.tar.gz (not in its SHA256SUMS)"),
+    ("(b) release without the static build, glibc 2.39 but no SQLite library", [GLIBC], "glibc 2.39", "", "", None,
+     NO_BUILD.format("glibc 2.39, but the system SQLite library is missing") +
+     " Or install the system's SQLite runtime library (libsqlite3.so.0) and run the installer again.", None, NO_SQLITE),
+    ("SHA256SUMS empty", [GLIBC, STATIC], "glibc 2.36", "", "", None, DAMAGED + " (it is empty)", lambda text: ""),
+    ("SHA256SUMS empty, no C library identified", [GLIBC], "", "", "", None, DAMAGED + " (it is empty)",
+     lambda text: ""),
+    ("SHA256SUMS cut off inside a line", [GLIBC, STATIC], "glibc 2.36", "", "", None,
+     DAMAGED + " (its last line is cut off)", lambda text: text[:text.index(STATIC_NAME) + 20]),
+    ("SHA256SUMS cut off inside a digest, no C library identified", [GLIBC], "", "", "", None,
+     DAMAGED + " (line 1 is not a digest and a file name)", lambda text: text[:30] + "\n"),
+    ("SHA256SUMS lists the static archive twice", [GLIBC, STATIC], "glibc 2.36", "", "", None,
+     DAMAGED + f" (it lists {STATIC_NAME} more than once)", duplicate),
+    ("SHA256SUMS names the static archive only inside longer names", [GLIBC, STATIC], "glibc 2.36", "", "", None,
+     NO_BUILD.format("glibc 2.36 is older than the 2.39 the glibc build needs"), substring),
 ]
 
 with tempfile.TemporaryDirectory(prefix="vapor-release-choice-") as temp:
     base = Path(temp).resolve()
-    for index, (name, targets, getconf, ldd, fail, corrupt, error) in enumerate(FAILURES):
+    for index, (name, targets, getconf, ldd, fail, corrupt, error, *extra) in enumerate(FAILURES):
+        sums_text = extra[0] if extra else None
+        ldconfig = extra[1] if len(extra) > 1 else LDCONFIG
         root = base / f"failure-{index}"
         root.mkdir()
-        release(root / "release", targets, corrupt)
+        release(root / "release", targets, corrupt, sums_text)
         before = working_install(root)
         done, fetched = run(root, root / "release", getconf, ldd, fail,
-                            target=STATIC if name.startswith("VAPOR_TARGET") else "")
+                            target=STATIC if name.startswith("VAPOR_TARGET") else "", ldconfig=ldconfig)
         assert done.returncode != 0, (name, done.stdout, done.stderr)
-        assert done.stderr.strip().splitlines()[-1].startswith(error), (name, done.stderr)
+        last = done.stderr.strip().splitlines()[-1]
+        assert last == error if not error.endswith("expected ") else last.startswith(error), (name, done.stderr)
         assert snapshot(root / "bin") == before, (name, "the previous install changed")
         assert (root / "bin" / "vapor").samefile(root / "bin" / "vapord"), name
         assert installed_target(root) == "working", name
@@ -172,15 +208,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-choice-") as temp:
     print(f"(a) no C library reported, glibc-only release: exit 0, installed {GLIBC}")
 
     # With the static build in the release, the same systems get it; an override forces the glibc build.
-    for name, getconf, ldd, target, expected in (
-            ("glibc 2.36", "glibc 2.36", "", "", STATIC), ("musl", "", MUSL_LDD, "", STATIC),
-            ("nothing reported", "", "", "", STATIC), ("glibc 2.39", "glibc 2.39", "", "", GLIBC),
-            ("glibc 2.36 with VAPOR_TARGET", "glibc 2.36", "", GLIBC, GLIBC)):
+    for name, getconf, ldd, target, expected, ldconfig in (
+            ("glibc 2.36", "glibc 2.36", "", "", STATIC, LDCONFIG), ("musl", "", MUSL_LDD, "", STATIC, LDCONFIG),
+            ("nothing reported", "", "", "", STATIC, LDCONFIG), ("glibc 2.39", "glibc 2.39", "", "", GLIBC, LDCONFIG),
+            ("glibc 2.39 without the SQLite library", "glibc 2.39", "", "", STATIC, NO_SQLITE),
+            ("glibc 2.36 with VAPOR_TARGET", "glibc 2.36", "", GLIBC, GLIBC, LDCONFIG)):
         root = base / f"choice-{name.replace(' ', '-')}"
         root.mkdir()
         release(root / "release", [GLIBC] if target else [GLIBC, STATIC])
         working_install(root)
-        done, fetched = run(root, root / "release", getconf, ldd, target=target)
+        done, fetched = run(root, root / "release", getconf, ldd, target=target, ldconfig=ldconfig)
         assert done.returncode == 0, (name, done)
         assert installed_target(root) == expected, name
         assert fetched == ["SHA256SUMS", f"vapor-{VERSION}-{expected}.tar.gz"], (name, fetched)

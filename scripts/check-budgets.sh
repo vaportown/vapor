@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Code-enforced test-time and critical hot-path performance budget gate for vaportown/vapor.
 set -euo pipefail
+# Python run here must not leave __pycache__ folders in the checkout.
+export PYTHONDONTWRITEBYTECODE=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

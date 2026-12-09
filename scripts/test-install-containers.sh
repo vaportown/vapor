@@ -41,24 +41,28 @@ chmod 644 "$release"/*
 # Ubuntu 22.04 (glibc 2.35), the oldest Ubuntu LTS in standard support, Debian 12 (2.36), and
 # AlmaLinux 9 (2.34, built from RHEL 9's sources) are older than the 2.39 the glibc build
 # needs, and Alpine uses musl: all four must get the static build. Ubuntu 24.04 (2.39)
-# must still get the glibc build.
+# gets the static build as it comes, without the SQLite library the glibc build loads, and
+# the glibc build once that library is added (+sqlite).
 cases="
 ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb=x86_64-unknown-linux-musl
 debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e=x86_64-unknown-linux-musl
 almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047=x86_64-unknown-linux-musl
 alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc=x86_64-unknown-linux-musl
-ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391=x86_64-unknown-linux-gnu
+ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391=x86_64-unknown-linux-musl
+ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391+sqlite=x86_64-unknown-linux-gnu
 "
 for case in $cases; do
   image=${case%=*}
   expected=${case##*=}
-  reference=$(sh "$here/pull-image.sh" "$image")
   echo "== $image"
-  if [ "$expected" = x86_64-unknown-linux-gnu ]; then
-    # The glibc build loads the system's SQLite library, which a base image may lack.
+  add_sqlite=false
+  case $image in *+sqlite) add_sqlite=true; image=${image%+sqlite} ;; esac
+  reference=$(sh "$here/pull-image.sh" "$image")
+  if [ "$add_sqlite" = true ]; then
+    # The glibc build loads the system's SQLite library, which the base image lacks.
     built="vapor-install-test-sqlite:$$"
     for attempt in 1 2 3; do
-      printf 'FROM %s\nRUN [ -e /usr/lib/x86_64-linux-gnu/libsqlite3.so.0 ] || { apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 && rm -rf /var/lib/apt/lists/*; }\n' \
+      printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 && rm -rf /var/lib/apt/lists/*\n' \
         "$reference" | docker build --quiet --tag "$built" - > /dev/null && break
       [ "$attempt" -lt 3 ] || { echo "could not add SQLite to $image" >&2; exit 1; }
       sleep $((attempt * 10))

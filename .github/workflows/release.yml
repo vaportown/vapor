@@ -10,22 +10,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "budgets.json"
-      # Every workspace crate linked into vapor-runtime or vapor-plugin-host, so a change that
-      # breaks a release row (musl's bundled SQLite lives in vapor-store) runs this workflow.
-      - "crates/vapor/**"
-      - "crates/vapor-app-core/**"
-      - "crates/vapor-core/**"
-      - "crates/vapor-events/**"
-      - "crates/vapor-notify/**"
-      - "crates/vapor-proto/**"
-      - "crates/vapor-providers/**"
-      - "crates/vapor-runtime/**"
-      - "crates/vapor-search/**"
-      - "crates/vapor-store/**"
-      - "crates/vapor-triggers/**"
-      - "crates/vapor-tui/**"
-      - "crates/vapor-vt/**"
-      - "crates/vapord/**"
+      - "crates/**"
       - "scripts/install.sh"
       - "scripts/stage-*.sh"
       - "scripts/trail-release.sha256"
@@ -51,6 +36,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Python tests must not leave __pycache__ folders in the checkout.
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   build:
@@ -161,7 +148,7 @@ jobs:
       - run: python3 scripts/test-release-archive.py x86_64-unknown-linux-gnu
 
   linux-static-consumer:
-    name: Install on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine (static) and Ubuntu 24.04 (glibc)
+    name: Install on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, Ubuntu 24.04 (static) and Ubuntu 24.04 with SQLite (glibc)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
