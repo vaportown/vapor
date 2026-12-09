@@ -12,9 +12,15 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`. Do not mark it `#[test]`: this harness would never run it, so the
-//! harness refuses to start while this file holds a test attribute or an unlisted
-//! `real_pty_` function.
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over a second
+//! waiting. Do not mark it `#[test]`: this harness would never run it, so the harness
+//! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
+//! function, or a test named in both lists.
+//!
+//! The harness treats `LONG_RUN` as libtest treats ignored tests: a plain run leaves
+//! those tests out and counts them as ignored, `--ignored` runs them alone, and
+//! `--include-ignored` runs every test. CI's timed run is a plain run; the same jobs run
+//! `--ignored` right after it, in `scripts/check-budgets.sh` and the macOS smoke job.
 
 /// `(name, function)` pairs whose names cannot drift from the functions they run.
 #[cfg(unix)]
@@ -54,6 +60,14 @@ mod harness {
     /// Every `real_pty_` function in this file is listed, and no test attribute is left
     /// for libtest, which does not run this binary.
     fn check_registry(trials: &[Trial], long_run: &[Trial]) -> Result<(), String> {
+        if let Some((name, _)) = long_run
+            .iter()
+            .find(|(name, _)| trials.iter().any(|(listed, _)| listed == name))
+        {
+            return Err(format!(
+                "{name} is named in both TRIALS and LONG_RUN; name it in one"
+            ));
+        }
         let attributes = [concat!("#[", "test"), concat!("#[", "tokio::test")];
         if let Some(line) = SOURCE.lines().map(str::trim).find(|line| {
             attributes
