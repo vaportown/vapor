@@ -4205,6 +4205,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-device"
+version = "0.7.9"
+dependencies = [
+ "proptest",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "vapor-events"
 version = "0.7.9"
 dependencies = [

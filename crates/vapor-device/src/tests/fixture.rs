@@ -1,0 +1,1341 @@
+//! The shared fixture `crates/vapor-proto/fixtures/group-v1.json`: chains of valid versions
+//! and cases judged after them, each with its expected outcome. The relay's repository reads
+//! the same bytes. This module generates the file, checks the committed copy is exactly what
+//! it generates and carries the pinned digest, runs every case, and turns each check off in
+//! turn to show some case notices (the mutation check).
+
+use super::build::*;
+use crate::canon::Value;
+use crate::check::{Check, OFF};
+use crate::record::hex;
+use crate::*;
+
+const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
+const FIXTURE_SHA256: &str = "71f5d863f6f5950e3001bee4fc94b5faeffd3123283334eb70ea1468a0527cda";
+const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
+const ENCODING_ONLY: &str = "encoding only, rules not implemented";
+
+pub(crate) struct Chain {
+    pub(crate) name: &'static str,
+    pub(crate) versions: Vec<GroupVersion>,
+}
+
+pub(crate) struct Case {
+    pub(crate) name: String,
+    pub(crate) chain: &'static str,
+    pub(crate) record: Vec<u8>,
+    pub(crate) expect: String,
+    pub(crate) note: Option<&'static str>,
+}
+
+fn text(version: &GroupVersion) -> Vec<u8> {
+    version.encode()
+}
+
+/// The record's text with one top-level field's value replaced by `with`, written as is.
+fn with_field(version: &GroupVersion, field: &str, with: &str) -> Vec<u8> {
+    let Value::Obj(pairs) = version.value(&[]) else {
+        unreachable!()
+    };
+    let mut out = b"{".to_vec();
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(format!("\"{key}\":").as_bytes());
+        if key == field {
+            out.extend_from_slice(with.as_bytes());
+        } else {
+            value.write(&mut out);
+        }
+    }
+    out.push(b'}');
+    out
+}
+
+fn top_pairs(version: &GroupVersion) -> Vec<(String, Value)> {
+    match version.value(&[]) {
+        Value::Obj(pairs) => pairs,
+        _ => unreachable!(),
+    }
+}
+
+fn replace_once(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let text = String::from_utf8(bytes.to_vec()).expect("ascii");
+    assert_eq!(text.matches(from).count(), 1, "{from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
+    let cast = Cast::new();
+    let c = &cast;
+    let phone_caps = [Cap::AppKeys, Cap::Approves];
+
+    // base: Mac 1 founds the group, adds the phone by code, and the phone adds Mac 2 by QR.
+    let g = genesis(c);
+    let v2 = add(&g, &c.mac1, &c.phone, &phone_caps, JoinVia::Code);
+    let v3 = add(&v2, &c.phone, &c.mac2, &[Cap::Approves], JoinVia::Qr);
+    // base4: Mac 1 adds a Linux host without approval rights.
+    let v4l = add(
+        &v3,
+        &c.mac1,
+        &c.linux,
+        &[Cap::FullReplica, Cap::RunsSessions],
+        JoinVia::Code,
+    );
+    // removed: the phone removes Mac 1 (the design's first case).
+    let v4r = remove(&v3, &c.phone, &c.mac1.id, &[], &[]);
+    // rotated: Mac 1 rotates instead; a device here has not seen the removal.
+    let v4o = rotate(&v3, &c.mac1);
+    // refounded: on the removed chain, the recovery key re-founds naming the phone and Mac 2.
+    let v5f = refound(
+        &v4r,
+        &v4r,
+        &c.recovery,
+        &[&c.phone.id, &c.mac2.id],
+        None,
+        None,
+    );
+    // replaced: the phone restored from a backup comes back as a new incarnation.
+    let v4p = replace(&v3, &c.mac1, &c.phone.id, &c.phone2, &phone_caps, true);
+
+    let chains = vec![
+        Chain {
+            name: "empty",
+            versions: vec![],
+        },
+        Chain {
+            name: "base",
+            versions: vec![g.clone(), v2.clone(), v3.clone()],
+        },
+        Chain {
+            name: "base-linux",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4l.clone()],
+        },
+        Chain {
+            name: "removed",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4r.clone()],
+        },
+        Chain {
+            name: "rotated",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4o.clone()],
+        },
+        Chain {
+            name: "refounded",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4r.clone(), v5f.clone()],
+        },
+        Chain {
+            name: "replaced",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4p.clone()],
+        },
+    ];
+
+    let mut cases = Vec::new();
+    let mut case = |name: &str, chain: &'static str, record: Vec<u8>, expect: &str| {
+        cases.push(Case {
+            name: name.to_owned(),
+            chain,
+            record,
+            expect: expect.to_owned(),
+            note: None,
+        });
+    };
+
+    // Valid versions of every kind the rules cover.
+    case("genesis/valid", "empty", text(&g), "valid");
+    case(
+        "add/code",
+        "base",
+        text(&add(
+            &v3,
+            &c.mac1,
+            &c.linux,
+            &[Cap::FullReplica],
+            JoinVia::Code,
+        )),
+        "valid",
+    );
+    {
+        let mut copy = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Qr);
+        let entry = copy
+            .members
+            .iter_mut()
+            .find(|m| m.device == c.linux.id)
+            .unwrap();
+        entry.adopts = vec![
+            TrailId::parse("trl_01a").unwrap(),
+            TrailId::parse("trl_01b").unwrap(),
+        ];
+        entry.presence = Some(PresenceKey([2; 33]));
+        case(
+            "add/a-copy-that-adopts-trails",
+            "base",
+            text(&sign(copy, &c.mac1.key)),
+            "valid",
+        );
+    }
+    case("remove/target-only", "base", text(&v4r), "valid");
+    case(
+        "remove/cascade",
+        "base",
+        text(&remove(&v3, &c.mac1, &c.phone.id, &[&c.mac2.id], &[])),
+        "valid",
+    );
+    case(
+        "remove/cascade-kept",
+        "base",
+        text(&remove(
+            &v3,
+            &c.mac1,
+            &c.phone.id,
+            &[&c.mac2.id],
+            &[&c.mac2.id],
+        )),
+        "valid",
+    );
+    case(
+        "remove/leaving-without-approval",
+        "base-linux",
+        text(&remove(&v4l, &c.linux, &c.linux.id, &[], &[])),
+        "valid",
+    );
+    case("rotate/valid", "base", text(&rotate(&v3, &c.mac2)), "valid");
+    case(
+        "caps/grant",
+        "base",
+        text(&caps(&v3, &c.mac1, &c.mac2.id, &[Cap::FullReplica], &[])),
+        "valid",
+    );
+    case(
+        "caps/revoke",
+        "base",
+        text(&caps(&v3, &c.mac1, &c.mac2.id, &[], &[Cap::Approves])),
+        "valid",
+    );
+    case("replace/new-epoch", "base", text(&v4p), "valid");
+    case(
+        "replace/epoch-carried",
+        "base",
+        text(&replace(
+            &v3,
+            &c.mac1,
+            &c.phone.id,
+            &c.phone2,
+            &phone_caps,
+            false,
+        )),
+        "valid",
+    );
+    case(
+        "clock-repair/valid",
+        "base",
+        text(&clock_repair(&v3, &c.mac1)),
+        "valid",
+    );
+    case(
+        "legacy-off/valid",
+        "base",
+        text(&legacy_off(&v3, &c.mac1)),
+        "valid",
+    );
+    case("refound/valid", "removed", text(&v5f), "valid");
+    case(
+        "refound/new-device-and-recovery-keys",
+        "removed",
+        text(&refound(
+            &v4r,
+            &v4r,
+            &c.recovery,
+            &[&c.mac2.id],
+            Some(&c.fresh),
+            Some(c.recovery2_keys()),
+        )),
+        "valid",
+    );
+    case(
+        "refound/names-a-removed-device",
+        "removed",
+        text(&refound(
+            &v4r,
+            &v4r,
+            &c.recovery,
+            &[&c.mac1.id, &c.phone.id, &c.mac2.id],
+            None,
+            None,
+        )),
+        "valid",
+    );
+    // Step 1's exception: the device holds the rotated chain; the relay's chain removed Mac 1
+    // and was re-founded. The re-founding does not extend this device's head and is accepted.
+    case(
+        "refound/across-a-different-chain",
+        "rotated",
+        text(&v5f),
+        "valid",
+    );
+    case("refound/replayed", "refounded", text(&v5f), "invalid:count");
+    case(
+        "refound/count-not-higher",
+        "removed",
+        text(&{
+            let mut r = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+            r.refound = 0;
+            sign(r, &c.recovery)
+        }),
+        "invalid:count",
+    );
+
+    // Refused at decode: not the canonical form.
+    let gt = text(&g);
+    case(
+        "decode/whitespace",
+        "empty",
+        replace_once(&gt, "{\"change\":", "{ \"change\":"),
+        "decode:whitespace",
+    );
+    case(
+        "decode/trailing-newline",
+        "empty",
+        [gt.as_slice(), b"\n"].concat(),
+        "decode:whitespace",
+    );
+    case(
+        "decode/trailing-bytes",
+        "empty",
+        [gt.as_slice(), b"{}"].concat(),
+        "decode:trailing-bytes",
+    );
+    case(
+        "decode/truncated",
+        "empty",
+        gt[..gt.len() - 1].to_vec(),
+        "decode:syntax",
+    );
+    case(
+        "decode/too-large",
+        "empty",
+        [gt.as_slice(), &vec![b' '; MAX_RECORD_BYTES]].concat(),
+        "decode:too-large",
+    );
+    {
+        let mut pairs = top_pairs(&g);
+        pairs.swap(0, 1);
+        case(
+            "decode/key-order",
+            "empty",
+            Value::Obj(pairs).to_bytes(),
+            "decode:key-order",
+        );
+    }
+    case(
+        "decode/duplicate-key",
+        "empty",
+        replace_once(&gt, ",\"v\":1}", ",\"v\":1,\"v\":1}"),
+        "decode:duplicate-key",
+    );
+    {
+        let mut pairs = top_pairs(&g);
+        pairs.push(("vapor".to_owned(), Value::Int(1)));
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        case(
+            "decode/unknown-field",
+            "empty",
+            Value::Obj(pairs).to_bytes(),
+            "decode:unknown-field",
+        );
+    }
+    {
+        let mut pairs = top_pairs(&g);
+        pairs.retain(|(k, _)| k != "hlc");
+        case(
+            "decode/missing-field",
+            "empty",
+            Value::Obj(pairs).to_bytes(),
+            "decode:missing-field",
+        );
+    }
+    case(
+        "decode/unknown-kind",
+        "base",
+        replace_once(
+            &text(&rotate(&v3, &c.mac1)),
+            "\"kind\":\"rotate\"",
+            "\"kind\":\"promote\"",
+        ),
+        "decode:unknown-kind",
+    );
+    case(
+        "decode/suite",
+        "empty",
+        replace_once(&gt, "vapor-group-v1", "vapor-group-v2"),
+        "decode:suite",
+    );
+    case(
+        "decode/leading-zero",
+        "base",
+        replace_once(&text(&rotate(&v3, &c.mac1)), ",\"v\":4}", ",\"v\":04}"),
+        "decode:number-form",
+    );
+    case(
+        "decode/negative",
+        "empty",
+        replace_once(&gt, "\"refound\":0", "\"refound\":-1"),
+        "decode:number-form",
+    );
+    case(
+        "decode/fraction",
+        "empty",
+        replace_once(&gt, "\"refound\":0", "\"refound\":0.0"),
+        "decode:number-form",
+    );
+    case(
+        "decode/beyond-safe-integer",
+        "empty",
+        replace_once(&gt, "\"refound\":0", "\"refound\":9007199254740992"),
+        "decode:number-range",
+    );
+    case(
+        "decode/escape",
+        "empty",
+        replace_once(&gt, "\"status\":\"active\"", "\"status\":\"\\u0061ctive\""),
+        "decode:string-character",
+    );
+    case(
+        "decode/space-in-string",
+        "empty",
+        replace_once(&gt, "\"status\":\"active\"", "\"status\":\"act ive\""),
+        "decode:string-character",
+    );
+    case(
+        "decode/non-ascii",
+        "empty",
+        replace_once(&gt, "\"status\":\"active\"", "\"status\":\"activ\u{e9}\""),
+        "decode:string-character",
+    );
+    case(
+        "decode/uppercase-hex",
+        "empty",
+        with_field(&g, "sig", &format!("\"{}\"", hex(&g.sig.0).to_uppercase())),
+        "decode:value",
+    );
+    case(
+        "decode/device-id-padding",
+        "empty",
+        with_field(&g, "signer", &format!("\"{}1\"", &c.mac1.id.as_str()[..29])),
+        "decode:value",
+    );
+    case(
+        "decode/unknown-cap",
+        "empty",
+        replace_once(&gt, "\"approves\",", "\"approves\",\"admin\","),
+        "decode:value",
+    );
+    {
+        let long = format!("\"{}\"", "t".repeat(1101));
+        case(
+            "decode/string-too-long",
+            "empty",
+            replace_once(&gt, "\"adopts\":[]", &format!("\"adopts\":[{long}]")),
+            "decode:string-length",
+        );
+        case(
+            "decode/too-deep",
+            "empty",
+            replace_once(&gt, "\"adopts\":[]", "\"adopts\":[[[\"t\"]]]"),
+            "decode:too-deep",
+        );
+    }
+    {
+        let mut many = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        let entry = many
+            .members
+            .iter_mut()
+            .find(|m| m.device == c.linux.id)
+            .unwrap();
+        entry.adopts = (0..=MAX_ADOPTS)
+            .map(|i| TrailId::parse(&format!("t{i:04}")).unwrap())
+            .collect();
+        case(
+            "decode/too-many-adopted-trails",
+            "base",
+            text(&sign(many, &c.mac1.key)),
+            "decode:too-many",
+        );
+    }
+    {
+        let mut unsorted = v3.clone();
+        unsorted.members.swap(0, 1);
+        case(
+            "decode/members-not-sorted",
+            "base",
+            text(&unsorted),
+            "decode:not-sorted",
+        );
+        let mut repeated = g.clone();
+        repeated.members[0].caps.insert(0, Cap::AppKeys);
+        case(
+            "decode/repeated-cap",
+            "empty",
+            text(&repeated),
+            "decode:repeated",
+        );
+    }
+    {
+        let mut with_parent = g.clone();
+        with_parent.parent = Some(Hash([7; 32]));
+        case(
+            "decode/genesis-with-parent",
+            "empty",
+            text(&sign(with_parent, &c.mac1.key)),
+            "decode:genesis-shape",
+        );
+        let mut v_one = rotate(&v3, &c.mac1);
+        v_one.v = 1;
+        case(
+            "decode/version-one-not-genesis",
+            "base",
+            text(&sign(v_one, &c.mac1.key)),
+            "decode:genesis-shape",
+        );
+    }
+    {
+        let mut seen = rotate(&v3, &c.mac1);
+        seen.seen = Some(v3.head());
+        case(
+            "decode/seen-on-a-rotation",
+            "base",
+            text(&sign(seen, &c.mac1.key)),
+            "decode:optional-field",
+        );
+        let mut cosig = rotate(&v3, &c.mac1);
+        cosig.cosig = Some(c.recovery.sign(b"x"));
+        case(
+            "decode/cosig-on-a-rotation",
+            "base",
+            text(&sign(cosig, &c.mac1.key)),
+            "decode:optional-field",
+        );
+        let mut by_recovery = rotate(&v3, &c.mac1);
+        by_recovery.signer = Signer::Recovery;
+        case(
+            "decode/rotation-signed-by-recovery",
+            "base",
+            text(&sign(by_recovery, &c.recovery)),
+            "decode:optional-field",
+        );
+    }
+    {
+        // A re-founding that names the phone's old incarnation, whose entry says replaced.
+        let mut r = refound(
+            &v4p,
+            &v4p,
+            &c.recovery,
+            &[&c.mac1.id, &c.mac2.id, &c.phone2.id],
+            None,
+            None,
+        );
+        if let Change::Refound { names, .. } = &mut r.change {
+            names.push(c.phone.id.clone());
+            names.sort();
+        }
+        case(
+            "decode/refound-names-a-replaced-id",
+            "replaced",
+            text(&sign(r, &c.recovery)),
+            "decode:refound-names-replaced",
+        );
+        // The same name with its entry made active: the record agrees with itself, and the
+        // parent says the id was replaced.
+        let mut r = refound(
+            &v4p,
+            &v4p,
+            &c.recovery,
+            &[&c.mac1.id, &c.mac2.id, &c.phone.id, &c.phone2.id],
+            None,
+            None,
+        );
+        if let Some(m) = r.members.iter_mut().find(|m| m.device == c.phone.id) {
+            m.status = Status::Active;
+        }
+        case(
+            "refound/names-a-replaced-id",
+            "replaced",
+            text(&sign(r, &c.recovery)),
+            "invalid:refound-names-replaced",
+        );
+        let mut r = refound(
+            &v4r,
+            &v4r,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        if let Change::Refound { names, .. } = &mut r.change {
+            names.retain(|n| n != &c.mac2.id);
+        }
+        case(
+            "decode/refound-names-disagree-with-members",
+            "removed",
+            text(&sign(r, &c.recovery)),
+            "decode:refound-names",
+        );
+    }
+
+    // Refused by verification steps 1 to 5.
+    {
+        let mut skip = rotate(&v3, &c.mac1);
+        skip.v = 5;
+        case(
+            "extend/skips-a-version",
+            "base",
+            text(&sign(skip, &c.mac1.key)),
+            "invalid:not-next",
+        );
+        let mut old = rotate(&v3, &c.mac1);
+        old.parent = Some(v2.hash());
+        case(
+            "extend/old-parent",
+            "base",
+            text(&sign(old, &c.mac1.key)),
+            "invalid:wrong-parent",
+        );
+        case(
+            "extend/signed-on-a-head-since-replaced",
+            "removed",
+            text(&rotate(&v3, &c.mac1)),
+            "invalid:not-next",
+        );
+        let mut ahead = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+        ahead.seen = Some(Head {
+            v: 9,
+            hash: v4r.hash(),
+        });
+        case(
+            "refound/seen-ahead-of-its-parent",
+            "removed",
+            text(&sign(ahead, &c.recovery)),
+            "invalid:seen-ahead",
+        );
+    }
+    case(
+        "signer/removed-device",
+        "removed",
+        text(&rotate(&v4r, &c.mac1)),
+        "invalid:signer-not-member",
+    );
+    case(
+        "signer/not-a-member",
+        "base",
+        text(&rotate(&v3, &c.stranger)),
+        "invalid:signer-not-member",
+    );
+    case(
+        "signer/no-approval",
+        "base-linux",
+        text(&rotate(&v4l, &c.linux)),
+        "invalid:signer-not-entitled",
+    );
+    case(
+        "signer/removes-another-without-approval",
+        "base-linux",
+        text(&remove(&v4l, &c.linux, &c.mac2.id, &[], &[])),
+        "invalid:signer-not-entitled",
+    );
+    {
+        let mut bad = rotate(&v3, &c.mac1);
+        bad.sig.0[0] ^= 1;
+        case(
+            "signature/altered",
+            "base",
+            text(&bad),
+            "invalid:bad-signature",
+        );
+        let mut other = rotate(&v3, &c.mac1);
+        other = sign(other, &c.mac2.key);
+        case(
+            "signature/another-devices-key",
+            "base",
+            text(&other),
+            "invalid:bad-signature",
+        );
+        let mut tagless = rotate(&v3, &c.mac1);
+        tagless.sig = c.mac1.key.sign(&tagless.signature_input()[SUITE.len()..]);
+        case(
+            "signature/without-the-tag",
+            "base",
+            text(&tagless),
+            "invalid:bad-signature",
+        );
+        case(
+            "refound/another-recovery-key",
+            "removed",
+            text(&refound(
+                &v4r,
+                &v4r,
+                &c.recovery2,
+                &[&c.phone.id],
+                None,
+                None,
+            )),
+            "invalid:bad-signature",
+        );
+        let gbad = sign(g.clone(), &c.mac2.key);
+        case(
+            "genesis/signed-by-another-key",
+            "empty",
+            text(&gbad),
+            "invalid:bad-signature",
+        );
+    }
+    {
+        let mut wrong = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        let e = wrong
+            .members
+            .iter_mut()
+            .find(|m| m.device == c.linux.id)
+            .unwrap();
+        e.boxk = box_key("other");
+        case(
+            "add/id-not-from-keys",
+            "base",
+            text(&sign(wrong, &c.mac1.key)),
+            "invalid:device-keys",
+        );
+        let mut wrong_g = g.clone();
+        wrong_g.members[0].sign = c.mac2.key.public();
+        case(
+            "genesis/id-not-from-keys",
+            "empty",
+            text(&sign(wrong_g, &c.mac2.key)),
+            "invalid:device-keys",
+        );
+    }
+    {
+        let mut by = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        by.members
+            .iter_mut()
+            .find(|m| m.device == c.linux.id)
+            .unwrap()
+            .added_by = Some(c.mac2.id.clone());
+        case(
+            "add/added-by-not-the-signer",
+            "base",
+            text(&sign(by, &c.mac1.key)),
+            "invalid:members-differ",
+        );
+        let mut drift = rotate(&v3, &c.mac1);
+        drift.members[0].caps.retain(|cap| *cap != Cap::Approves);
+        case(
+            "rotate/changes-a-member",
+            "base",
+            text(&sign(drift, &c.mac1.key)),
+            "invalid:members-differ",
+        );
+        let mut two = g.clone();
+        two.members
+            .push(c.mac2.member(&[Cap::Approves], Via::Genesis, None, 1));
+        two.members = sort(two.members);
+        two.epoch = new_epoch(1, &two.members, false);
+        case(
+            "genesis/two-members",
+            "empty",
+            text(&sign(two, &c.mac1.key)),
+            "invalid:members-differ",
+        );
+    }
+    case(
+        "add/caps-beyond-the-signer",
+        "base",
+        text(&add(
+            &v3,
+            &c.phone,
+            &c.linux,
+            &[Cap::RunsSessions],
+            JoinVia::Code,
+        )),
+        "invalid:caps-not-subset",
+    );
+    case(
+        "add/host-of-an-active-device",
+        "base",
+        text(&add(
+            &v3,
+            &c.mac1,
+            &c.mac2.incarnation("mac2 copy"),
+            &[Cap::Approves],
+            JoinVia::Code,
+        )),
+        "invalid:host-taken",
+    );
+    {
+        // The removed Mac 1 joined again with the same keys: its entry made active again.
+        let mut again = add(&v4r, &c.phone, &c.linux, &[Cap::Approves], JoinVia::Code);
+        again.members = v4r.members.clone();
+        let e = again
+            .members
+            .iter_mut()
+            .find(|m| m.device == c.mac1.id)
+            .unwrap();
+        *e = c
+            .mac1
+            .member(&[Cap::Approves], Via::Code, Some(&c.phone), 5);
+        again.change = Change::Add {
+            device: c.mac1.id.clone(),
+            via: JoinVia::Code,
+            transcript: Hash::of(b"join transcript again"),
+        };
+        again.epoch = carried(&v4r, &[&c.mac1.id]);
+        case(
+            "add/a-removed-device-again",
+            "removed",
+            text(&sign(again, &c.phone.key)),
+            "invalid:device-known",
+        );
+    }
+    case(
+        "remove/already-removed",
+        "removed",
+        text(&remove(&v4r, &c.phone, &c.mac1.id, &[], &[])),
+        "invalid:target",
+    );
+    case(
+        "caps/on-itself",
+        "base",
+        text(&caps(&v3, &c.mac1, &c.mac1.id, &[], &[Cap::RelayAgent])),
+        "invalid:target",
+    );
+    case(
+        "replace/a-removed-device",
+        "removed",
+        text(&replace(
+            &v4r,
+            &c.phone,
+            &c.mac1.id,
+            &c.mac1.incarnation("mac1 restored"),
+            &[Cap::Approves],
+            true,
+        )),
+        "invalid:target",
+    );
+    case(
+        "caps/grant-held-already",
+        "base",
+        text(&caps(&v3, &c.mac1, &c.phone.id, &[Cap::Approves], &[])),
+        "invalid:caps-change",
+    );
+    case(
+        "caps/grant-beyond-the-signer",
+        "base",
+        text(&caps(&v3, &c.phone, &c.mac2.id, &[Cap::RunsSessions], &[])),
+        "invalid:caps-not-subset",
+    );
+    {
+        let mut short = remove(&v3, &c.mac1, &c.phone.id, &[], &[]);
+        short = sign(short, &c.mac1.key);
+        case(
+            "remove/cascade-left-out",
+            "base",
+            text(&short),
+            "invalid:cascade-differs",
+        );
+        case(
+            "remove/signer-in-its-own-cascade",
+            "base",
+            text(&remove(
+                &v3,
+                &c.phone,
+                &c.mac1.id,
+                &[&c.phone.id],
+                &[&c.phone.id],
+            )),
+            "invalid:cascade-differs",
+        );
+        let mut keep = remove(&v3, &c.mac1, &c.phone.id, &[&c.mac2.id], &[&c.mac2.id]);
+        if let Change::Remove { keep: k, .. } = &mut keep.change {
+            k.push(c.mac1.id.clone());
+            k.sort();
+        }
+        case(
+            "remove/keeps-a-device-outside-the-cascade",
+            "base",
+            text(&sign(keep, &c.mac1.key)),
+            "invalid:keep-not-in-cascade",
+        );
+        let mut no_freeze = remove(&v3, &c.mac1, &c.phone.id, &[&c.mac2.id], &[]);
+        if let Change::Remove { freeze, .. } = &mut no_freeze.change {
+            freeze.retain(|f| f.device != c.mac2.id);
+        }
+        case(
+            "remove/freeze-left-out",
+            "base",
+            text(&sign(no_freeze, &c.mac1.key)),
+            "invalid:freeze-differs",
+        );
+        let mut empty = remove(&v3, &c.phone, &c.mac1.id, &[], &[]);
+        if let Change::Remove { freeze, .. } = &mut empty.change {
+            freeze[0].ictr = 0;
+        }
+        case(
+            "remove/freeze-at-zero-with-a-hash",
+            "base",
+            text(&sign(empty, &c.phone.key)),
+            "invalid:freeze-empty-hash",
+        );
+    }
+    {
+        let mut keys = rotate(&v3, &c.mac1);
+        keys.recovery = c.recovery2_keys();
+        case(
+            "rotate/changes-the-recovery-key",
+            "base",
+            text(&sign(keys, &c.mac1.key)),
+            "invalid:recovery-differs",
+        );
+        let mut count = rotate(&v3, &c.mac1);
+        count.refound = 1;
+        case(
+            "rotate/changes-the-count",
+            "base",
+            text(&sign(count, &c.mac1.key)),
+            "invalid:count",
+        );
+        let mut eid = rotate(&v3, &c.mac1);
+        eid.epoch.eid = Some(v3.epoch.eid.unwrap_or(v3.hash()));
+        case(
+            "rotate/names-an-old-epoch",
+            "base",
+            text(&sign(eid, &c.mac1.key)),
+            "invalid:epoch-start",
+        );
+        let mut missing = rotate(&v3, &c.mac1);
+        missing
+            .epoch
+            .boxes
+            .retain(|(name, _)| *name != BoxName::Device(c.mac2.id.clone()));
+        case(
+            "rotate/box-left-out",
+            "base",
+            text(&sign(missing, &c.mac1.key)),
+            "invalid:epoch-boxes",
+        );
+        let mut kept = remove(&v3, &c.phone, &c.mac1.id, &[], &[]);
+        kept.epoch = new_epoch(4, &v3.members, false);
+        case(
+            "remove/boxes-the-removed-device",
+            "base",
+            text(&sign(kept, &c.phone.key)),
+            "invalid:epoch-boxes",
+        );
+        let mut extra = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        extra.epoch = carried(&v3, &[&c.linux.id, &c.mac2.id]);
+        case(
+            "add/boxes-another-device",
+            "base",
+            text(&sign(extra, &c.mac1.key)),
+            "invalid:epoch-boxes",
+        );
+        let mut commit = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        commit.epoch.commit = Hash([9; 32]);
+        case(
+            "add/another-commitment",
+            "base",
+            text(&sign(commit, &c.mac1.key)),
+            "invalid:epoch-carried",
+        );
+        let mut fresh = add(&v3, &c.mac1, &c.linux, &[Cap::FullReplica], JoinVia::Code);
+        fresh.epoch.eid = None;
+        case(
+            "add/starts-an-epoch",
+            "base",
+            text(&sign(fresh, &c.mac1.key)),
+            "invalid:epoch-start",
+        );
+    }
+    {
+        let mut counters = clock_repair(&v3, &c.mac1);
+        if let Change::ClockRepair { counters, .. } = &mut counters.change {
+            counters.pop();
+        }
+        case(
+            "clock-repair/a-device-left-out",
+            "base",
+            text(&sign(counters, &c.mac1.key)),
+            "invalid:counters-differ",
+        );
+    }
+    {
+        // Names a device this chain never had, listed active with its own keys.
+        let mut stranger = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+        stranger.members.push(
+            c.stranger
+                .member(&[Cap::Approves], Via::Code, Some(&c.phone), 2),
+        );
+        stranger.members = sort(stranger.members);
+        if let Change::Refound { names, .. } = &mut stranger.change {
+            names.push(c.stranger.id.clone());
+            names.sort();
+        }
+        stranger.epoch = new_epoch(5, &stranger.members, false);
+        case(
+            "refound/names-a-device-never-a-member",
+            "removed",
+            text(&sign(stranger, &c.recovery)),
+            "invalid:refound-not-member",
+        );
+        let mut dropped = refound(&v4r, &v4r, &c.recovery, &[&c.phone.id], None, None);
+        if let Change::Refound { freeze, .. } = &mut dropped.change {
+            freeze.clear();
+        }
+        case(
+            "refound/freeze-left-out",
+            "removed",
+            text(&sign(dropped, &c.recovery)),
+            "invalid:freeze-differs",
+        );
+        let copy = c.mac2.incarnation("mac2 copy two");
+        let on_host = refound(&v4r, &v4r, &c.recovery, &[&c.mac2.id], Some(&copy), None);
+        case(
+            "refound/new-device-on-a-named-host",
+            "removed",
+            text(&on_host),
+            "invalid:host-taken",
+        );
+    }
+
+    // Encoding only: the four recovery kinds decode and are never judged.
+    let recovery_cases = [
+        (
+            "recovery/set-pending",
+            recovery_kind(
+                c,
+                &v3,
+                &c.mac1,
+                Change::RecoverySet {
+                    recovery: c.recovery2_keys(),
+                },
+                false,
+            ),
+            "not-judged:recovery_set",
+        ),
+        (
+            "recovery/set-immediate",
+            recovery_kind(
+                c,
+                &v3,
+                &c.mac1,
+                Change::RecoverySet {
+                    recovery: c.recovery2_keys(),
+                },
+                true,
+            ),
+            "not-judged:recovery_set",
+        ),
+        (
+            "recovery/confirm",
+            recovery_kind(
+                c,
+                &v3,
+                &c.mac1,
+                Change::RecoveryConfirm {
+                    proposal: Hash::of(b"proposal"),
+                    proposed_at: 1_765_000_000_000,
+                    ends_at: 1_765_604_800_000,
+                },
+                false,
+            ),
+            "not-judged:recovery_confirm",
+        ),
+        (
+            "recovery/final",
+            recovery_kind(
+                c,
+                &v3,
+                &c.mac1,
+                Change::RecoveryFinal {
+                    confirm: Hash::of(b"confirmation"),
+                    reports: vec![WaitReport {
+                        device: c.mac2.id.clone(),
+                        v: 3,
+                        hash: v3.hash(),
+                        rw: Hash::of(b"confirmation"),
+                        sig: c.mac2.key.sign(b"report"),
+                    }],
+                },
+                false,
+            ),
+            "not-judged:recovery_final",
+        ),
+        (
+            "recovery/cancel",
+            recovery_kind(
+                c,
+                &v3,
+                &c.phone,
+                Change::RecoveryCancel {
+                    proposal: Hash::of(b"proposal"),
+                },
+                false,
+            ),
+            "not-judged:recovery_cancel",
+        ),
+    ];
+    for (name, version, expect) in recovery_cases {
+        cases.push(Case {
+            name: name.to_owned(),
+            chain: "base",
+            record: text(&version),
+            expect: expect.to_owned(),
+            note: Some(ENCODING_ONLY),
+        });
+    }
+
+    (chains, cases)
+}
+
+/// Judges one case the way a device does: verify the chain from genesis, then fetch the
+/// case's version after its head.
+pub(crate) fn judge(chain: &[Vec<u8>], record: &[u8]) -> String {
+    match head_of(chain) {
+        Ok(head) => judge_after(head.as_ref(), record),
+        Err(e) => e,
+    }
+}
+
+fn at(i: usize) -> ServedAt {
+    ServedAt(1_765_000_000_000 + i as u64)
+}
+
+/// The verified head of a chain of records, `None` for the empty chain.
+pub(crate) fn head_of(chain: &[Vec<u8>]) -> Result<Option<Verified>, String> {
+    let Some((first, rest)) = chain.split_first() else {
+        return Ok(None);
+    };
+    let Judgement::Valid(head) = verify_genesis(ServedVersion {
+        record: first,
+        at: at(0),
+    }) else {
+        return Err("chain:genesis".to_owned());
+    };
+    let served: Vec<ServedVersion<'_>> = rest
+        .iter()
+        .enumerate()
+        .map(|(i, r)| ServedVersion {
+            record: r,
+            at: at(i + 1),
+        })
+        .collect();
+    let fetched = verify_fetch(&head, &served);
+    match fetched.stopped {
+        None => Ok(Some(fetched.head)),
+        Some(_) => Err("chain:invalid".to_owned()),
+    }
+}
+
+/// Judges `record` after `head`, or as a genesis with no head.
+pub(crate) fn judge_after(head: Option<&Verified>, record: &[u8]) -> String {
+    let served = ServedVersion { record, at: at(9) };
+    match head {
+        None => verify_genesis(served).code(),
+        Some(head) => verify_fetch(head, &[served])
+            .stopped
+            .map_or_else(|| "valid".to_owned(), |j| j.code()),
+    }
+}
+
+fn esc(bytes: &[u8]) -> String {
+    let text = String::from_utf8(bytes.to_vec()).expect("fixture text is UTF-8");
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn generate() -> Vec<u8> {
+    let (chains, cases) = chains_and_cases();
+    let mut out = String::new();
+    out.push_str("{\n  \"format\": \"vapor-group-v1-cases\",\n");
+    out.push_str("  \"about\": [\n");
+    let about = [
+        "Generated by crates/vapor-device (tests::fixture::generate); do not edit by hand.",
+        "Each record is the canonical text of one group version. A chain's records verify in order from genesis.",
+        "A case judges its record after the named chain's last version, as a device fetching it would; with the empty chain it is judged as a genesis.",
+        "expect is valid, decode:<reason>, invalid:<reason>, or not-judged:<kind>. not-judged means encoding only, rules not implemented: never valid, never invalid.",
+        "hash is SHA-256 of the record's bytes; fingerprint is the head as the Devices screen shows it.",
+        "The signature input is \"vapor-group-v1\" followed by the record without sig; a refound also leaves out parent and v.",
+        "Every key in this file was made by the test from a fixed label; none is a key any device uses.",
+    ];
+    for (i, line) in about.iter().enumerate() {
+        out.push_str(&format!(
+            "    {}{}\n",
+            esc(line.as_bytes()),
+            if i + 1 < about.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ],\n  \"chains\": {\n");
+    for (i, chain) in chains.iter().enumerate() {
+        out.push_str(&format!("    {}: [", esc(chain.name.as_bytes())));
+        for (j, version) in chain.versions.iter().enumerate() {
+            let head = version.head();
+            out.push_str(&format!(
+                "{}\n      {{\"fingerprint\": {}, \"hash\": \"{}\", \"record\": {}}}",
+                if j > 0 { "," } else { "" },
+                esc(head.fingerprint().as_bytes()),
+                hex(&head.hash.0),
+                esc(&version.encode()),
+            ));
+        }
+        if !chain.versions.is_empty() {
+            out.push_str("\n    ");
+        }
+        out.push_str(&format!(
+            "]{}\n",
+            if i + 1 < chains.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  },\n  \"cases\": [\n");
+    for (i, case) in cases.iter().enumerate() {
+        let note = case
+            .note
+            .map(|n| format!(", \"note\": {}", esc(n.as_bytes())))
+            .unwrap_or_default();
+        let hash = if case.expect == "valid" {
+            format!(", \"hash\": \"{}\"", hex(&Hash::of(&case.record).0))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "    {{\"name\": {}, \"chain\": {}, \"expect\": {}{hash}{note}, \"record\": {}}}{}\n",
+            esc(case.name.as_bytes()),
+            esc(case.chain.as_bytes()),
+            esc(case.expect.as_bytes()),
+            esc(&case.record),
+            if i + 1 < cases.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out.into_bytes()
+}
+
+/// Reads the committed fixture: the chains by name, and each case's name, chain, record, and
+/// expected outcome.
+/// A chain's name and its records.
+pub(crate) type NamedChain = (String, Vec<Vec<u8>>);
+/// A case's name, chain, record, and expected outcome.
+pub(crate) type CommittedCase = (String, String, Vec<u8>, String);
+
+pub(crate) fn committed() -> (Vec<NamedChain>, Vec<CommittedCase>) {
+    let json: serde_json::Value = serde_json::from_slice(FIXTURE).expect("fixture JSON");
+    let chains = json["chains"]
+        .as_object()
+        .expect("chains")
+        .iter()
+        .map(|(name, records)| {
+            let records = records
+                .as_array()
+                .expect("records")
+                .iter()
+                .map(|r| r["record"].as_str().expect("record").as_bytes().to_vec())
+                .collect();
+            (name.clone(), records)
+        })
+        .collect();
+    let cases = json["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().expect("name").to_owned(),
+                c["chain"].as_str().expect("chain").to_owned(),
+                c["record"].as_str().expect("record").as_bytes().to_vec(),
+                c["expect"].as_str().expect("expect").to_owned(),
+            )
+        })
+        .collect();
+    (chains, cases)
+}
+
+fn run_committed() -> Vec<(String, String, String)> {
+    let (chains, cases) = committed();
+    cases
+        .into_iter()
+        .map(|(name, chain, record, expect)| {
+            let chain = &chains.iter().find(|(n, _)| *n == chain).expect("chain").1;
+            (name, expect, judge(chain, &record))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "writes the fixture file; run by hand after changing the cases"]
+fn write_group_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
+    std::fs::write(path, generate()).expect("write fixture");
+}
+
+#[test]
+fn the_group_fixture_is_generated_from_these_cases() {
+    assert!(
+        generate() == FIXTURE,
+        "run: cargo test -p vapor-device write_group_fixture -- --ignored"
+    );
+}
+
+#[test]
+fn the_group_fixture_is_the_pinned_copy() {
+    assert_eq!(hex(&Hash::of(FIXTURE).0), FIXTURE_SHA256);
+}
+
+#[test]
+fn every_group_fixture_case_gets_its_outcome() {
+    let outcomes = run_committed();
+    assert!(outcomes.len() > 90, "{}", outcomes.len());
+    let wrong: Vec<String> = outcomes
+        .iter()
+        .filter(|(_, expect, got)| got != expect)
+        .map(|(name, expect, got)| format!("{name}: expected {expect}, got {got}"))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let (chains, _) = committed();
+    for (name, records) in &chains {
+        if let Some((last, before)) = records.split_last() {
+            assert_eq!(judge(before, last), "valid", "chain {name}");
+        }
+    }
+}
+
+// Each check, turned off alone, changes the outcome of at least one case, so no rule in the
+// decoder or the verifier goes unexercised by the shared fixture.
+#[test]
+fn every_check_turned_off_changes_some_case() {
+    let (chains, cases) = committed();
+    let heads: Vec<(String, Option<Verified>)> = chains
+        .iter()
+        .map(|(name, records)| (name.clone(), head_of(records).expect("chain verifies")))
+        .collect();
+    let mut survivors = Vec::new();
+    for check in Check::ALL {
+        OFF.with(|off| off.set(Some(check)));
+        let killed = cases.iter().any(|(_, chain, record, expect)| {
+            let head = &heads.iter().find(|(n, _)| n == chain).expect("chain").1;
+            judge_after(head.as_ref(), record) != *expect
+        });
+        OFF.with(|off| off.set(None));
+        if !killed {
+            survivors.push(check);
+        }
+    }
+    assert!(
+        survivors.is_empty(),
+        "checks no case notices: {survivors:?}"
+    );
+}
