@@ -195,6 +195,11 @@ impl VaporStore {
         let guard = match busy_timeout {
             None => self.inner.lock().unwrap_or_else(|e| e.into_inner()),
             Some(timeout) => {
+                #[cfg(any(test, feature = "test-template"))]
+                self.append_limits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(timeout);
                 let deadline = Instant::now() + timeout;
                 let guard = lock_until(&self.inner, deadline)?;
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -555,11 +560,20 @@ pub(crate) fn lock_until<T>(
     lock: &std::sync::Mutex<T>,
     deadline: Instant,
 ) -> Result<MutexGuard<'_, T>, String> {
+    lock_until_by(lock, deadline, Instant::now)
+}
+
+/// [`lock_until`], reading the time from `now`.
+fn lock_until_by<T>(
+    lock: &std::sync::Mutex<T>,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+) -> Result<MutexGuard<'_, T>, String> {
     loop {
         match lock.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+            Err(TryLockError::WouldBlock) if now() < deadline => {
                 std::thread::sleep(Duration::from_micros(200));
             }
             Err(TryLockError::WouldBlock) => {
@@ -1009,6 +1023,25 @@ mod tests {
         assert!(store.append_event(&one).unwrap().is_some());
         drop(store);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // The wait for the store's lock ends at its deadline on a clock the test moves: it
+    // tries while the clock is short of the deadline and gives up at the first reading
+    // past it, however long each try takes on the machine.
+    #[test]
+    fn the_wait_for_the_store_lock_ends_at_its_deadline() {
+        let lock = std::sync::Mutex::new(());
+        let _held = lock.lock().unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        let readings = std::cell::Cell::new(0u32);
+        let now = || {
+            readings.set(readings.get() + 1);
+            start + Duration::from_millis(10) * readings.get()
+        };
+        assert!(lock_until_by(&lock, deadline, now).is_err());
+        // Readings at 10, 20, 30, and 40 ms are short of the deadline; 50 ms ends it.
+        assert_eq!(readings.get(), 5);
     }
 
     // Other store work holds the store's own lock while it waits up to five seconds

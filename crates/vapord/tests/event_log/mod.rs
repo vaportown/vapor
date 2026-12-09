@@ -586,12 +586,14 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
 }
 
 // Another process holds `vapor.db`'s write lock, and the daemon's own store write
-// waits on it holding the store's lock. Each broadcast still goes out while that write
-// is waiting: the emit gives up on the log at its own deadline instead of waiting for
-// the store. Nothing here reads a clock: the other process keeps its lock until every
-// emit has returned, so an emit that waited for the store would return only after the
-// store's write gave up, and `is_finished` shows it. `/v2/meta` counts the events the
-// log could not record.
+// waits on it holding the store's lock. Each broadcast goes out while that write is
+// waiting: the emit gives up on the log at its own deadline instead of waiting for the
+// store. Nothing here reads a clock: the store's write holds the store's lock before
+// the first emit, and the other process keeps its lock until every emit has returned,
+// so an emit that waited for the store would return only after the store's write gave
+// up, and `is_finished` shows it. Each emit hands the store the 50 ms that
+// `docs/events.md` states, and the store's own test shows its wait ends at the deadline
+// it is handed. `/v2/meta` counts the events the log could not record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
     let dir = temp_dir("locked");
@@ -609,6 +611,16 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
         let task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
         std::thread::spawn(move || db.upsert_task(&task))
     };
+    let store = state.vapor_store().unwrap();
+    let waited = Instant::now();
+    while !store.held_for_tests() {
+        assert!(
+            !writer.is_finished() && waited.elapsed() < Duration::from_secs(10),
+            "the store's write never took the store's lock"
+        );
+        std::thread::yield_now();
+    }
+    let limits_before = store.append_limits_for_tests().len();
 
     for n in 0..3 {
         state.emit_event(PoolEvent::LeaseReleased {
@@ -621,6 +633,11 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
         );
         assert!(matches!(rx.try_recv(), Ok(PoolEvent::LeaseReleased { .. })));
     }
+    assert_eq!(
+        store.append_limits_for_tests()[limits_before..],
+        [Duration::from_millis(50); 3],
+        "each emit gives the store 50 ms in all"
+    );
     other.execute_batch("ROLLBACK").unwrap();
     drop(other);
     writer.join().unwrap().unwrap();

@@ -23,16 +23,68 @@ use std::sync::Mutex;
 /// script being rewritten is never seen half-written. It answers once that is done, and it
 /// exits when the test binary does, since its input then closes.
 ///
+/// The rename replaces the file at `path`: other hard links to the old file keep the old
+/// bytes. A symbolic link at `path` is refused rather than replaced, since a test that
+/// passes one expects its target to change.
+///
 /// # Panics
 ///
-/// If the writer cannot be started, has died, or cannot write the file.
+/// If `path` is a symbolic link, if its last component leaves no room for the temporary
+/// name, or if the writer cannot be started, has died, or cannot write the file.
 pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>, mode: u32) {
-    let path = path.as_ref();
+    request(path.as_ref(), Request::Write(body.as_ref()), mode);
+}
+
+/// Copies the program at `from` to `to` with its permission bits, the way
+/// [`write_executable`] writes a script: the writer process reads `from` and writes the
+/// copy, so the test process never holds `to` open for writing.
+///
+/// # Panics
+///
+/// As [`write_executable`] does, and if `from` cannot be read.
+pub fn copy_executable(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    use std::os::unix::fs::PermissionsExt;
+    let from = from.as_ref();
+    let mode = std::fs::metadata(from)
+        .unwrap_or_else(|e| panic!("vapor-test-support could not read {}: {e}", from.display()))
+        .permissions()
+        .mode()
+        & 0o7777;
+    request(
+        to.as_ref(),
+        Request::Copy(from.as_os_str().as_bytes()),
+        mode,
+    );
+}
+
+/// What the writer puts at a path: these bytes, or a copy of the file at this path.
+enum Request<'a> {
+    Write(&'a [u8]),
+    Copy(&'a [u8]),
+}
+
+fn request(path: &Path, what: Request<'_>, mode: u32) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        panic!(
+            "vapor-test-support will not write {}: it is a symbolic link, which the writer \
+             would replace rather than write through; pass the link's target",
+            path.display()
+        );
+    }
+    let name = path.file_name().map_or(0, |name| name.len());
+    if name + PARTIAL.len() > NAME_MAX {
+        panic!(
+            "vapor-test-support will not write {}: its name is over {} bytes, so the \
+             temporary name it is written under first would be too long",
+            path.display(),
+            NAME_MAX - PARTIAL.len()
+        );
+    }
     // A test that panicked while writing left the writer cleared, never half-used.
     let mut slot = WRITER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(error) = exchange(&mut slot, path.as_os_str().as_bytes(), mode, body.as_ref()) {
+    if let Err(error) = exchange(&mut slot, path.as_os_str().as_bytes(), mode, what) {
         // Start a fresh writer next time: the pipes may be out of step after a failure.
         if let Some(writer) = slot.take() {
             writer.stop();
@@ -68,15 +120,27 @@ impl Writer {
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
-fn exchange(slot: &mut Option<Writer>, path: &[u8], mode: u32, body: &[u8]) -> Result<(), String> {
-    if path.is_empty() || path.len() > PATH_MAX || path.contains(&0) {
-        return Err("the path is empty, too long, or holds a NUL byte".into());
+fn exchange(
+    slot: &mut Option<Writer>,
+    path: &[u8],
+    mode: u32,
+    what: Request<'_>,
+) -> Result<(), String> {
+    let (kind, body) = match what {
+        Request::Write(body) => (WRITE, body),
+        Request::Copy(source) => (COPY, source),
+    };
+    for path in [path, if kind == COPY { body } else { path }] {
+        if path.is_empty() || path.len() > PATH_MAX || path.contains(&0) {
+            return Err("a path is empty, too long, or holds a NUL byte".into());
+        }
     }
     if slot.is_none() {
         *slot = Some(start()?);
     }
     let writer = slot.as_mut().expect("writer started");
-    let mut request = Vec::with_capacity(16 + path.len());
+    let mut request = Vec::with_capacity(17 + path.len());
+    request.push(kind);
     request.extend_from_slice(&(path.len() as u32).to_ne_bytes());
     request.extend_from_slice(path);
     request.extend_from_slice(&mode.to_ne_bytes());
@@ -93,8 +157,14 @@ fn exchange(slot: &mut Option<Writer>, path: &[u8], mode: u32, body: &[u8]) -> R
 }
 
 const PATH_MAX: usize = 4096;
-/// Appended to a script's path for the name it is written under before the rename.
-const PARTIAL: &[u8] = b".vapor-partial";
+/// The longest file name, in bytes, on Linux and macOS file systems.
+const NAME_MAX: usize = 255;
+/// Appended to a script's path for the name it is written under before the rename. Short,
+/// since the name with it has to stay within `NAME_MAX`.
+const PARTIAL: &[u8] = b".~w";
+/// The request kinds: write the bytes sent, or copy the file at the path sent.
+const WRITE: u8 = 0;
+const COPY: u8 = 1;
 
 fn start() -> Result<Writer, String> {
     // Both pipes are close-on-exec, so programs other tests start do not keep them.
@@ -127,11 +197,16 @@ unsafe fn serve(input: RawFd, output: RawFd) -> ! {
         close_all_but(input, output, null);
         let mut path = [0u8; PATH_MAX + 1];
         let mut partial = [0u8; PATH_MAX + PARTIAL.len() + 1];
+        let mut source = [0u8; PATH_MAX + 1];
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            let mut kind = [0u8; 1];
+            if !read_exact(input, &mut kind) {
+                libc::_exit(0);
+            }
             let mut word = [0u8; 4];
             if !read_exact(input, &mut word) {
-                libc::_exit(0);
+                libc::_exit(1);
             }
             let length = u32::from_ne_bytes(word) as usize;
             if length > PATH_MAX || !read_exact(input, &mut path[..length]) {
@@ -153,6 +228,33 @@ unsafe fn serve(input: RawFd, output: RawFd) -> ! {
                 0o600 as libc::c_uint,
             );
             let mut error = if fd < 0 { errno() } else { 0 };
+            if kind[0] == COPY {
+                let length = left as usize;
+                if length > PATH_MAX || !read_exact(input, &mut source[..length]) {
+                    libc::_exit(1);
+                }
+                source[length] = 0;
+                let from = libc::open(source.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if from < 0 && error == 0 {
+                    error = errno();
+                }
+                while from >= 0 && error == 0 {
+                    let n = libc::read(from, buffer.as_mut_ptr().cast(), buffer.len());
+                    if n > 0 {
+                        if !write_all(fd, &buffer[..n as usize]) {
+                            error = errno();
+                        }
+                    } else if n == 0 {
+                        break;
+                    } else if errno() != libc::EINTR {
+                        error = errno();
+                    }
+                }
+                if from >= 0 {
+                    libc::close(from);
+                }
+                left = 0;
+            }
             while left > 0 {
                 let take = left.min(buffer.len() as u64) as usize;
                 if !read_exact(input, &mut buffer[..take]) {
@@ -305,6 +407,51 @@ mod tests {
         assert_eq!(errno(), libc::ECHILD);
         write_executable(dir.join("x"), "#!/bin/sh\n", 0o755);
         assert!(dir.join("x").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_program_keeps_its_bytes_and_mode_and_runs() {
+        let dir = dir("copy");
+        let source = dir.join("source");
+        write_executable(&source, "#!/bin/sh\necho copied\n", 0o750);
+        let copy = dir.join("copy");
+        copy_executable(&source, &copy);
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        let out = Command::new(&copy).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "copied\n");
+        let missing = std::panic::catch_unwind(|| copy_executable(dir.join("none"), &copy));
+        assert!(missing.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symbolic_link_or_an_overlong_name_is_refused_with_the_reason() {
+        let dir = dir("refused");
+        let target = dir.join("target");
+        write_executable(&target, "#!/bin/sh\n", 0o755);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = std::panic::catch_unwind(|| write_executable(&link, "#!/bin/sh\n", 0o755));
+        let message = *refused.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("symbolic link"), "{message}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let longest = dir.join("n".repeat(NAME_MAX - PARTIAL.len()));
+        write_executable(&longest, "#!/bin/sh\n", 0o755);
+        let over = dir.join("n".repeat(NAME_MAX - PARTIAL.len() + 1));
+        let refused = std::panic::catch_unwind(|| write_executable(&over, "#!/bin/sh\n", 0o755));
+        let message = *refused.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("temporary name"), "{message}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

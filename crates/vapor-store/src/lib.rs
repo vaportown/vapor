@@ -232,6 +232,10 @@ fn forum_mutation<T>(
 #[derive(Clone)]
 pub struct VaporStore {
     inner: Arc<Mutex<StoreInner>>,
+    /// The limit each append given its own limit was handed, for tests to check. Test
+    /// builds only.
+    #[cfg(any(test, feature = "test-template"))]
+    append_limits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl std::fmt::Debug for VaporStore {
@@ -646,7 +650,28 @@ impl VaporStore {
                 clock: HlcClock::new(device_id),
                 fts5_enabled,
             })),
+            #[cfg(any(test, feature = "test-template"))]
+            append_limits: Arc::default(),
         }
+    }
+
+    /// Whether other work holds the store's lock. Test builds only.
+    #[cfg(any(test, feature = "test-template"))]
+    pub fn held_for_tests(&self) -> bool {
+        matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    /// The limits appends given their own limit were handed, oldest first. Test builds
+    /// only.
+    #[cfg(any(test, feature = "test-template"))]
+    pub fn append_limits_for_tests(&self) -> Vec<Duration> {
+        self.append_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the normalized 16-hex device ID used by this store's [`HlcClock`].
