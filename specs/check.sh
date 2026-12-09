@@ -101,4 +101,59 @@ if ! grep -q "Invariant RequestIdIsOneWriters is violated" "$MUTANT_OUT"; then
 fi
 echo "==> The mutant model fails RequestIdIsOneWriters, as it must."
 
+# The mission actor's models. Each liar configuration breaks one rule on
+# purpose, and TLC must report the named invariant violated.
+run_model() {
+    local module="$1" cfg="$2"
+    echo "==> Running TLC on $module.tla with $cfg..."
+    (
+        cd "$SCRIPT_DIR"
+        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -config "$cfg" "$module.tla"
+    )
+}
+
+expect_violation() {
+    local module="$1" cfg="$2" invariant="$3"
+    local out="$TMP_META/$cfg.log"
+    echo "==> Running TLC on $module.tla with $cfg (must fail $invariant)..."
+    if (
+        cd "$SCRIPT_DIR"
+        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -config "$cfg" "$module.tla"
+    ) >"$out" 2>&1; then
+        echo "The liar configuration $cfg passed: $invariant cannot fail." >&2
+        exit 1
+    fi
+    if ! grep -q "Invariant $invariant is violated" "$out"; then
+        cat "$out" >&2
+        echo "The liar configuration $cfg failed for another reason." >&2
+        exit 1
+    fi
+    echo "==> $cfg fails $invariant, as it must."
+}
+
+run_model MissionActorStep MissionActorStep.cfg
+expect_violation MissionActorStep MissionActorStepMutantSplitStep.cfg StepAllOrNothing
+expect_violation MissionActorStep MissionActorStepMutantStaleSnapshot.cfg StateIsJournal
+expect_violation MissionActorStep MissionActorStepMutantCursorLate.cfg EventsHandledOnce
+expect_violation MissionActorStep MissionActorStepMutantNoMark.cfg OperationOnce
+expect_violation MissionActorStep MissionActorStepMutantProbe.cfg OperationOnce
+expect_violation MissionActorStep MissionActorStepMutantRuleDidNot.cfg OperationOnce
+
+run_model MissionActorSupervision MissionActorSupervision.cfg
+expect_violation MissionActorSupervision MissionActorSupervisionMutantRestartLost.cfg OneLiveGeneration
+expect_violation MissionActorSupervision MissionActorSupervisionMutantRestartWhileEnding.cfg NoStartWhileEnding
+expect_violation MissionActorSupervision MissionActorSupervisionMutantNoHandover.cfg NoOrphan
+expect_violation MissionActorSupervision MissionActorSupervisionMutantLostIsExited.cfg NoOrphan
+expect_violation MissionActorSupervision MissionActorSupervisionMutantNoLimit.cfg RestartBound
+
+run_model MissionActorDecision MissionActorDecision.cfg
+expect_violation MissionActorDecision MissionActorDecisionMutantNoCheck.cfg AnsweredOnce
+expect_violation MissionActorDecision MissionActorDecisionMutantLateStage.cfg StageOrder
+expect_violation MissionActorDecision MissionActorDecisionMutantNoWithdraw.cfg WithdrawnNeverApplies
+expect_violation MissionActorDecision MissionActorDecisionMutantRuleSpends.cfg PersonOnlyChoices
+
 echo "==> All TLA+ checks and trace validations passed."

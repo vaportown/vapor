@@ -35,6 +35,29 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 Reports open or update notification records by key while surfaces answer, acknowledge, and resolve them in any order. TLC checks that a key names at most one unresolved record, that a record takes at most one answer, that an answer naming a version applies only to that version, and that a resolved record never changes. The `vapor-notify` property tests drive the same rules through the state machine, and the `vapor-store` tests through the table's unique index.
 
+### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`)
+
+A mission is a supervised actor: it takes one event from its mailbox at a time, commits a new state and the effects it asks for in one transaction, and the daemon carries out each effect and records its result. These models check the rules of that actor while its design is written, before the code exists. Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpose; `specs/check.sh` fails unless TLC reports the named invariant violated, so every invariant is shown to catch something.
+
+`MissionActorStep.tla`: the step and the journal. The daemon can crash between any two durable writes, and a target can carry out a request it received before the crash. At restart, a request its target finished gives that result, a queued request is cancelled and recorded failed, and a request already claimed is recorded unknown with an outcome Decision. One external event, two effects per step, one retry per effect, two crashes.
+
+- `OperationOnce`: no operation is carried out twice across crashes and retries, unless the person said it did not happen and was wrong.
+- `IntentBeforeEffect`: nothing reaches a target before its row is durably started.
+- `FailedIsFinal`: a failed result the daemon writes means the request was not carried out and can no longer be.
+- `RetryOnlyAfterKnownFailure`: an unknown result never turns into a retry without the person.
+- `EventsHandledOnce`, `StateIsJournal`, and `StepAllOrNothing`: every mailbox event is handled once and in order, the state after a restart is the state the journal implies, and a step's effects exist exactly when its state change does.
+- Liars: effects written after the state, the snapshot written after the journal, the cursor written after the step, a request sent before its row is started, a restart that records failed for a request its target has not finished, and a rule that answers an outcome Decision with "it did not happen".
+
+`MissionActorSupervision.tla`: a mission with a session and a child mission that has its own session, under the daemon as root. Exits, stalls, and sessions lost at a daemon restart arrive as entries; a transient session restarts within its limit while fuel lasts. Ending a mission stops its children and waits; a child that has not exited when the wait times out is handed to the root.
+
+- `OneParent`, `NoOrphan`, `OneLiveGeneration`, `RestartBound`, `NoStartWhileEnding`, and `ExitOnce`.
+- Liars: a lost session restarted while its process may be running, a restart while the parent is ending, a parent that ends without handing over its children, a lost session recorded exited at once, and no restart limit.
+
+`MissionActorDecision.tla`: one Decision through the stages rules, program, manager, and person, with late answers from stages that timed out, a person answering from two surfaces, a deadline, and the asking mission ending at any moment.
+
+- `AnsweredOnce`, `StageOrder`, `PersonOnlyChoices`, `WithdrawnNeverApplies`, and `AskerToldOnce`.
+- Liars: an answer written without checking that the Decision is open, a late answer from a stage it left, an ended asker whose Decision stays open, and a rule that chooses a choice only the person may make.
+
 ## Running locally
 
 ### Trace validator
@@ -63,4 +86,4 @@ bash specs/check.sh
 
 ## Running in CI
 
-When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks `InPlaceRotation.cfg`, `PoolLease.cfg`, `MissionPass.cfg`, and `NotificationRecord.cfg` with TLC.
+When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks `InPlaceRotation.cfg`, `PoolLease.cfg`, `MissionPass.cfg`, `NotificationRecord.cfg`, and the mission actor's models with TLC, and checks that every liar configuration fails with the invariant it names.
