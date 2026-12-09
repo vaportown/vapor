@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod landing;
 mod missions;
 mod routing_preview;
+mod shared_pass;
 
 #[cfg(test)]
 mod forum_search_fixture;
