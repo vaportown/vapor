@@ -6,13 +6,22 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# A budget that names a "crate" times that crate's tests on their own, and the
+# workspace run leaves the crate out: a subsystem added after the workspace limit was
+# set carries its own limit. vapor-view-peers (test-only crypto) has its own job and
+# script (scripts/check-view-peers.sh); the others are timed below.
+# scripts/verify-repo.sh fails if a workspace crate is in neither run.
+OWN_BUDGETS="$(python3 -c 'import json,sys
+for key, spec in json.load(open(sys.argv[1]))["budgets"].items():
+    if "crate" in spec: print(spec["crate"], key, spec.get("runner", "linux"), spec["max"])' "$ROOT_DIR/budgets.json")"
+EXCLUDES=()
+while read -r crate _ _ _; do EXCLUDES+=(--exclude "$crate"); done <<<"$OWN_BUDGETS"
+
 # Keep rustdoc validation outside the warm-runtime metric: --no-run does not
 # precompile doc tests, so timing default `cargo test` includes compiler work.
 # Documentation examples retain their own mandatory gate.
-# vapor-view-peers holds test-only crypto and has its own job and budget
-# (scripts/check-view-peers.sh); this run never builds it.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --doc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace "${EXCLUDES[@]}" --doc --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace "${EXCLUDES[@]}" --all-targets --no-run --quiet
 
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
@@ -26,7 +35,7 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 ELAPSED_MS=""
 for _ in 1 2 3; do
   START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --quiet
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace "${EXCLUDES[@]}" --all-targets --quiet
   END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
   RUN_MS=$((END_MS - START_MS))
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"
@@ -36,6 +45,25 @@ done
 
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
+
+# Each crate with its own linux budget: doc tests, then its tests timed the same way as
+# the workspace (fastest of up to three runs). A test failure in any run fails here too.
+while read -r crate key runner max; do
+  [[ "$runner" == "linux" ]] || continue
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p "$crate" --doc --quiet
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p "$crate" --all-targets --no-run --quiet
+  BEST_MS=""
+  for _ in 1 2 3; do
+    START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p "$crate" --all-targets --quiet
+    END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+    RUN_MS=$((END_MS - START_MS))
+    echo "$crate tests: $RUN_MS ms (budget $max ms)"
+    if [[ -z "$BEST_MS" || "$RUN_MS" -lt "$BEST_MS" ]]; then BEST_MS="$RUN_MS"; fi
+    if [[ "$BEST_MS" -le "$max" ]]; then break; fi
+  done
+  PERF_OUT="$(printf '%s\nPERF_METRIC %s=%s\n' "$PERF_OUT" "$key" "$BEST_MS")"
+done <<<"$OWN_BUDGETS"
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
 stage="$(mktemp -d)"

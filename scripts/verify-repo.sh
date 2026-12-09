@@ -93,7 +93,43 @@ if command -v cargo >/dev/null 2>&1; then
   fi
 fi
 
+# 5. Every workspace crate's tests run in a timed step: the workspace run, or the step a
+#    budget names it for. A budget with a "crate" takes it out of the workspace run
+#    (scripts/check-budgets.sh), so each such crate must be a workspace member, be named
+#    by one budget only, and be timed: a "linux" budget by scripts/check-budgets.sh, a
+#    "linux-peers" one by scripts/check-view-peers.sh, which must name the crate.
+if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+  cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+import json, sys
+members = {p["name"] for p in json.load(sys.stdin)["packages"]}
+budgets = json.load(open(sys.argv[1]))["budgets"]
+peers = open(sys.argv[2]).read()
+errs, seen = [], {}
+for key, spec in budgets.items():
+    crate = spec.get("crate")
+    if crate is None:
+        continue
+    runner = spec.get("runner", "linux")
+    if crate not in members:
+        errs.append(f"budget {key} names {crate}, which is not a workspace crate")
+    if crate in seen:
+        errs.append(f"budgets {seen[crate]} and {key} both name {crate}")
+    seen[crate] = key
+    if runner == "linux-peers" and f"-p {crate} " not in peers:
+        errs.append(f"budget {key} runs on linux-peers but scripts/check-view-peers.sh does not test {crate}")
+    elif runner not in ("linux", "linux-peers"):
+        errs.append(f"budget {key} names {crate} on runner {runner}, where no step tests it")
+for e in errs:
+    print("FAIL:", e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" || FAIL=1
+  if grep -n -- '--exclude' "$ROOT_DIR/scripts/check-budgets.sh" | grep -v 'EXCLUDES' >/dev/null; then
+    echo "FAIL: scripts/check-budgets.sh leaves a crate out of the workspace run by name, not by its budget" >&2
+    FAIL=1
+  fi
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only)."
+echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step)."
