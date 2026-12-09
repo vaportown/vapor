@@ -7,7 +7,8 @@
 //! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
 //! than that starves the mocks: at four PTY tests per CPU, mock commands started late
 //! enough to miss the session's settle windows. It takes libtest's usual arguments (name
-//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`),
+//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`, and
+//! `--report-time`, which prints each test's time as libtest does),
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
@@ -89,6 +90,7 @@ mod harness {
         terse: bool,
         help: bool,
         ignored_only: bool,
+        report_time: bool,
         threads: Option<usize>,
     }
 
@@ -131,6 +133,7 @@ mod harness {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
+                "--report-time" => args.report_time = true,
                 "-h" | "--help" => args.help = true,
                 "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
                 | "--show-output" | "--bench" | "--test" => {}
@@ -183,7 +186,7 @@ mod harness {
         if args.help {
             println!(
                 "Usage: e2e_pty_rotation [FILTERS...] [--exact] [--skip FILTER] [--list] \
-                 [--format pretty|terse] [--test-threads N]\n\n\
+                 [--format pretty|terse] [--test-threads N] [--report-time]\n\n\
                  Runs up to {TESTS_PER_CPU} real-PTY tests per CPU at once."
             );
             return 0;
@@ -247,8 +250,14 @@ mod harness {
         let (tx, rx) = mpsc::channel();
         let mut failed = Vec::new();
         let mut passed = 0;
-        let mut report = |(name, ok): (&'static str, bool)| {
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        let report_time = args.report_time;
+        let mut report = |(name, ok, took): (&'static str, bool, std::time::Duration)| {
+            let time = if report_time {
+                format!(" <{:.3}s>", took.as_secs_f64())
+            } else {
+                String::new()
+            };
+            println!("test {name} ... {}{time}", if ok { "ok" } else { "FAILED" });
             if ok {
                 passed += 1;
             } else {
@@ -269,11 +278,13 @@ mod harness {
             std::thread::Builder::new()
                 .name(name.to_string())
                 .spawn(move || {
+                    let began = Instant::now();
                     let ok = panic::catch_unwind(test).is_ok();
+                    let took = began.elapsed();
                     let (free, wake) = &*slots;
                     *free.lock().unwrap() += 1;
                     wake.notify_one();
-                    let _ = tx.send((name, ok));
+                    let _ = tx.send((name, ok, took));
                 })
                 .expect("spawn test thread");
         }
