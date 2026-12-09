@@ -14,13 +14,13 @@ sha256_of() {
 }
 
 # TLA_SET picks what to run: "main" (every configuration but the heavy
-# ones, with the trace validator), one heavy set ("group", "liar", or
-# "removal", each a CI job of its own), or "all" (the default).
+# ones, with the trace validator), one heavy set ("group", "group-ar",
+# "liar", or "removal", each a CI job of its own), or "all" (the default).
 TLA_SET="${TLA_SET:-all}"
 case "$TLA_SET" in
-    main | group | liar | removal | all) ;;
+    main | group | group-ar | liar | removal | all) ;;
     *)
-        echo "TLA_SET must be main, group, liar, removal, or all, not $TLA_SET." >&2
+        echo "TLA_SET must be main, group, group-ar, liar, removal, or all, not $TLA_SET." >&2
         exit 1
         ;;
 esac
@@ -107,11 +107,11 @@ PASS=(
 )
 
 # The configurations that take minutes, by the set that runs them: the group
-# chain with a relay that follows its rules, the group chain with a lying
-# relay, and the removal freeze and re-judging.
+# chain with a relay that follows its rules (the AR scenario on its own), the
+# group chain with a lying relay, and the removal freeze and re-judging.
 HEAVY=(
     "group GroupChain.tla GroupChain.cfg"
-    "group GroupChain.tla GroupChainAR.cfg"
+    "group-ar GroupChain.tla GroupChainAR.cfg"
     "group GroupChain.tla GroupChainPuppets.cfg"
     "liar GroupChain.tla GroupChainLiar.cfg"
     "liar GroupChain.tla GroupChainLiarAR.cfg"
@@ -234,7 +234,7 @@ for entry in "${FAIL[@]}"; do
         echo "$config violated $property, but its counterexample does not match: $pattern" >&2
         exit 1
     fi
-    grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /'
+    grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /' || true
 done
 
 echo "==> All TLA+ checks and trace validations passed."

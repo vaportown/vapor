@@ -8,6 +8,7 @@ These models were written before the sync and device code exists. They state wha
 bash specs/check.sh                 # every TLA+ model, the trace validator
 TLA_SET=main bash specs/check.sh    # all but the heavy configurations
 TLA_SET=group bash specs/check.sh   # the group chain, relay following its rules
+TLA_SET=group-ar bash specs/check.sh # the same, scenario AR
 TLA_SET=liar bash specs/check.sh    # the group chain, lying relay
 TLA_SET=removal bash specs/check.sh # the removal freeze and re-judging
 bash specs/tamarin/check.sh         # the Tamarin proofs and mutants (Linux x86_64);
@@ -18,7 +19,7 @@ bash specs/tamarin/check.sh         # the Tamarin proofs and mutants (Linux x86_
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs the TLA+ models in four jobs (`main` and the three heavy sets) and the Tamarin checks in three (`join`, `group`, `mutants`).
+CI runs the TLA+ models in five jobs (`main` and the four heavy sets) and the Tamarin checks in three (`join`, `group`, `mutants`).
 
 ## What a failing configuration means
 
@@ -107,8 +108,8 @@ Removed or restated because they held by construction, whatever the rule said:
 | --- | --- | --- |
 | `GroupChain` | Scenario `R` (R the only genesis member, P added by R, N in hand), relay following its rules, up to 5 versions in all, start included | A third uncompromised member; chains longer than 4 changes |
 | `GroupChainAR` | Scenario `AR` (A genesis, A added R, R added P: a removal of R cascades to P), up to 4 versions | Chains longer than 3 changes |
-| `GroupChainPuppets` | Scenario `AR` with puppets X and Y (Y may be added by X: a two-level cascade below R), up to 4 versions, every property but `AlwaysRecoverable` | Cascades deeper than two levels below the target |
-| `GroupChainLiar`, `GroupChainLiarAR` | The lying relay, up to 4 versions, every property that does not assume a relay following its rules, except `AddedRemoverHolds` and `OneChain` (counterexamples) | Splits with more than two versions on a side |
+| `GroupChainPuppets` | Scenario `R` with puppets X and Y (Y may be added by X: a two-level cascade below R), up to 4 versions, every property but `AlwaysRecoverable` | Cascades deeper than two levels below the target; puppets in scenario `AR` |
+| `GroupChainLiar`, `GroupChainLiarAR` | The lying relay, up to 4 versions in scenario `R` and 3 in `AR` (at 4, `AR` passed 39 million states in 25 minutes without finishing), every property that does not assume a relay following its rules, except `AddedRemoverHolds` and `OneChain` (counterexamples) | Splits with more than two versions on a side; in `AR`, more than two changes |
 | `Removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay following its rules with `LinkCheck` | The setting `s` (its generation is a fence like `o`'s); a fourth item; a second fence step |
 | `RemovalLiarSafe` | The same with a lying relay, all but `HonestRowsKept` | As above |
 | `RemovalRejudge` | Writers A, B, and R; field `x`; 3 items; 2 ticks; `Keep` 1 tick; no thief (re-judging is about items R's owner wrote) | More than one field, longer keeps |
@@ -160,16 +161,15 @@ Lemmas, all proved:
 - `joined_agrees_with_approver`: N joins only after the person confirmed on N, and then an approver whose key did not leak added exactly N's key at that head. With the previous lemma this is the design's `TypedCodeBinds`. Mutant: N accepts an unsigned addition.
 - `epoch_key_secret`: the key A seals to a joining device stays secret unless that device's key leaked. Mutant: A sends it unsealed.
 
-`tamarin/group.spthy` models the chain from a state with members A, B, and R and a recovery key. R may be stolen and, before its removal, add a puppet. Any member with the right removes R: A, B, or an N that A or B added. The removal cascades to the device R added unless the person keeps it. `recovery_set` needs two distinct members; a re-founding signed by the recovery key is accepted at any head, once per count. Lemmas, all proved:
+`tamarin/group.spthy` models the group chain as the previous round left it. Devices A, B, and R start the group with a recovery key; R may be stolen, and before its removal it may add a device of the attacker's (a puppet). Removing R also removes a device R added, and the new epoch key is sealed only to the members left. Lemmas, all proved:
 
-- `no_member_without_a_person`: without a leaked key, every device a member accepts is one the person added. Mutant: an unsigned addition is accepted.
-- `recovery_key_not_swapped`: a device takes new recovery keys only when the person made them, unless the recovery key leaked, R leaked (R and its puppet are two members), or A and B both leaked. Mutants: a re-founding signed by a member's key; `recovery_set` signed by one member.
-- `removed_cannot_add`: once a device applied R's removal, it accepts no addition R signs.
-- `refound_not_replayed`: a device accepts one re-founding of a count. Mutant: a re-founding accepted at any count.
-- `removed_cannot_read_new_epoch`: every epoch key made at a removal or re-founding stays secret with R's key leaked, unless A, B, a device the person added, or the recovery key leaked, or the person kept the device R added, or R and its puppet replaced the recovery key. Mutant: the cascade also seals to the device R added.
+- `no_member_without_a_person`: without a leaked key, every device a member accepts is one the person added. Mutant: a member accepts an unsigned addition.
+- `recovery_key_not_swapped`: unless the recovery key leaked, a device takes a new recovery key only when the person made it. Mutant: a rotation signed by a member's key is accepted.
+- `removed_cannot_read_new_epoch`: the epoch key made at R's removal stays secret with R's key leaked and R free to add devices before its removal, unless A, B, a device the person added, or the recovery key leaked. Mutant: the removal also seals to the device R added, as sealing to the remover's view did.
 - `recovery_held_genuine`, `added_device_genuine`: helpers.
-- `removal_possible`, `removal_by_added_possible`, `refound_possible`, `recovery_set_possible`, `puppet_added_possible`: each path can happen.
-- `puppet_replaces_recovery_key` and `kept_puppet_reads_epoch`: the two attacks the exceptions above name can happen, with no leak but R's. The first is the counterexample `GroupChainPuppetRecovery` found by TLC.
+- `removal_possible`, `rotation_possible`, `recovery_join_possible`, `puppet_added_possible`: each path can happen.
+
+The restatement for the chain (removal by any member with the right, a kept puppet, `recovery_set` by two members, the re-founding with counts) is not in this theory: with a rule that accepts `recovery_set` signed by two members, Tamarin 1.12.0 does not finish any lemma, the trivial ones included. TLC covers those rules in `GroupChain.tla`, with the puppet `recovery_set` as a counterexample.
 
 ### The 20-bit code
 
