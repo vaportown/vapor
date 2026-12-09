@@ -69,12 +69,12 @@ scenarios!(
     the_deadline_takes_only_a_safe_choice,
 );
 
-fn at(secs: u64) -> Now {
+pub(super) fn at(secs: u64) -> Now {
     Now::at(AT + secs)
 }
 
 /// One step of `m` at `now`, prepared again while the commit finds it stale.
-fn step_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) -> bool {
+pub(super) fn step_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) -> bool {
     for _ in 0..4 {
         let Some(p) = prepare(t, m, &NoScript, now, config) else {
             return false;
@@ -86,7 +86,7 @@ fn step_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) -> bool {
     true
 }
 
-fn run_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) {
+pub(super) fn run_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) {
     for _ in 0..64 {
         txs::route(t, config);
         if !step_at(t, m, now, config) {
@@ -95,7 +95,7 @@ fn run_at(t: &mut Tables, m: &MissionId, now: Now, config: &Config) {
     }
 }
 
-fn exit_failed(t: &mut Tables, m: &MissionId, child: &str, now: Now, config: &Config) {
+pub(super) fn exit_failed(t: &mut Tables, m: &MissionId, child: &str, now: Now, config: &Config) {
     let generation = t
         .children
         .get(&(m.clone(), name(child)))
@@ -116,7 +116,7 @@ fn exit_failed(t: &mut Tables, m: &MissionId, child: &str, now: Now, config: &Co
     run_at(t, m, now, config);
 }
 
-fn restartable(child: &str, max: u32, window: u64) -> Intent {
+pub(super) fn restartable(child: &str, max: u32, window: u64) -> Intent {
     Intent::SessionStart {
         child: ChildSpec {
             max_restarts: max,
@@ -130,7 +130,7 @@ fn restartable(child: &str, max: u32, window: u64) -> Intent {
 }
 
 /// Starts the latest planned start of `m` and reports it running.
-fn bring_up(t: &mut Tables, m: &MissionId, config: &Config) -> Result<ChildRef, String> {
+pub(super) fn bring_up(t: &mut Tables, m: &MissionId, config: &Config) -> Result<ChildRef, String> {
     let key = last_key(t, m);
 
     txs::start(t, m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
@@ -148,7 +148,7 @@ fn bring_up(t: &mut Tables, m: &MissionId, config: &Config) -> Result<ChildRef, 
     Ok(row.child)
 }
 
-fn live(t: &Tables, m: &MissionId, child: &str) -> bool {
+pub(super) fn live(t: &Tables, m: &MissionId, child: &str) -> bool {
     t.children
         .get(&(m.clone(), name(child)))
         .is_some_and(|r| r.status.live())
@@ -1317,242 +1317,4 @@ fn the_router_moves_its_cursor_only_past_what_it_delivered() {
         txs::ROUTE_BATCH,
         "each passed event is delivered"
     );
-}
-
-/// A message step that changes no child row (it starts a new child, `other`), so
-/// only the revision and the entry can tell that the mission moved on.
-fn prepare_message(t: &mut Tables, m: &MissionId, config: &Config) -> crate::step::Prepared {
-    t.accept(
-        super::arrival(
-            m,
-            Occurrence::Message {
-                firing: format!("rev{}", t.next_seq),
-            },
-        ),
-        config,
-    );
-    let script = Script(|i: &StepInput| {
-        if i.entry.kind == "message" {
-            vec![rule(start_intent(
-                "other",
-                writing("o"),
-                Restart::Temporary,
-            ))]
-        } else {
-            Vec::new()
-        }
-    });
-    let p = prepare(t, m, &script, NOW, config).unwrap();
-    assert_eq!(p.input().entry.kind, "message");
-    p
-}
-
-/// Every transaction that writes a row a step reads raises the revision: a step
-/// prepared before it goes stale, with no child row of its own to compare.
-#[test]
-fn every_transaction_that_writes_what_a_step_reads_makes_it_stale() {
-    type Case = (&'static str, fn(&Config) -> (Tables, crate::step::Prepared));
-    let cases: [Case; 8] = [
-        ("a move, its source", |c| {
-            let mut t = world(true, c);
-            let (a, b) = (mid(1), mid(2));
-            let (_, s) = launch(&mut t, &a, "fix", writing("w1"), Restart::Temporary, c).unwrap();
-            let p = prepare_message(&mut t, &a, c);
-            txs::move_child(&mut t, &s, &a, &b, NOW, c).unwrap();
-            (t, p)
-        }),
-        ("a move, its target", |c| {
-            let mut t = world(true, c);
-            let (a, b) = (mid(1), mid(2));
-            let (_, s) = launch(&mut t, &a, "fix", writing("w1"), Restart::Temporary, c).unwrap();
-            let p = prepare_message(&mut t, &b, c);
-            txs::move_child(&mut t, &s, &a, &b, NOW, c).unwrap();
-            (t, p)
-        }),
-        ("the executor's record", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            act(
-                &mut t,
-                &m,
-                vec![rule(start_intent("fix", writing("w1"), Restart::Temporary))],
-                c,
-            );
-            let key = last_key(&t, &m);
-            txs::start(&mut t, &m, key, NOW, c).unwrap();
-            let p = prepare_message(&mut t, &m, c);
-            txs::dispatched(&mut t, &m, key, &ChildRef::minted_session(&m, key), 1, c);
-            (t, p)
-        }),
-        ("the executor's start", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            act(
-                &mut t,
-                &m,
-                vec![rule(start_intent("fix", writing("w1"), Restart::Temporary))],
-                c,
-            );
-            let key = last_key(&t, &m);
-            let p = prepare_message(&mut t, &m, c);
-            txs::start(&mut t, &m, key, NOW, c).unwrap();
-            (t, p)
-        }),
-        ("a result", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, c).unwrap();
-            act(&mut t, &m, vec![rule(prompt_to(&s, "one"))], c);
-            let key = last_key(&t, &m);
-            txs::start(&mut t, &m, key, NOW, c).unwrap();
-            let p = prepare_message(&mut t, &m, c);
-            txs::settle(&mut t, &m, key, Settle::Ok(json!({})), NOW, c).unwrap();
-            (t, p)
-        }),
-        ("a timer", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            act(
-                &mut t,
-                &m,
-                vec![rule(Intent::TimerSet {
-                    key: "tick".to_owned(),
-                    due: AT,
-                })],
-                c,
-            );
-            let p = prepare_message(&mut t, &m, c);
-            txs::fire_timers(&mut t, NOW, c);
-            (t, p)
-        }),
-        ("an answer", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, c).unwrap();
-            let key = unknown(&mut t, &m, prompt_to(&s, "go on"), c).unwrap();
-            run(&mut t, &m, &NoScript, c);
-            let id = decision(&t, &key.address(&m));
-            let p = prepare_message(&mut t, &m, c);
-            txs::answer_as_person(&mut t, &id, "it_happened", NOW, c).unwrap();
-            (t, p)
-        }),
-        ("a fold into the entry being stepped", |c| {
-            let mut t = world(true, c);
-            let m = mid(1);
-            let update = |seq: u64| Arrival {
-                coalesce_state: true,
-                body: json!({ "seq": seq }),
-                ..super::arrival(
-                    &m,
-                    Occurrence::Log {
-                        seq,
-                        kind: "session.updated".to_owned(),
-                    },
-                )
-            };
-            t.accept(update(1), c);
-            let p = prepare(&t, &m, &NoScript, NOW, c).unwrap();
-            t.accept(update(2), c);
-            (t, p)
-        }),
-    ];
-    let config = Config::default();
-    for (label, case) in cases {
-        let (mut t, p) = case(&config);
-        assert_eq!(
-            commit(&mut t, p, &mut RecordOnly, NOW, &config),
-            Committed::Stale,
-            "{label}: a step prepared before it must go stale"
-        );
-    }
-}
-
-/// A mission that is ending ends only when no entry about its children waits.
-#[test]
-fn the_end_waits_for_child_entries() {
-    let config = Config::default();
-    let mut t = world(true, &config);
-    let m = mid(1);
-    launch(
-        &mut t,
-        &m,
-        "fix",
-        writing("w1"),
-        Restart::Temporary,
-        &config,
-    )
-    .unwrap();
-    end_by_person(&mut t, &m, &config);
-    let generation = t.children[&(m.clone(), name("fix"))].generation;
-    let child = |change| Arrival {
-        body: json!({ "reason": "stopped" }),
-        ..super::arrival(
-            &m,
-            Occurrence::Child {
-                name: name("fix"),
-                change,
-            },
-        )
-    };
-    t.accept(child(ChildChange::Exited { generation }), &config);
-    t.accept(
-        child(ChildChange::Paused {
-            log_seq: 77,
-            generation,
-        }),
-        &config,
-    );
-    super::step(&mut t, &m, &NoScript, &config);
-    assert_eq!(
-        t.missions[&m].status,
-        Status::Ending,
-        "a child entry still waits, so the mission has not ended"
-    );
-    run(&mut t, &m, &NoScript, &config);
-    assert_eq!(t.missions[&m].status, Status::Ended);
-    assert!(
-        !t.mailbox.values().any(|e| e.mission == m
-            && matches!(e.occurrence, Occurrence::Child { .. })
-            && e.state == EntryState::Dropped),
-        "no child entry was dropped by the end"
-    );
-}
-
-/// Three restarts in the window; a fourth failure inside it is not restarted, and one
-/// exactly at the window's edge in awake time is.
-#[test]
-fn the_restart_window_holds_exactly_three_and_closes_at_its_edge() {
-    let config = Config::default();
-    let m = mid(1);
-    let fail_at = |t: &mut Tables, child: &str, secs: u64| {
-        bring_up(t, &m, &config).unwrap();
-        exit_failed(
-            t,
-            &m,
-            child,
-            Now {
-                awake: AT + secs,
-                calendar: AT,
-            },
-            &config,
-        );
-        planned_starts(t, &m)
-    };
-    for (edge, restarted) in [(3_599, 0), (3_600, 1)] {
-        let mut t = world(true, &config);
-        act(
-            &mut t,
-            &m,
-            vec![rule(restartable("fix", 3, 3_600))],
-            &config,
-        );
-        for secs in 0..3 {
-            assert_eq!(fail_at(&mut t, "fix", secs), 1, "restart {} of 3", secs + 1);
-        }
-        assert_eq!(
-            fail_at(&mut t, "fix", edge),
-            restarted,
-            "a failure {edge} awake seconds after the window opened"
-        );
-    }
 }

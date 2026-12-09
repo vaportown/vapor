@@ -103,6 +103,12 @@ opt-level = 2
 [profile.dev.package.vapor-sim]
 opt-level = 2
 
+# The mission actor's mutation check runs every scenario once per rule turned off, and
+# the kernel simulation in vapor-sim drives the same transactions; unoptimized, the
+# crate's map and JSON work dominated both. Debug assertions and overflow checks stay.
+[profile.dev.package.vapor-kernel]
+opt-level = 2
+
 # The group record decoder runs once per byte position in its mutation tests, and the
 # group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
 [profile.dev.package.vapor-device]

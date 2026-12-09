@@ -44,6 +44,11 @@ cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-vi
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
 
+# The mission actor kernel's wide simulation: thousands of seeds, a crash at every
+# boundary of whole runs, every rule turned off, and the trace validator. The timed
+# run holds only its small fixed seeds; this is the same test in release.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT

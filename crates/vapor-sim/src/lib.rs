@@ -2,10 +2,13 @@
 //!
 //! Inspired by TigerBeetle and FoundationDB, `vapor-sim` drives `vapor-core`'s
 //! `PoolLedger` and `InPlaceRotation` together with `vapor-vt`'s `VtScreen` and
-//! classifiers across a multi-host virtual mesh under seeded fault injection.
+//! classifiers across a multi-host virtual mesh under seeded fault injection, and
+//! drives the mission actor kernel (`vapor-kernel`) through crashes, faulty
+//! executors, and interleaved transactions ([`kernel`]).
 
 pub mod clock;
 pub mod faults;
+pub mod kernel;
 pub mod landing;
 pub mod world;
 

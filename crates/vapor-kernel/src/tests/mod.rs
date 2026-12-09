@@ -6,6 +6,7 @@ mod claims;
 mod fixes;
 mod grants_props;
 mod interleave;
+mod liars;
 mod mailbox;
 mod scenarios;
 
@@ -217,8 +218,11 @@ fn every_scenario_passes_with_every_rule_on() {
 type Named = (&'static str, fn(&Config) -> Check);
 
 fn all_scenarios() -> Vec<Named> {
-    scenarios::ALL
+    // The liars' scenarios go first: each is short, and the mutation check stops at
+    // the first scenario that fails, so their rules do not run the whole list.
+    liars::ALL
         .iter()
+        .chain(scenarios::ALL.iter())
         .chain(fixes::ALL.iter())
         .copied()
         .collect()

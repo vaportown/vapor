@@ -11,6 +11,10 @@ safety invariants:
   - NoLostQueuedPrompts
   - MonotonicSwapEpoch
 
+A trace whose first line is `{"trace": "mission-actor", ...}` is the mission actor
+kernel's, from `vapor-sim`'s kernel simulation, and is checked against the five
+mission models by `mission_trace.py` in this folder instead.
+
 Usage:
   python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
   python3 specs/validate_trace.py --self-test
@@ -24,6 +28,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+# The mission actor's checks live beside this file; importing them leaves no
+# bytecode in the source tree.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mission_trace  # noqa: E402
 
 PHASES = frozenset(
     {
@@ -626,6 +636,11 @@ def validate_file(path: Path) -> int:
                     f"line {line_no}", "TypeOK", f"invalid JSON: {exc}"
                 ) from exc
             events.append(obj)
+    if events and events[0].get("trace") == "mission-actor":
+        try:
+            return mission_trace.validate_events(events)
+        except mission_trace.Violation as exc:
+            raise TraceViolation(exc.step, exc.invariant, exc.detail) from exc
     return validate_events(events)
 
 
@@ -872,6 +887,8 @@ def _run_self_test() -> None:
     _expect_violation(bad_type, 1, "TypeOK")
 
     print("validate_trace.py: all 7 self-tests passed (2 valid traces, 5 invariant/type fault detections)")
+    n = mission_trace.self_test()
+    print(f"mission_trace.py: all {n} self-tests passed (1 valid trace, {n - 1} invariant fault detections)")
 
 
 def _expect_violation(events: list[dict[str, Any]], expected_step: int, expected_invariant: str) -> None:
@@ -887,6 +904,15 @@ def _expect_violation(events: list[dict[str, Any]], expected_step: int, expected
     raise AssertionError(
         f"expected TraceViolation(step={expected_step}, invariant={expected_invariant}), but trace passed"
     )
+
+
+def _is_mission_trace(path: Path) -> bool:
+    with path.open("r", encoding="utf-8") as fh:
+        first = fh.readline()
+    try:
+        return json.loads(first).get("trace") == "mission-actor"
+    except (json.JSONDecodeError, AttributeError):
+        return False
 
 
 def main(argv: list[str]) -> int:
@@ -931,7 +957,8 @@ def main(argv: list[str]) -> int:
             print(f"ERROR reading {trace_file}: {exc}", file=sys.stderr)
             status = 2
             continue
-        print(f"OK: {trace_file} ({n} steps validated against InPlaceRotation.tla)")
+        model = "the mission actor models" if _is_mission_trace(trace_file) else "InPlaceRotation.tla"
+        print(f"OK: {trace_file} ({n} steps validated against {model})")
     return status
 
 

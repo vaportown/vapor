@@ -4309,6 +4309,7 @@ dependencies = [
  "serde_json",
  "vapor-core",
  "vapor-events",
+ "vapor-kernel",
  "vapor-proto",
  "vapor-search",
  "vapor-store",

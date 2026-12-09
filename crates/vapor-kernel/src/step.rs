@@ -470,7 +470,13 @@ fn window_closed(row: &ChildRow, now: Now, config: &Config) -> bool {
     match row.window_start {
         None => true,
         Some(start) => {
-            config.on(Rule::RestartWindow) && now.awake.saturating_sub(start) >= row.window_secs
+            let passed = now.awake.saturating_sub(start);
+            config.on(Rule::RestartWindow)
+                && if config.on(Rule::WindowClosesAtEdge) {
+                    passed >= row.window_secs
+                } else {
+                    passed > row.window_secs
+                }
         }
     }
 }
@@ -787,9 +793,14 @@ fn lost(
             }),
             None,
         ));
+        let from = if config.on(Rule::LostTimerFromAwake) {
+            now.awake
+        } else {
+            now.calendar
+        };
         b.timers.push((
             format!("{TIMER_LOST}{}/g{}", row.name, row.generation),
-            now.awake.saturating_add(LOST_HANDOVER_SECS),
+            from.saturating_add(LOST_HANDOVER_SECS),
         ));
     }
     changed(b, before, row);
@@ -808,12 +819,13 @@ pub fn commit(
     let Some(record) = tables.missions.get(&mission) else {
         return Committed::Stale;
     };
-    let entry_unchanged = tables
-        .mailbox
-        .get(&prepared.entry_seq)
-        .is_some_and(|e| e.state == EntryState::Pending && e.count == prepared.entry_count);
+    let entry_unchanged = tables.mailbox.get(&prepared.entry_seq).is_some_and(|e| {
+        e.state == EntryState::Pending
+            && (e.count == prepared.entry_count || !config.on(Rule::EntryCountChecked))
+    });
     let conditional = config.on(Rule::ConditionalCommit);
-    if !entry_unchanged || (conditional && record.revision != prepared.revision) {
+    let revision_moved = config.on(Rule::RevisionChecked) && record.revision != prepared.revision;
+    if !entry_unchanged || (conditional && revision_moved) {
         return Committed::Stale;
     }
     // Each built-in row is written only over the row it was computed from.
@@ -992,6 +1004,10 @@ pub fn commit(
     // entry waiting, or at the hand-over.
     let ends_ephemeral = ends_ephemeral
         || (config.on(Rule::EphemeralEnds) && ephemeral_done(tables, &mission, false, left));
+    // An exit releases the entries held for its child: the end waits for them too.
+    let ends_ephemeral = ends_ephemeral
+        && !(config.on(Rule::EndWaitsForChildEntries)
+            && child_entries_waiting(tables, &mission, prepared.entry_seq));
     let status_now = tables.missions.get(&mission).map(|r| r.status);
     let never_ran = !kept
         && status_now == Some(Status::Active)
@@ -1012,14 +1028,30 @@ pub fn commit(
             .unwrap_or(Outcome::Finished);
         end(tables, &mission, last, config);
     } else if status_now == Some(Status::Ending) {
-        let waiting = child_entries_waiting(tables, &mission, prepared.entry_seq);
+        let waiting = config.on(Rule::EndWaitsForChildEntries)
+            && child_entries_waiting(tables, &mission, prepared.entry_seq);
         if tables.live_children(&mission).next().is_none() && !waiting {
             let outcome = ending_outcome(tables, &mission);
             end(tables, &mission, outcome, config);
         } else if builtin.handover {
             if config.on(Rule::HandToRootAtTimeout) {
-                let live: Vec<ChildRow> = tables.live_children(&mission).cloned().collect();
-                hand_to_root(tables, &mission, live, now, prepared.claim, prepared.step);
+                // Children that have not exited go to root, and so does an exited
+                // child with entries still waiting, with its entries.
+                let waiting_for = |name: &ChildName| {
+                    tables.mailbox.values().any(|e| {
+                        e.mission == mission
+                            && e.seq != prepared.entry_seq
+                            && matches!(e.state, EntryState::Pending | EntryState::Held)
+                            && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
+                    })
+                };
+                let handed: Vec<ChildRow> = tables
+                    .children
+                    .values()
+                    .filter(|r| r.mission == mission && (r.status.live() || waiting_for(&r.name)))
+                    .cloned()
+                    .collect();
+                hand_to_root(tables, &mission, handed, now, prepared.claim, prepared.step);
             }
             let outcome = ending_outcome(tables, &mission);
             end(tables, &mission, outcome, config);
@@ -1808,6 +1840,7 @@ fn hand_to_root(
             from_seq: next_seq,
         });
         let request = format!("{}#handed@{mission}:{claim}:{step}", row.child);
+        let live = row.status.live();
         let d = Decision::open(
             &request,
             0,
@@ -1823,7 +1856,9 @@ fn hand_to_root(
             &crate::grants::GrantSet::default(),
             false,
         );
-        tables.decisions.insert(d.id.clone(), d);
+        if live {
+            tables.decisions.insert(d.id.clone(), d);
+        }
         let waiting: Vec<u64> = tables
             .mailbox
             .values()
@@ -1845,7 +1880,11 @@ fn hand_to_root(
         tables.put_child(ChildRow {
             mission: root.clone(),
             name,
-            status: ChildStatus::Handed,
+            status: if live {
+                ChildStatus::Handed
+            } else {
+                row.status
+            },
             ..row
         });
     }

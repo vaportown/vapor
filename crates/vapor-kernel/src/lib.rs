@@ -144,11 +144,42 @@ pub enum Rule {
     HeldGrants,
     /// Applying a waiting self-change checks it again against the pin.
     RecheckOnApply,
+    /// A commit compares the mission's revision, not only the child rows its
+    /// built-ins computed from: a step's view also holds state, effects, and
+    /// Decisions.
+    RevisionChecked,
+    /// A commit compares its entry's count, so an occurrence folded into the entry
+    /// after the step was prepared is never marked done unseen.
+    EntryCountChecked,
+    /// A move raises the revision of the mission the child leaves.
+    MoveRaisesSource,
+    /// A move raises the revision of the mission the child joins.
+    MoveRaisesTarget,
+    /// The executor's session record raises the revision.
+    DispatchRaises,
+    /// Writing an effect `started` (or refusing it there) raises the revision.
+    StartRaises,
+    /// Writing an effect's result raises the revision.
+    SettleRaises,
+    /// A timer turned into an entry raises the revision.
+    TimerRaises,
+    /// A kernel-owned answer raises the revisions of both missions it concerns.
+    AnswerRaises,
+    /// A lost child's hand-over is due on the awake clock from the awake reading
+    /// when it was set.
+    LostTimerFromAwake,
+    /// A restart window closes when exactly its length of awake time has passed.
+    WindowClosesAtEdge,
+    /// An ending mission ends only when no entry about its children waits.
+    EndWaitsForChildEntries,
+    /// A move is refused when the target has a live child of the same name, at any
+    /// generation.
+    MoveChecksLiveName,
 }
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 35] = [
+    pub const ALL: [Rule; 48] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -184,6 +215,19 @@ impl Rule {
         Rule::SettleReservationOnMove,
         Rule::HeldGrants,
         Rule::RecheckOnApply,
+        Rule::RevisionChecked,
+        Rule::EntryCountChecked,
+        Rule::MoveRaisesSource,
+        Rule::MoveRaisesTarget,
+        Rule::DispatchRaises,
+        Rule::StartRaises,
+        Rule::SettleRaises,
+        Rule::TimerRaises,
+        Rule::AnswerRaises,
+        Rule::LostTimerFromAwake,
+        Rule::WindowClosesAtEdge,
+        Rule::EndWaitsForChildEntries,
+        Rule::MoveChecksLiveName,
     ];
 }
 
