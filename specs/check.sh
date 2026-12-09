@@ -30,6 +30,7 @@ HEAVY=(
     "removal-liar-owned Removal.tla RemovalLiarSafeOwned.cfg"
     "recovery GroupRecovery.tla GroupRecovery.cfg"
     "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
+    "recovery-liar GroupRecovery.tla GroupRecoveryLiarPuppet.cfg"
 )
 
 # Expected failures that take minutes, each with the set that runs it:
@@ -38,6 +39,7 @@ HEAVY_FAIL=(
     "removal-kept|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
     "removal-kept|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
     "removal-kept|Removal.tla|RemovalKeep0.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
+    "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarSecondPending.cfg|PreviousKeyHonoured|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<Fetch"
 )
 
 # TLA_SET picks what to run: "main" (every configuration but the heavy
@@ -193,6 +195,7 @@ FAIL=(
     "GroupRecovery.tla|GroupRecoveryRemovedStopsCounting.cfg|FinalOnlyAfterReports|kind \\|-> \"remove\".*kind \\|-> \"final\".*<PersonRefound"
     "GroupRecovery.tla|GroupRecoveryNoCosigCheck.cfg|RecoverySignerEntitled|kind \\|-> \"rset_now\""
     "GroupRecovery.tla|GroupRecoveryNoCosigAlways.cfg|AlwaysRecoverable|kind \\|-> \"rset_now\""
+    "GroupRecovery.tla|GroupRecoverySecondPendingSigner.cfg|RecoverySignerEntitled|kind \\|-> \"propose\".*kind \\|-> \"confirm\".*kind \\|-> \"propose\""
     "GroupRecovery.tla|GroupRecoveryStatedPrev.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch.*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoWaitKeyKept.cfg|RecoveryKeyKept|kind \\|-> \"confirm\".*<Fetch"
     "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordHostId|hid \\|-> \"O\""
@@ -234,6 +237,7 @@ FAIL=(
     "Removal.tla|RemovalReach.cfg|NeverForgedDelivered|forged \\|-> TRUE"
     "GroupRecovery.tla|GroupRecoveryReachConfirmed.cfg|NeverConfirmed|kind \\|-> \"confirm\""
     "GroupRecovery.tla|GroupRecoveryReachFinal.cfg|NeverFinal|kind \\|-> \"final\""
+    "GroupRecovery.tla|GroupRecoveryLiarReachStated.cfg|NeverStatedLieOnChain|<ThiefSign"
     "GroupRecovery.tla|GroupRecoveryReachPrevRefound.cfg|NeverPrevRefound|<PersonRefound.*<Fetch"
     "GroupChain.tla|GroupChainReachRefound.cfg|NeverRefounded|<PostRefound"
     "GroupChain.tla|GroupChainReachThiefFirst.cfg|NeverThiefFirst|<ThiefSign"

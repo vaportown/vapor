@@ -261,11 +261,13 @@ Room == Len1 < MaxV
 
 \* The relay receives version x: a rule-following relay appends it at time T
 \* if it is valid at its head; a lying relay appends it with any `at`.
-\* The recovery fields a version states. The thief's versions, which only a
-\* lying relay appends unchecked, may state a held key other than the one
-\* the chain gives (none, or the thief's own); every device recomputes them.
-Stated(eff, lies) ==
-    IF lies /\ eff.rprev.conf # 0
+\* The recovery fields a version states. The thief's confirmations and
+\* re-foundings, which only a lying relay appends unchecked, may state a held
+\* key other than the one the chain gives (none, or the thief's own); every
+\* device recomputes them. A device takes a held key from these two kinds
+\* only, so a lie on another kind only stops the device.
+Stated(eff, kind, lies) ==
+    IF lies /\ kind \in {"confirm", "refound"} /\ eff.rprev.conf # 0
     THEN {eff, [eff EXCEPT !.rprev = NoPrev], [eff EXCEPT !.rprev.key = "KT"]}
     ELSE {eff}
 
@@ -274,7 +276,7 @@ OfferL(x, lies) ==
     /\ IF Liar
        THEN /\ Formed(Hd.st, x)
             /\ \E at \in LieTimes,
-                  sst \in Stated(Effect(Hd.st, x.kind, x.sg, x.arg, x.nk, Len1 + 1), lies) :
+                  sst \in Stated(Effect(Hd.st, x.kind, x.sg, x.arg, x.nk, Len1 + 1), x.kind, lies) :
                  ch' = Append(ch, [x EXCEPT !.at = at, !.st = sst])
        ELSE /\ Valid(Hd.st, x, T)
             /\ ch' = Append(ch, [x EXCEPT !.at = T,
@@ -288,6 +290,9 @@ Offer(x) == OfferL(x, FALSE)
 Mk(k, s, a) == [kind |-> k, sg |-> s, arg |-> a, co |-> None, nk |-> None,
                  at |-> 0, st |-> StartSt]
 
+\* Key a was the current recovery key at some version of the chain.
+EverCurrent(a) == \E i \in Ids : St(i).rk = a
+
 \* The thief signs with any member key it holds. A rule-following relay
 \* appends only what is valid; a lying relay appends anything, and devices
 \* check.
@@ -300,11 +305,18 @@ ThiefSign ==
             \/ \E c \in Ids : ch[c].kind = "confirm" /\ OfferL(Mk("final", s, c), TRUE)
             \/ \E x \in Puppets : OfferL(Mk("add", s, x), TRUE)
             \/ OfferL(Mk("remove", s, "P"), TRUE)
-            \* With the confirmed key KT: an immediate change to KT2, and a
-            \* re-founding that keeps the thief's devices only.
-            \/ OfferL([Mk("rset_now", s, "KT2") EXCEPT !.co = "KT"], TRUE)
-            \/ \E n \in {None, "KT2"} :
-                 OfferL([Mk("refound", st.mem \ Honest, "KT") EXCEPT !.nk = n], TRUE)
+            \* With a key it made current (KT once confirmed, KT2 once it
+            \* replaced KT): an immediate change to KT2 co-signed with KT, and
+            \* a re-founding that keeps the thief's devices only. Before a key
+            \* was current at some version, no device and no relay accepts a
+            \* signature with it (each checks the key against its own state,
+            \* which is a state of the chain), so those attempts are not
+            \* explored; a lying relay has other ways to stop a device.
+            \/ /\ (EverCurrent("KT") \/ Mutant = "no_cosig_check")
+               /\ OfferL([Mk("rset_now", s, "KT2") EXCEPT !.co = "KT"], TRUE)
+            \/ \E a \in {"KT", "KT2"}, n \in {None, "KT2"} :
+                 /\ EverCurrent(a)
+                 /\ OfferL([Mk("refound", st.mem \ Honest, a) EXCEPT !.nk = n], TRUE)
     /\ UNCHANGED <<T, pos, acc, stopped, off, rrep, seen, prevk, rw, acted,
                    prevRefused, sight0>>
 
@@ -359,8 +371,9 @@ PersonHolds ==
 \* field): P alone, or P and R when it does not know R is stolen.
 PersonRefound ==
     \E a \in PersonHolds, keep \in {Honest, Honest \cup {"R"}} :
-        \* A refused attempt needs no room on the chain.
-        /\ Room \/ ~RelayKeyOK(Hd.st, a)
+        \* A refused attempt needs no room on the chain; the lying relay
+        \* refuses nothing, so it needs room.
+        /\ Room \/ (~Liar /\ ~RelayKeyOK(Hd.st, a))
         /\ acted' = acted \cup Open
         /\ LET x == Mk("refound", keep, a)
                ok == RelayKeyOK(Hd.st, a)
@@ -511,13 +524,25 @@ NeverLockedOut ==
     ~Liar => (Locked => \E p \in Ids : ch[p].kind = "propose" /\ p \notin acted)
 
 \* Every recovery kind a device accepted was signed by a device entitled to
-\* it: a member at its parent (for a confirmation, one added before the
-\* proposal), and an immediate change co-signed by the parent's recovery key.
+\* it, at its parent: a proposal by a member while nothing is pending or
+\* held; a confirmation by a member added before the proposal; a cancel or
+\* final by a member; an immediate change by a member co-signed by the
+\* current recovery key; a re-founding by the current key or the previous
+\* key of a change confirmed before it (which a device honours while it
+\* holds that change).
 RecoverySignerEntitled ==
     \A d \in Honest : \A i \in acc[d] :
-        /\ ch[i].kind \in {"propose", "confirm", "cancel", "final", "rset_now"}
-               => ch[i].sg \in St(i - 1).mem
-        /\ ch[i].kind = "rset_now" => ch[i].co = St(i - 1).rk
+        LET x == ch[i]
+            pst == St(i - 1)
+        IN CASE x.kind = "propose" ->
+                  x.sg \in pst.mem /\ pst.rp.prop = 0 /\ pst.rprev.conf = 0
+             [] x.kind = "confirm" -> x.sg \in pst.mem /\ pst.added[x.sg] < x.arg
+             [] x.kind \in {"cancel", "final"} -> x.sg \in pst.mem
+             [] x.kind = "rset_now" -> x.sg \in pst.mem /\ x.co = pst.rk
+             [] x.kind = "refound" ->
+                  \/ x.arg = pst.rk
+                  \/ \E c \in Ids : c < i /\ ch[c].kind = "confirm" /\ x.arg = St(c).rprev.key
+             [] OTHER -> TRUE
 
 \* With no members-only change confirmed, the person's recovery key stays
 \* current at the relay.
@@ -547,4 +572,11 @@ NeverFinal == ~\E i \in Ids : ch[i].kind = "final"
 NeverPrevRefound ==
     ~\E d \in Honest : \E i \in acc[d] :
         ch[i].kind = "refound" /\ ch[i].arg # St(i - 1).rk
+\* A device accepts a version whose signed recovery fields differ from what
+\* it recomputes only under the "stated_prev" mutant; with the lying relay
+\* such versions are on the chain, so a configuration of the passing rule
+\* that never sees one would test nothing.
+NeverStatedLieOnChain ==
+    ~\E i \in Ids : i > 1 /\ ch[i].st.rprev # Effect(St(i - 1), ch[i].kind, ch[i].sg,
+                                                    ch[i].arg, ch[i].nk, i).rprev
 =============================================================================
