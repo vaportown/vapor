@@ -5,10 +5,13 @@
 //! prompt stays theirs and a session started with no prompt still gets it:
 //!
 //! - Claude Code: `--append-system-prompt`. An owner's own value is kept, with the
-//!   primer added after it, because a second flag would replace the first.
+//!   primer added after it, because a second flag would replace the first. A launch
+//!   that appends a file instead gets no primer, since the two flags cannot always be
+//!   combined.
 //! - Codex: `-c developer_instructions=...`, which reaches the model as a developer
 //!   message. When the owner sets `developer_instructions` themselves, on the command
-//!   line or in `config.toml`, Vapor leaves it alone and sends no primer.
+//!   line or in a `config.toml` Codex reads (its home, the project's `.codex` folders,
+//!   or `/etc/codex`), Vapor leaves it alone and sends no primer.
 //! - Antigravity: `--add-dir` naming a folder of Vapor's own that holds the primer as
 //!   `AGENTS.md`, which Antigravity loads as an always-on rule. Nothing is written into
 //!   the person's project or their `~/.gemini`.
@@ -49,7 +52,7 @@ pub fn codex_setting() -> String {
 
 /// Add the primer to a session's launch. `home` locates Codex's default config and the
 /// folder that holds Antigravity's copy of the primer.
-pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: &Path) -> Applied {
+pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> Applied {
     let expected = match kind {
         ProviderKind::Claude => "claude",
         ProviderKind::Codex => "codex",
@@ -63,15 +66,25 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: &Path) -> Applied {
     match kind {
         ProviderKind::Claude => {
             let options = &spec.argv[..end];
-            // The client keeps the last value it is given, so merge into that one.
-            if let Some(i) = options.iter().rposition(|a| a == CLAUDE_FLAG)
-                && i + 1 < end
+            let file_flag = format!("{CLAUDE_FLAG}-file");
+            if options
+                .iter()
+                .any(|a| *a == file_flag || a.starts_with(&format!("{file_flag}=")))
             {
-                spec.argv[i + 1] = format!("{}\n\n{PRIMER}", spec.argv[i + 1]);
-                return Applied::Merged;
+                return Applied::Skipped("the launch appends a system prompt file");
             }
+            // The client keeps the last value it is given, in either form, so merge into that one.
             let prefix = format!("{CLAUDE_FLAG}=");
-            if let Some(i) = options.iter().rposition(|a| a.starts_with(&prefix)) {
+            let last = options.iter().enumerate().rev().find_map(|(i, a)| {
+                if a.starts_with(&prefix) {
+                    Some(i)
+                } else if a == CLAUDE_FLAG && i + 1 < end {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            });
+            if let Some(i) = last {
                 spec.argv[i] = format!("{}\n\n{PRIMER}", spec.argv[i]);
                 return Applied::Merged;
             }
@@ -90,28 +103,34 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: &Path) -> Applied {
                 .find(|(k, _)| k == "CODEX_HOME")
                 .map(|(_, v)| PathBuf::from(v))
                 .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| home.join(".codex"));
-            match std::fs::read_to_string(codex_home.join("config.toml")) {
-                Ok(text) if config_sets_instructions(&text) => {
-                    return Applied::Skipped("developer_instructions is set in config.toml");
+                .or_else(|| home.map(|h| h.join(".codex")));
+            let mut configs: Vec<PathBuf> = codex_home.into_iter().collect();
+            configs.extend(project_codex_folders(Path::new(&spec.cwd)));
+            configs.push(PathBuf::from("/etc/codex"));
+            for folder in configs {
+                match std::fs::read_to_string(folder.join("config.toml")) {
+                    Ok(text) if config_sets_instructions(&text) => {
+                        return Applied::Skipped("developer_instructions is set in config.toml");
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Applied::Skipped("config.toml could not be read");
+                    }
+                    _ => {}
                 }
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Applied::Skipped("config.toml could not be read");
-                }
-                _ => {}
             }
             spec.argv.splice(0..0, ["-c".to_owned(), codex_setting()]);
             Applied::Added
         }
-        ProviderKind::Antigravity => match antigravity_folder(home) {
-            Ok(dir) => {
+        ProviderKind::Antigravity => match home.map(antigravity_folder) {
+            None => Applied::Skipped("there is no home folder for the primer"),
+            Some(Err(_)) => Applied::Skipped("the primer folder could not be written"),
+            Some(Ok(dir)) => {
                 spec.argv.splice(
                     0..0,
                     ["--add-dir".to_owned(), dir.to_string_lossy().into_owned()],
                 );
                 Applied::Added
             }
-            Err(_) => Applied::Skipped("the primer folder could not be written"),
         },
     }
 }
@@ -141,16 +160,6 @@ pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     out
 }
 
-/// Whether the primer is on: `VAPOR_PRIMER` unset, empty, or a plain "on".
-pub fn enabled(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "" | "1" | "true" | "on" | "yes" | "y" | "enable" | "enabled"
-        )
-    })
-}
-
 fn options_end(argv: &[String]) -> usize {
     argv.iter().position(|a| a == "--").unwrap_or(argv.len())
 }
@@ -160,24 +169,47 @@ fn codex_sets_instructions(options: &[String]) -> bool {
     while let Some(arg) = iter.next() {
         let value = match arg.as_str() {
             "-c" | "--config" => iter.next().map(String::as_str),
-            other => other.strip_prefix("--config="),
+            other => other
+                .strip_prefix("--config=")
+                .or_else(|| other.strip_prefix("-c")),
         };
-        if value.is_some_and(|v| v.trim_start().starts_with(CODEX_KEY)) {
+        if value.is_some_and(assigns_instructions) {
             return true;
         }
     }
     false
 }
 
-/// A line that assigns `developer_instructions` anywhere in the file, in any table.
-/// Reading more than that would need a TOML parser; a false match only means no
-/// primer for that harness.
+/// A line that assigns `developer_instructions` anywhere in the file: in any table, as a
+/// dotted or quoted key, or inside an inline table. Reading more than that would need a
+/// TOML parser; a false match only means no primer for that harness.
 fn config_sets_instructions(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix(CODEX_KEY)
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    text.lines().any(assigns_instructions)
+}
+
+fn assigns_instructions(line: &str) -> bool {
+    line.match_indices(CODEX_KEY).any(|(at, _)| {
+        line[at + CODEX_KEY.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start()
+            .starts_with('=')
     })
+}
+
+/// The `.codex` folders Codex reads project settings from: the launch folder and each
+/// folder above it, up to the repository root that holds `.git`.
+fn project_codex_folders(cwd: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in cwd.ancestors() {
+        out.push(dir.join(".codex"));
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    if !cwd.ancestors().any(|d| d.join(".git").exists()) {
+        out.truncate(1);
+    }
+    out
 }
 
 /// Write the primer as `AGENTS.md` in a folder named by its digest, once, and return
@@ -234,7 +266,10 @@ mod tests {
     fn claude_gets_the_primer_before_the_prompt() {
         let home = tmp_home("claude");
         let mut s = spec("claude", &["--model", "m", "--", "fix the bug"]);
-        assert_eq!(apply(ProviderKind::Claude, &mut s, &home), Applied::Added);
+        assert_eq!(
+            apply(ProviderKind::Claude, &mut s, Some(&home)),
+            Applied::Added
+        );
         assert_eq!(s.argv[0], CLAUDE_FLAG);
         assert_eq!(s.argv[1], PRIMER);
         assert_eq!(&s.argv[4..], ["--", "fix the bug"]);
@@ -251,7 +286,10 @@ mod tests {
             "claude",
             &[CLAUDE_FLAG, "Be brief.", "--", "--append-system-prompt"],
         );
-        assert_eq!(apply(ProviderKind::Claude, &mut s, &home), Applied::Merged);
+        assert_eq!(
+            apply(ProviderKind::Claude, &mut s, Some(&home)),
+            Applied::Merged
+        );
         assert_eq!(s.argv.len(), 4);
         assert_eq!(s.argv[1], format!("Be brief.\n\n{PRIMER}"));
         assert_eq!(
@@ -260,7 +298,10 @@ mod tests {
         );
 
         let mut s = spec("claude", &["--append-system-prompt=Be brief."]);
-        assert_eq!(apply(ProviderKind::Claude, &mut s, &home), Applied::Merged);
+        assert_eq!(
+            apply(ProviderKind::Claude, &mut s, Some(&home)),
+            Applied::Merged
+        );
         assert_eq!(
             s.argv,
             [format!("--append-system-prompt=Be brief.\n\n{PRIMER}")]
@@ -273,7 +314,7 @@ mod tests {
         let mut s = spec("/usr/local/bin/node", &["bridge.mjs", "launch"]);
         let before = s.argv.clone();
         assert!(matches!(
-            apply(ProviderKind::Codex, &mut s, &home),
+            apply(ProviderKind::Codex, &mut s, Some(&home)),
             Applied::Skipped(_)
         ));
         assert_eq!(s.argv, before);
@@ -290,7 +331,10 @@ mod tests {
             "CODEX_HOME".into(),
             home.join("seat").to_string_lossy().into_owned(),
         ));
-        assert_eq!(apply(ProviderKind::Codex, &mut s, &home), Applied::Added);
+        assert_eq!(
+            apply(ProviderKind::Codex, &mut s, Some(&home)),
+            Applied::Added
+        );
         assert_eq!(s.argv[..2], ["-c".to_owned(), codex_setting()]);
         assert_eq!(
             launch_options(ProviderKind::Codex, &s.argv),
@@ -299,7 +343,7 @@ mod tests {
 
         let mut s = spec("codex", &["-c", "developer_instructions=\"mine\""]);
         assert!(matches!(
-            apply(ProviderKind::Codex, &mut s, &home),
+            apply(ProviderKind::Codex, &mut s, Some(&home)),
             Applied::Skipped(_)
         ));
         assert_eq!(s.argv.len(), 2);
@@ -315,7 +359,7 @@ mod tests {
         s.env
             .push(("CODEX_HOME".into(), seat.to_string_lossy().into_owned()));
         assert!(matches!(
-            apply(ProviderKind::Codex, &mut s, &home),
+            apply(ProviderKind::Codex, &mut s, Some(&home)),
             Applied::Skipped(_)
         ));
         assert!(s.argv.is_empty());
@@ -336,7 +380,7 @@ mod tests {
         let home = tmp_home("agy");
         let mut s = spec("agy", &["--model", "m", "--", "go"]);
         assert_eq!(
-            apply(ProviderKind::Antigravity, &mut s, &home),
+            apply(ProviderKind::Antigravity, &mut s, Some(&home)),
             Applied::Added
         );
         assert_eq!(s.argv[0], "--add-dir");
@@ -349,17 +393,109 @@ mod tests {
         assert_eq!(&s.argv[4..], ["--", "go"]);
         // A second launch reuses the folder.
         let mut again = spec("agy", &[]);
-        apply(ProviderKind::Antigravity, &mut again, &home);
+        apply(ProviderKind::Antigravity, &mut again, Some(&home));
         assert_eq!(again.argv[1], s.argv[1]);
     }
 
     #[test]
-    fn the_switch_follows_the_autopilot_spelling() {
-        assert!(enabled(None));
-        assert!(enabled(Some("")));
-        assert!(enabled(Some("on")));
-        assert!(!enabled(Some("0")));
-        assert!(!enabled(Some("off")));
-        assert!(!enabled(Some("disable")));
+    fn claude_merges_into_the_value_it_keeps_and_leaves_a_prompt_file_alone() {
+        let home = tmp_home("claude-forms");
+        let mut s = spec(
+            "claude",
+            &["--append-system-prompt", "A", "--append-system-prompt=B"],
+        );
+        assert_eq!(
+            apply(ProviderKind::Claude, &mut s, Some(&home)),
+            Applied::Merged
+        );
+        assert_eq!(s.argv[1], "A");
+        assert_eq!(s.argv[2], format!("--append-system-prompt=B\n\n{PRIMER}"));
+
+        let mut s = spec(
+            "claude",
+            &["--append-system-prompt=B", "--append-system-prompt", "A"],
+        );
+        assert_eq!(
+            apply(ProviderKind::Claude, &mut s, Some(&home)),
+            Applied::Merged
+        );
+        assert_eq!(s.argv[0], "--append-system-prompt=B");
+        assert_eq!(s.argv[2], format!("A\n\n{PRIMER}"));
+
+        for argv in [
+            &["--append-system-prompt-file", "notes.md"][..],
+            &["--append-system-prompt-file=notes.md"][..],
+        ] {
+            let mut s = spec("claude", argv);
+            assert!(matches!(
+                apply(ProviderKind::Claude, &mut s, Some(&home)),
+                Applied::Skipped(_)
+            ));
+            assert_eq!(s.argv, argv);
+        }
+        // Claude needs no home folder.
+        let mut s = spec("claude", &[]);
+        assert_eq!(apply(ProviderKind::Claude, &mut s, None), Applied::Added);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_finds_the_owners_instructions_in_every_form_and_project_config() {
+        let home = tmp_home("codex-forms");
+        let seat = home.join("seat");
+        for argv in [
+            &["-cdeveloper_instructions=\"mine\""][..],
+            &["--config", " developer_instructions = \"mine\""][..],
+        ] {
+            let mut s = spec("codex", argv);
+            s.env
+                .push(("CODEX_HOME".into(), seat.to_string_lossy().into_owned()));
+            assert!(matches!(
+                apply(ProviderKind::Codex, &mut s, Some(&home)),
+                Applied::Skipped(_)
+            ));
+        }
+        for text in [
+            "profiles.p.developer_instructions = \"mine\"\n",
+            "\"developer_instructions\" = \"mine\"\n",
+            "p = { developer_instructions = \"mine\" }\n",
+        ] {
+            assert!(config_sets_instructions(text), "{text}");
+        }
+        assert!(!config_sets_instructions(
+            "model_instructions_file = \"x\"\n"
+        ));
+
+        // A project's own .codex/config.toml, found from a folder inside the repository.
+        let repo = home.join("repo");
+        let inner = repo.join("src/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(repo.join(".codex")).unwrap();
+        std::fs::write(
+            repo.join(".codex/config.toml"),
+            "developer_instructions = \"project\"\n",
+        )
+        .unwrap();
+        let mut s = spec("codex", &[]);
+        s.cwd = inner.to_string_lossy().into_owned();
+        s.env
+            .push(("CODEX_HOME".into(), seat.to_string_lossy().into_owned()));
+        assert!(matches!(
+            apply(ProviderKind::Codex, &mut s, Some(&home)),
+            Applied::Skipped(_)
+        ));
+        assert!(s.argv.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_without_a_home_folder_gets_no_primer() {
+        let mut s = spec("agy", &[]);
+        assert!(matches!(
+            apply(ProviderKind::Antigravity, &mut s, None),
+            Applied::Skipped(_)
+        ));
+        assert!(s.argv.is_empty());
     }
 }

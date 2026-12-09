@@ -2459,10 +2459,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             r.bind_spawn(&mut spec)?;
         }
         // Every client of the session gets it, the first and each one after a switch.
-        if self.config.primer
-            && let Some(home) = std::env::var_os("HOME")
-        {
-            vapor_providers::primer::apply(account.provider, &mut spec, Path::new(&home));
+        if self.config.primer {
+            // The client's own home: a launch can set HOME for an isolated profile.
+            let home = spec
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "HOME")
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|h| !h.is_empty());
+            vapor_providers::primer::apply(
+                account.provider,
+                &mut spec,
+                home.as_deref().map(Path::new),
+            );
         }
         Ok(match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
@@ -3469,7 +3480,10 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         let first = fs::read_to_string(home.join("actual-claude")).unwrap();
         assert!(first.contains("--model\nclaude-fable-20-1\n--effort\nmax"));
         assert!(first.contains(r#"{"skipWorkflowUsageWarning":true}"#));
+        // Both clients get the primer, the one after the switch included.
+        assert!(first.contains("--append-system-prompt\nVapor started this session."));
         let second = fs::read_to_string(home.join("actual-agy")).unwrap();
+        assert!(second.contains("--add-dir\n"), "{second}");
         assert!(second.contains("--model\ngemini-22-carbon-high"));
         assert!(second.contains("--effort\nhigh"));
         let history = mission_routing::run_routes(&home, run).unwrap();

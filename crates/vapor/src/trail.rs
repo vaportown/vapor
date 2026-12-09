@@ -867,4 +867,50 @@ mod tests {
         drop(f);
         std::fs::remove_file(&path).unwrap();
     }
+
+    /// The primer does not change what a launch is billed as, for the launch shapes
+    /// Vapor's routing chooses.
+    #[test]
+    fn the_primer_leaves_metering_as_it_was() {
+        let launches: [(ProviderKind, &str, &[&str]); 4] = [
+            (ProviderKind::Claude, "claude", &["--model", "m"]),
+            (
+                ProviderKind::Claude,
+                "claude",
+                &["--model", "m", "--effort", "high"],
+            ),
+            (
+                ProviderKind::Codex,
+                "codex",
+                &["--model", "m", "-c", "model_reasoning_effort=\"high\""],
+            ),
+            (
+                ProviderKind::Codex,
+                "codex",
+                &["--model", "m", "--", "-c not an option"],
+            ),
+        ];
+        let home = std::env::temp_dir();
+        for (kind, program, argv) in launches {
+            let plain = vapor_core::SpawnSpec {
+                program: program.into(),
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                env: vec![("CODEX_HOME".into(), "/nonexistent-vapor-test".into())],
+                cwd: "/".into(),
+                initial_prompt_via_queue: true,
+            };
+            let mut primed = plain.clone();
+            vapor_providers::primer::apply(kind, &mut primed, Some(&home));
+            assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
+            assert_eq!(
+                local_subscription(&primed, kind),
+                local_subscription(&plain, kind),
+                "{argv:?}"
+            );
+            assert_eq!(
+                vapor_providers::primer::launch_options(kind, &primed.argv),
+                vapor_providers::primer::launch_options(kind, &plain.argv)
+            );
+        }
+    }
 }
