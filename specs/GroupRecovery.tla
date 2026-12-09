@@ -890,6 +890,13 @@ Safety ==
     /\ PuppetNeverConfirms /\ RecoveryCancels /\ NeverLockedOut
     /\ RecoverySignerEntitled /\ AlwaysRecoverable
 
+\* A split of one run into two jobs by cases: every behaviour either never
+\* appends a second version (kept by both) or appends one that is a
+\* proposal (FirstPropose) or is not (FirstOther). The two configurations
+\* together check every behaviour the unsplit one does.
+FirstPropose == Len(ch) < 2 \/ ch[2].kind = "propose"
+FirstOther == Len(ch) < 2 \/ ch[2].kind # "propose"
+
 \* A restriction for the order and for trace B under the time rule: the
 \* first versions after the start are those attacks' shape, two changes
 \* held: proposal, confirmation, final, proposal, confirmation. Everything
