@@ -124,18 +124,14 @@ jobs:
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
 
-      # The static builds' SQLite allocator, and on x86-64 the performance-budget workload
-      # held to its static budget. Here rather than in the required check: it adds about
-      # two minutes on x86-64 (the release test builds, then 10-18 s of workload).
+      # The static builds' SQLite allocator and speed (scripts/check-static-perf.sh). Pull
+      # requests and pushes to main run it in static-builds.yml; here it gates the release.
       - name: Check the static build's SQLite allocator and speed
-        if: matrix.musl
+        if: matrix.musl && github.event_name != 'pull_request'
         shell: bash
         run: |
-          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
-            bash scripts/check-static-perf.sh "${{ matrix.target }}"
-          else
-            cargo test --release --locked --target "${{ matrix.target }}" -p vapor-store --test sqlite_alloc --quiet
-          fi
+          command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y strace; }
+          bash scripts/check-static-perf.sh "${{ matrix.target }}"
 
       - name: Upload release archive artifact
         if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-')

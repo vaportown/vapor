@@ -19,7 +19,8 @@ rusqlite = { version = "0.41", features = ["blob"] }
 # There SQLite allocates through mimalloc (src/sqlite_alloc.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
 rusqlite = { version = "0.41", features = ["bundled"] }
-libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+# Pinned: src/sqlite_alloc.rs names a mimalloc option by its index in this release.
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [features]
 # Test builds only: every new store is a copy of one migrated database (see `template`).

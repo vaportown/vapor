@@ -9,6 +9,7 @@
 //!
 //! The per-provider modules hold the rules.
 
+pub use crate::claude_screen::LimitedModel;
 use crate::screen::VtScreen;
 use crate::{antigravity_screen, claude_screen, codex_screen};
 
@@ -216,6 +217,23 @@ pub fn shows_draft_lines(provider: ProviderKind, lines: &[String]) -> bool {
 /// half a frame or a clipped row for something the client never showed, so neither is read.
 fn settled(screen: &VtScreen) -> bool {
     screen.frame_complete() && screen.drawn_since_resize()
+}
+
+/// The model a usage limit stopped, when the screen ends in Claude Code's model-limit menu.
+/// Only the heading right above the menu's choices is read, so a reply that quotes a limit
+/// names nothing. A screen between frames names nothing.
+#[must_use]
+pub fn claude_limited_model(screen: &VtScreen) -> Option<LimitedModel> {
+    if !settled(screen) {
+        return None;
+    }
+    claude_limited_model_lines(&screen.visible_lines())
+}
+
+/// [`claude_limited_model`] for screen lines read directly.
+#[must_use]
+pub fn claude_limited_model_lines(lines: &[String]) -> Option<LimitedModel> {
+    claude_screen::limited_model(lines)
 }
 
 /// Classifies a Claude Code `VtScreen`.

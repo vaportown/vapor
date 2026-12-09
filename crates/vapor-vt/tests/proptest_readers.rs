@@ -2,10 +2,10 @@
 
 use proptest::prelude::*;
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, ProviderKind, VtScreen, classify,
+    AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    read_approval_request, read_approval_request_lines, read_folder_question,
-    read_folder_question_lines,
+    claude_limited_model_lines, read_approval_request, read_approval_request_lines,
+    read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -48,6 +48,7 @@ const FRAGMENTS: &[&str] = &[
     "limit resets 10pm",
     "Waiting for reset...",
     " You've hit your limit for this model.",
+    "  You've hit your Fable limit",
     " ❯ 1. Stop and wait for limit to reset",
     "   1. Stop and wait for limit to reset",
     "   2. Wait here, then continue automatically at 10pm",
@@ -380,6 +381,18 @@ proptest! {
 
     #[test]
     fn readers_never_panic_on_arbitrary_rows(lines in rows(48), cols in 0usize..=160) {
+        // A model is named only where the screen is Claude's limit menu, and only in words.
+        match claude_limited_model_lines(&lines) {
+            Some(LimitedModel::Named(name)) => {
+                prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::LimitDialog);
+                prop_assert!(!name.is_empty() && name.chars().count() <= 24);
+                prop_assert!(!name.chars().any(char::is_control));
+            }
+            Some(LimitedModel::Unnamed) => {
+                prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::LimitDialog);
+            }
+            None => {}
+        }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
             if let Some(question) = read_folder_question_lines(provider, &lines, cols) {
@@ -461,6 +474,7 @@ proptest! {
             prop_assert!(!(live == Live::Draft && empty), "{:?} drawn: {:#?}", provider, lines);
             prop_assert_eq!(read_folder_question(provider, &screen), None);
             prop_assert_eq!(read_approval_request(provider, &screen), None);
+            prop_assert_eq!(claude_limited_model_lines(&lines), None);
             let _ = classify(provider, &screen);
         }
     }
