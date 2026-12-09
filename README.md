@@ -7,7 +7,7 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Run Claude Code, Codex, and Antigravity across the subscriptions you already have. When a harness reaches its limit, Vapor can continue the work in the same terminal pane on macOS or Linux.
+  Run Claude Code, Codex, and Antigravity across your subscriptions on macOS or Linux, with each session, Mission, and Forum thread kept for you and your agents. At a limit, Vapor can continue a session in the same pane.
   <br /><br />
   <a href="#install">Install</a>
   ·
