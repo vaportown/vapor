@@ -49,6 +49,10 @@ python3 "$ROOT_DIR/scripts/test-runtime-footprint.py" "$release"
 python3 "$ROOT_DIR/scripts/test-install-target.py" "$ROOT_DIR/scripts/install.sh"
 python3 "$ROOT_DIR/scripts/test-install-release-choice.py" "$ROOT_DIR/scripts/install.sh"
 python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord" "$release/vapor"
+# The same black-box upgrade with a separate CLI script and a failing copy, as installs
+# of releases before the shared runtime: it runs here, after the timed suite, because
+# its installs are CPU work that no other test can overlap.
+python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord"
 python3 "$ROOT_DIR/scripts/test-install-concurrency.py" "$ROOT_DIR/scripts/install.sh" "$release"
 SIZES="$(python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release")"
 printf '%s\n' "$SIZES"

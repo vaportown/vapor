@@ -617,9 +617,9 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
 }
 
-/// How long after the copy its new conversation is looked for, and how often.
+/// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
+/// says how often).
 const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
-const COPY_WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// The search for the conversation Claude Code made when it copied `original` to this
 /// account's profile.
@@ -803,7 +803,7 @@ impl LivePty {
     /// Once the client copied a conversation to this account, looks for the copy's id.
     /// Returns that id when it is found: from then on it is the conversation this client
     /// continues.
-    fn find_copy(&mut self, now: Instant, cwd: &str) -> Option<String> {
+    fn find_copy(&mut self, now: Instant, cwd: &str, every: Duration) -> Option<String> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.native_id.clone()
@@ -825,7 +825,7 @@ impl LivePty {
         if watch.found || now < watch.next || now > watch.until {
             return None;
         }
-        watch.next = now + COPY_WATCH_EVERY;
+        watch.next = now + every;
         let copy = claude::find_copied_conversation(
             &watch.profile,
             cwd,
@@ -1923,7 +1923,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if let Some(copy) = active.find_copy(now, &self.config.cwd) {
+            if let Some(copy) =
+                active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+            {
                 // The copy is the conversation from here on: a later switch resumes it,
                 // and the daemon is told, so `vapor sessions resume` does too.
                 self.copied.replace(Some(ResumeConversation {

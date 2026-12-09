@@ -73,7 +73,7 @@ fn main() {
     std::fs::write(package.join("asset"), "package fixture").unwrap();
     std::fs::write(root.join("private"), "sibling fixture").unwrap();
     let exe = package.join("probe");
-    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    vapor_test_support::copy_executable(std::env::current_exe().unwrap(), &exe);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     for policy in ["read-only", "private-data"] {
