@@ -14,6 +14,7 @@ vapor-store.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
+vapor-notify = { workspace = true }
 vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
@@ -39,6 +40,7 @@ seccompiler = "0.5"
 libc.workspace = true
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = "3"
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }

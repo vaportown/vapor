@@ -34,6 +34,9 @@ enum Command {
     Trail(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
+    Notification(Vec<String>),
+    Ask(Vec<String>),
+    Report(Vec<String>),
     Land(Vec<String>),
     Mission(Vec<String>),
     Routing(Vec<String>),
@@ -156,6 +159,9 @@ where
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
+        "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
+        "ask" => Ok(Command::Ask(iter.collect())),
+        "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
@@ -968,6 +974,9 @@ USAGE:
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor trigger --help                    Run actions when events happen on this host
+  vapor notification --help               Read and answer what needs you on this host
+  vapor ask <question...>                 From a session: ask the person and wait for the answer
+  vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
@@ -1055,6 +1064,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
+        Command::Notification(args) => crate::notification_cli::run(&args).await,
+        Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
+        Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Routing(args) => crate::mission::routing(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
@@ -1965,6 +1977,8 @@ async fn run_provider(
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let token_client = client.clone();
+    let token_session = config.session_id.0.clone();
     let attach_task_id = task_id.map(str::to_owned);
 
     let outcome = tokio::task::spawn_blocking(move || {
@@ -1976,6 +1990,10 @@ async fn run_provider(
                 reset_handle
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
+            })
+            .with_session_token_source({
+                let session = token_session.clone();
+                move || token_client.session_token_for(&session)
             });
         if let Some((held, idle, settle_tx)) = inbox_link {
             runner = runner.with_inbox(

@@ -414,6 +414,7 @@ struct RuntimeNotes {
     event_log: crate::events_v2::EventLogNotes,
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
+    notifications: crate::notifications_v2::NotificationNotes,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
@@ -460,6 +461,7 @@ impl Default for RuntimeNotes {
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
+            notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             landing: crate::landing::LandingNotes::default(),
@@ -968,6 +970,11 @@ impl DaemonState {
         &self.inner.runtime.tokens
     }
 
+    /// What the notification records remember of each session's reported need.
+    pub(crate) fn notifications(&self) -> &crate::notifications_v2::NotificationNotes {
+        &self.inner.runtime.notifications
+    }
+
     /// The lock one wrapper report holds while it is checked and applied.
     pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner
@@ -1086,6 +1093,8 @@ impl DaemonState {
             {
                 self.mission_wake().notify_one();
             }
+            // The session's need is a record before any reader hears of the change.
+            crate::notifications_v2::session_changed(self, &task);
             self.before_session_publish(&task.id);
             if ended && task.origin == TaskOrigin::Terminal {
                 if let Ok(mut store) = self.inner.tasks.write() {
@@ -2466,6 +2475,14 @@ impl DaemonState {
             .read()
             .map(|store| store.list())
             .unwrap_or_default()
+    }
+
+    /// The session record a wrapper session id names, as the log last heard or as
+    /// the table holds it now.
+    pub(crate) fn task_id_for_session(&self, wrapper: &str) -> Option<String> {
+        self.event_log()
+            .session_record(wrapper)
+            .or_else(|| self.inner.tasks.read().ok()?.id_for_session(wrapper))
     }
 
     /// Looks up a tracked task by ID.

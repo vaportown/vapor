@@ -78,6 +78,12 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
 
 ---
 
+## Landing pull requests
+
+After pushing a pull request from a Vapor session, run `vapor land` and end your turn instead of watching the checks. Vapor messages this session if a check fails, with the path of a file holding the end of the failed log, and when the pull request merges. Fix a reported failure and push to the same branch; do not run `vapor land` again or merge the pull request yourself. If `vapor land` fails, fall back to `gh pr checks --watch`.
+
+---
+
 ## Terminal session replays and UI token generation
 
 Run the pinned `ra map` and `ra walk find-session` from this directory with:
