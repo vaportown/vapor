@@ -26,6 +26,8 @@
  *   "late_stage"      an answer from a stage that has timed out is accepted
  *   "no_withdraw"     the asker ends and its open Decisions stay open
  *   "rule_spends"     a rule may choose a person-only choice
+ *   "deadline_no_check" the deadline fires without checking that the Decision
+ *                     is open
  *)
 
 EXTENDS Integers, Sequences, FiniteSets
@@ -109,7 +111,7 @@ Arrive(m) ==
 \* default, expires it.
 Deadline(default) ==
     /\ asked
-    /\ Flaw = "no_check" \/ dstate = "open"
+    /\ Flaw \in {"no_check", "deadline_no_check"} \/ dstate = "open"
     /\ IF default
        THEN /\ dstate' = "answered"
             /\ answers' = Append(answers, [choice |-> "wait", stage |-> "deadline"])

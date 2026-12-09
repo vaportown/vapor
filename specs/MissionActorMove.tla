@@ -13,7 +13,12 @@
  * transaction: it checks that the parent is the one the person saw, changes
  * the parent, closes the old stay and opens the new one at the log position of
  * the move's own event, fails the old parent's effects on S that were planned
- * and not started, and moves S's fuel reservation. The old mission hears
+ * and not started, and moves S's fuel reservation: an ephemeral mission holds
+ * none, and a kept mission with a budget holds one for its session. A step of
+ * the old mission may handle an event from before the move after the move has
+ * committed and plan an effect on S from that event, so the executor checks,
+ * when it starts an effect, that the mission is still S's parent; an effect
+ * that fails the check is failed with reason `moved`. The old mission hears
  * `child.left` and the new one `child.joined` when the router reaches the move's
  * event, so the old mission sees every earlier event about S first. An
  * ephemeral mission with no child left finishes when it takes `child.left`.
@@ -25,7 +30,10 @@
  *                    not reached
  *   "no_from_check"  a move does not check that the parent is still the one
  *                    the person saw
- *   "keep_planned"   the old parent's planned effects on S survive the move
+ *   "keep_planned"   the old parent's planned effects on S survive the move,
+ *                    and the executor does not check the parent
+ *   "no_start_check" the executor does not check the parent when it starts an
+ *                    effect
  *   "keep_reserve"   the old parent's fuel reservation for S survives the move
  *)
 
@@ -69,7 +77,7 @@ Init ==
     /\ handled = {} /\ dropped = {}
     /\ planned = {}
     /\ acted = {}
-    /\ reserve = [m \in Missions |-> IF m = "A" THEN 1 ELSE 0]
+    /\ reserve = [m \in Missions |-> 0]
     /\ charged = [m \in Missions |-> 0]
     /\ spent = 0
     /\ moves = 0
@@ -117,9 +125,9 @@ Route ==
     /\ UNCHANGED <<log, parent, stays, status, handled, planned, acted, reserve,
                    charged, spent, moves>>
 
-\* A mission takes the first entry in its mailbox. On an event about S it plans
-\* an effect on S (a prompt, say). An ephemeral mission with no child left
-\* finishes on `child.left`.
+\* A mission takes the first entry in its mailbox. On an event about S that its
+\* stay covered, it plans an effect on S (a prompt, say), even if S has moved
+\* since. An ephemeral mission with no child left finishes on `child.left`.
 Take(m) ==
     /\ status[m] = "active"
     /\ mailbox[m] # <<>>
@@ -127,7 +135,7 @@ Take(m) ==
        /\ mailbox' = [mailbox EXCEPT ![m] = Tail(@)]
        /\ IF e[1] = "s"
           THEN /\ handled' = handled \cup {<<m, e[2]>>}
-               /\ planned' = IF parent = m THEN planned \cup {m} ELSE planned
+               /\ planned' = planned \cup {m}
                /\ UNCHANGED status
           ELSE IF e[1] = "left" /\ m \notin Kept /\ parent # m
           THEN /\ status' = [status EXCEPT ![m] = "ended"]
@@ -146,11 +154,13 @@ DropEnded(m) ==
     /\ UNCHANGED <<log, parent, stays, cursor, status, handled, planned, acted,
                    reserve, charged, spent, moves>>
 
-\* The daemon starts a planned effect on S.
+\* The executor starts a planned effect on S, after checking that the mission
+\* is still S's parent; otherwise the effect fails with reason `moved`.
 StartEffect(m) ==
     /\ m \in planned
     /\ planned' = planned \ {m}
-    /\ acted' = acted \cup {<<m, parent>>}
+    /\ acted' = IF parent = m \/ Flaw \in {"keep_planned", "no_start_check"}
+               THEN acted \cup {<<m, parent>>} ELSE acted
     /\ UNCHANGED <<log, parent, stays, cursor, mailbox, status, handled, dropped,
                    reserve, charged, spent, moves>>
 
@@ -166,6 +176,7 @@ Move(seen, to) ==
                    \cup {[m |-> to, from |-> q, to |-> 0]}
        /\ parent' = to
        /\ planned' = IF Flaw = "keep_planned" THEN planned ELSE planned \ {seen}
+       \* A kept target gives the session a reservation from its budget.
        /\ reserve' = IF Flaw = "keep_reserve" THEN [reserve EXCEPT ![to] = 1]
                      ELSE [reserve EXCEPT ![seen] = 0, ![to] = 1]
        /\ mailbox' = IF Flaw = "direct_left"

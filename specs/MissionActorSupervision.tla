@@ -12,6 +12,15 @@
  * restarted by its parent's supervision rule after `failed` or `lost`, within a
  * restart limit and while fuel lasts; each start costs one unit of fuel.
  *
+ * A start, first or restart, is planned by a step of the parent and carried out
+ * later by the executor, so the parent can begin to end in between. Two guards
+ * cover that window: the step that begins the end fails the parent's planned
+ * starts, and the executor checks that the parent is active when it starts.
+ * A lost session is restarted only when its old process is observed gone: the
+ * process has ended or its wrapper acknowledged the stop. Fencing the old
+ * generation (refusing its reports) does not count, because a fenced wrapper
+ * runs until its next report is refused. The model's "observed gone" is exact.
+ *
  * The person may end P. Ending stops P's sessions, sends Q its own ending, and
  * waits for every child to exit. A stop may never be observed (the signal was
  * sent and no exit came back). When the wait times out, a child that has not
@@ -21,10 +30,16 @@
  *
  * `Flaw` selects a liar configuration:
  *   "none"                  the design as modelled
- *   "restart_lost"          a lost session is restarted although its process
- *                           may still be running
- *   "restart_while_ending"  a failed session is restarted while its parent is
- *                           ending
+ *   "restart_on_fence"      a lost session is restarted once its old
+ *                           generation is fenced, though its process may run
+ *   "restart_while_ending"  a restart is planned while the parent is ending,
+ *                           and the executor does not check the parent
+ *   "start_while_ending"    a first start is planned while the parent is
+ *                           ending, and the executor does not check the parent
+ *   "unguarded_start"       beginning the end does not fail planned starts,
+ *                           and the executor does not check the parent
+ *   "no_fuel_check"         starts are planned and made with no fuel left
+ *   "lose_twice"            a generation can be reported lost twice
  *   "no_handover"           at the end of the wait, a parent ends with children
  *                           that have not exited
  *   "no_limit"              the restart limit is not checked
@@ -58,9 +73,13 @@ VARIABLES
     stopping,   \* the world: stop signals sent and not yet acted on, <<s, g>>
     inbox,      \* entries waiting for a parent: <<child, gen, kind>>
     seen,       \* entries ever delivered, to check each is delivered once
-    late        \* starts made while the parent was not active
+    late,       \* starts made while the parent was not active
+    plan,       \* [Sessions -> {"none", "first", "restart"}]: a planned start
+    fenced      \* generations whose reports are refused, <<s, g>>
 
-vars == <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, inbox, seen, late>>
+vars == <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, inbox, seen, late,
+          plan, fenced>>
+side == <<plan, fenced>>
 
 Init ==
     /\ mstatus = [m \in Missions |-> "active"]
@@ -74,21 +93,43 @@ Init ==
     /\ inbox = {}
     /\ seen = {}
     /\ late = 0
+    /\ plan = [s \in Sessions |-> "none"]
+    /\ fenced = {}
 
 Deliver(e) ==
     /\ inbox' = inbox \cup {e}
     /\ seen' = seen \cup {e}
 
-\* A parent starts its session (first generation).
-StartChild(s) ==
+FuelOK == Flaw = "no_fuel_check" \/ fuel > 0
+ExecutorChecks == Flaw \notin {"restart_while_ending", "start_while_ending", "unguarded_start"}
+
+\* A step of the parent plans the session's first start.
+PlanFirst(s) ==
     /\ parent[s] # Root
-    /\ mstatus[parent[s]] = "active"
-    /\ row[s] = "none" /\ fuel > 0
-    /\ row' = [row EXCEPT ![s] = "running"]
-    /\ gen' = [gen EXCEPT ![s] = 1]
-    /\ alive' = [alive EXCEPT ![s] = @ \cup {1}]
-    /\ fuel' = fuel - 1
-    /\ UNCHANGED <<mstatus, parent, restarts, stopping, inbox, seen, late>>
+    /\ IF Flaw = "start_while_ending"
+       THEN mstatus[parent[s]] \in {"active", "ending"}
+       ELSE mstatus[parent[s]] = "active"
+    /\ row[s] = "none" /\ plan[s] = "none" /\ FuelOK
+    /\ plan' = [plan EXCEPT ![s] = "first"]
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, inbox,
+                   seen, late, fenced>>
+
+\* The executor carries out a planned start, after checking that the parent is
+\* active and fuel is left. A start that fails its check is recorded and dropped.
+StartPlanned(s) ==
+    /\ plan[s] # "none"
+    /\ plan' = [plan EXCEPT ![s] = "none"]
+    /\ IF /\ parent[s] # Root /\ FuelOK /\ gen[s] < MaxGen
+          /\ ~ExecutorChecks \/ mstatus[parent[s]] = "active"
+       THEN /\ row' = [row EXCEPT ![s] = "running"]
+            /\ gen' = [gen EXCEPT ![s] = @ + 1]
+            /\ alive' = [alive EXCEPT ![s] = @ \cup {gen[s] + 1}]
+            /\ fuel' = fuel - 1
+            /\ late' = IF parent[s] # Root /\ mstatus[parent[s]] = "active"
+                        THEN late ELSE late + 1
+       ELSE /\ row' = [row EXCEPT ![s] = "exited"]
+            /\ UNCHANGED <<gen, alive, fuel, late>>
+    /\ UNCHANGED <<mstatus, parent, restarts, stopping, inbox, seen, fenced>>
 
 \* A process exits by itself. A report from an old generation is ignored.
 Exit(s, g, reason) ==
@@ -98,22 +139,32 @@ Exit(s, g, reason) ==
     /\ IF row[s] = "running" /\ gen[s] = g /\ ~\E r \in Reasons : <<s, g, "exited", r>> \in seen
        THEN Deliver(<<s, g, "exited", reason>>)
        ELSE UNCHANGED <<inbox, seen>>
-    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, stopping, late>>
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, stopping, late, side>>
 
 \* After a daemon restart, a running session it cannot see is reported lost.
 \* Its process may or may not still be running.
 Lose(s) ==
     /\ row[s] = "running"
-    /\ ~\E r \in Reasons : <<s, gen[s], "exited", r>> \in seen
+    /\ Flaw = "lose_twice" \/ ~\E r \in Reasons : <<s, gen[s], "exited", r>> \in seen
     /\ Deliver(<<s, gen[s], "exited", "lost">>)
-    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, late>>
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, late, side>>
+
+\* The kernel fences a lost generation: its reports are refused from now on.
+\* Its process may keep running until it next reports.
+Fence(s) ==
+    /\ row[s] \in {"running", "lost"} /\ gen[s] > 0
+    /\ <<s, gen[s], "exited", "lost">> \in seen
+    /\ <<s, gen[s]>> \notin fenced
+    /\ fenced' = fenced \cup {<<s, gen[s]>>}
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, inbox,
+                   seen, late, plan>>
 
 \* A stall timer fires for a running session: an entry, never an action.
 Stall(s) ==
     /\ row[s] = "running"
     /\ <<s, gen[s], "stalled", "none">> \notin seen
     /\ Deliver(<<s, gen[s], "stalled", "none">>)
-    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, late>>
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, stopping, late, side>>
 
 \* A stop signal acts on a process, which then exits as stopped.
 StopLands(s, g) ==
@@ -124,7 +175,7 @@ StopLands(s, g) ==
     /\ IF row[s] = "running" /\ gen[s] = g /\ ~\E r \in Reasons : <<s, g, "exited", r>> \in seen
        THEN Deliver(<<s, g, "exited", "stopped">>)
        ELSE UNCHANGED <<inbox, seen>>
-    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, late>>
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, late, side>>
 
 SendStop(s) ==
     /\ stopping' = stopping \cup {<<s, g>> : g \in alive[s]}
@@ -132,13 +183,14 @@ SendStop(s) ==
 MayRestart(s, reason) ==
     /\ reason \in {"failed", "lost"}
     /\ Flaw = "no_limit" \/ restarts[s] < MaxRestarts
-    /\ fuel > 0 /\ gen[s] < MaxGen
+    /\ FuelOK /\ gen[s] < MaxGen
     /\ parent[s] # Root
     /\ IF Flaw = "restart_while_ending"
        THEN mstatus[parent[s]] \in {"active", "ending"}
        ELSE mstatus[parent[s]] = "active"
-    \* After `lost`, restart only when the old process is known to be gone.
-    /\ reason = "lost" => (Flaw = "restart_lost" \/ alive[s] = {})
+    \* After `lost`, restart only when the old process is observed gone.
+    /\ reason = "lost" =>
+         IF Flaw = "restart_on_fence" THEN <<s, gen[s]>> \in fenced ELSE alive[s] = {}
 
 \* The parent takes one entry about a session (the kernel's supervision rule,
 \* then the mission's rule that stops a stalled session). The root takes the
@@ -150,45 +202,51 @@ Handle(e) ==
        /\ IF e[3] = "stalled"
           THEN /\ IF e[2] = gen[s] /\ row[s] = "running" THEN SendStop(s)
                   ELSE UNCHANGED stopping
-               /\ UNCHANGED <<row, gen, restarts, fuel, alive, late>>
-          ELSE IF e[2] # gen[s] \/ row[s] # "running"
-          THEN UNCHANGED <<row, gen, restarts, fuel, alive, stopping, late>>
+               /\ UNCHANGED <<row, restarts, plan>>
+          ELSE IF e[2] # gen[s] \/ row[s] # "running" \/ plan[s] # "none"
+          THEN UNCHANGED <<row, restarts, stopping, plan>>
           ELSE IF MayRestart(s, e[4])
-          THEN /\ gen' = [gen EXCEPT ![s] = @ + 1]
-               /\ alive' = [alive EXCEPT ![s] = @ \cup {gen[s] + 1}]
+          THEN /\ plan' = [plan EXCEPT ![s] = "restart"]
                /\ restarts' = [restarts EXCEPT ![s] = @ + 1]
-               /\ fuel' = fuel - 1
-               /\ late' = IF mstatus[parent[s]] = "active" THEN late ELSE late + 1
                /\ UNCHANGED <<row, stopping>>
           ELSE /\ row' = [row EXCEPT ![s] = IF e[4] = "lost" /\ Flaw # "lost_is_exited"
                                                THEN "lost" ELSE "exited"]
-               /\ UNCHANGED <<gen, restarts, fuel, alive, stopping, late>>
-    /\ UNCHANGED <<mstatus, parent, seen>>
+               /\ UNCHANGED <<restarts, stopping, plan>>
+    /\ UNCHANGED <<mstatus, parent, seen, gen, fuel, alive, late, fenced>>
 
 \* A lost session is recorded exited only once its process is observed gone.
 ObserveGone(s) ==
     /\ row[s] = "lost" /\ alive[s] = {}
     /\ row' = [row EXCEPT ![s] = "exited"]
-    /\ UNCHANGED <<mstatus, parent, gen, restarts, fuel, alive, stopping, inbox, seen, late>>
+    /\ UNCHANGED <<mstatus, parent, gen, restarts, fuel, alive, stopping, inbox, seen, late,
+                   side>>
 
 \* The root's supervision Decision for a session handed to it stops it again.
 RootStops(s) ==
     /\ parent[s] = Root
     /\ alive[s] # {}
     /\ SendStop(s)
-    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, inbox, seen, late>>
+    /\ UNCHANGED <<mstatus, parent, row, gen, restarts, fuel, alive, inbox, seen, late,
+                   side>>
 
-\* The person ends P; P ending ends Q. Ending stops the mission's sessions.
+\* The person ends P; P ending ends Q. Ending stops the mission's sessions and
+\* fails its planned starts in the same step.
 BeginEnd(m) ==
     /\ mstatus[m] = "active"
     /\ m = "P" \/ mstatus["P"] # "active"
     /\ mstatus' = [mstatus EXCEPT ![m] = "ending"]
     /\ stopping' = stopping \cup UNION {{<<s, g>> : g \in alive[s]} :
                                          s \in {x \in Sessions : parent[x] = m}}
-    /\ UNCHANGED <<parent, row, gen, restarts, fuel, alive, inbox, seen, late>>
+    /\ plan' = IF Flaw = "unguarded_start" THEN plan
+               ELSE [s \in Sessions |-> IF parent[s] = m THEN "none" ELSE plan[s]]
+    /\ row' = IF Flaw = "unguarded_start" THEN row
+              ELSE [s \in Sessions |-> IF parent[s] = m /\ plan[s] # "none"
+                                       THEN "exited" ELSE row[s]]
+    /\ UNCHANGED <<parent, gen, restarts, fuel, alive, inbox, seen, late, fenced>>
 
 ChildrenOf(m) == {c \in Children : parent[c] = m}
-Settled(c) == IF c \in Sessions THEN row[c] \in {"none", "exited"} ELSE mstatus[c] = "ended"
+Settled(c) == IF c \in Sessions THEN row[c] \in {"none", "exited"} /\ plan[c] = "none"
+              ELSE mstatus[c] = "ended"
 
 \* Every child has exited: the mission ends.
 FinishEnd(m) ==
@@ -196,7 +254,8 @@ FinishEnd(m) ==
     /\ \A c \in ChildrenOf(m) : Settled(c)
     /\ \A e \in inbox : parent[e[1]] # m
     /\ mstatus' = [mstatus EXCEPT ![m] = "ended"]
-    /\ UNCHANGED <<parent, row, gen, restarts, fuel, alive, stopping, inbox, seen, late>>
+    /\ UNCHANGED <<parent, row, gen, restarts, fuel, alive, stopping, inbox, seen, late,
+                   side>>
 
 \* The wait times out: children that have not exited go to the root.
 TimeOut(m) ==
@@ -205,11 +264,11 @@ TimeOut(m) ==
     /\ mstatus' = [mstatus EXCEPT ![m] = "ended"]
     /\ parent' = IF Flaw = "no_handover" THEN parent
                  ELSE [c \in Children |-> IF parent[c] = m /\ ~Settled(c) THEN Root ELSE parent[c]]
-    /\ UNCHANGED <<row, gen, restarts, fuel, alive, stopping, inbox, seen, late>>
+    /\ UNCHANGED <<row, gen, restarts, fuel, alive, stopping, inbox, seen, late, side>>
 
 Next ==
-    \/ \E s \in Sessions : StartChild(s) \/ Lose(s) \/ Stall(s) \/ RootStops(s)
-                          \/ ObserveGone(s)
+    \/ \E s \in Sessions : PlanFirst(s) \/ StartPlanned(s) \/ Lose(s) \/ Fence(s)
+                          \/ Stall(s) \/ RootStops(s) \/ ObserveGone(s)
     \/ \E s \in Sessions, g \in 1..MaxGen, r \in {"finished", "failed"} : Exit(s, g, r)
     \/ \E p \in stopping : StopLands(p[1], p[2])
     \/ \E e \in inbox : Handle(e)
@@ -225,11 +284,6 @@ TypeOK ==
     /\ parent \in [Children -> Missions \cup {Root}]
     /\ row \in [Sessions -> {"none", "running", "lost", "exited"}]
     /\ fuel \in Int
-
-\* Every child has exactly one parent, which is the root or a mission other
-\* than itself, and the root never ends.
-OneParent ==
-    \A c \in Children : parent[c] \in (Missions \ {c}) \cup {Root}
 
 \* No child is left under an ended parent: its sessions have exited and run no
 \* process, and its child missions have ended.

@@ -35,6 +35,11 @@
  *                    finished, without cancelling it first
  *   "rule_did_not"   a rule, not the person, answers an outcome Decision with
  *                    `it_did_not`, and the mission retries
+ *   "fence_no_cancel" restart writes `failed` for a queued request but does not
+ *                    cancel it at the target
+ *   "retry_on_unknown" a step that takes an `unknown` result retries at once
+ *   "answer_keeps_open" an answer resolves the effect and leaves its Decision
+ *                    open
  *)
 
 EXTENDS Integers, Sequences, FiniteSets
@@ -61,7 +66,8 @@ ResultEvents == [src : {"res"}, key : Keys, out : Outs]
 \* failed result asks for the next generation of the same operation.
 Eff(ev) ==
     IF ev.src = "ext" THEN {<<<<ev.id, s>>, 0>> : s \in Slots}
-    ELSE IF ev.out = "failed" /\ Gen(ev.key) < MaxRetry
+    ELSE IF (ev.out = "failed" \/ (Flaw = "retry_on_unknown" /\ ev.out = "unknown"))
+            /\ Gen(ev.key) < MaxRetry
          THEN {<<Op(ev.key), Gen(ev.key) + 1>>}
          ELSE {}
 
@@ -174,7 +180,8 @@ WriteResult(k, out, who) ==
     /\ status' = [status EXCEPT ![k] = out]
     /\ by' = [by EXCEPT ![k] = who]
     /\ log' = Append(log, [src |-> "res", key |-> k, out |-> out])
-    /\ asked' = IF out = "unknown" THEN asked \cup {k} ELSE asked \ {k}
+    /\ asked' = IF out = "unknown" THEN asked \cup {k}
+              ELSE IF Flaw = "answer_keeps_open" THEN asked ELSE asked \ {k}
 
 Record(k, out) ==
     /\ Idle
@@ -211,7 +218,8 @@ Observe(k) ==
             /\ UNCHANGED <<queued, claimed>>
        ELSE IF \E l \in 0..MaxCrash : <<k, l>> \in queued
        THEN /\ WriteResult(k, "failed", "fence")
-            /\ queued' = {r \in queued : r[1] # k}
+            /\ queued' = IF Flaw = "fence_no_cancel" THEN queued
+                         ELSE {r \in queued : r[1] # k}
             /\ UNCHANGED claimed
        ELSE /\ WriteResult(k, "unknown", "observe")
             /\ UNCHANGED <<queued, claimed>>
