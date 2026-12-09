@@ -10,6 +10,7 @@ fn probe(args: &[String]) {
     #[cfg(target_os = "linux")]
     {
         // A query with no result buffer has no effect. It must still be rejected for a peer.
+        use nix::libc;
         let denied = unsafe {
             libc::syscall(
                 libc::SYS_prlimit64,

@@ -1,0 +1,169 @@
+//! Files and folders only the person running Vapor can read.
+//!
+//! On Unix a private folder is created with mode 0700 and a private file with mode 0600.
+//! Windows has no owner-only creation here yet, so every call there fails with an
+//! [`io::ErrorKind::Unsupported`] error instead of creating a file others could read.
+
+use std::fs::{File, Metadata};
+use std::io;
+use std::path::Path;
+
+/// How [`open`] treats a file that is already there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Create {
+    /// Create a new file, open for writing; fail with `AlreadyExists` when the name is
+    /// taken, by a file or by a link.
+    New,
+    /// Open the file for reading and writing, creating it when it is missing and keeping
+    /// what it holds. A link at the name is refused.
+    OpenOrCreate,
+}
+
+/// Creates the folder `path` readable only by this user. With `recursive`, missing parent
+/// folders are created the same way and a folder that is already there is accepted, as
+/// [`std::fs::DirBuilder::recursive`] does; folders that already existed keep their mode.
+pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(recursive)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, recursive);
+        Err(crate::unsupported("creating a private folder"))
+    }
+}
+
+/// Opens `path` as a file readable only by this user, as `how` says. A file this call
+/// creates gets the private mode; a file that is already there keeps its own.
+pub fn open(path: &Path, how: Create) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.mode(0o600);
+        match how {
+            Create::New => options.write(true).create_new(true),
+            Create::OpenOrCreate => options
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW),
+        };
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, how);
+        Err(crate::unsupported("creating a private file"))
+    }
+}
+
+/// Whether no one but the owner may read, write, or enter the file or folder `metadata`
+/// describes. `None` where this platform cannot tell.
+pub fn is_private(metadata: &Metadata) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp(label: &str) -> Temp {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-os-private-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        Temp(dir)
+    }
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn folders_are_created_owner_only() {
+        let root = temp("dir");
+        let nested = root.0.join("a/b");
+        create_dir(&nested, true).unwrap();
+        assert_eq!(mode(&root.0.join("a")), 0o700);
+        assert_eq!(mode(&nested), 0o700);
+        // Recursive creation accepts a folder that is there; a single one does not.
+        create_dir(&nested, true).unwrap();
+        let err = create_dir(&nested, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(is_private(&std::fs::metadata(&nested).unwrap()), Some(true));
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            is_private(&std::fs::metadata(&nested).unwrap()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn new_files_are_owner_only_and_never_replace_a_name() {
+        let root = temp("new");
+        let path = root.0.join("secret");
+        open(&path, Create::New).unwrap().write_all(b"one").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let err = open(&path, Create::New).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // A link at the name is refused too, and the file it points at is untouched.
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            open(&link, Create::New).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[test]
+    fn open_or_create_keeps_contents_and_refuses_a_link() {
+        let root = temp("open");
+        let path = root.0.join("stamp");
+        open(&path, Create::OpenOrCreate)
+            .unwrap()
+            .write_all(b"kept")
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let mut text = String::new();
+        open(&path, Create::OpenOrCreate)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "kept");
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open(&link, Create::OpenOrCreate).is_err());
+    }
+}

@@ -19,6 +19,7 @@ impl Installation {
         let p = self.0.join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, src).unwrap();
+        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         p
     }

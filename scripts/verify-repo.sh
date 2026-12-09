@@ -11,6 +11,9 @@ python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
 python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
+# Platform conditionals live in crates/vapor-os; elsewhere their count only falls (scripts/platform-ledger.json).
+python3 -I "$ROOT_DIR/scripts/test-check-platform-cfg.py" >/dev/null || FAIL=1
+python3 -I "$ROOT_DIR/scripts/check-platform-cfg.py" "$ROOT_DIR" || FAIL=1
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
 #    and every workflow must declare top-level `permissions:`.

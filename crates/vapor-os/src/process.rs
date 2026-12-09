@@ -1,0 +1,501 @@
+//! Questions about processes, process groups, and a child's output, and the watchdog that
+//! ends a helper past its memory or time limit.
+//!
+//! Each question returns `None` (or an [`io::ErrorKind::Unsupported`] error) where this
+//! platform cannot answer it. The caller decides what unknown means for it; nothing here
+//! guesses.
+
+use std::fs::Metadata;
+use std::io;
+use std::process::{ChildStdout, Command};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Whether a process with this pid exists. A process this one may not signal exists. A pid
+/// that cannot name a process (0, or past the platform's range) is `Some(false)`.
+pub fn is_alive(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return Some(false);
+        };
+        if raw <= 0 {
+            return Some(false);
+        }
+        // SAFETY: signal 0 only checks that the process exists; no memory is passed.
+        if unsafe { libc::kill(raw, 0) } == 0 {
+            return Some(true);
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Some(false),
+            Some(libc::EPERM) => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// How long the process `pid` has been running, in seconds, or `None` when that cannot be
+/// learned (no such process, no `ps`). On Unix this asks `ps` for the elapsed time.
+pub fn age_secs(pid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "etime=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_elapsed(std::str::from_utf8(&out.stdout).ok()?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Parses the elapsed time `ps` prints, `[[dd-]hh:]mm:ss`, into seconds.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_elapsed(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let parts: Vec<u64> = clock
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<_>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return None,
+    };
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    days.checked_mul(86_400)?
+        .checked_add(hours.checked_mul(3600)?)?
+        .checked_add(minutes * 60 + seconds)
+}
+
+/// Makes the process `command` starts lead a process group of its own, so
+/// [`kill_group`] with its pid ends it and everything it started. Where groups are not
+/// supported the command is left as it is, and [`kill_group`] says so.
+pub fn own_group(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0)
+    }
+    #[cfg(not(unix))]
+    {
+        command
+    }
+}
+
+/// Ends the process group `group` (the pid of a process started with [`own_group`]) and
+/// everything in it at once.
+pub fn kill_group(group: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // Group 0 would be this process's own group.
+        let group = libc::pid_t::try_from(group)
+            .ok()
+            .filter(|g| *g > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
+        // SAFETY: `killpg` takes plain integers and touches no memory of this process.
+        if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(crate::unsupported("ending a process group"))
+    }
+}
+
+/// Waits up to `timeout` (at least a millisecond) for `pipe` to have output or to close.
+/// `Ok(false)` when the time passed first or a signal interrupted the wait: the caller
+/// checks its own deadline and asks again.
+pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: poll borrows this one initialized descriptor for the call. POLLHUP also
+        // wakes it, so the caller drains the end of the output.
+        let ready = unsafe { libc::poll(&mut fd, 1, wait_ms) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pipe, timeout);
+        Err(crate::unsupported("waiting on a child's output"))
+    }
+}
+
+/// Whether the file `metadata` describes may be run as a program by someone. `None` where
+/// this platform has no such mark on a file.
+pub fn is_executable(metadata: &Metadata) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// The memory the process `pid` holds, in bytes: its physical footprint on macOS, its
+/// resident set on Linux. `None` when that cannot be read (no such process, or a platform
+/// with no way to ask).
+pub fn footprint_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
+        // SAFETY: rusage_info_v2 is plain data; zeroes are a valid value for every field.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is a live rusage_info_v2, the size the V2 flavor writes.
+        let status = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast(),
+            )
+        };
+        (status == 0).then_some(info.ri_phys_footprint)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        resident_bytes(&status)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The resident set a Linux `/proc/<pid>/status` file reports, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resident_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let mut words = line["VmRSS:".len()..].split_whitespace();
+    let kib: u64 = words.next()?.parse().ok()?;
+    (words.next()? == "kB").then(|| kib.checked_mul(1024))?
+}
+
+/// The most memory and wall time a watched helper may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_bytes: u64,
+    pub wall: Duration,
+}
+
+/// Why the watchdog ended a helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Breach {
+    /// It held this many bytes, more than its limit.
+    Memory(u64),
+    /// It ran past its wall time.
+    Time,
+    /// It was running but its memory could not be read, so its limit could not be held.
+    Unmeasured,
+}
+
+impl Limits {
+    /// The limit a helper that has run for `elapsed` and holds `footprint` bytes has
+    /// passed, if any. An unknown footprint counts as passed: a limit that cannot be
+    /// checked is not held.
+    pub fn check(&self, footprint: Option<u64>, elapsed: Duration) -> Option<Breach> {
+        if elapsed > self.wall {
+            return Some(Breach::Time);
+        }
+        match footprint {
+            None => Some(Breach::Unmeasured),
+            Some(bytes) if bytes > self.memory_bytes => Some(Breach::Memory(bytes)),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Samples a helper's memory and wall time on a thread of its own, and ends the helper's
+/// whole process group the first time it passes a limit. The operating system's own
+/// resource limits are not relied on: macOS does not enforce one on memory.
+pub struct Watchdog {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: JoinHandle<Option<Breach>>,
+}
+
+impl Watchdog {
+    /// Starts watching `group`, the pid of a helper started with [`own_group`], from now,
+    /// sampling every `interval`.
+    pub fn start(group: u32, limits: Limits, interval: Duration) -> io::Result<Self> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&stop);
+        let started = Instant::now();
+        let thread = std::thread::Builder::new()
+            .name("vapor-os-watchdog".into())
+            .spawn(move || {
+                watch(
+                    &limits,
+                    || stopped_within(&signal, interval),
+                    || is_alive(group),
+                    || footprint_bytes(group),
+                    || started.elapsed(),
+                    || {
+                        let _ = kill_group(group);
+                    },
+                )
+            })?;
+        Ok(Self { stop, thread })
+    }
+
+    /// Stops watching. Returns the limit the helper passed when the watchdog ended it.
+    pub fn stop(self) -> Option<Breach> {
+        let (flag, wake) = &*self.stop;
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+        self.thread.join().ok().flatten()
+    }
+}
+
+/// Waits up to `interval` for a stop request; `true` when one came.
+fn stopped_within(stop: &(Mutex<bool>, Condvar), interval: Duration) -> bool {
+    let (flag, wake) = stop;
+    let guard = flag.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = wake
+        .wait_timeout_while(guard, interval, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
+/// The watchdog's loop, with the clock, the process, and the kill passed in.
+fn watch(
+    limits: &Limits,
+    mut stopped: impl FnMut() -> bool,
+    mut alive: impl FnMut() -> Option<bool>,
+    mut footprint: impl FnMut() -> Option<u64>,
+    mut elapsed: impl FnMut() -> Duration,
+    kill: impl FnOnce(),
+) -> Option<Breach> {
+    loop {
+        if stopped() || alive() == Some(false) {
+            return None;
+        }
+        let sample = footprint();
+        // A helper that ended between the two questions passed nothing.
+        if sample.is_none() && alive() == Some(false) {
+            return None;
+        }
+        if let Some(breach) = limits.check(sample, elapsed()) {
+            kill();
+            return Some(breach);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_alive_and_impossible_pids_are_not() {
+        assert_eq!(is_alive(std::process::id()), cfg!(unix).then_some(true));
+        if cfg!(unix) {
+            assert_eq!(is_alive(0), Some(false));
+            assert_eq!(is_alive(u32::MAX), Some(false));
+            // Past every platform's pid range, so no process has it.
+            assert_eq!(is_alive(i32::MAX as u32), Some(false));
+            // pid 1 belongs to another user (or to root, when tests run as root): either
+            // way it exists.
+            assert_eq!(is_alive(1), Some(true));
+        }
+    }
+
+    #[test]
+    fn the_machine_start_read_from_pid_1_is_in_the_past() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let age = age_secs(1);
+        if cfg!(unix) {
+            assert!(age.is_some_and(|a| a > 0 && a < now), "{age:?}");
+        } else {
+            assert_eq!(age, None);
+        }
+    }
+
+    #[test]
+    fn elapsed_times_from_ps_are_read_in_all_their_shapes() {
+        assert_eq!(parse_elapsed("00:07"), Some(7));
+        assert_eq!(parse_elapsed("  12:34\n"), Some(754));
+        assert_eq!(parse_elapsed("01:02:03"), Some(3723));
+        assert_eq!(
+            parse_elapsed("3-04:05:06"),
+            Some(3 * 86_400 + 4 * 3600 + 5 * 60 + 6)
+        );
+        for junk in ["", "7", "aa:bb", "1:2:3:4", "00:99", "-00:01", "1-"] {
+            assert_eq!(parse_elapsed(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn a_group_that_would_be_this_process_is_never_killed() {
+        if cfg!(unix) {
+            for group in [0, u32::MAX] {
+                let err = kill_group(group).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        } else {
+            assert_eq!(
+                kill_group(1).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn this_process_has_a_footprint_where_the_platform_can_tell() {
+        let bytes = footprint_bytes(std::process::id());
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(bytes.is_some_and(|b| b > 0), "{bytes:?}");
+        } else {
+            assert_eq!(bytes, None);
+        }
+        assert_eq!(footprint_bytes(0), None);
+    }
+
+    #[test]
+    fn linux_status_files_give_the_resident_set() {
+        let status = "Name:\tx\nVmPeak:\t  9000 kB\nVmRSS:\t    1234 kB\nThreads:\t1\n";
+        assert_eq!(resident_bytes(status), Some(1234 * 1024));
+        // A zombie has no resident set line.
+        assert_eq!(resident_bytes("Name:\tx\nState:\tZ (zombie)\n"), None);
+        assert_eq!(resident_bytes("VmRSS:\t12 MB\n"), None);
+    }
+
+    #[test]
+    fn limits_end_a_helper_past_time_or_memory_or_when_memory_is_unknown() {
+        let limits = Limits {
+            memory_bytes: 100,
+            wall: Duration::from_secs(10),
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(limits.check(Some(100), second), None);
+        assert_eq!(limits.check(Some(101), second), Some(Breach::Memory(101)));
+        assert_eq!(limits.check(None, second), Some(Breach::Unmeasured));
+        assert_eq!(
+            limits.check(Some(1), Duration::from_secs(11)),
+            Some(Breach::Time)
+        );
+        assert_eq!(limits.check(Some(1), Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn the_watchdog_kills_once_at_the_first_breach_and_never_after_a_stop() {
+        let limits = Limits {
+            memory_bytes: 100,
+            wall: Duration::from_secs(10),
+        };
+        // Memory grows each sample; the third is past the limit.
+        let mut samples = [10, 50, 150, 10].into_iter();
+        let mut kills = 0;
+        let breach = watch(
+            &limits,
+            || false,
+            || Some(true),
+            || samples.next(),
+            || Duration::from_secs(1),
+            || kills += 1,
+        );
+        assert_eq!(breach, Some(Breach::Memory(150)));
+        assert_eq!(kills, 1);
+
+        // Time runs out on the second sample.
+        let mut clock = [1, 11].into_iter().map(Duration::from_secs);
+        let mut killed = false;
+        let breach = watch(
+            &limits,
+            || false,
+            || Some(true),
+            || Some(1),
+            || clock.next().unwrap(),
+            || killed = true,
+        );
+        assert_eq!((breach, killed), (Some(Breach::Time), true));
+
+        // A stop, or a helper that ended, ends the watch without a kill.
+        let mut killed = false;
+        assert_eq!(
+            watch(
+                &limits,
+                || true,
+                || Some(true),
+                || Some(1000),
+                || Duration::ZERO,
+                || killed = true
+            ),
+            None
+        );
+        let mut alive = [Some(true), Some(false)].into_iter();
+        assert_eq!(
+            watch(
+                &limits,
+                || false,
+                || alive.next().unwrap(),
+                || None,
+                || Duration::ZERO,
+                || killed = true
+            ),
+            None
+        );
+        assert!(!killed);
+    }
+
+    #[test]
+    fn a_stopped_watchdog_returns_at_once() {
+        // A pid no process has, limits nothing passes, and a stop before the first
+        // sample: no wait and no kill.
+        let limits = Limits {
+            memory_bytes: u64::MAX,
+            wall: Duration::from_secs(3600),
+        };
+        let watchdog = Watchdog::start(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
+        assert_eq!(watchdog.stop(), None);
+    }
+}

@@ -1,0 +1,536 @@
+//! Confining a helper under a named profile before it runs.
+//!
+//! A helper process calls [`exec_confined`] on itself: it closes every descriptor but its
+//! three standard streams, confines itself, and replaces itself with the program. When a
+//! step fails, the program never runs and the error comes back; a helper is never left
+//! running unconfined.
+//!
+//! Every profile reads only the helper's own folder and the system's libraries, writes
+//! only the one writable folder it is given (if any), and cannot start another process.
+//! [`Profile::NoNetwork`] opens no socket. [`Profile::NetworkClient`] may connect out over
+//! TCP and UDP but may not bind or listen.
+//!
+//! - macOS: `sandbox-exec` with a Seatbelt profile.
+//! - Linux on x86-64 and ARM64: Landlock for files, with a seccomp filter that allows a
+//!   fixed list of system calls.
+//! - Anywhere else: refused.
+
+use std::convert::Infallible;
+use std::path::Path;
+
+/// What a confined helper may do beyond reading its folder and writing its writable one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// No network at all.
+    NoNetwork,
+    /// Outbound TCP and UDP connections only; no binding or listening.
+    NetworkClient,
+}
+
+impl Profile {
+    /// The profile's name in settings and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNetwork => "no_network",
+            Self::NetworkClient => "network_client",
+        }
+    }
+}
+
+/// Where a confined helper may read and write.
+#[derive(Clone, Copy, Debug)]
+pub struct Confinement<'a> {
+    pub profile: Profile,
+    /// The helper's own folder, readable. Must be a resolved absolute path below `/`.
+    pub root: &'a Path,
+    /// The one folder the helper may write in, if any.
+    pub writable: Option<&'a Path>,
+}
+
+/// Confines this process as `confinement` says and replaces it with `program` and
+/// `args`. Returns only when that failed, with the reason; the program has not run.
+pub fn exec_confined(
+    confinement: &Confinement<'_>,
+    program: &str,
+    args: &[String],
+) -> Result<Infallible, String> {
+    if !confinement.root.is_absolute() || confinement.root.parent().is_none() {
+        return Err("sandbox needs a folder of its own".into());
+    }
+    platform::exec(confinement, program, args)
+}
+
+/// The Seatbelt profile for `profile`, with a rule for the `DATA` parameter when the
+/// helper has a writable folder. `PACKAGE` names the helper's folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt(profile: Profile, writable: bool) -> String {
+    let mut text = String::from(
+        r#"(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow syscall*)
+(allow process-exec)
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin")
+                  (subpath "/bin") (literal "/dev/null") (literal "/dev/urandom") (subpath (param "PACKAGE")))
+(allow file-write* (literal "/dev/null"))
+"#,
+    );
+    if profile == Profile::NetworkClient {
+        text.push_str(
+            r#"(allow network-outbound (remote ip "*:*"))
+(allow mach-lookup (global-name "com.apple.dnssd.service"))
+(allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf"))
+"#,
+        );
+    }
+    if writable {
+        text.push_str("(allow file-write* (subpath (param \"DATA\")))\n");
+    }
+    text
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{Confinement, Infallible, seatbelt};
+    use std::os::unix::process::CommandExt;
+
+    pub(super) fn exec(
+        confinement: &Confinement<'_>,
+        program: &str,
+        args: &[String],
+    ) -> Result<Infallible, String> {
+        // A descriptor inherited from the daemon must never outlive the sandbox bootstrap.
+        // Darwin exposes the current process's open descriptors through /dev/fd.
+        for entry in std::fs::read_dir("/dev/fd").map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            if let Some(fd) = name
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|fd| *fd > 2)
+            {
+                // SAFETY: fcntl sets a descriptor flag and has no pointer arguments.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        }
+        let profile = seatbelt(confinement.profile, confinement.writable.is_some());
+        let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-D").arg(format!(
+            "PACKAGE={}",
+            confinement.root.to_str().ok_or("invalid package path")?
+        ));
+        if let Some(data) = confinement.writable {
+            cmd.arg("-D").arg(format!(
+                "DATA={}",
+                data.to_str().ok_or("invalid data path")?
+            ));
+        }
+        // `--` ends sandbox-exec's options, so a program name that begins with a dash cannot
+        // set a sandbox parameter.
+        Err(cmd
+            .args(["-p", &profile, "--", program])
+            .args(args)
+            .exec()
+            .to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{Confinement, Infallible, Profile};
+    use std::path::Path;
+
+    pub(super) fn exec(
+        confinement: &Confinement<'_>,
+        program: &str,
+        args: &[String],
+    ) -> Result<Infallible, String> {
+        use landlock::{
+            ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+            RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        };
+        use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+        let abi = ABI::V3;
+        let ro = AccessFs::from_read(abi);
+        let mut rules = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(abi))
+            .map_err(|e| e.to_string())?
+            .create()
+            .map_err(|e| e.to_string())?;
+        let resolver: &[&Path] = match confinement.profile {
+            Profile::NoNetwork => &[],
+            Profile::NetworkClient => &[
+                Path::new("/etc/hosts"),
+                Path::new("/etc/resolv.conf"),
+                Path::new("/etc/nsswitch.conf"),
+            ],
+        };
+        for path in [
+            confinement.root,
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+            Path::new("/lib"),
+            Path::new("/lib64"),
+            Path::new("/usr/lib"),
+            Path::new("/usr/lib64"),
+            Path::new("/usr/share/locale"),
+            Path::new("/usr/share/zoneinfo"),
+            Path::new("/etc/ld.so.cache"),
+            Path::new("/dev/null"),
+            Path::new("/dev/urandom"),
+        ]
+        .into_iter()
+        .chain(resolver.iter().copied())
+        {
+            if !path.exists() {
+                continue;
+            }
+            let access = if path.is_dir() {
+                ro
+            } else if path == Path::new("/dev/null") {
+                AccessFs::ReadFile | AccessFs::WriteFile
+            } else {
+                AccessFs::ReadFile.into()
+            };
+            rules = rules
+                .add_rule(PathBeneath::new(
+                    PathFd::new(path).map_err(|e| e.to_string())?,
+                    access,
+                ))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(dir) = confinement.writable {
+            let fd = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+                .map_err(|e| e.to_string())?;
+            let writable = ro
+                | AccessFs::WriteFile
+                | AccessFs::Truncate
+                | AccessFs::RemoveFile
+                | AccessFs::RemoveDir
+                | AccessFs::MakeDir
+                | AccessFs::MakeReg
+                | AccessFs::Refer;
+            rules = rules
+                .add_rule(PathBeneath::new(fd, writable))
+                .map_err(|e| e.to_string())?;
+        }
+        let status = rules
+            .restrict_self()
+            .map_err(|e| format!("Landlock confinement unavailable: {e}"))?;
+        if status.ruleset != RulesetStatus::FullyEnforced {
+            return Err("Landlock confinement unavailable".into());
+        }
+        // The program receives only the three pipes owned by its parent.
+        if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        seccomp::restrict(confinement.profile)?;
+        Err(std::process::Command::new(program)
+            .args(args)
+            .exec()
+            .to_string())
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(super) mod seccomp {
+        use super::Profile;
+        use libc::*;
+        use seccompiler::{
+            BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+            SeccompFilter, SeccompRule,
+        };
+        use std::collections::BTreeMap;
+
+        /// The system calls a helper under `profile` may make, with the rules that narrow
+        /// some of them. Every other call fails with `EPERM`.
+        pub(crate) fn allowed(profile: Profile) -> Result<BTreeMap<i64, Vec<SeccompRule>>, String> {
+            // Positive list for ordinary dynamically linked compute/file helpers. Network, process tracing,
+            // signal delivery to peers, session escape and new kernel interfaces stay closed.
+            let calls = [
+                SYS_read,
+                SYS_write,
+                SYS_readv,
+                SYS_writev,
+                SYS_close,
+                SYS_fstat,
+                SYS_newfstatat,
+                SYS_statx,
+                SYS_lseek,
+                SYS_pread64,
+                SYS_pwrite64,
+                SYS_openat,
+                SYS_faccessat,
+                SYS_faccessat2,
+                SYS_getdents64,
+                SYS_readlinkat,
+                SYS_mkdirat,
+                SYS_unlinkat,
+                SYS_renameat,
+                SYS_renameat2,
+                SYS_ftruncate,
+                SYS_fsync,
+                SYS_fdatasync,
+                SYS_copy_file_range,
+                SYS_getcwd,
+                SYS_chdir,
+                SYS_fchdir,
+                SYS_dup,
+                SYS_dup3,
+                SYS_fcntl,
+                SYS_pipe2,
+                SYS_ppoll,
+                SYS_pselect6,
+                SYS_mmap,
+                SYS_munmap,
+                SYS_mremap,
+                SYS_mprotect,
+                SYS_madvise,
+                SYS_brk,
+                SYS_rt_sigaction,
+                SYS_rt_sigprocmask,
+                SYS_rt_sigreturn,
+                SYS_sigaltstack,
+                SYS_exit,
+                SYS_exit_group,
+                SYS_execve,
+                SYS_set_tid_address,
+                SYS_set_robust_list,
+                SYS_rseq,
+                SYS_futex,
+                SYS_sched_yield,
+                SYS_sched_getaffinity,
+                SYS_clock_gettime,
+                SYS_clock_nanosleep,
+                SYS_nanosleep,
+                SYS_gettimeofday,
+                SYS_getrandom,
+                SYS_uname,
+                SYS_sysinfo,
+                SYS_getpid,
+                SYS_getppid,
+                SYS_gettid,
+                SYS_getuid,
+                SYS_geteuid,
+                SYS_getgid,
+                SYS_getegid,
+                SYS_getgroups,
+                SYS_getpgid,
+                SYS_wait4,
+                SYS_getrlimit,
+                SYS_umask,
+                SYS_times,
+                #[cfg(target_arch = "x86_64")]
+                SYS_arch_prctl,
+                #[cfg(target_arch = "x86_64")]
+                SYS_open,
+                #[cfg(target_arch = "x86_64")]
+                SYS_stat,
+                #[cfg(target_arch = "x86_64")]
+                SYS_lstat,
+                #[cfg(target_arch = "x86_64")]
+                SYS_access,
+                #[cfg(target_arch = "x86_64")]
+                SYS_readlink,
+                #[cfg(target_arch = "x86_64")]
+                SYS_dup2,
+                #[cfg(target_arch = "x86_64")]
+                SYS_pipe,
+                #[cfg(target_arch = "x86_64")]
+                SYS_poll,
+                #[cfg(target_arch = "x86_64")]
+                SYS_select,
+                #[cfg(target_arch = "x86_64")]
+                SYS_getpgrp,
+                #[cfg(target_arch = "x86_64")]
+                SYS_time,
+                #[cfg(target_arch = "x86_64")]
+                SYS_mkdir,
+                #[cfg(target_arch = "x86_64")]
+                SYS_unlink,
+                #[cfg(target_arch = "x86_64")]
+                SYS_rename,
+            ];
+            let mut allowed: BTreeMap<i64, Vec<SeccompRule>> =
+                calls.into_iter().map(|n| (n, vec![])).collect();
+            let equals = |index, value| {
+                SeccompCondition::new(index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, value)
+                    .map_err(|e| e.to_string())
+            };
+            // libc uses prlimit64 to read its own process limits. Restrict both the target PID
+            // and the optional update pointer so a helper cannot change any process's limits.
+            let own_limits =
+                SeccompRule::new(vec![equals(0, 0)?, equals(2, 0)?]).map_err(|e| e.to_string())?;
+            allowed.insert(SYS_prlimit64, vec![own_limits]);
+            if profile == Profile::NetworkClient {
+                // Sockets for IPv4 and IPv6 only, connected out. bind, listen, and accept
+                // stay closed.
+                let families = [AF_INET, AF_INET6]
+                    .into_iter()
+                    .map(|family| {
+                        SeccompRule::new(vec![equals(0, family as u64)?]).map_err(|e| e.to_string())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                allowed.insert(SYS_socket, families);
+                for call in [
+                    SYS_connect,
+                    SYS_sendto,
+                    SYS_recvfrom,
+                    SYS_sendmsg,
+                    SYS_recvmsg,
+                    SYS_getsockopt,
+                    SYS_setsockopt,
+                    SYS_getsockname,
+                    SYS_getpeername,
+                    SYS_shutdown,
+                ] {
+                    allowed.insert(call, vec![]);
+                }
+            }
+            Ok(allowed)
+        }
+
+        pub(super) fn restrict(profile: Profile) -> Result<(), String> {
+            let target = std::env::consts::ARCH
+                .try_into()
+                .map_err(|_| "unsupported seccomp ABI")?;
+            let filter: BpfProgram = SeccompFilter::new(
+                allowed(profile)?,
+                SeccompAction::Errno(EPERM as u32),
+                SeccompAction::Allow,
+                target,
+            )
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|e: seccompiler::BackendError| e.to_string())?;
+            seccompiler::apply_filter(&filter).map_err(|e| e.to_string())
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod seccomp {
+        pub(super) fn restrict(_: super::Profile) -> Result<(), String> {
+            Err("unsupported native sandbox architecture".into())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform {
+    use super::{Confinement, Infallible};
+
+    pub(super) fn exec(_: &Confinement<'_>, _: &str, _: &[String]) -> Result<Infallible, String> {
+        Err("native sandbox unavailable on this OS".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Seatbelt profile the plugin sandbox has used, byte for byte.
+    const PLUGIN_PROFILE: &str = r#"(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow syscall*)
+(allow process-exec)
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin")
+                  (subpath "/bin") (literal "/dev/null") (literal "/dev/urandom") (subpath (param "PACKAGE")))
+(allow file-write* (literal "/dev/null"))
+"#;
+
+    #[test]
+    fn no_network_is_the_plugin_sandbox_profile_unchanged() {
+        assert_eq!(seatbelt(Profile::NoNetwork, false), PLUGIN_PROFILE);
+        assert_eq!(
+            seatbelt(Profile::NoNetwork, true),
+            format!("{PLUGIN_PROFILE}(allow file-write* (subpath (param \"DATA\")))\n")
+        );
+    }
+
+    #[test]
+    fn network_client_adds_only_outbound_connections_and_name_lookup() {
+        let base = seatbelt(Profile::NoNetwork, true);
+        let client = seatbelt(Profile::NetworkClient, true);
+        let added: Vec<&str> = client
+            .lines()
+            .filter(|line| !base.lines().any(|b| b == *line))
+            .collect();
+        assert_eq!(added.len(), 3, "{added:?}");
+        assert!(added[0].starts_with("(allow network-outbound "));
+        assert!(added[1].starts_with("(allow mach-lookup "));
+        assert!(added[2].starts_with("(allow file-read* "));
+        for profile in [Profile::NoNetwork, Profile::NetworkClient] {
+            let text = seatbelt(profile, true);
+            // Neither profile may start a process, bind, or listen.
+            for denied in [
+                "process-fork",
+                "network-bind",
+                "network-inbound",
+                "network*",
+            ] {
+                assert!(
+                    !text.contains(denied),
+                    "{} allows {denied}",
+                    profile.as_str()
+                );
+            }
+        }
+        assert!(!seatbelt(Profile::NoNetwork, true).contains("network"));
+    }
+
+    #[test]
+    fn a_root_folder_or_a_relative_one_is_refused_before_anything_runs() {
+        for root in ["/", "relative/folder", ""] {
+            let confinement = Confinement {
+                profile: Profile::NoNetwork,
+                root: Path::new(root),
+                writable: None,
+            };
+            let err = exec_confined(&confinement, "/usr/bin/true", &[]).unwrap_err();
+            assert_eq!(err, "sandbox needs a folder of its own", "{root:?}");
+        }
+        assert_eq!(Profile::NoNetwork.as_str(), "no_network");
+        assert_eq!(Profile::NetworkClient.as_str(), "network_client");
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn seccomp_lists_start_no_process_and_open_sockets_only_for_the_network_client() {
+        use super::platform::seccomp::allowed;
+        let none = allowed(Profile::NoNetwork).unwrap();
+        let client = allowed(Profile::NetworkClient).unwrap();
+        let process = [libc::SYS_clone, libc::SYS_clone3];
+        let listen = [libc::SYS_bind, libc::SYS_listen, libc::SYS_accept4];
+        let net = [libc::SYS_socket, libc::SYS_connect, libc::SYS_socketpair];
+        for call in process.iter().chain(&listen).chain(&net) {
+            assert!(!none.contains_key(call), "no_network allows {call}");
+        }
+        for call in process.iter().chain(&listen).chain([&libc::SYS_socketpair]) {
+            assert!(!client.contains_key(call), "network_client allows {call}");
+        }
+        assert_eq!(client[&libc::SYS_socket].len(), 2);
+        assert!(client.contains_key(&libc::SYS_connect));
+        #[cfg(target_arch = "x86_64")]
+        for call in [libc::SYS_fork, libc::SYS_vfork, libc::SYS_accept] {
+            assert!(!none.contains_key(&call) && !client.contains_key(&call));
+        }
+        // The network client allows the no-network list and only socket calls beyond it.
+        assert!(none.keys().all(|call| client.contains_key(call)));
+        assert_eq!(client.len() - none.len(), 11);
+    }
+}
