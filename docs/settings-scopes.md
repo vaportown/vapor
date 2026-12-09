@@ -77,9 +77,11 @@ With the switch on, each dispatch and each mission's model choice first carries 
 
 No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
 
+Two more limits hold until commands that write the definition exist. A version from another writer that cannot be read (its settings do not resolve to a placement or a family order) falls back to the files it replaced. And the session wrapper picks a mission's model, inside the harness the definition chose, from `mission-routing.json`; that choice must read the resolved orders, or a mission must fall back while another writer's version is the newest and its record must say so, before any such command ships.
+
 Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
 
-If a file holds a value that no setting carries unchanged, such as a pane count above 2^53, a definition over 64 KiB, or a `mission-routing.json` that the model route cannot read, `vapord` logs one line naming the file and key and reads the files for that dispatch. While it does, `GET /v2/meta` names the file or the cause in `routingScopedFallback`, without any value from it. A malformed `routing.toml` is read as the defaults, as it is with the switch off.
+If a file holds a value that no setting carries unchanged, such as a pane count above 2^53, a definition over 64 KiB, a `mission-routing.json` that the model route cannot read, or anything but a regular file at `approvals.json`, `vapord` logs one line naming the file and key and reads the files for that dispatch. While it does, `GET /v2/meta` names the file or the cause in `routingScopedFallback`, without any value from it. A malformed `routing.toml` is read as the defaults, as it is with the switch off.
 
 A session record placed this way carries the settings it read in its `vapor.settings` facet: the definition's hash and the scope that supplied each key.
 

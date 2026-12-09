@@ -264,3 +264,33 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
     );
     assert_eq!(state.routing_scoped_fallback(), None);
 }
+
+/// A pipe where `approvals.json` belongs is never opened, which would wait for a writer
+/// with the cache lock held: the read falls back and says why.
+#[test]
+fn a_pipe_at_the_approvals_path_falls_back_without_waiting() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_owned();
+    let config = home.join(".config").join("vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(config.join("approvals.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let state = DaemonState::new(Default::default(), None, None).with_home_dir(home.clone());
+    state.set_routing_scoped(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = state.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(reader.scoped_snapshot_blocking(&home).is_some());
+    });
+    let read = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the read waited on the pipe");
+    assert!(!read);
+    assert_eq!(
+        state.routing_scoped_fallback().as_deref(),
+        Some("approvals.json is not a regular file")
+    );
+}

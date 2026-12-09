@@ -67,9 +67,18 @@ fn read_files(home: &Path) -> Files {
         .symlink_metadata()
         .is_ok()
         .then(|| vapor_providers::mission_routing::load_preferences(home));
-    // Capped as the other two readers are.
+    // Capped as the other two readers are, and opened only when it is a regular file:
+    // opening a pipe would wait for a writer with the cache lock held.
+    let path = home.join(".config/vapor/approvals.json");
+    if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Files {
+            routing: crate::state::load_routing_config(home).1,
+            mission_routing,
+            approvals: Some(Err(APPROVALS_NOT_A_FILE.into())),
+        };
+    }
     let mut text = String::new();
-    let approvals = match std::fs::File::open(home.join(".config/vapor/approvals.json"))
+    let approvals = match std::fs::File::open(&path)
         .and_then(|f| f.take(MAX_APPROVALS_BYTES + 1).read_to_string(&mut text))
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -85,6 +94,9 @@ fn read_files(home: &Path) -> Files {
 }
 
 const MAX_APPROVALS_BYTES: u64 = 64 * 1024;
+
+/// Why `approvals.json` was not read: something other than a regular file is there.
+const APPROVALS_NOT_A_FILE: &str = "not a regular file";
 
 /// What placement and the model route read from one version of the global definition.
 #[derive(Debug)]
@@ -169,6 +181,11 @@ fn seed(files: &Files) -> Result<settings::SeededGlobal, Fallback> {
         Some(Ok(prefs)) => Some(prefs),
         None => None,
     };
+    if let Some(Err(e)) = &files.approvals
+        && e == APPROVALS_NOT_A_FILE
+    {
+        return Err(Fallback::new("approvals.json is not a regular file", e));
+    }
     let approvals = files
         .approvals
         .as_ref()
