@@ -142,7 +142,8 @@ fn is_secret_key(key: &str) -> bool {
 }
 
 /// A whole word that names a secret (`token`, `api_key`), not a word that only ends
-/// like one (`me@host.pwd`).
+/// like one (`me@host.pwd`). A key name that holds an AWS access key id (`AKIA...PWD`)
+/// is still a key name, so its value is redacted, and is written with the id redacted.
 fn is_key_name(word: &str) -> bool {
     word.len() >= 3
         && word
@@ -194,12 +195,12 @@ fn words(input: &str) -> String {
         if let Some(key) = word.strip_suffix(':').or_else(|| word.strip_suffix('='))
             && is_key_name(key)
         {
-            out.push_str(word);
+            out.push_str(&aws_keys(word));
             *redact_next = true;
             return;
         }
         if is_key_name(word) {
-            out.push_str(word);
+            out.push_str(&aws_keys(word));
             *key_pending = true;
             return;
         }
@@ -245,7 +246,8 @@ fn key_values(word: &str) -> String {
             break;
         };
         let key = &rest[..rel];
-        out.push_str(key);
+        // A key that is itself an AWS access key id is still redacted.
+        out.push_str(&aws_keys(key));
         out.push_str(&rest[rel..rel + 1]);
         i += rel + 1;
         // `scheme://` is not a key.
@@ -457,6 +459,14 @@ mod tests {
             ),
             ("{\"token\":\"abc\"}", "{\"token\":\"<redacted>\"}"),
             ("id AKIAIOSFODNN7EXAMPLE x", "id <aws-key> x"),
+            ("id AKIA000AA0A00AAA0PWD x", "id <aws-key> x"),
+            ("ASIA000AA0A00AAA0PWD: x", "<aws-key>: <redacted>"),
+            ("AKIA000AA0A00AAA0PWD = hunter2", "<aws-key> = <redacted>"),
+            (
+                "x AKIAIOSFODNN7EXAMPLE_TOKEN: hunter2",
+                "x <aws-key>_TOKEN: <redacted>",
+            ),
+            ("AKIA000AA0A00AAA0PWD=v", "<aws-key>=<redacted>"),
             ("https://user:pw@example.com/path", "[url]"),
             (
                 "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end",
