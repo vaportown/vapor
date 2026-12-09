@@ -38,6 +38,35 @@ const LANDINGS: [Option<LandingPhase>; 7] = [
     Some(LandingPhase::Abandoned),
 ];
 
+/// Fails to compile when a task state, attention kind, or landing phase is added, until
+/// the lists above (and so the table) include it.
+#[allow(dead_code)]
+fn every_variant_is_listed(state: TaskState, kind: AttentionKind, phase: LandingPhase) {
+    match state {
+        TaskState::Launching
+        | TaskState::Working
+        | TaskState::Waiting
+        | TaskState::Idle
+        | TaskState::Exited
+        | TaskState::Failed => {}
+    }
+    match kind {
+        AttentionKind::Permission
+        | AttentionKind::Question
+        | AttentionKind::Auth
+        | AttentionKind::Limit
+        | AttentionKind::Error => {}
+    }
+    match phase {
+        LandingPhase::Checking
+        | LandingPhase::Failed
+        | LandingPhase::Merging
+        | LandingPhase::Merged
+        | LandingPhase::Advisory
+        | LandingPhase::Abandoned => {}
+    }
+}
+
 fn task(
     state: TaskState,
     kind: Option<AttentionKind>,

@@ -312,15 +312,53 @@ fn a_decision_on_an_ended_row_never_makes_it_need_you() {
     input.decisions.push(mission_record("late"));
     let shown = super::row(&input, CLOCK);
     assert_eq!((shown.state, shown.waiting_on_you), (RowState::Ended, 0));
-    // In a mission that has not ended, a Decision about an ended session does not count.
+    // In a mission that has not ended, a Decision the kernel opened about an ended
+    // session still waits on the person.
     let mut input = kept(vec![
         child("a", ChildActivity::Ended),
         child("b", working()),
     ]);
-    input.decisions.push(about("a", "late"));
+    input
+        .decisions
+        .push(about("a", "Resume: the session ended"));
+    let shown = super::row(&input, CLOCK);
+    assert_eq!(
+        (shown.state, shown.sentence.as_str(), shown.waiting_on_you),
+        (
+            RowState::NeedsYou,
+            "Needs you: Resume: the session ended",
+            1
+        )
+    );
+    // Its mission ended: ended, with nothing counted.
+    input.status = Lifecycle::Ended;
     assert_eq!(
         (super::state(&input), waiting_on_you(&input)),
-        (RowState::Working, 0)
+        (RowState::Ended, 0)
+    );
+}
+
+#[test]
+fn a_session_shaped_row_with_a_start_waiting_has_not_ended() {
+    // Its session ended, but a start waits for a slot: the mission has work pending,
+    // so the row is queued, or needs you when something waits on the person.
+    let mut input = session_shaped(ChildActivity::Ended);
+    input.starts_waiting = 1;
+    assert_eq!(
+        (super::state(&input), super::sentence(&input, CLOCK)),
+        (RowState::Queued, "Queued for a free slot".to_owned())
+    );
+    input
+        .decisions
+        .push(mission_record("Approve: start the next one?"));
+    assert_eq!(
+        (super::state(&input), waiting_on_you(&input)),
+        (RowState::NeedsYou, 1)
+    );
+    input.starts_waiting = 0;
+    assert_eq!(
+        (super::state(&input), waiting_on_you(&input)),
+        (RowState::Ended, 0)
     );
 }
 
@@ -838,6 +876,74 @@ fn needs_you_counts_open_decisions_at_the_person_stage_of_any_kind() {
 }
 
 #[test]
+fn the_sentence_and_title_drop_every_hidden_format_character() {
+    let hidden = [
+        '\u{00AD}',
+        '\u{0600}',
+        '\u{0605}',
+        '\u{061C}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{0890}',
+        '\u{0891}',
+        '\u{08E2}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200D}',
+        '\u{200E}',
+        '\u{200F}',
+        '\u{202A}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{206F}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{110BD}',
+        '\u{110CD}',
+        '\u{13430}',
+        '\u{1343F}',
+        '\u{1BCA0}',
+        '\u{1BCA3}',
+        '\u{1D173}',
+        '\u{1D17A}',
+        '\u{E0001}',
+        '\u{E0020}',
+        '\u{E0041}',
+        '\u{E007F}',
+    ];
+    for ch in hidden {
+        let mut input = kept(Vec::new());
+        input.title = format!("Bill{ch}ing");
+        input
+            .decisions
+            .push(mission_record(&format!("pay{ch}ment")));
+        let row = row(&input, CLOCK);
+        assert_eq!(
+            (row.title.as_str(), row.sentence.as_str()),
+            ("Billing", "Needs you: payment"),
+            "U+{:04X}",
+            u32::from(ch)
+        );
+    }
+    // Emoji sequences keep their joiner and their tags.
+    let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    for emoji in ["👩\u{200D}💻", "❤\u{FE0F}\u{200D}🔥", england] {
+        let mut input = kept(Vec::new());
+        input.title = format!("Team {emoji}");
+        assert_eq!(super::row(&input, CLOCK).title, format!("Team {emoji}"));
+    }
+    // Tags after anything but a black flag, or after the cancel tag, go.
+    let mut input = kept(Vec::new());
+    input.title = format!("a\u{E0067}b{england}\u{E0067}");
+    assert_eq!(super::row(&input, CLOCK).title, format!("ab{england}"));
+}
+
+#[test]
 fn the_sentence_drops_hidden_characters() {
     let text = "pay\u{202E}ment\u{200B}\u{0007}\u{2066}due\u{2069}?";
     let mut input = kept(Vec::new());
@@ -865,28 +971,40 @@ fn non_ascii_text_is_cut_by_character() {
     assert!(row.sentence.ends_with(CUT_MARK));
     assert_eq!(row.title, "Ünïcödé 請求");
     let exact = format!("{}{}", "Needs you: ", "é".repeat(SENTENCE_LIMIT - 11));
-    assert_eq!(fit(&exact), exact);
+    assert_eq!(fit(&exact, SENTENCE_LIMIT), exact);
 }
 
 #[test]
 fn the_cut_keeps_marks_joiners_and_flags_whole() {
     let pad = |n: usize| "a".repeat(n);
     // A decomposed accent right after the cut: its letter goes too.
-    let cut = fit(&format!("{}e\u{0301}{}", pad(78), pad(10)));
+    let cut = fit(&format!("{}e\u{0301}{}", pad(78), pad(10)), SENTENCE_LIMIT);
     assert_eq!(cut, format!("{}…", pad(78)));
-    let cut = fit(&format!("{}e\u{0301}{}", pad(77), pad(10)));
+    let cut = fit(&format!("{}e\u{0301}{}", pad(77), pad(10)), SENTENCE_LIMIT);
     assert_eq!(cut, format!("{}e\u{0301}…", pad(77)));
     // A joiner sequence across the cut: no dangling joiner.
-    let cut = fit(&format!("{}👩\u{200D}💻{}", pad(77), pad(10)));
+    let cut = fit(
+        &format!("{}👩\u{200D}💻{}", pad(77), pad(10)),
+        SENTENCE_LIMIT,
+    );
     assert!(!cut.contains('\u{200D}'), "{cut:?}");
     assert_eq!(cut, format!("{}…", pad(77)));
     // A variation selector stays with its character or both go.
-    let cut = fit(&format!("{}❤\u{FE0F}{}", pad(78), pad(10)));
+    let cut = fit(&format!("{}❤\u{FE0F}{}", pad(78), pad(10)), SENTENCE_LIMIT);
     assert_eq!(cut, format!("{}…", pad(78)));
+    // An emoji tag sequence is not split.
+    let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    for n in 73..79 {
+        let cut = fit(&format!("{}{england}{}", pad(n), pad(10)), SENTENCE_LIMIT);
+        assert!(
+            cut == format!("{}…", pad(n)) || cut == format!("{}{england}…", pad(n)),
+            "{n}: {cut:?}"
+        );
+    }
     // A flag's two regional indicators are not split.
-    let cut = fit(&format!("{}🇩🇪{}", pad(78), pad(10)));
+    let cut = fit(&format!("{}🇩🇪{}", pad(78), pad(10)), SENTENCE_LIMIT);
     assert_eq!(cut, format!("{}…", pad(78)));
-    let cut = fit(&format!("{}🇩🇪{}", pad(77), pad(10)));
+    let cut = fit(&format!("{}🇩🇪{}", pad(77), pad(10)), SENTENCE_LIMIT);
     assert_eq!(cut, format!("{}🇩🇪…", pad(77)));
 }
 
@@ -925,39 +1043,93 @@ fn row_serialises_with_snake_case_words() {
 }
 
 #[test]
-fn input_reads_values_this_build_does_not_know() {
-    let input: MissionRowInput = serde_json::from_value(serde_json::json!({
-        "status": "active",
-        "kept": false,
-        "title": "t",
-        "children_ever": 1,
-        "children": [
-            {"session": "a", "activity": "drifting"},
-            {"session": "b", "activity": "paused", "pause": "sleeping"},
-            {"session": "c", "activity": "working", "phase": "dreaming"},
-            {"session": "d", "activity": "ready", "queued": true, "retired": true},
-        ],
-        "decisions": [{"subject": {"kind": "session", "id": "a"}, "state": "pending", "stage": "oracle", "text": "x"}],
-        "pause_reason": {"by": "step_limit"},
-        "outcome": {"outcome": "failed", "reason": "exit 2"},
-        "next_due": {"at_secs": 5},
-    }))
-    .unwrap();
-    assert_eq!(input.children[0].activity, ChildActivity::Unknown);
-    assert_eq!(input.children[1].activity, paused(PauseKind::Other));
+fn input_serialises_with_the_design_spellings() {
+    let mut input = session_shaped(paused(PauseKind::Question));
+    input.children.push(ChildInput {
+        queued: true,
+        retired: true,
+        ..child(
+            "b",
+            ChildActivity::Working {
+                phase: Some(Phase::Thinking),
+            },
+        )
+    });
+    input.decisions.push(about("task-1", "x"));
+    input.pause_reason = PauseReason::Fuel {
+        until_secs: Some(5),
+    };
+    input.outcome = Some(Outcome::Failed {
+        reason: Some("exit 2".into()),
+    });
+    let json = serde_json::to_value(&input).unwrap();
     assert_eq!(
-        input.children[2].activity,
-        ChildActivity::Working {
-            phase: Some(Phase::Other)
-        }
+        json["children"],
+        serde_json::json!([
+            {"session": "task-1", "activity": "paused", "pause": "question", "queued": false, "retired": false},
+            {"session": "b", "activity": "working", "phase": "thinking", "queued": true, "retired": true},
+        ])
     );
-    assert!(input.children[3].queued && input.children[3].retired);
-    assert_eq!(input.decisions[0].state, DecisionState::Other);
-    assert_eq!(input.decisions[0].stage, DecisionStage::Other);
-    assert_eq!(input.pause_reason, PauseReason::Other);
-    let round: MissionRowInput =
-        serde_json::from_str(&serde_json::to_string(&input).unwrap()).unwrap();
-    assert_eq!(round, input);
+    assert_eq!(
+        json["decisions"][0],
+        serde_json::json!({"subject": {"kind": "session", "id": "task-1"}, "state": "open", "stage": "person", "text": "x"})
+    );
+    assert_eq!(
+        json["pause_reason"],
+        serde_json::json!({"by": "fuel", "until_secs": 5})
+    );
+    assert_eq!(
+        json["outcome"],
+        serde_json::json!({"outcome": "failed", "reason": "exit 2"})
+    );
+    assert_eq!(json["status"], "active");
+}
+
+#[test]
+fn a_group_that_needs_you_shows_its_progress() {
+    let mut input = kept(vec![
+        child("q1", ChildActivity::Ready),
+        child("q2", ChildActivity::Ended),
+        child("q3", paused(PauseKind::Question)),
+    ]);
+    input.kept = false;
+    input.group = true;
+    let row = row(&input, CLOCK);
+    assert_eq!(
+        (row.state, row.sentence.as_str(), row.waiting_on_you),
+        (RowState::NeedsYou, "Asked you \u{b7} 2 of 3 answered", 1)
+    );
+    input.decisions.push(about("q3", "Answer: legacy branch?"));
+    assert_eq!(
+        super::sentence(&input, CLOCK),
+        "Needs you: Answer: legacy branch? \u{b7} 2 of 3 answered"
+    );
+    input.decisions.push(mission_record("Combine the answers?"));
+    assert_eq!(
+        super::sentence(&input, CLOCK),
+        "2 need you \u{b7} 2 of 3 answered"
+    );
+    // A long text is cut so the progress stays.
+    input.decisions = vec![about("q3", &"word ".repeat(40))];
+    let sentence = super::sentence(&input, CLOCK);
+    assert!(sentence.chars().count() <= SENTENCE_LIMIT, "{sentence}");
+    assert!(
+        sentence.ends_with("\u{2026} \u{b7} 2 of 3 answered"),
+        "{sentence}"
+    );
+}
+
+#[test]
+fn a_child_mission_keeps_a_parent_that_is_not_kept_from_ending() {
+    for state in [RowState::Idle, RowState::Waiting] {
+        let mut input = kept(vec![child("a", ChildActivity::Ended)]);
+        input.kept = false;
+        input.child_missions = vec![ChildMissionInput {
+            state,
+            waiting_on_you: 0,
+        }];
+        assert_eq!(super::state(&input), state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -985,9 +1157,7 @@ fn oracle(i: &MissionRowInput) -> (RowState, u32) {
         .filter(|d| d.state == DecisionState::Open && d.stage == DecisionStage::Person)
         .filter(|d| match &d.subject {
             RecordSubject::Mission => true,
-            RecordSubject::Session { id } => live
-                .iter()
-                .any(|c| &c.session == id && c.activity != A::Ended),
+            RecordSubject::Session { id } => live.iter().any(|c| &c.session == id),
         })
         .collect();
     let uncovered = running
