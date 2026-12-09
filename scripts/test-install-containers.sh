@@ -92,19 +92,25 @@ for case in $cases; do
       grep "^Installing vapor" /tmp/install.log
       grep -q "^Installing vapor $TAG for $EXPECTED: " /tmp/install.log
       if [ "$BIN" = /tmp/bin ]; then
-        test -f /tmp/bin/vapor && test ! -L /tmp/bin/vapor
-        grep -q "\"layout\": \"plain\"" /tmp/u/.config/vapor/install.json
+        [ -f /tmp/bin/vapor ] || { echo "plain layout: /tmp/bin/vapor is not a file"; exit 1; }
+        if [ -L /tmp/bin/vapor ]; then echo "plain layout: /tmp/bin/vapor is a link"; exit 1; fi
+        grep -q "\"layout\": \"plain\"" /tmp/u/.config/vapor/install.json || {
+          echo "plain layout: receipt does not say plain"; exit 1; }
       else
         data=/tmp/u/.local/share/vapor
-        test "$(readlink "$BIN/vapor")" = "$data/current/vapor"
+        [ "$(readlink "$BIN/vapor")" = "$data/current/vapor" ] || {
+          echo "linked layout: $BIN/vapor does not lead through current"; exit 1; }
         first=$(readlink "$data/current")
-        test "$first" = "versions/${TAG#v}"
-        grep -q "\"layout\": \"linked\"" /tmp/u/.config/vapor/install.json
+        [ "$first" = "versions/${TAG#v}" ] || { echo "linked layout: current is $first"; exit 1; }
+        grep -q "\"layout\": \"linked\"" /tmp/u/.config/vapor/install.json || {
+          echo "linked layout: receipt does not say linked"; exit 1; }
         # Installing the same release again makes a new folder and swaps `current` to it.
         PATH="/tools:$PATH" sh /tools/install.sh > /tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
         second=$(readlink "$data/current")
-        test "$second" != "$first" && test -d "$data/$second" && test -d "$data/$first"
-        ! ls -A "$data" | grep -q "^\.current\."
+        [ "$second" != "$first" ] || { echo "linked layout: a reinstall did not swap current"; exit 1; }
+        [ -d "$data/$second" ] || { echo "linked layout: $second is missing"; exit 1; }
+        [ -d "$data/$first" ] || { echo "linked layout: $first was removed"; exit 1; }
+        if ls -A "$data" | grep -q "^\.current\."; then echo "linked layout: stale .current link"; exit 1; fi
         echo "linked layout: current $first -> $second"
       fi
       cd /tmp

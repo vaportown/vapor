@@ -42,6 +42,7 @@ jobs:
       contents: read
     outputs:
       keys: ${{ steps.keys.outputs.value }}
+      digest: ${{ steps.write.outputs.digest }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -70,6 +71,7 @@ jobs:
           merge-multiple: true
 
       - name: Write vapor-release.json
+        id: write
         env:
           TAG: ${{ steps.tag.outputs.value }}
           REPOSITORY: ${{ github.repository }}
@@ -78,6 +80,8 @@ jobs:
           python3 -I scripts/release-manifest.py "$TAG" "$REPOSITORY" dist
           mkdir unsigned
           mv dist/vapor-release.json unsigned/vapor-release.unsigned.json
+          # The signing job signs only a file with this digest.
+          echo "digest=$(sha256sum unsigned/vapor-release.unsigned.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       # The public keys this release's programs trust, for the signing job to compare.
       - name: Read the release key ring
@@ -115,6 +119,7 @@ jobs:
         env:
           VAPOR_RELEASE_SIGNING_KEY: ${{ secrets.VAPOR_RELEASE_SIGNING_KEY }}
           TRUSTED_KEYS: ${{ needs.manifest.outputs.keys }}
+          EXPECTED_DIGEST: ${{ needs.manifest.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
@@ -124,6 +129,11 @@ jobs:
             exit 0
           fi
           cd manifest
+          actual="$(sha256sum vapor-release.unsigned.json | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED_DIGEST" =~ ^[0-9a-f]{64}$ || "$actual" != "$EXPECTED_DIGEST" ]]; then
+            echo "The downloaded manifest's SHA-256 $actual is not the $EXPECTED_DIGEST the manifest job wrote" >&2
+            exit 1
+          fi
           mv vapor-release.unsigned.json vapor-release.json
           umask 077
           key="$RUNNER_TEMP/release-signing"

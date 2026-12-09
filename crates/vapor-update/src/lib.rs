@@ -484,9 +484,14 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
                         state.available = Some(version.to_string());
                         state.last_result =
                             Some(format!("{version} available; not installed: {e}"));
+                        // A plain-file install can never update itself, so it says so once per
+                        // release; any other failure is logged every time it happens.
                         let first = state.noted.as_deref() != Some(version.to_string().as_str());
-                        state.noted = Some(version.to_string());
-                        first.then(|| {
+                        let plain = matches!(e, UpdateError::PlainLayout(_));
+                        if plain {
+                            state.noted = Some(version.to_string());
+                        }
+                        (first || !plain).then(|| {
                             format!("Vapor {version} is available but was not installed: {e}")
                         })
                     }
@@ -919,6 +924,8 @@ mod tests {
                 .unwrap()
                 .contains("not yet provisioned")
         );
+        // A failure other than a plain-file install is logged every time, not once.
+        assert!(background_check(&ctx, &fake, &[]).line.is_some());
         assert!(ctx.layout.kept().is_empty());
         let done = background_check(&ctx, &fake, &keys);
         assert_eq!(done.line.as_deref(), Some("installed Vapor 0.8.0"));
