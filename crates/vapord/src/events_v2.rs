@@ -861,6 +861,9 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    for spec in &mut meta.event_types {
+        spec.emitted = state.records_event_type(&spec.name);
+    }
     // What a client gates on beside the event log: renaming sessions, discovering local
     // sign-ins, and self-update with its restart policy.
     for name in ["rename", "account-discovery", "update"] {

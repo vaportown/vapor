@@ -35,7 +35,7 @@ for _ in 1 2 3; do
 done
 
 # The PTY tests that `e2e_pty_rotation` leaves out of the timed run (its LONG_RUN list):
-# each waits over a second in windows that prove a key is never sent. They run here, in
+# each spends over a second waiting on the session's pacing windows. They run here, in
 # the same job, after the timed run.
 # The same selection as the timed run, so the binary it built is reused, not rebuilt with
 # other features.

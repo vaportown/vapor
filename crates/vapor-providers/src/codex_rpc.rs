@@ -1321,19 +1321,8 @@ fn onboarding_key_matches_qualified_seat_proof_and_separates_workspaces() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_usage::test_dir;
     use proptest::prelude::*;
-
-    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "vapor-codex-rpc-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
 
     #[test]
     fn parse_rate_limits_windows_credits_filtering_and_sorting() {
@@ -1546,7 +1535,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn onboarding_missing_limits_id_retains_subject_but_conflicting_id_declines() {
-        let dir = unique_temp_dir("onboard-subject");
+        let dir = test_dir();
         // A shell script, not Python: the test starts it three times, and on a loaded
         // runner a Python start alone outlasted the deadline. Requests arrive as compact
         // JSON with sorted keys, so `id` comes first and `params` last. An `account/read`
@@ -1588,7 +1577,6 @@ done
         assert!(confirmed.identity.is_none());
         fs::write(dir.join("conflict"), "").unwrap();
         assert!(lookup().is_none());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1608,7 +1596,7 @@ done
     #[cfg(unix)]
     #[test]
     fn rejected_initialization_prevents_usage_and_reset_mutation() {
-        let dir = unique_temp_dir("initialize-rejected");
+        let dir = test_dir();
         let journal_path = dir.join("resets.json");
         let bin = write_mock_codex(
             &dir,
@@ -1647,13 +1635,12 @@ exit 0
         assert!(claim_error.contains("`initialize` failed"));
         assert!(!journal_path.exists());
         assert!(!lock_path_for(&journal_path).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn initialization_uses_the_probe_deadline() {
-        let dir = unique_temp_dir("initialize-timeout");
+        let dir = test_dir();
         let bin = write_mock_codex(
             &dir,
             "mock-codex",
@@ -1667,13 +1654,12 @@ exit 0
         )
         .expect_err("a silent initialization must time out");
         assert!(error.contains("timed out waiting for JSON-RPC `initialize`"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn subprocess_probe_codex_usage_happy_path() {
-        let dir = unique_temp_dir("probe-happy");
+        let dir = test_dir();
         let codex_home = dir.join("codex-home");
         fs::create_dir_all(&codex_home).unwrap();
         let observed = 1_764_870_000u64;
@@ -1788,14 +1774,12 @@ for line in sys.stdin:
         assert_eq!(reading.usage.weekly.unwrap().used, BasisPoints(6_000));
         assert_eq!(reading.available_credits.len(), 1);
         assert_eq!(reading.available_credits[0].credit_id, "cred-abc");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn subprocess_claim_codex_reset_happy_path_persists_journal_before_consume() {
-        let dir = unique_temp_dir("claim-happy");
+        let dir = test_dir();
         let journal_path = dir.join("codex-resets.json");
         let observed = 1_764_870_000u64;
 
@@ -1913,8 +1897,6 @@ for line in sys.stdin:
             Some(journal.entries[0].idempotency_key.clone()),
             outcome.idempotency_key
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A mock Codex app server that reports the limit reached with credits to spare on
@@ -1976,7 +1958,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn an_unattended_claim_redeems_one_credit_per_window_however_often_it_is_asked() {
-        let dir = unique_temp_dir("claim-once-per-window");
+        let dir = test_dir();
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
@@ -2029,14 +2011,13 @@ for line in sys.stdin:
             ClaimResetStatus::Restored
         );
         assert_eq!(consumes(&count), 3);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_claim_whose_answer_was_lost_after_the_consume_blocks_the_next_unattended_one() {
         // The caller sees the claim fail, while the provider may have spent the credit.
-        let dir = unique_temp_dir("claim-answer-lost");
+        let dir = test_dir();
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
@@ -2058,13 +2039,12 @@ for line in sys.stdin:
         let again = claim(&answering, observed + 5).expect("claim runs");
         assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
         assert_eq!(consumes(&count), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_restarted_weekly_window_keeps_its_time_and_blocks_a_claim_after_six_hours() {
-        let dir = unique_temp_dir("claim-weekly");
+        let dir = test_dir();
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
@@ -2089,13 +2069,12 @@ for line in sys.stdin:
         let later = claim(observed + AUTO_CLAIM_COOLDOWN_SECS + 1);
         assert_eq!(later.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
         assert_eq!(consumes(&count), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn two_sessions_claiming_for_one_account_at_once_redeem_one_credit() {
-        let dir = unique_temp_dir("claim-race");
+        let dir = test_dir();
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
@@ -2133,7 +2112,6 @@ for line in sys.stdin:
             [ClaimResetStatus::NotClaimed, ClaimResetStatus::Restored]
         );
         assert_eq!(consumes(&count), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn window(used: u16, resets: Option<u64>) -> Option<QuotaWindow> {
@@ -2228,7 +2206,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn subprocess_claim_codex_reset_no_credit_returns_not_offered() {
-        let dir = unique_temp_dir("claim-no-credit");
+        let dir = test_dir();
         let journal_path = dir.join("codex-resets.json");
         let observed = 1_764_870_000u64;
 
@@ -2278,14 +2256,12 @@ for line in sys.stdin:
         assert_eq!(outcome.status, ClaimResetStatus::NotOffered);
         assert_eq!(outcome.idempotency_key, None);
         assert!(!lock_path_for(&journal_path).exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn subprocess_claim_codex_reset_reuses_pending_idempotency_key() {
-        let dir = unique_temp_dir("claim-reuse-key");
+        let dir = test_dir();
         let journal_path = dir.join("codex-resets.json");
         let observed = 1_764_870_000u64;
         let existing_key = "11111111-2222-4333-8444-555555555555";
@@ -2381,8 +2357,6 @@ for line in sys.stdin:
             journal.entries[0].outcome.as_deref(),
             Some("alreadyRedeemed")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     proptest! {

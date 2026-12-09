@@ -164,6 +164,7 @@ def check(installer, pair):
         def finish(child):
             output, _ = child.communicate(timeout=30)
             assert child.returncode == 0, output
+            return output
         directory = root / "home/bin"
         endpoint = root / "host.sock"
         daemon = None
@@ -183,11 +184,11 @@ def check(installer, pair):
             wait_for(root / "b.staged", b)
             assert not (root / "b.publishing").exists(), "both writers entered publication"
             (root / "a.resume").touch()
-            finish(a)
+            assert "Waiting for another Vapor update to finish" not in finish(a)
             wait_for(root / "b.publishing", b)
             assert (directory / "vapor").read_bytes() == (first / "vapor").read_bytes()
             (root / "b.resume").touch()
-            finish(b)
+            assert "Waiting for another Vapor update to finish" in finish(b)
             assert_installed(directory, second, newer[1])
             health(endpoint)
 

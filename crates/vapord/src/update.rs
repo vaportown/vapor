@@ -159,6 +159,28 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
     (version.to_string() != VERSION).then(|| version.to_string())
 }
 
+/// Records a background check and any switch it made in usage telemetry.
+fn record(done: &vapor_update::Background) {
+    use vapor_telemetry::{UpdateCheckResult, UpdateMethod};
+    use vapor_update::CheckOutcome;
+    if let Some(outcome) = done.checked {
+        vapor_telemetry::update_checked(match outcome {
+            CheckOutcome::Current => UpdateCheckResult::Current,
+            CheckOutcome::Available => UpdateCheckResult::Available,
+            CheckOutcome::Blocked => UpdateCheckResult::Blocked,
+            CheckOutcome::Error => UpdateCheckResult::Error,
+        });
+    }
+    if let Some(switch) = &done.switched {
+        let method = if switch.rollback {
+            UpdateMethod::Rollback
+        } else {
+            UpdateMethod::Auto
+        };
+        vapor_telemetry::update_applied(&switch.from.to_string(), &switch.to.to_string(), method);
+    }
+}
+
 /// A small spread from the clock and process id, so machines do not check in step.
 fn jitter(range_secs: u64) -> Duration {
     let nanos = SystemTime::now()
@@ -197,8 +219,11 @@ pub fn spawn(
                     vapor_update::background_check(&ctx, &curl, vapor_update::keys::RELEASE_KEYS)
                 })
                 .await;
-                if let Ok(Some(line)) = outcome {
-                    eprintln!("vapord: {line}");
+                if let Ok(done) = outcome {
+                    record(&done);
+                    if let Some(line) = done.line {
+                        eprintln!("vapord: {line}");
+                    }
                 }
             }
             if !installed {
