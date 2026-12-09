@@ -1,5 +1,6 @@
 //! Invoke the locally installed Trail or ask the daemon for a read-only route forecast.
 use crate::VaporClient;
+use std::time::Duration;
 use vapor_proto::ProviderKind;
 
 pub async fn run(args: Vec<String>) -> Result<i32, String> {
@@ -50,6 +51,26 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         );
         return Ok(0);
     }
+    let mut args = args;
+    if let Some((slot, flag, id)) = approvals_session(&args) {
+        // vapord is asked only about an id it could have named, and for at most 2 s: a
+        // busy or missing vapord leaves the prefix rule below, and Trail still runs.
+        let record = if names_a_wrapper(&id) {
+            None
+        } else {
+            match VaporClient::from_env() {
+                Ok(client) => tokio::time::timeout(Duration::from_secs(2), client.get_task(&id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|task| task.session_id.map(|s| s.0)),
+                Err(_) => None,
+            }
+        };
+        if let Some(wrapper) = trail_session_for(&id, record) {
+            args[slot] = format!("{flag}{wrapper}");
+        }
+    }
     let path = vapor_providers::trail::executable_path().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(path);
     cmd.args(args);
@@ -63,6 +84,60 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         cmd.status()
             .map(|s| s.code().unwrap_or(1))
             .map_err(|e| e.to_string())
+    }
+}
+
+/// The prefix vapord puts before a terminal session's wrapper id to name its session record.
+const SESSION_RECORD_PREFIX: &str = "session-";
+
+/// Where `vapor trail approvals` was given a session: the argument's index, the text
+/// before the id in it (`--session=` or none), and the id. Only Trail's `approvals`
+/// subcommand counts, after any `--db <path>` before it.
+fn approvals_session(args: &[String]) -> Option<(usize, &'static str, String)> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--db" => i += 2,
+            a if a.starts_with("--db=") => i += 1,
+            _ => break,
+        }
+    }
+    if args.get(i).map(String::as_str) != Some("approvals") {
+        return None;
+    }
+    let mut j = i + 1;
+    while let Some(arg) = args.get(j) {
+        if arg == "--session" {
+            return args.get(j + 1).map(|id| (j + 1, "", id.clone()));
+        }
+        if let Some(id) = arg.strip_prefix("--session=") {
+            return Some((j, "--session=", id.to_string()));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether an id is already one Trail files approvals under: a terminal wrapper's
+/// (`vapor-…`) or a Mission run's, which its wrapper uses as its own.
+fn names_a_wrapper(id: &str) -> bool {
+    id.starts_with("vapor-") || id.starts_with("mission-")
+}
+
+/// The wrapper id Trail files a session's approvals under, when it differs from the id
+/// given. `vapor sessions` shows vapord's session record (`session-vapor-…`, `task-…`),
+/// while each approval carries the id of the wrapper that asked (`vapor-…`). `record` is
+/// the wrapper vapord holds for that record, or `None` when vapord had no record or did
+/// not answer.
+fn trail_session_for(id: &str, record: Option<Option<String>>) -> Option<String> {
+    if names_a_wrapper(id) {
+        return None;
+    }
+    match record {
+        Some(wrapper) => wrapper,
+        // vapord forgets a session record some time after its session ends, and may not be
+        // running at all; the record's id is still its wrapper's id behind the prefix.
+        None => id.strip_prefix(SESSION_RECORD_PREFIX).map(str::to_string),
     }
 }
 
@@ -595,6 +670,72 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `vapor sessions` shows `session-vapor-…` while Trail files each approval under the
+    /// wrapper's own id, `vapor-…`, so `vapor trail approvals --session` with the id the
+    /// person sees found nothing. Either form now finds the same records.
+    #[test]
+    fn approvals_take_the_session_id_the_person_sees_or_the_wrappers() {
+        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|a| (*a).into()).collect() };
+        // Where the session is given.
+        assert_eq!(
+            approvals_session(&args(&["approvals", "--session", "session-vapor-1-2"])),
+            Some((2, "", "session-vapor-1-2".into()))
+        );
+        assert_eq!(
+            approvals_session(&args(&[
+                "--db",
+                "/d",
+                "approvals",
+                "--all",
+                "--session=task-1"
+            ])),
+            Some((4, "--session=", "task-1".into()))
+        );
+        for list in [
+            &["approvals"][..],
+            &["approvals", "--all"][..],
+            &["approvals", "--session"][..],
+            &["status", "--session", "session-vapor-1-2"][..],
+            &[
+                "bind-window",
+                "--account",
+                "approvals",
+                "--session",
+                "session-vapor-1-2",
+            ][..],
+        ] {
+            assert_eq!(approvals_session(&args(list)), None, "{list:?}");
+        }
+
+        // A record vapord holds maps to its wrapper's id; one with no wrapper stays.
+        let wrapper = |w: &str| Some(Some(w.to_string()));
+        assert_eq!(
+            trail_session_for(
+                "session-vapor-3677-1796790683",
+                wrapper("vapor-3677-1796790683")
+            ),
+            Some("vapor-3677-1796790683".into())
+        );
+        assert_eq!(
+            trail_session_for("task-1796784987-2", wrapper("vapor-4811-1796790713")),
+            Some("vapor-4811-1796790713".into())
+        );
+        assert_eq!(trail_session_for("task-1796784398-1", Some(None)), None);
+        // A record vapord has since removed, or vapord not answering: the prefix vapord
+        // adds to a terminal session's id goes.
+        assert_eq!(
+            trail_session_for("session-vapor-1-2", None),
+            Some("vapor-1-2".into())
+        );
+        assert_eq!(trail_session_for("task-1-2", None), None);
+        // Wrapper and Mission run ids go as given, without asking vapord.
+        for id in ["vapor-3677-1796790683", "mission-307fffd4"] {
+            assert!(names_a_wrapper(id));
+            assert_eq!(trail_session_for(id, None), None);
+        }
+    }
+
     fn sample(token: u64, seen: f64, meter_at: u64) -> Observation {
         Observation {
             token: vapor_proto::LeaseToken(token),
