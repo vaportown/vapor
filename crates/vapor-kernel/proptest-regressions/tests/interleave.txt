@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 886b067b7d48efc62e453e3e5e5051d90a1b8974d0a68f49007545b8cc1db202 # shrinks to kept = false, ops = [Message(0), Step(0), Lost(true), Step(0)]
+cc edfb4e822f914bdcc58b1924f01dab8a7ea6f6230ccff0863350fb884e66fdb5 # shrinks to kept = false, ops = [Message(0), Step(0), Message(0), Move(0), Step(0)]
+cc ec72af7ab8ce1992aa2b2e10985c88bd6bcd0835b4b7dcaea308695bed88e9be # shrinks to kept = true, ops = [Message(1), Step(1), Lost(true), Step(1)]
+cc af5d9ad32b71bac5af71708425f11db7accdb58ef178ed9fa89ab94f4c3518e8 # shrinks to kept = false, ops = [Message(1), Message(0), Step(0), Step(1), StartAll, Continue]

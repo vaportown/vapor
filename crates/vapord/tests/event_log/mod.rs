@@ -278,9 +278,17 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 4);
+    assert_eq!(meta.features.len(), 7);
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
+    assert!(meta.has_feature("rename") && meta.has_feature("account-discovery"));
+    assert!(meta.has_feature("update"));
+    // The update handshake: the release, its protocol range, nothing pending, and no
+    // session running.
+    assert_eq!(meta.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(meta.daemon_protocol, Some(vapor_events::DAEMON_PROTOCOL));
+    assert_eq!(meta.live_sessions, Some(0));
+    assert_eq!(meta.running_jobs, Some(0));
     assert_eq!(meta.log.id.len(), 32);
     assert_eq!(meta.log.head, 1);
     assert_eq!((meta.log.lost, meta.log.last_lost), (0, None));
@@ -291,6 +299,11 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     );
     let raw: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(raw.get("open_prefixes").is_none());
+    assert_eq!(raw["updatePending"], serde_json::Value::Null);
+    assert_eq!(
+        raw["daemonProtocol"],
+        serde_json::json!({"min": 1, "max": 1})
+    );
     assert_eq!(page(addr, "after=0").await.log, meta.log.id);
     server.abort();
     let _ = std::fs::remove_dir_all(dir);

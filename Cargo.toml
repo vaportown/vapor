@@ -4,6 +4,7 @@ members = [
     "crates/vapor-proto",
     "crates/vapor-events",
     "crates/vapor-triggers",
+    "crates/vapor-kernel",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -19,6 +20,9 @@ members = [
     "crates/vapor-view",
     "crates/vapor-view-peers",
     "crates/vapor-os",
+    "crates/vapor-device",
+    "crates/vapor-telemetry",
+    "crates/vapor-update",
     "crates/vapor-test-support",
 ]
 
@@ -31,6 +35,7 @@ license = "FSL-1.1-MIT"
 vapor-proto = { version = "0.7.10", path = "crates/vapor-proto" }
 vapor-events = { version = "0.7.10", path = "crates/vapor-events" }
 vapor-triggers = { version = "0.7.10", path = "crates/vapor-triggers" }
+vapor-kernel = { version = "0.7.10", path = "crates/vapor-kernel" }
 vapor-notify = { version = "0.7.10", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.10", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.10", path = "crates/vapor-vt" }
@@ -41,6 +46,8 @@ vapor-app-core = { version = "0.7.10", path = "crates/vapor-app-core" }
 vapor-tui = { version = "0.7.10", path = "crates/vapor-tui" }
 vapor-view = { version = "0.7.10", path = "crates/vapor-view" }
 vapor-os = { version = "0.7.10", path = "crates/vapor-os" }
+vapor-telemetry = { version = "0.7.10", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.7.10", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -94,6 +101,14 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-sim]
+opt-level = 2
+
+# The group record decoder runs once per byte position in its mutation tests, and the
+# group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
+[profile.dev.package.vapor-device]
+opt-level = 2
+
+[profile.dev.package.ring]
 opt-level = 2
 
 # Property tests spend most of their time in proptest's own random source and value

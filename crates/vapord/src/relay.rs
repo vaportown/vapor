@@ -262,10 +262,11 @@ pub async fn run_relay_agent(
     }
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-async fn relay_transport(
+/// A byte stream to `origin`: plain TCP on loopback, else TLS through the helper.
+pub(crate) async fn relay_transport(
     origin: &str,
 ) -> Result<(Box<dyn Stream>, Option<tokio::process::Child>), String> {
     let validated = http_to_ws_origin(origin)?;

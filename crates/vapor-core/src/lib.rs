@@ -6,10 +6,12 @@ pub mod dispatch;
 pub mod landing;
 pub mod lease;
 pub mod mission_routing;
+pub mod mission_row;
 pub mod naming;
 pub mod ranking;
 pub mod rotation;
 pub mod routing_config;
+pub mod settings;
 
 pub use contracts::*;
 pub use dispatch::{

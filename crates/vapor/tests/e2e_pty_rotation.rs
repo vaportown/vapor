@@ -3195,6 +3195,266 @@ mod unix_e2e {
         assert!(captured.contains("B_RESUMED"), "captured:\n{captured}");
     }
 
+    /// A switch passes over a harness whose client wrote to the conversation Vapor placed
+    /// there before it hit a limit. The placement stays, and is recorded.
+    fn real_pty_rotation_records_a_placement_it_keeps() {
+        let dir = unique_temp_dir("placement-kept");
+        let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
+        for cfg in [&cfg_a, &cfg_b, &cfg_c] {
+            fs::create_dir_all(cfg).unwrap();
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects_a = cfg_a.join("projects").join(&slug);
+        fs::create_dir_all(&projects_a).unwrap();
+        fs::write(projects_a.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 printf '{{\"type\":\"user\"}}\\n' >> \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" || exit 8\n\
+                 cat '{limit}'\nsleep 30\n"
+            ),
+        );
+        let script_c = resuming_client(&dir, "C", original, &slug, "C_RESUMED");
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-placement-kept".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), original.into()];
+        let (outcome, captured, events, _) = run_claude_pool(
+            config,
+            &[
+                ("claude:a", &cfg_a, &script_a),
+                ("claude:b", &cfg_b, &script_b),
+                ("claude:c", &cfg_c, &script_c),
+            ],
+        );
+        let outcome = outcome.expect("the session should pass over B and continue on C");
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(captured.contains("C_RESUMED"), "captured:\n{captured}");
+        // B's client wrote to it: it stays as the client left it.
+        assert_eq!(
+            fs::read_to_string(
+                cfg_b
+                    .join("projects")
+                    .join(&slug)
+                    .join(format!("{original}.jsonl"))
+            )
+            .unwrap(),
+            "{}\n{\"type\":\"user\"}\n"
+        );
+        let left: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].account_id, AccountId("claude:b".into()));
+        assert_eq!(left[0].from_id, original);
+        assert_eq!(left[0].to_id, None);
+        assert_eq!(
+            left[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::PlacementKept
+        );
+    }
+
+    /// A launch that forks a conversation another login started is asked about a copy,
+    /// and Vapor answers for the signed-in login. The client then writes both a copy and
+    /// the fork Vapor named. The session stays on the fork: the next harness resumes the
+    /// fork, and the copy is recorded as one it does not follow.
+    fn real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies() {
+        let dir = unique_temp_dir("fork-copy");
+        let (cfg_a, cfg_b) = (dir.join("cfg-a"), dir.join("cfg-b"));
+        fs::create_dir_all(&cfg_b).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let copy = "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab";
+        let projects_a = cfg_a.join("projects").join(&slug);
+        fs::create_dir_all(&projects_a).unwrap();
+        fs::write(
+            cfg_a.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"User@Example.com"}}"#,
+        )
+        .unwrap();
+        fs::write(projects_a.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+            .iter()
+            .enumerate()
+            .map(|(i, (confirm, pointer))| {
+                frame_file(
+                    &dir,
+                    &format!("copy-{i}"),
+                    &account_copy_frame(*confirm, *pointer),
+                )
+            })
+            .collect();
+        let key = |n: usize| format!("dd bs=1 count={n} >/dev/null 2>&1");
+        let fork_file = dir.join("fork-id");
+        let recorded = dir.join("copy-recorded");
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
+                 {WATCHDOG}\n\
+                 fork=$(for a in \"$@\"; do [ -n \"$next\" ] && {{ echo \"$a\"; break; }}; [ \"$a\" = --session-id ] && next=1; done)\n\
+                 [ -n \"$fork\" ] || {{ printf 'A_NO_FORK_ID\\r\\n'; exit 7; }}\n\
+                 printf '%s' \"$fork\" > '{fork_file}'\n\
+                 stty -icanon -echo\n\
+                 cat '{f0}'\n{k3}\ncat '{f1}'\n{k3}\ncat '{f2}'\n{k1}\n\
+                 cat '{f3}'\n{k3}\ncat '{f4}'\n{k1}\n\
+                 printf '{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
+                   > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
+                 printf '{{}}\\n' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
+                 n=0; while [ ! -f '{recorded}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_RECORDED\\r\\n'; exit 9; }}; sleep 0.02; done\n\
+                 cat '{limit}'\nsleep 30\n",
+                fork_file = fork_file.display(),
+                recorded = recorded.display(),
+                f0 = frames[0],
+                f1 = frames[1],
+                f2 = frames[2],
+                f3 = frames[3],
+                f4 = frames[4],
+                k3 = key(3),
+                k1 = key(1),
+            ),
+        );
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 fork=$(cat '{fork_file}')\n\
+                 exec '{resume}' \"$fork\" \"$@\"\n",
+                fork_file = fork_file.display(),
+                resume = dir.join("resume_fork.sh").display(),
+            ),
+        );
+        write_executable_script(
+            &dir.join("resume_fork.sh"),
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 fork=$1; shift\n\
+                 case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 stty -echo\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line\n\
+                 cat '{working}'\n\
+                 printf 'B_RESUMED_FORK\\r\\n'\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        for (id, cfg) in [("claude:a", &cfg_a), ("claude:b", &cfg_b)] {
+            store
+                .upsert_account(make_claude_account(id, id, cfg))
+                .unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-fork-copy".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), original.into(), "--fork-session".into()];
+        let scripts = [
+            ("claude:a", script_a.to_string_lossy().into_owned()),
+            ("claude:b", script_b.to_string_lossy().into_owned()),
+        ];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let marker = recorded.clone();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = scripts
+                    .iter()
+                    .find(|(id, _)| *id == account.id.0)
+                    .map(|(_, script)| script.clone())
+                    .unwrap();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::NativeSessionCopied(_)) {
+                    let _ = fs::write(&marker, "");
+                }
+                log.lock().unwrap().push(event);
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("the session should keep to its fork");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(captured.contains("B_RESUMED_FORK"), "captured:\n{captured}");
+        let copies: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].from_id, original);
+        assert_eq!(copies[0].to_id.as_deref(), Some(copy));
+        assert_eq!(
+            copies[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::Kept
+        );
+    }
+
+    /// A fork named by a `--session-id` that is not a session id is refused before any
+    /// client starts.
+    fn real_pty_refuses_a_fork_named_by_something_else_than_a_session_id() {
+        let dir = unique_temp_dir("fork-bad-id");
+        let cfg = dir.join("cfg");
+        let cwd = dir.to_string_lossy().into_owned();
+        let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        let started = dir.join("started");
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", started.display()),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-fork-bad-id".to_string());
+        config.pace = fast_pace();
+        config.extra_args = vec![
+            "--resume".into(),
+            original.into(),
+            "--fork-session".into(),
+            "--session-id".into(),
+            "my-fork".into(),
+        ];
+        let (outcome, captured, _, _) = run_claude_pool(config, &[("claude:a", &cfg, &script)]);
+        let err = outcome.expect_err("the launch should be refused");
+        assert!(err.contains("--session-id"), "{err}\ncaptured:\n{captured}");
+        assert!(!started.exists(), "no client should start");
+    }
+
     /// `vapor claude --resume <id> --fork-session` forks the conversation once, under an
     /// id Vapor gives the fork, and a switch resumes the fork on the next harness rather
     /// than forking the original again.
@@ -3296,22 +3556,25 @@ mod unix_e2e {
     /// the account the profile is signed in to. Signed in to another account, or with no
     /// account on record, the question is left for the person and the session says so.
     /// The login is read from the profile's `.claude.json` and from `claude auth status`:
-    /// either alone will do, and when they disagree nothing is answered.
+    /// either alone will do, and when they disagree nothing is answered. A launch that
+    /// forks the conversation (`--fork-session`) is answered the same way.
     fn real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account() {
         // The launches run at once: those left to the person wait out the mock's read.
         let user = Some("user@example.com");
         let other = Some("other@example.com");
         let runs: Vec<_> = [
-            (user, None, true),
-            (other, None, false),
-            (None, None, false),
-            (None, user, true),
-            (user, user, true),
-            (user, other, false),
+            (user, None, true, false),
+            (other, None, false, false),
+            (None, None, false, false),
+            (None, user, true, false),
+            (user, user, true, false),
+            (user, other, false, false),
+            (user, user, true, true),
+            (user, other, false, true),
         ]
         .into_iter()
-        .map(|(file, client, answers)| {
-            std::thread::spawn(move || check_launch_copy(file, client, answers))
+        .map(|(file, client, answers, fork)| {
+            std::thread::spawn(move || check_launch_copy(file, client, answers, fork))
         })
         .collect();
         for run in runs {
@@ -3321,7 +3584,12 @@ mod unix_e2e {
 
     /// `file` is the login `.claude.json` names, `client` the one `claude auth status`
     /// reports (with none, the command fails), and `answers` whether the copy is answered.
-    fn check_launch_copy(file: Option<&'static str>, client: Option<&'static str>, answers: bool) {
+    fn check_launch_copy(
+        file: Option<&'static str>,
+        client: Option<&'static str>,
+        answers: bool,
+        fork: bool,
+    ) {
         let dir = unique_temp_dir("launch-copy");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -3371,6 +3639,9 @@ mod unix_e2e {
         config.cols = 200;
         config.pace = fast_pace();
         config.extra_args = vec!["--resume".into(), id.into()];
+        if fork {
+            config.extra_args.push("--fork-session".into());
+        }
 
         let script_str = script.to_string_lossy().into_owned();
         let (events, sink) = event_log();
@@ -3395,12 +3666,12 @@ mod unix_e2e {
         } else {
             assert!(
                 captured.contains("FIRST_KEY=."),
-                "{file:?} {client:?}:\n{captured}"
+                "{file:?} {client:?} {fork}:\n{captured}"
             );
             assert_eq!(
                 needs_you,
                 vec![AttentionKind::Permission],
-                "{file:?} {client:?}:\n{captured}"
+                "{file:?} {client:?} {fork}:\n{captured}"
             );
         }
     }
@@ -3415,6 +3686,9 @@ mod unix_e2e {
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_rotation_resumes_the_fork_a_session_made,
+        real_pty_rotation_records_a_placement_it_keeps,
+        real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
+        real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,

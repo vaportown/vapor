@@ -864,6 +864,20 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);
     }
+    // What a client gates on beside the event log: renaming sessions, discovering local
+    // sign-ins, and self-update with its restart policy.
+    for name in ["rename", "account-discovery", "update"] {
+        meta.features.push(vapor_events::Feature {
+            name: name.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
+    meta.update_pending =
+        Some(crate::update::pending().map(|version| vapor_events::PendingUpdate { version }));
+    meta.live_sessions = Some(crate::update::live_sessions(&state).await);
+    meta.running_jobs = Some(crate::update::running_jobs(&state));
     Json(meta)
 }
 

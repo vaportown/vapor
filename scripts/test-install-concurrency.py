@@ -44,9 +44,12 @@ def fixture_command(name, args):
         return
     when = os.environ.get("TEST_PAUSE", "")
     marker = root / f"{run}.publishing"
-    if name == "mv" and source.name == "vapor" and dest == root / "bin/vapor" and when and not marker.exists():
+    # Publication is the rename of the release folder link `current`, which switches every
+    # program at once. The fixture renames it itself, whichever mv flag the installer tries.
+    switch = source.name.startswith(".current.") and dest == root / "home/.local/share/vapor/current"
+    if name == "mv" and switch and when and not marker.exists():
         if when == "after":
-            subprocess.run([real, *args], check=True)
+            os.replace(source, dest)
         marker.touch()
         deadline = time.monotonic() + 25
         while not (root / f"{run}.resume").exists():
@@ -106,7 +109,9 @@ def lock_available(directory):
 def assert_installed(directory, source, version, same_image=True):
     for name in ("vapor", "vapord", "vapor-plugin-host"):
         path = directory / name
-        assert path.resolve().name == name and not path.is_symlink(), path
+        # A link through `current` into the release's own folder.
+        assert path.resolve().name == name and path.is_symlink(), path
+        assert path.resolve().parent.name.split("+")[0] == version[1:], (path, path.resolve())
         assert path.read_bytes() == (source / name).read_bytes(), (version, name)
         if name != "vapor-plugin-host":
             actual = subprocess.check_output([str(path.resolve()), "--version"], text=True, timeout=5)
@@ -138,7 +143,7 @@ def check(installer, pair):
               ("Linux", "aarch64"): "aarch64-unknown-linux-musl"}[(system, machine)]
     with tempfile.TemporaryDirectory(prefix="vapor-race-", dir="/tmp") as temp:
         root = Path(temp).resolve()
-        for name in ("tools", "home", "tmp", "plugins", "bin"):
+        for name in ("tools", "home", "tmp", "plugins", "home/bin"):
             (root / name).mkdir()
         initial = make_release(root, version, target, pair)
         first, second = (make_release(root, v, target) for v in newer)
@@ -148,7 +153,7 @@ def check(installer, pair):
             executable(root / "tools" / command, "#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
         environment = dict(HOME=str(root / "home"), TMPDIR=str(root / "tmp"), TEST_ROOT=str(root),
                            PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
-                           VAPOR_INSTALL_DIR=str(root / "bin"), VAPOR_TARGET=target)
+                           VAPOR_INSTALL_DIR=str(root / "home/bin"), VAPOR_TARGET=target)
         children = []
         def install(tag, run, pause=""):
             child = subprocess.Popen(["sh", str(installer)], env=dict(environment, VAPOR_VERSION=tag,
@@ -159,7 +164,7 @@ def check(installer, pair):
         def finish(child):
             output, _ = child.communicate(timeout=30)
             assert child.returncode == 0, output
-        directory = root / "bin"
+        directory = root / "home/bin"
         endpoint = root / "host.sock"
         daemon = None
         try:

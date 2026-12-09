@@ -31,6 +31,10 @@ use super::{CONNECT_TIMEOUT, DaemonEndpoint, IO_TIMEOUT, http_request_async_with
 /// How long the wrapper sends reports through v1 after a `/v2/meta` probe timed out,
 /// before it asks again.
 const PROBE_PAUSE: Duration = Duration::from_secs(30);
+/// How long the event types a daemon listed are trusted to decide that it does not know
+/// a report's type. After that, such a report asks the daemon again first: it may have
+/// been upgraded.
+const TYPES_RECHECK: Duration = Duration::from_secs(60);
 
 /// How many reasons the wrapper prints in one process, at most.
 const MAX_TOLD: usize = 4;
@@ -124,6 +128,19 @@ struct State {
     /// The event types the daemon's `/v2/meta` lists, when it lists them. A report of a
     /// type a daemon does not know is dropped: it would refuse it, and its v1 route too.
     types: Option<Vec<String>>,
+    /// When `types` was read. `None` once the daemon may have restarted.
+    types_at: Option<tokio::time::Instant>,
+}
+
+/// Where a report goes when the route is not served: through v1, unless the daemon was
+/// already known not to list its type and only asked again in case it was upgraded. Such a
+/// report is dropped, as before the asking.
+fn v1_unless(type_unlisted: bool) -> Sent {
+    if type_unlisted {
+        Sent::Done
+    } else {
+        Sent::UseV1
+    }
 }
 
 /// The wrapper's side of the report route. One per client; clones share it.
@@ -200,6 +217,7 @@ impl Reports {
                 told: Vec::new(),
                 quiet_until: None,
                 types: None,
+                types_at: None,
             }),
             token_file,
             in_session,
@@ -297,73 +315,88 @@ impl Reports {
             return Sent::UseV1;
         };
         let mut state = self.state.lock().await;
-        if state.route == Route::Unknown {
-            // A probe timed out a moment ago: the daemon hangs, and asking again would
-            // cost this report a second timeout before v1's own.
-            if state
-                .quiet_until
-                .is_some_and(|until| tokio::time::Instant::now() < until)
-            {
-                return Sent::UseV1;
+        let mut rechecked = false;
+        loop {
+            if state.route == Route::Unknown {
+                // A probe timed out a moment ago: the daemon hangs, and asking again would
+                // cost this report a second timeout before v1's own.
+                if state
+                    .quiet_until
+                    .is_some_and(|until| tokio::time::Instant::now() < until)
+                {
+                    return v1_unless(rechecked);
+                }
+                state.route = match http_request_async_with_auth(
+                    ep,
+                    "GET",
+                    "/v2/meta",
+                    None,
+                    self.auth.as_deref(),
+                    self.connect_timeout,
+                    self.io_timeout,
+                )
+                .await
+                {
+                    Ok(answer) if answer.status == 200 => {
+                        let meta =
+                            serde_json::from_slice::<Value>(&answer.body).unwrap_or(Value::Null);
+                        let serves = meta["features"].as_array().is_some_and(|features| {
+                            features
+                                .iter()
+                                .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
+                        });
+                        state.types = meta["event_types"].as_array().map(|types| {
+                            types
+                                .iter()
+                                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                                .collect()
+                        });
+                        state.types_at = Some(tokio::time::Instant::now());
+                        if serves { Route::Reports } else { Route::V1 }
+                    }
+                    // An older daemon: everything goes through v1, as it always has.
+                    Ok(answer) if answer.status == 404 => Route::V1,
+                    Ok(answer) => {
+                        self.tell(
+                            &mut state,
+                            format!("the daemon answered {} for /v2/meta", answer.status),
+                        );
+                        Route::V1
+                    }
+                    // The daemon hangs: v1 would wait out its own timeout on it too, so this
+                    // report is dropped, as v1 drops it, and the next reports go through
+                    // v1 for a while without asking.
+                    Err(err) if timed_out(&err.to_string()) => {
+                        state.quiet_until = Some(tokio::time::Instant::now() + PROBE_PAUSE);
+                        return Sent::Done;
+                    }
+                    // Not reachable now: v1 fails the same way at once, and the next report
+                    // asks again.
+                    Err(_) => return v1_unless(rechecked),
+                };
             }
-            state.route = match http_request_async_with_auth(
-                ep,
-                "GET",
-                "/v2/meta",
-                None,
-                self.auth.as_deref(),
-                self.connect_timeout,
-                self.io_timeout,
-            )
-            .await
+            if state.route == Route::V1 {
+                return v1_unless(rechecked);
+            }
+            // A daemon from before this event's type was added refuses the report, and its v1
+            // route cannot read the event either. A list read a while ago, or before the
+            // daemon restarted, is read again first: the daemon may have been upgraded.
+            if state
+                .types
+                .as_ref()
+                .is_some_and(|types| !types.iter().any(|t| t == event_type))
             {
-                Ok(answer) if answer.status == 200 => {
-                    let meta = serde_json::from_slice::<Value>(&answer.body).unwrap_or(Value::Null);
-                    let serves = meta["features"].as_array().is_some_and(|features| {
-                        features
-                            .iter()
-                            .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
-                    });
-                    state.types = meta["event_types"].as_array().map(|types| {
-                        types
-                            .iter()
-                            .filter_map(|t| t["name"].as_str().map(str::to_owned))
-                            .collect()
-                    });
-                    if serves { Route::Reports } else { Route::V1 }
+                let stale = state
+                    .types_at
+                    .is_none_or(|at| at.elapsed() >= TYPES_RECHECK);
+                if stale && !rechecked {
+                    rechecked = true;
+                    state.route = Route::Unknown;
+                    continue;
                 }
-                // An older daemon: everything goes through v1, as it always has.
-                Ok(answer) if answer.status == 404 => Route::V1,
-                Ok(answer) => {
-                    self.tell(
-                        &mut state,
-                        format!("the daemon answered {} for /v2/meta", answer.status),
-                    );
-                    Route::V1
-                }
-                // The daemon hangs: v1 would wait out its own timeout on it too, so this
-                // report is dropped, as v1 drops it, and the next reports go through
-                // v1 for a while without asking.
-                Err(err) if timed_out(&err.to_string()) => {
-                    state.quiet_until = Some(tokio::time::Instant::now() + PROBE_PAUSE);
-                    return Sent::Done;
-                }
-                // Not reachable now: v1 fails the same way at once, and the next report
-                // asks again.
-                Err(_) => return Sent::UseV1,
-            };
-        }
-        if state.route == Route::V1 {
-            return Sent::UseV1;
-        }
-        // A daemon from before this event's type was added refuses the report, and its v1
-        // route cannot read the event either.
-        if state
-            .types
-            .as_ref()
-            .is_some_and(|types| !types.iter().any(|t| t == event_type))
-        {
-            return Sent::Done;
+                return Sent::Done;
+            }
+            break;
         }
         let id = format!(
             "{}-{}",
@@ -418,6 +451,8 @@ impl Reports {
                 Ok(answer) if answer.status == 401 && !refused => {
                     refused = true;
                     state.wrapper = None;
+                    // A daemon that restarted may be a newer one.
+                    state.types_at = None;
                 }
                 // The daemon's own words are never printed: a listener on its port
                 // could send anything.
@@ -963,5 +998,81 @@ mod tests {
             assert!(reports.told().await.is_empty());
             assert!(screen.0.lock().unwrap().is_empty());
         }
+    }
+
+    // A daemon upgraded while the session runs learns new event types. A report of a
+    // type the list read lately lacks is dropped without asking again; once the list
+    // is old, or the daemon restarted, it is read again and the report sent.
+    #[tokio::test]
+    async fn the_event_types_are_read_again_after_a_while_or_a_restart() {
+        let copied = PoolEvent::NativeSessionCopied(vapor_proto::NativeSessionCopy {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
+            to_id: None,
+            copied_at_secs: 1,
+            outcome: vapor_proto::NativeSessionCopyOutcome::Continued,
+        });
+        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let daemon = Arc::clone(&upgraded);
+        let (ep, seen) = mock(Arc::new(move |seen: &Seen| {
+            if seen.line.starts_with("GET /v2/meta ") {
+                let mut types = vec![json!({"name": "session.started"})];
+                if daemon.load(Ordering::SeqCst) {
+                    types.push(json!({"name": "session.native.copied"}));
+                }
+                return (
+                    200,
+                    json!({"features": [{"name": "reports"}], "event_types": types}),
+                );
+            }
+            (200, json!({"wrapper_token": "w-1"}))
+        }))
+        .await;
+        let reports = Reports::new(
+            Some(token_file("types-again", "local-secret")),
+            false,
+            None,
+            vec![],
+        )
+        .for_test(Duration::from_secs(5), Box::new(Screen::default()));
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        // Read a moment ago: dropped without asking.
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(lines(&seen).len(), 2, "{:?}", lines(&seen));
+        upgraded.store(true, Ordering::SeqCst);
+        // The list was read a while ago.
+        // A machine up for less than that cannot date it so: it reads as unknown, which
+        // asks again just the same.
+        reports.state.lock().await.types_at =
+            tokio::time::Instant::now().checked_sub(TYPES_RECHECK);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        let sent = lines(&seen);
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert_eq!(sent[2].0, "/v2/meta", "{sent:?}");
+        assert_eq!(sent[3].0, "/v2/events/reports", "{sent:?}");
+        // Read again just now: dropped without asking, until the daemon restarts.
+        upgraded.store(false, Ordering::SeqCst);
+        reports.state.lock().await.types = Some(vec!["session.started".into()]);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(lines(&seen).len(), 4);
+        reports.state.lock().await.types_at = None;
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(lines(&seen).len(), 5, "asked again, and still not listed");
+        // Asked again with the daemon gone: still dropped, never sent through v1.
+        reports.state.lock().await.types_at = None;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gone = DaemonEndpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+            base_path: String::new(),
+            tls: false,
+        };
+        assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
     }
 }
