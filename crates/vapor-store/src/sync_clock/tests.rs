@@ -61,14 +61,20 @@ fn receive(
 }
 
 // The recorded sequence gives byte-for-byte the dump the released code gave, through the old
-// entry point and through a hello that lacks the feature (with and without relay times).
+// entry point and through a hello that lacks the feature (with and without relay times), or
+// lists it without a relay time.
 #[test]
 fn a_hello_without_clock_bound_merges_as_the_released_build() {
     assert_eq!(
         replay::replay(&|s, c, n| s.apply_remote_changes(c, n)),
         RELEASED_REPLAY
     );
-    for (features, relay) in [(&[][..], None), (&["stale_fence", "counter"][..], Some(T))] {
+    // A hello that lists clock_bound without a relay time counts as one that does not.
+    for (features, relay) in [
+        (&[][..], None),
+        (&["stale_fence", "counter"][..], Some(T)),
+        (&[CLOCK_BOUND_FEATURE][..], None),
+    ] {
         let hello = hello(features, relay);
         let unflagged = replay::replay(&|s, c, n| {
             let pulled: Vec<ReceivedChange> =
@@ -85,7 +91,7 @@ fn clock_bound_holds_a_change_stamped_past_the_relay_receive_time() {
     let store = VaporStore::open_in_memory("host-a").unwrap();
     let report = receive(
         &store,
-        &bound(None),
+        &bound(Some(T)),
         &[
             received(change(1, "near", T + SKEW_BOUND_MS, 0), Some(T)),
             received(change(2, "far", T + SKEW_BOUND_MS + 1, 0), Some(T)),
@@ -102,7 +108,7 @@ fn clock_bound_holds_a_change_stamped_past_the_relay_receive_time() {
     // A later page whose receive time brings the held stamp within the bound applies it.
     let report = receive(
         &store,
-        &bound(None),
+        &bound(Some(T + 2)),
         &[received(change(3, "x", T + 2, 0), Some(T + 2))],
         T + 2,
     );
@@ -118,7 +124,7 @@ fn a_hello_relay_time_releases_held_changes_without_a_page() {
     let store = VaporStore::open_in_memory("host-a").unwrap();
     receive(
         &store,
-        &bound(None),
+        &bound(Some(T)),
         &[received(change(1, "far", T + 3_600_000, 0), Some(T))],
         T,
     );
@@ -132,18 +138,35 @@ fn a_hello_relay_time_releases_held_changes_without_a_page() {
 }
 
 #[test]
-fn without_any_relay_time_clock_bound_holds_rather_than_trust_the_device_clock() {
+fn a_clock_bound_hello_without_a_relay_time_merges_as_the_released_build() {
+    let store = VaporStore::open_in_memory("host-a").unwrap();
+    let far = T + 3_600_000;
+    let report = receive(
+        &store,
+        &hello(&[CLOCK_BOUND_FEATURE], None),
+        &[received(change(1, "far", far, 0), Some(T))],
+        T,
+    );
+    assert_eq!(report.held, 0);
+    assert!(store.get_task("far").unwrap().is_some());
+    assert_eq!(clock(&store), far * 10_000);
+}
+
+#[test]
+fn a_change_without_its_own_receive_time_is_judged_by_the_hello_time() {
     let store = VaporStore::open_in_memory("host-a").unwrap();
     let report = receive(
         &store,
-        &bound(None),
-        &[received(change(1, "a", T, 0), None)],
-        T,
+        &bound(Some(T)),
+        &[
+            received(change(1, "near", T + SKEW_BOUND_MS, 0), None),
+            received(change(2, "far", T + SKEW_BOUND_MS + 1, 0), None),
+        ],
+        T - 3_600_000,
     );
     assert_eq!(report.held, 1);
-    assert!(store.get_task("a").unwrap().is_none());
-    assert_eq!(receive(&store, &bound(Some(T)), &[], T).released, 1);
-    assert!(store.get_task("a").unwrap().is_some());
+    assert!(store.get_task("near").unwrap().is_some());
+    assert!(store.get_task("far").unwrap().is_none());
 }
 
 // The cap is max(device now, relay time) + bound: a slow device still adopts a stamp the
@@ -155,7 +178,7 @@ fn adoption_is_capped_at_the_later_of_device_and_relay_time_plus_the_bound() {
     let stamp_ms = T + SKEW_BOUND_MS - 1;
     receive(
         &slow,
-        &bound(None),
+        &bound(Some(T)),
         &[received(change(1, "a", stamp_ms, 3), Some(T))],
         T - 3_600_000,
     );
@@ -166,7 +189,7 @@ fn adoption_is_capped_at_the_later_of_device_and_relay_time_plus_the_bound() {
     let device = T + 3_600_000;
     let report = receive(
         &fast,
-        &bound(None),
+        &bound(Some(T)),
         &[
             received(change(1, "a", T + 60_000, 0), Some(T)),
             received(change(2, "b", T + SKEW_BOUND_MS + 1, 0), Some(T)),
@@ -198,7 +221,7 @@ fn a_hello_without_clock_bound_releases_what_was_held_and_adopts_as_released() {
     let far = T + 3_600_000;
     receive(
         &store,
-        &bound(None),
+        &bound(Some(T)),
         &[received(change(1, "far", far, 0), Some(T))],
         T,
     );
@@ -249,13 +272,14 @@ fn holding_stops_at_the_cap_and_reports_full_without_dropping() {
     let limits = HoldLimits {
         rows: 2,
         bytes: 1 << 20,
+        set_aside: 1_000,
     };
     let far = T + 3_600_000;
     let page: Vec<ReceivedChange> = (1..=4)
         .map(|seq| received(change(seq, &format!("f{seq}"), far, 0), Some(T)))
         .collect();
     let report = store
-        .apply_received_with_limits(&bound(None), &page, now(T), limits)
+        .apply_received_with_limits(&bound(Some(T)), &page, now(T), limits)
         .unwrap();
     assert_eq!(report.held, 2);
     assert!(matches!(report.state, HoldState::Full { rows: 2, .. }));
@@ -273,12 +297,13 @@ fn holding_stops_at_the_cap_and_reports_full_without_dropping() {
     let store = VaporStore::open_in_memory("host-a").unwrap();
     let report = store
         .apply_received_with_limits(
-            &bound(None),
+            &bound(Some(T)),
             &page,
             now(T),
             HoldLimits {
                 rows: 100,
                 bytes: 10,
+                set_aside: 1_000,
             },
         )
         .unwrap();
@@ -290,68 +315,156 @@ fn holding_stops_at_the_cap_and_reports_full_without_dropping() {
     assert_eq!(store.sync_watermark_seq().unwrap(), 0);
 }
 
-#[test]
-fn a_corrupt_held_row_is_set_aside_and_reported() {
-    let store = VaporStore::open_in_memory("host-a").unwrap();
-    receive(
-        &store,
-        &bound(None),
-        &[received(change(2, "far", T + 3_600_000, 0), Some(T))],
-        T,
-    );
+fn corrupt_row(store: &VaporStore, seq: i64) {
     store
         .inner
         .lock()
         .unwrap()
         .conn
         .execute(
-            "INSERT INTO _vapor_sync_held(server_seq, relay_received_ms, change_json) VALUES(1, 0, 'not json')",
-            &[],
+            "INSERT INTO _vapor_sync_held(server_seq, relay_received_ms, change_json) VALUES(?1, 0, 'not json')",
+            &[SqlVal::from(seq)],
         )
         .unwrap();
-    let report = receive(&store, &bound(Some(T + 3_600_000)), &[], T);
-    assert_eq!((report.set_aside, report.released), (1, 1));
-    // Kept, marked, and still counted against the cap.
-    assert!(matches!(report.state, HoldState::Holding { rows: 1, .. }));
-    assert_eq!(receive(&store, &hello(&[], None), &[], T).set_aside, 0);
-    let guard = store.inner.lock().unwrap();
-    let rows = guard
-        .conn
-        .query("SELECT server_seq, set_aside FROM _vapor_sync_held", &[])
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(!rows[0].get_string(1).is_empty());
 }
 
-// A row stamp ahead only because one field is: the fields within the bound are applied now
-// and the far field waits.
 #[test]
-fn a_mixed_core_task_holds_only_its_far_fields() {
+fn a_corrupt_held_row_is_set_aside_reported_and_left_out_of_the_hold_cap() {
     let store = VaporStore::open_in_memory("host-a").unwrap();
     receive(
         &store,
-        &bound(None),
-        &[received(change(1, "t", T - 10, 0), Some(T))],
+        &bound(Some(T)),
+        &[received(change(2, "far", T + 3_600_000, 0), Some(T))],
         T,
     );
+    corrupt_row(&store, 1);
+    let report = receive(&store, &bound(Some(T + 3_600_000)), &[], T);
+    assert_eq!((report.set_aside, report.released), (1, 1));
+    assert_eq!(report.set_aside_total, 1);
+    assert_eq!(report.state, HoldState::Empty);
+    let report = receive(&store, &hello(&[], None), &[], T);
+    assert_eq!((report.set_aside, report.set_aside_total), (0, 1));
+    {
+        let guard = store.inner.lock().unwrap();
+        let rows = guard
+            .conn
+            .query("SELECT server_seq, set_aside FROM _vapor_sync_held", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].get_string(1).is_empty());
+    }
+    assert_eq!(store.clear_set_aside_held_changes().unwrap(), 1);
+}
+
+#[test]
+fn set_aside_rows_have_their_own_cap_that_stops_the_position() {
+    let store = VaporStore::open_in_memory("host-a").unwrap();
+    let limits = HoldLimits {
+        set_aside: 1,
+        ..HoldLimits::DEFAULT
+    };
+    let page = [received(change(1, "a", T, 0), Some(T))];
+    store
+        .apply_received_with_limits(&bound(Some(T)), &[], now(T), limits)
+        .unwrap();
+    corrupt_row(&store, 100);
+    let report = store
+        .apply_received_with_limits(&bound(Some(T)), &page, now(T), limits)
+        .unwrap();
+    assert_eq!((report.set_aside, report.set_aside_total), (1, 1));
+    assert!(matches!(report.state, HoldState::Full { rows: 0, .. }));
+    assert_eq!(store.sync_watermark_seq().unwrap(), 0);
+    assert!(store.get_task("a").unwrap().is_none());
+    assert_eq!(store.clear_set_aside_held_changes().unwrap(), 1);
+    let report = store
+        .apply_received_with_limits(&bound(Some(T)), &page, now(T), limits)
+        .unwrap();
+    assert_eq!(report.state, HoldState::Empty);
+    assert!(store.get_task("a").unwrap().is_some());
+}
+
+fn task_row(store: &VaporStore, id: &str) -> String {
+    let guard = store.inner.lock().unwrap();
+    let rows = guard
+        .conn
+        .query(
+            "SELECT record_json || ' ' || field_hlcs_json || ' ' || hlc || ' ' || fence || ' ' || deleted FROM core_tasks WHERE id=?1",
+            &[SqlVal::from(id)],
+        )
+        .unwrap();
+    rows.first().map(|r| r.get_string(0)).unwrap_or_default()
+}
+
+/// A `core_tasks` upsert with `title` near (T+1) and `prompt` an hour ahead.
+fn mixed(seq: i64) -> SyncChange {
     let mut task = serde_json::to_value(sample_task("t", "t", 20)).unwrap();
     task["title"] = json!("near title");
     task["prompt"] = json!("far prompt");
-    let mixed: SyncChange = serde_json::from_value(json!({
-        "serverSeq": 2, "namespace": "core", "table": "core_tasks", "pk": "t", "op": "upsert",
+    serde_json::from_value(json!({
+        "serverSeq": seq, "namespace": "core", "table": "core_tasks", "pk": "t", "op": "upsert",
         "hlc": stamp(T + 3_600_000, 0), "fence": 0, "changedCols": ["title", "prompt"],
         "colHlcs": {"title": stamp(T + 1, 0), "prompt": stamp(T + 3_600_000, 0)},
         "envelope": task,
     }))
-    .unwrap();
-    let report = receive(&store, &bound(None), &[received(mixed, Some(T))], T);
-    assert_eq!(report.held, 1);
-    let task = store.get_task("t").unwrap().unwrap();
-    assert_eq!(task.title, "near title");
-    assert_ne!(task.prompt, "far prompt");
-    assert_eq!(clock(&store), (T + 1) * 10_000);
+    .unwrap()
+}
 
+/// Holds `mixed`, applies `between`, releases, and checks the row equals what the released
+/// path gives when it applies `mixed` after `between` (there with a later sequence number, as
+/// the change would have if it arrived then).
+fn held_whole_then_released(between: SyncChange) -> String {
+    let seed = change(1, "t", T - 10, 0);
+    let store = VaporStore::open_in_memory("host-a").unwrap();
+    receive(
+        &store,
+        &bound(Some(T)),
+        &[received(seed.clone(), Some(T))],
+        T,
+    );
+    let before = task_row(&store, "t");
+    let report = receive(&store, &bound(Some(T)), &[received(mixed(2), Some(T))], T);
+    assert_eq!((report.held, report.applied.applied_rows), (1, 0));
+    // Held whole: not even the near field is applied.
+    assert_eq!(task_row(&store, "t"), before);
+    receive(
+        &store,
+        &bound(Some(T)),
+        &[received(between.clone(), Some(T))],
+        T,
+    );
     let report = receive(&store, &bound(Some(T + 3_600_000)), &[], T);
     assert_eq!(report.released, 1);
-    assert_eq!(store.get_task("t").unwrap().unwrap().prompt, "far prompt");
+
+    let control = VaporStore::open_in_memory("host-a").unwrap();
+    control
+        .apply_remote_changes(&[seed, between, mixed(4)], T)
+        .unwrap();
+    assert_eq!(task_row(&store, "t"), task_row(&control, "t"));
+    task_row(&store, "t")
+}
+
+// A change is held whole when any of its stamps is past the bound, and applied whole at
+// release: an equal-stamp tie on its near field and a delete arriving in between both end as
+// applying it at release does.
+#[test]
+fn a_mixed_change_is_held_whole_and_applied_whole_at_release() {
+    let mut other = serde_json::to_value(sample_task("t", "t", 20)).unwrap();
+    other["title"] = json!("other title");
+    let tie: SyncChange = serde_json::from_value(json!({
+        "serverSeq": 3, "namespace": "core", "table": "core_tasks", "pk": "t", "op": "upsert",
+        "hlc": stamp(T + 1, 0), "fence": 0, "changedCols": ["title"],
+        "colHlcs": {"title": stamp(T + 1, 0)}, "envelope": other,
+    }))
+    .unwrap();
+    let row = held_whole_then_released(tie);
+    assert!(row.contains("\"title\":\"other title\""), "{row}");
+    assert!(row.contains("\"prompt\":\"far prompt\""), "{row}");
+
+    let delete: SyncChange = serde_json::from_value(json!({
+        "serverSeq": 3, "namespace": "core", "table": "core_tasks", "pk": "t", "op": "delete",
+        "hlc": stamp(T + 2, 0), "fence": 0, "envelope": {},
+    }))
+    .unwrap();
+    let row = held_whole_then_released(delete);
+    assert!(row.contains("\"prompt\":\"far prompt\""), "{row}");
 }

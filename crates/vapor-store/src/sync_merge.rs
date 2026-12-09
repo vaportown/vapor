@@ -293,6 +293,10 @@ impl Reader<'_> {
             .text
             .get(self.i..self.i + 4)
             .ok_or("short \\u escape")?;
+        // Exactly four hex digits: `from_str_radix` alone would take a sign such as `+041`.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid \\u escape".into());
+        }
         self.i += 4;
         u16::from_str_radix(hex, 16).map_err(|_| "invalid \\u escape".into())
     }

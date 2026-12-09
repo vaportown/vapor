@@ -11,17 +11,15 @@
 //! Two clocks are kept apart by type: [`RelayTimeMs`], a time the relay reported, and
 //! [`DeviceNowMs`], this device's own clock. Neither converts into the other.
 //!
+//! The feature counts only with a relay time: a hello that lists it without `relay_time` is
+//! treated as one that does not list it. The wire design must require the time whenever the
+//! feature is sent.
+//!
 //! With the feature:
-//! - A change stamped more than [`SKEW_BOUND_MS`] past the relay's receive time is held in
-//!   `_vapor_sync_held` instead of applied, and the sync position still moves past it. The
-//!   reference is the latest relay time this receive learned (the hello's, or any change's
-//!   receive time), so a change the relay's clock has since caught up with is not held. When
-//!   no relay time is known at all, every change is held: this device's own clock never
-//!   decides.
-//! - When the row stamp is ahead only because some fields are, a `core_tasks` upsert to a live
-//!   row is split: fields whose own stamps are within the bound are applied, and the rest are
-//!   held. Forum rows, deletes, new rows, and parked tables are held whole, because their
-//!   released apply takes the row stamp for every field.
+//! - A change whose row stamp or any field stamp is more than [`SKEW_BOUND_MS`] past the
+//!   latest relay time this receive learned (the hello's, or any change's receive time) is held
+//!   whole in `_vapor_sync_held` instead of applied, and the sync position still moves past it.
+//!   It is applied whole at release, so the result is what applying it then gives.
 //! - The local clock adopts a remote stamp only up to `max(device now, latest relay time)`
 //!   plus the bound, never the device clock alone, and a held change is never adopted, so a
 //!   stamp at the packed maximum is never adopted.
@@ -31,8 +29,12 @@
 //! - Holding stops at [`HoldLimits`]: the receive stops before the change that would pass the
 //!   cap, leaves the sync position before it, and reports [`HoldState::Full`]; the caller must
 //!   not pull further pages until a later receive releases rows. Nothing is dropped.
-//! - A held row that cannot be read back is set aside (kept, marked with the error) and
-//!   counted in the report; it no longer counts as held for release.
+//! - A held row that cannot be read back is set aside: kept, marked with the error, reported,
+//!   and no longer counted against the hold cap. Set-aside rows have their own cap
+//!   ([`HoldLimits::set_aside`]); at it a receive takes no change and reports
+//!   [`HoldState::Full`]. Nothing clears them except
+//!   [`VaporStore::clear_set_aside_held_changes`], which the owner's repair runs after reading
+//!   them.
 //!
 //! Downgrade: a released build does not know `_vapor_sync_held`. Rows held there stay
 //! unapplied while it runs, and because the sync position has moved past them it does not
@@ -40,12 +42,12 @@
 //! receive (with the feature once a relay time brings them within the bound, without it at
 //! once).
 //!
-//! The flagged path has its own loop instead of sharing the released one: holding, the cap
-//! stop, and the field split each need a decision inside the loop, and adding them there would
-//! change the released loop's code for every account.
+//! The flagged path has its own loop instead of sharing the released one: holding and the cap
+//! stop each need a decision inside the loop, and adding them there would change the released
+//! loop's code for every account.
 //!
 //! No relay sends the feature or a receive time yet, so this code is dormant in every account.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use vapor_proto::{HlcStamp, SyncChange};
 
@@ -88,9 +90,12 @@ pub struct RelayHello {
 }
 
 impl RelayHello {
+    /// The relay time when the hello announces [`CLOCK_BOUND_FEATURE`] with one; `None` when
+    /// it does not announce the feature or announces it without a time.
     #[must_use]
-    pub fn clock_bound(&self) -> bool {
-        self.features.contains(CLOCK_BOUND_FEATURE)
+    pub fn clock_bound(&self) -> Option<RelayTimeMs> {
+        self.relay_time
+            .filter(|_| self.features.contains(CLOCK_BOUND_FEATURE))
     }
 }
 
@@ -110,17 +115,19 @@ impl From<SyncChange> for ReceivedChange {
     }
 }
 
-/// The most `_vapor_sync_held` may keep, counting set-aside rows.
+/// The most `_vapor_sync_held` may keep: held rows and their bytes, and set-aside rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldLimits {
     pub rows: u64,
     pub bytes: u64,
+    pub set_aside: u64,
 }
 
 impl HoldLimits {
     pub const DEFAULT: Self = Self {
         rows: 10_000,
         bytes: 16 * 1024 * 1024,
+        set_aside: 1_000,
     };
 }
 
@@ -133,21 +140,23 @@ pub enum HoldState {
         rows: u64,
         bytes: u64,
     },
-    /// The cap was reached: the receive stopped before a change it could not hold.
+    /// A cap was reached: the receive stopped before a change it could not hold, or took no
+    /// change because the set-aside cap is reached. `rows` and `bytes` count held rows only.
     Full {
         rows: u64,
         bytes: u64,
     },
 }
 
-/// What one receive did: the usual apply report, the changes (or field parts) it held, the
-/// held changes it applied, the held rows it set aside, and what is held now.
+/// What one receive did: the usual apply report, the changes it held, the held changes it
+/// applied, the held rows it set aside, how many set-aside rows there are, and what is held.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiveReport {
     pub applied: ApplySyncReport,
     pub held: usize,
     pub released: usize,
     pub set_aside: usize,
+    pub set_aside_total: u64,
     pub state: HoldState,
 }
 
@@ -241,11 +250,24 @@ fn hold_totals(conn: &SqliteConn) -> Result<(u64, u64), String> {
         return Ok((0, 0));
     }
     let rows = conn.query(
-        "SELECT COUNT(*), COALESCE(SUM(LENGTH(change_json)), 0) FROM _vapor_sync_held",
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(change_json)), 0) FROM _vapor_sync_held WHERE set_aside IS NULL",
         &[],
     )?;
     let row = rows.first().ok_or("no totals")?;
     Ok((row.get_u64(0), row.get_u64(1)))
+}
+
+fn set_aside_total(conn: &SqliteConn) -> Result<u64, String> {
+    if !held_exists(conn)? {
+        return Ok(0);
+    }
+    Ok(conn
+        .query(
+            "SELECT COUNT(*) FROM _vapor_sync_held WHERE set_aside IS NOT NULL",
+            &[],
+        )?
+        .first()
+        .map_or(0, |r| r.get_u64(0)))
 }
 
 fn forget(conn: &SqliteConn, seq: i64) -> Result<(), String> {
@@ -254,65 +276,6 @@ fn forget(conn: &SqliteConn, seq: i64) -> Result<(), String> {
         &[SqlVal::from(seq)],
     )
     .map(|_| ())
-}
-
-/// Splits a `core_tasks` upsert to a live row into the fields within the bound of `relay` and
-/// the rest. `None` when the change must be held whole.
-fn split(
-    conn: &SqliteConn,
-    change: &SyncChange,
-    relay: RelayTimeMs,
-) -> Result<Option<(SyncChange, SyncChange)>, String> {
-    if change.namespace != "core" || change.table != "core_tasks" || change.op != "upsert" {
-        return Ok(None);
-    }
-    let live = conn.query(
-        "SELECT 1 FROM core_tasks WHERE id=?1 AND deleted=0",
-        &[SqlVal::from(change.pk.as_str())],
-    )?;
-    if live.is_empty() {
-        return Ok(None);
-    }
-    // The fields the released apply considers, with the stamp it gives each.
-    let fields: Vec<String> = if change.changed_cols.is_empty() {
-        let mut keys: BTreeSet<String> = change.col_hlcs.keys().cloned().collect();
-        if let Some(envelope) = change.envelope.as_object() {
-            keys.extend(envelope.keys().cloned());
-        }
-        keys.into_iter().collect()
-    } else {
-        change.changed_cols.clone()
-    };
-    let mut near = Vec::new();
-    let mut far = Vec::new();
-    for field in fields {
-        let stamp = change.col_hlcs.get(&field).unwrap_or(&change.hlc);
-        if within(ms_of(stamp)?, relay) {
-            near.push(field);
-        } else {
-            far.push(field);
-        }
-    }
-    if near.is_empty() || far.is_empty() {
-        return Ok(None);
-    }
-    let part = |fields: Vec<String>, hlc: HlcStamp| {
-        let mut part = change.clone();
-        part.col_hlcs = fields
-            .iter()
-            .filter_map(|f| change.col_hlcs.get(f).map(|s| (f.clone(), s.clone())))
-            .collect::<BTreeMap<_, _>>();
-        part.changed_cols = fields;
-        part.hlc = hlc;
-        part
-    };
-    let near_hlc = near
-        .iter()
-        .filter_map(|f| change.col_hlcs.get(f))
-        .max()
-        .cloned()
-        .ok_or("a near field has its own stamp")?;
-    Ok(Some((part(near, near_hlc), part(far, change.hlc.clone()))))
 }
 
 impl VaporStore {
@@ -335,13 +298,26 @@ impl VaporStore {
         now: DeviceNowMs,
         limits: HoldLimits,
     ) -> Result<ReceiveReport, String> {
-        if hello.clock_bound() {
-            return self.apply_clock_bound(hello, changes, now, limits);
+        if let Some(hello_time) = hello.clock_bound() {
+            return self.apply_clock_bound(hello_time, changes, now, limits);
         }
         let mut report = self.release_held(now)?;
         let plain: Vec<SyncChange> = changes.iter().map(|c| c.change.clone()).collect();
         report.applied = self.apply_remote_changes(&plain, now.0)?;
         Ok(report)
+    }
+
+    /// Deletes the held rows that were set aside as unreadable and returns how many. Only the
+    /// owner's repair calls this, after reading them; nothing else clears them.
+    pub fn clear_set_aside_held_changes(&self) -> Result<usize, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !held_exists(&guard.conn)? {
+            return Ok(0);
+        }
+        guard.conn.execute(
+            "DELETE FROM _vapor_sync_held WHERE set_aside IS NOT NULL",
+            &[],
+        )
     }
 
     /// Applies every held change as a released build would have, and forgets it.
@@ -367,12 +343,7 @@ impl VaporStore {
                 Ok(())
             })?;
             report.released = held.len();
-            let (rows, bytes) = hold_totals(conn)?;
-            report.state = if rows == 0 {
-                HoldState::Empty
-            } else {
-                HoldState::Holding { rows, bytes }
-            };
+            report.set_aside_total = set_aside_total(conn)?;
             Ok(())
         })?;
         Ok(report)
@@ -380,38 +351,35 @@ impl VaporStore {
 
     fn apply_clock_bound(
         &self,
-        hello: &RelayHello,
+        hello_time: RelayTimeMs,
         changes: &[ReceivedChange],
         now: DeviceNowMs,
         limits: HoldLimits,
     ) -> Result<ReceiveReport, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.exec_batch(HELD_SQL)?;
-        let latest_relay = changes
+        // A change without its own receive time is judged by the hello's time.
+        let relay = changes
             .iter()
             .filter_map(|c| c.relay_received)
-            .chain(hello.relay_time)
-            .max();
+            .fold(hello_time, RelayTimeMs::max);
         let fts5_enabled = guard.fts5_enabled;
         let device = guard.clock.device_hex16();
         let mut report = ReceiveReport::default();
         guard.conn.with_tx(|conn| {
             apply_suppressed(conn, |conn| {
-                // Held changes the latest relay time brings within the bound.
-                if let Some(relay) = latest_relay {
-                    for (seq, change) in held_rows(conn, &mut report.set_aside)? {
-                        if within(latest_ms(&change)?, relay) {
-                            reserve_stamp(conn, device, bounded_floor(&change, now, relay)?)?;
-                            apply_change(conn, fts5_enabled, &change, &mut report.applied)?;
-                            forget(conn, seq)?;
-                            report.released += 1;
-                        }
+                // Held changes the latest relay time brings within the bound, applied whole.
+                for (seq, change) in held_rows(conn, &mut report.set_aside)? {
+                    if within(latest_ms(&change)?, relay) {
+                        reserve_stamp(conn, device, bounded_floor(&change, now, relay)?)?;
+                        apply_change(conn, fts5_enabled, &change, &mut report.applied)?;
+                        forget(conn, seq)?;
+                        report.released += 1;
                     }
-                } else {
-                    held_rows(conn, &mut report.set_aside)?;
                 }
+                report.set_aside_total = set_aside_total(conn)?;
                 let (mut rows, mut bytes) = hold_totals(conn)?;
-                let mut full = false;
+                let mut full = report.set_aside_total >= limits.set_aside;
 
                 report.applied.head_watermark_seq = conn
                     .query(
@@ -421,51 +389,35 @@ impl VaporStore {
                     .first()
                     .and_then(|r| r.get_string(0).parse().ok())
                     .unwrap_or(0);
-                for received in changes {
+                for received in changes.iter().take_while(|_| !full) {
                     let change = &received.change;
                     if change.server_seq <= report.applied.head_watermark_seq {
                         continue;
                     }
-                    let reference = latest_relay;
-                    let (apply, hold) = match reference {
-                        Some(relay) if within(latest_ms(change)?, relay) => {
-                            (Some(change.clone()), None)
-                        }
-                        Some(relay) => match split(conn, change, relay)? {
-                            Some((near, far)) => (Some(near), Some(far)),
-                            None => (None, Some(change.clone())),
-                        },
-                        None => (None, Some(change.clone())),
-                    };
-                    let hold_json = hold
-                        .map(|c| serde_json::to_string(&c).map_err(|e| e.to_string()))
-                        .transpose()?;
-                    if let Some(json) = &hold_json
-                        && (rows + 1 > limits.rows || bytes + json.len() as u64 > limits.bytes)
-                    {
+                    if within(latest_ms(change)?, relay) {
+                        report.applied.head_watermark_seq = change.server_seq;
+                        reserve_stamp(conn, device, bounded_floor(change, now, relay)?)?;
+                        apply_change(conn, fts5_enabled, change, &mut report.applied)?;
+                        continue;
+                    }
+                    let json = serde_json::to_string(change).map_err(|e| e.to_string())?;
+                    if rows + 1 > limits.rows || bytes + json.len() as u64 > limits.bytes {
                         full = true;
                         break;
                     }
                     report.applied.head_watermark_seq = change.server_seq;
-                    if let Some(apply) = apply {
-                        let relay = reference.ok_or("an applied change has a relay time")?;
-                        reserve_stamp(conn, device, bounded_floor(&apply, now, relay)?)?;
-                        apply_change(conn, fts5_enabled, &apply, &mut report.applied)?;
-                    }
-                    if let Some(json) = hold_json {
-                        conn.execute(
-                            "INSERT OR IGNORE INTO _vapor_sync_held(server_seq, relay_received_ms, change_json)
-                             VALUES(?1, ?2, ?3)",
-                            &[
-                                SqlVal::from(change.server_seq),
-                                SqlVal::from(received.relay_received.map_or(0, |r| r.0)),
-                                SqlVal::from(json.as_str()),
-                            ],
-                        )?;
-                        rows += 1;
-                        bytes += json.len() as u64;
-                        report.held += 1;
-                    }
+                    conn.execute(
+                        "INSERT OR IGNORE INTO _vapor_sync_held(server_seq, relay_received_ms, change_json)
+                         VALUES(?1, ?2, ?3)",
+                        &[
+                            SqlVal::from(change.server_seq),
+                            SqlVal::from(received.relay_received.unwrap_or(relay).0),
+                            SqlVal::from(json.as_str()),
+                        ],
+                    )?;
+                    rows += 1;
+                    bytes += json.len() as u64;
+                    report.held += 1;
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO _vapor_meta (key, value) VALUES ('sync_watermark_seq', ?1)",

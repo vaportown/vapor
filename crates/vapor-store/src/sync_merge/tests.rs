@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/sync-merge-v1.json");
 /// The same bytes live in `vaportown/vaportown` at `tests/fixtures/sync-merge-v1.json`, where
 /// they are generated; that repository pins the same digest.
-const FIXTURE_SHA256: &str = "083e1008a000b3dd3d62c6494d12c380ae8b0b9f752eb59ba19cbb0ebeedfc76";
+const FIXTURE_SHA256: &str = "1e334cd36d72eaccce62f906468c91522c2611a9b9629fb29ed4e84a8908f5b4";
 
 fn fixture() -> Json {
     Json::parse(std::str::from_utf8(FIXTURE).unwrap()).unwrap()
@@ -83,7 +83,20 @@ fn numbers_are_read_and_written_as_javascript_does() {
     ] {
         assert_eq!(Json::parse(input).unwrap().to_text(), output, "{input}");
     }
-    for bad in ["01", "1.", ".5", "+1", "1e", "-", "NaN"] {
+    for bad in [
+        "01",
+        "1.",
+        ".5",
+        "+1",
+        "1e",
+        "-",
+        "NaN",
+        r#""\u+041""#,
+        r#""\u-041""#,
+        r#""\u 041""#,
+        r#""\u041""#,
+        r#""\u041 ""#,
+    ] {
         assert!(Json::parse(bad).is_err(), "{bad}");
     }
 }
