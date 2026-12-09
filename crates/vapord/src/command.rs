@@ -332,6 +332,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         None
     };
 
+    let state_file = cfg.state.clone();
     let mut state = DaemonState::load_for_host(
         RoutingPolicy::default(),
         cfg.state,
@@ -343,11 +344,20 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));
     }
-    crate::plugin_host::set_local_directory(
-        cfg.plugins_dir
-            .clone()
-            .unwrap_or_else(|| crate::plugins::default_plugins_dir(&home)),
-    );
+    let plugins_dir = cfg
+        .plugins_dir
+        .clone()
+        .unwrap_or_else(|| crate::plugins::default_plugins_dir(&home));
+    let working = std::env::current_dir().ok();
+    crate::plugin_host::set_protected_folders(crate::plugin_host::daemon_folders(
+        &home,
+        working.as_deref(),
+        state_file.as_deref(),
+        cfg.socket.as_deref(),
+        &plugins_dir,
+        state.database_path().as_deref(),
+    ));
+    crate::plugin_host::set_local_directory(plugins_dir);
     if let Some(plugins_dir) = cfg.plugins_dir {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
     }
