@@ -671,6 +671,33 @@ pub fn sanitize_check_name(name: &str) -> String {
     }
 }
 
+/// Whether `repo` is an `owner/name` the forge accepts: the owner is up to 39
+/// ASCII letters, digits, and `-`, the name up to 100 of those with `.` and `_`,
+/// neither starts with `-`, and the name is not `.` or `..`. Nothing that passes
+/// reads as a flag or a path that leaves its folder.
+#[must_use]
+pub fn valid_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && owner.bytes().all(plain)
+        && !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('-')
+        && !matches!(name, "." | "..")
+        && name.bytes().all(|b| plain(b) || b == b'.' || b == b'_')
+}
+
+/// Whether `sha` is a full commit id: 40 or 64 lowercase hex digits.
+#[must_use]
+pub fn valid_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The facet value session records carry for this landing.
 #[must_use]
 pub fn facet(state: &LandingState) -> TaskLanding {
@@ -878,6 +905,56 @@ mod tests {
         Effect::Notify {
             key: key.into(),
             kind,
+        }
+    }
+
+    #[test]
+    fn a_repository_name_and_a_commit_id_never_read_as_a_flag_or_a_path() {
+        for good in [
+            "vaportown/vapor",
+            "vaportown/.github",
+            "a-b/c_d.e",
+            "A/B",
+            "o/n-",
+        ] {
+            assert!(valid_repo(good), "{good}");
+        }
+        let long_owner = format!("{}/n", "o".repeat(40));
+        let long_name = format!("o/{}", "n".repeat(101));
+        for bad in [
+            "",
+            "vapor",
+            "/",
+            "o/",
+            "/n",
+            "o/n/x",
+            "-o/n",
+            "o/-n",
+            "o/.",
+            "o/..",
+            "o_x/n",
+            "o/n n",
+            "o/n;id",
+            "o/$(id)",
+            "o/n\n",
+            "o\u{e9}/n",
+            "o/n?x",
+            "--repo/x",
+            long_owner.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(!valid_repo(bad), "{bad}");
+        }
+        assert!(valid_sha(&"a1".repeat(20)) && valid_sha(&"0f".repeat(32)));
+        for bad in [
+            "",
+            "main",
+            "--admin",
+            &"A1".repeat(20),
+            &"a".repeat(39),
+            &"g".repeat(40),
+        ] {
+            assert!(!valid_sha(bad), "{bad}");
         }
     }
 
