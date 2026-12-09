@@ -354,6 +354,20 @@ fn a_refounding_across_a_fork_returns_what_it_does_not_list() {
     // Only the re-founding is known to be on the way to the new head.
     assert_eq!(fetch.chain.versions().len(), 1);
     assert_eq!(head.epoch_id(), r.started_epoch_id(&g.hash()));
+    // Mac 1 is in the record's freeze, so only the Linux host is frozen at counter 0.
+    assert!(!head.frozen_at_zero().contains(&cast.mac1.id));
+    // The chain keeps the forgotten list across later versions.
+    let later = legacy_off(&r, &cast.phone);
+    let fetch = verify_fetch(
+        &fetch.chain,
+        &[ServedVersion {
+            record: &later.encode(),
+            at: ServedAt(6),
+        }],
+    );
+    assert!(fetch.stopped.is_none(), "{:?}", fetch.stopped);
+    let kept: Vec<&DeviceId> = fetch.chain.forgotten().iter().map(|m| &m.device).collect();
+    assert_eq!(kept, [&cast.linux.id]);
 }
 
 #[test]
@@ -426,8 +440,10 @@ fn the_largest_version_after_any_state_fits_the_record_cap() {
         sig: Signature([0xff; 64]),
     };
     let size = largest.encode().len();
-    // The design's arithmetic bounds this at 273,932 bytes, about half the cap.
-    assert!(size <= 273_932, "{size}");
+    // The largest record the bounds allow (every entry with presence, all eight capabilities,
+    // an adder, and the largest added_at, plus each kind's largest change) is 244,867 bytes,
+    // and the largest next version 245,182: under half the cap.
+    assert!(size <= 245_182, "{size}");
     assert!(size <= MAX_RECORD_BYTES);
     assert!(crate::record::leaves_room(&largest, size));
 }

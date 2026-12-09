@@ -441,7 +441,7 @@ fn a_changed_byte_in_a_signed_record_fails_or_changes_what_is_signed() {
             let replacement = if i % 2 == 0 {
                 byte ^ (1 << ((i / 2) % 8))
             } else {
-                let printable = 0x21 + ((usize::from(byte) + i * 7) % 94) as u8;
+                let printable = 0x20 + ((usize::from(byte) + i * 7) % 95) as u8;
                 if printable == byte {
                     printable + 1
                 } else {
@@ -456,8 +456,8 @@ fn a_changed_byte_in_a_signed_record_fails_or_changes_what_is_signed() {
 }
 
 // The same for every record of the fixture under 8 KB (all but the two large adoptions),
-// every position, and every printable byte (the only bytes that can decode). A few minutes;
-// run by hand when the format changes.
+// every position, and every printable byte, 0x20 to 0x7E (the only bytes that can decode). A
+// few minutes; run by hand when the format changes.
 #[test]
 #[ignore = "exhaustive; run by hand when the record format changes"]
 fn every_printable_byte_at_every_position_of_every_valid_record() {
@@ -466,7 +466,7 @@ fn every_printable_byte_at_every_position_of_every_valid_record() {
         let mut mutated = record.clone();
         for i in 0..record.len() {
             let byte = record[i];
-            for replacement in 0x21u8..=0x7e {
+            for replacement in 0x20u8..=0x7e {
                 if replacement != byte {
                     mutated[i] = replacement;
                     assert_mutant_differs(&original, &mutated);
@@ -477,11 +477,11 @@ fn every_printable_byte_at_every_position_of_every_valid_record() {
     }
 }
 
-// A byte outside the printable ASCII range is never part of a record: whitespace is refused
-// and strings hold only printable ASCII. Checked at every position of the genesis with the
-// space, a control byte, DEL, and a byte that starts a UTF-8 sequence.
+// A control byte, DEL, or a byte that starts a UTF-8 sequence is never part of a record, and
+// a space, which strings admit, is accepted by none of this record's fields and refused as
+// whitespace between tokens. Checked at every position of the genesis.
 #[test]
-fn bytes_outside_printable_ascii_never_decode() {
+fn whitespace_control_and_non_ascii_bytes_never_decode() {
     let record = &picked()[0];
     for i in 0..record.len() {
         for byte in [0x00, 0x09, 0x20, 0x7f, 0xc3] {

@@ -735,27 +735,6 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
     let cosig = nullable(top.take("cosig")?, |value| Signature::read(value, "cosig"))?;
     top.finish()?;
 
-    let is_genesis = matches!(change, Change::Genesis);
-    let is_refound = matches!(change, Change::Refound { .. });
-    if on(Check::GenesisShape) && (is_genesis != parent.is_none() || is_genesis != (v == 1)) {
-        return Err(DecodeError::GenesisShape);
-    }
-    if on(Check::OptionalFields) {
-        if seen.is_some() != is_refound {
-            return Err(DecodeError::Optional("seen"));
-        }
-        if cosig.is_some() && !matches!(change, Change::RecoverySet { .. }) {
-            return Err(DecodeError::Optional("cosig"));
-        }
-        if matches!(signer, Signer::Recovery) != is_refound {
-            return Err(DecodeError::Optional("signer"));
-        }
-    }
-    if let Change::Refound { names, new, .. } = &change
-        && on(Check::RefoundNames)
-    {
-        refound_names_agree(names, new.as_ref(), &members)?;
-    }
     let version = GroupVersion {
         v,
         parent,
@@ -784,48 +763,16 @@ pub const MAX_EPOCH_BYTES: usize = 70_092;
 pub const MAX_CHANGE_BYTES: usize = 34_000;
 
 /// Whether the largest version that could follow this one fits the record cap: this
-/// version's size, less its change and epoch, plus the largest change and epoch. So no
-/// state blocks a later removal, rotation, or re-founding.
+/// version's size, less its change and epoch, plus the largest change and epoch. A redundant
+/// guard: the entry and list bounds already keep every record within them under half the
+/// cap (the largest is about 245 KB, and so is the largest next version), so no record that
+/// passes those bounds reaches it. It stays so a later change to a bound cannot let a state
+/// block a removal, a rotation, or a re-founding unnoticed.
 pub(crate) fn leaves_room(version: &GroupVersion, size: usize) -> bool {
     let change = change_value(&version.change).to_bytes().len();
     let epoch = epoch_value(&version.epoch).to_bytes().len();
     size.saturating_sub(change + epoch) + MAX_EPOCH_BYTES + MAX_CHANGE_BYTES
         <= crate::canon::MAX_RECORD_BYTES
-}
-
-/// Within one re-founding: each named device is listed active, the one new device (if any)
-/// is listed active and came by recovery, and no other device is active. A name whose entry
-/// says `replaced` is refused by name.
-fn refound_names_agree(
-    names: &[DeviceId],
-    new: Option<&DeviceId>,
-    members: &[Member],
-) -> Result<(), DecodeError> {
-    let entry = |id: &DeviceId| members.iter().find(|m| &m.device == id);
-    for name in names {
-        match entry(name) {
-            Some(m) if m.status == Status::Replaced => {
-                return Err(DecodeError::RefoundNamesReplaced);
-            }
-            Some(m) if m.status == Status::Active => {}
-            _ => return Err(DecodeError::RefoundNames),
-        }
-    }
-    if let Some(new) = new {
-        let fits = !names.contains(new)
-            && entry(new).is_some_and(|m| m.status == Status::Active && m.via == Via::Recovery);
-        if !fits {
-            return Err(DecodeError::RefoundNames);
-        }
-    }
-    let active = members
-        .iter()
-        .filter(|m| m.status == Status::Active)
-        .count();
-    if active != names.len() + usize::from(new.is_some()) {
-        return Err(DecodeError::RefoundNames);
-    }
-    Ok(())
 }
 
 fn read_change(value: Value) -> Result<Change, DecodeError> {
@@ -1088,6 +1035,10 @@ fn read_member(value: Value) -> Result<Member, DecodeError> {
         },
     };
     f.finish()?;
+    // An entry's id is the id of its keys, so one id names one pair of keys everywhere.
+    if on(Check::DeviceKeys) && DeviceId::from_keys(&member.sign, &member.boxk) != member.device {
+        return Err(DecodeError::DeviceKeys);
+    }
     Ok(member)
 }
 

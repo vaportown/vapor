@@ -185,7 +185,12 @@ pub(crate) fn carried(parent: &GroupVersion, to: &[&DeviceId]) -> Epoch {
     let mut to = to.to_vec();
     to.sort();
     Epoch {
-        eid: Some(parent.epoch.eid.unwrap_or_else(|| parent.hash())),
+        eid: Some(
+            parent
+                .epoch
+                .eid
+                .unwrap_or_else(|| parent.started_epoch_id(&group_of(parent))),
+        ),
         commit: parent.epoch.commit,
         boxes: to
             .iter()

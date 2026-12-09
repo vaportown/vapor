@@ -61,10 +61,7 @@ pub enum DecodeError {
     NotSorted(&'static str),
     Repeated(&'static str),
     TooMany(&'static str),
-    GenesisShape,
-    Optional(&'static str),
-    RefoundNames,
-    RefoundNamesReplaced,
+    DeviceKeys,
     NotCanonical,
     NoRoom,
 }
@@ -92,10 +89,7 @@ impl DecodeError {
             DecodeError::NotSorted(_) => "not-sorted",
             DecodeError::Repeated(_) => "repeated",
             DecodeError::TooMany(_) => "too-many",
-            DecodeError::GenesisShape => "genesis-shape",
-            DecodeError::Optional(_) => "optional-field",
-            DecodeError::RefoundNames => "refound-names",
-            DecodeError::RefoundNamesReplaced => "refound-names-replaced",
+            DecodeError::DeviceKeys => "device-keys",
             DecodeError::NotCanonical => "not-canonical",
             DecodeError::NoRoom => "no-room",
         }
@@ -113,8 +107,7 @@ impl std::fmt::Display for DecodeError {
             | DecodeError::Value(name)
             | DecodeError::NotSorted(name)
             | DecodeError::Repeated(name)
-            | DecodeError::TooMany(name)
-            | DecodeError::Optional(name) => write!(f, "{}: {name}", self.code()),
+            | DecodeError::TooMany(name) => write!(f, "{}: {name}", self.code()),
             _ => f.write_str(self.code()),
         }
     }

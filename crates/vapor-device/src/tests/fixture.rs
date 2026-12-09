@@ -11,7 +11,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "af4d09101e646cc47ae30392a96951462e729e226f30ca7e71d5b33ef5909259";
+const FIXTURE_SHA256: &str = "dd4143e070edeb01d63e450aef562f28ead01f39ae67315943c0c007eb09c4a7";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -113,6 +113,18 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
     };
     let v4a = adopting(&v3, &c.mac1, &c.linux, "a");
     let v5a = adopting(&v4a, &c.mac1, &c.fresh, "b");
+    // skipped: the device held the rotated chain and accepted the relay's re-founding across
+    // the fork, so it holds no version between the genesis stretch and the re-founding.
+    // forgot: the device held the Linux host; the re-founding it accepted across the fork
+    // does not list it, so the Linux host's id is forgotten.
+    let v5x = refound(
+        &v4o,
+        &v4o,
+        &c.recovery,
+        &[&c.phone.id, &c.mac2.id],
+        None,
+        None,
+    );
 
     let chains = vec![
         Chain {
@@ -150,6 +162,14 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         Chain {
             name: "adopted",
             versions: vec![g.clone(), v2.clone(), v3.clone(), v4a.clone(), v5a.clone()],
+        },
+        Chain {
+            name: "skipped",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4o.clone(), v5f.clone()],
+        },
+        Chain {
+            name: "forgot",
+            versions: vec![g.clone(), v2.clone(), v3.clone(), v4l.clone(), v5x.clone()],
         },
     ];
 
@@ -502,6 +522,178 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             "invalid:recovery-differs",
         );
     }
+    {
+        // Across a fork with `seen` held: made at version 3, which the rotated chain holds,
+        // and put after the removal this device never saw.
+        let held = refound(
+            &v4r,
+            &v3,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        case("refound/across-seen-held", "rotated", text(&held), "valid");
+        let edited = |record: &GroupVersion, id: &DeviceId, edit: &dyn Fn(&mut Member)| {
+            let mut r = record.clone();
+            edit(r.members.iter_mut().find(|m| &m.device == id).unwrap());
+            text(&sign(r, &c.recovery))
+        };
+        // A re-founding never grants a capability, on any path.
+        let grant = |m: &mut Member| m.caps = vec![Cap::AppKeys, Cap::Approves, Cap::RunsSessions];
+        case(
+            "refound/across-seen-held-grants-a-capability",
+            "rotated",
+            edited(&held, &c.mac2.id, &grant),
+            "invalid:members-differ",
+        );
+        case(
+            "refound/across-grants-a-capability",
+            "rotated",
+            edited(&v5f, &c.mac2.id, &grant),
+            "invalid:members-differ",
+        );
+        // Every entry keeps its host, named or not.
+        let moved = |m: &mut Member| m.host = HostId::parse(&format!("host_{:032x}", 7)).unwrap();
+        case(
+            "refound/across-moves-a-named-host",
+            "rotated",
+            edited(&v5f, &c.phone.id, &moved),
+            "invalid:members-differ",
+        );
+        case(
+            "refound/across-moves-an-unnamed-host",
+            "rotated",
+            edited(&v5f, &c.mac1.id, &moved),
+            "invalid:members-differ",
+        );
+        // With `seen` held the freeze is judged against it, across as in order.
+        let mut unfrozen = held.clone();
+        if let Change::Refound { freeze, .. } = &mut unfrozen.change {
+            freeze.clear();
+        }
+        case(
+            "refound/across-seen-held-freeze-left-out",
+            "rotated",
+            text(&sign(unfrozen, &c.recovery)),
+            "invalid:freeze-differs",
+        );
+        // A named device this device holds in no state is not the newcomer: a split.
+        let mut stranger = refound(
+            &v4r,
+            &v4r,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            Some(&c.fresh),
+            None,
+        );
+        if let Change::Refound { names, new, .. } = &mut stranger.change {
+            *names = vec![c.fresh.id.clone(), c.mac2.id.clone(), c.phone.id.clone()];
+            names.sort();
+            *new = None;
+        }
+        if let Some(m) = stranger.members.iter_mut().find(|m| m.device == c.fresh.id) {
+            m.via = Via::Code;
+            m.added_by = Some(c.phone.id.clone());
+        }
+        case(
+            "refound/across-names-a-device-it-never-held",
+            "rotated",
+            text(&sign(stranger, &c.recovery)),
+            "invalid:refound-not-member",
+        );
+        // In order, the freeze is judged against `seen`, not the parent: the Linux host
+        // joined after `seen` and needs no freeze entry; Mac 1, active at `seen` and removed
+        // before the parent, needs one.
+        case(
+            "refound/over-a-device-added-after-seen",
+            "base-linux",
+            text(&refound(
+                &v4l,
+                &v3,
+                &c.recovery,
+                &[&c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "valid",
+        );
+        case(
+            "refound/over-a-removal-after-seen",
+            "removed",
+            text(&refound(
+                &v4r,
+                &v3,
+                &c.recovery,
+                &[&c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "valid",
+        );
+        // In order with `seen` in a stretch this device skipped: `members` is recomputed
+        // from the parent as usual, and only the freeze is relaxed.
+        let skipped = refound(
+            &v5f,
+            &v3,
+            &c.recovery,
+            &[&c.phone.id, &c.mac2.id],
+            None,
+            None,
+        );
+        case("refound/seen-skipped", "skipped", text(&skipped), "valid");
+        let mut erased = skipped.clone();
+        erased.members.retain(|m| m.device != c.mac1.id);
+        erased.epoch = new_epoch(erased.v, &erased.members, false);
+        case(
+            "refound/seen-skipped-erases-an-entry",
+            "skipped",
+            text(&sign(erased, &c.recovery)),
+            "invalid:members-differ",
+        );
+        // A version after a re-founding carries the re-founding's epoch id, which is the
+        // hash of its signature input, not its own hash.
+        case(
+            "refound/next-carries-its-epoch-id",
+            "refounded",
+            text(&legacy_off(&v5f, &c.phone)),
+            "valid",
+        );
+        let mut by_hash = legacy_off(&v5f, &c.phone);
+        by_hash.epoch.eid = Some(v5f.hash());
+        case(
+            "refound/next-carries-its-hash",
+            "refounded",
+            text(&sign(by_hash, &c.phone.key)),
+            "invalid:epoch-carried",
+        );
+        // A forgotten id is never added again, by any kind.
+        case(
+            "add/a-forgotten-device",
+            "forgot",
+            text(&add(
+                &v5x,
+                &c.phone,
+                &c.linux,
+                &[Cap::FullReplica],
+                JoinVia::Code,
+            )),
+            "invalid:device-known",
+        );
+        case(
+            "refound/new-device-forgotten",
+            "forgot",
+            text(&refound(
+                &v5x,
+                &v5x,
+                &c.recovery,
+                &[&c.phone.id],
+                Some(&c.linux),
+                None,
+            )),
+            "invalid:device-known",
+        );
+    }
     case(
         "refound/count-not-higher",
         "removed",
@@ -756,44 +948,44 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         let mut with_parent = g.clone();
         with_parent.parent = Some(Hash([7; 32]));
         case(
-            "decode/genesis-with-parent",
+            "genesis/with-parent",
             "empty",
             text(&sign(with_parent, &c.mac1.key)),
-            "decode:genesis-shape",
+            "invalid:genesis-shape",
         );
         let mut v_one = rotate(&v3, &c.mac1);
         v_one.v = 1;
         case(
-            "decode/version-one-not-genesis",
+            "genesis/version-one-of-another-kind",
             "base",
             text(&sign(v_one, &c.mac1.key)),
-            "decode:genesis-shape",
+            "invalid:genesis-shape",
         );
     }
     {
         let mut seen = rotate(&v3, &c.mac1);
         seen.seen = Some(v3.head());
         case(
-            "decode/seen-on-a-rotation",
+            "form/seen-on-a-rotation",
             "base",
             text(&sign(seen, &c.mac1.key)),
-            "decode:optional-field",
+            "invalid:optional-field",
         );
         let mut cosig = rotate(&v3, &c.mac1);
         cosig.cosig = Some(c.recovery.sign(b"x"));
         case(
-            "decode/cosig-on-a-rotation",
+            "form/cosig-on-a-rotation",
             "base",
             text(&sign(cosig, &c.mac1.key)),
-            "decode:optional-field",
+            "invalid:optional-field",
         );
         let mut by_recovery = rotate(&v3, &c.mac1);
         by_recovery.signer = Signer::Recovery;
         case(
-            "decode/rotation-signed-by-recovery",
+            "form/rotation-signed-by-recovery",
             "base",
             text(&sign(by_recovery, &c.recovery)),
-            "decode:optional-field",
+            "invalid:optional-field",
         );
     }
     {
@@ -811,10 +1003,10 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             names.sort();
         }
         case(
-            "decode/refound-names-a-replaced-id",
+            "form/refound-names-a-replaced-id",
             "replaced",
             text(&sign(r, &c.recovery)),
-            "decode:refound-names-replaced",
+            "invalid:refound-names-replaced",
         );
         // The same name with its entry made active: the record agrees with itself, and the
         // parent says the id was replaced.
@@ -847,10 +1039,10 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             names.retain(|n| n != &c.mac2.id);
         }
         case(
-            "decode/refound-names-disagree-with-members",
+            "form/refound-names-disagree-with-members",
             "removed",
             text(&sign(r, &c.recovery)),
-            "decode:refound-names",
+            "invalid:refound-names",
         );
     }
 
@@ -981,18 +1173,18 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             .unwrap();
         e.boxk = box_key("other");
         case(
-            "add/id-not-from-keys",
+            "decode/add-id-not-from-keys",
             "base",
             text(&sign(wrong, &c.mac1.key)),
-            "invalid:device-keys",
+            "decode:device-keys",
         );
         let mut wrong_g = g.clone();
         wrong_g.members[0].sign = c.mac2.key.public();
         case(
-            "genesis/id-not-from-keys",
+            "decode/genesis-id-not-from-keys",
             "empty",
             text(&sign(wrong_g, &c.mac2.key)),
-            "invalid:device-keys",
+            "decode:device-keys",
         );
     }
     {
@@ -1575,7 +1767,9 @@ pub(crate) fn generate() -> Vec<u8> {
         "A case judges its record after the named chain's last version, as a device fetching it would; with the empty chain it is judged as a genesis.",
         "expect is valid, decode:<reason>, invalid:<reason>, or not-judged:<kind>. not-judged means encoding only, rules not implemented: never valid, never invalid.",
         "The class before the colon (valid, decode, invalid, not-judged) is normative: a second implementation must reach the same class for every case. The reason after it is informative: it names the first check that refused, in the order below, and depends on that order.",
-        "Check order. Decode: size and nesting, text form (whitespace, numbers, strings, key order, trailing bytes), fields and kinds, value forms, list bounds and sets, genesis shape, optional fields, a refound's names against its own members, room for the largest next version, canonical bytes. Verify: kind not judged, extension (v, parent), then a refound's count, place, signature, seen, names, new device, recovery fields, entries, and freeze; other kinds' signer, entitlement, signature, count, recovery fields, the change's own checks, members, freeze, and epoch.",
+        "Classes. decode is the record's form and bounds, judged from its bytes before any chain: canonical text, sizes, list bounds, sets, hex, ids bound to their keys, kinds and fields. invalid is every rule of the kind table and of verification, even one readable from the bytes alone (the genesis shape, which kinds carry seen, cosig, and the recovery signer, a refound's names against its own entries).",
+        "Check order. Decode: size and nesting, text form (whitespace, numbers, strings, key order, trailing bytes), fields and kinds, value forms and each entry's id against its keys, list bounds and sets, room for the largest next version (a redundant guard no record within the bounds reaches), canonical bytes. Verify: kind not judged, form (genesis shape, optional fields, a refound's names), extension (v, parent), then a refound's count, place, signature, seen, names, new device and the forgotten list, recovery fields, entries, and freeze; other kinds' signer, entitlement, signature, count, recovery fields, the change's own checks (a new device against the forgotten list included), members, freeze, and epoch.",
+        "A re-founding verified across a fork may forget entries this device held and does not list, and leaves unnamed, unfrozen active devices frozen at counter 0. Those two lists are outputs this file does not compare; a forgotten id shows in the cases that add it again after such a chain (chain forgot).",
         "hash is SHA-256 of the record's bytes; fingerprint is the head as the Devices screen shows it.",
         "The signature input is \"vapor-group-v1\", the group id (the genesis version's hash; 32 zero bytes in the genesis itself), and the record without sig; a refound also leaves out parent and v. inputs lists example inputs in hex.",
         "Every key in this file was made by the test from a fixed label; none is a key any device uses.",
