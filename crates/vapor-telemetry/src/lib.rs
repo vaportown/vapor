@@ -100,6 +100,51 @@ pub fn process_overrides(all: bool) -> Vec<Override> {
     )
 }
 
+/// A digest of a device token, so a rejected credential can be recognised without
+/// storing the token.
+pub fn token_sha256(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    fsutil::hex(
+        &Sha256::new()
+            .chain_update(b"vapor-telemetry-device-token\0")
+            .chain_update(token.trim().as_bytes())
+            .finalize(),
+    )
+}
+
+/// The digest of the token `cloud.json` holds.
+fn cloud_token_sha256(cloud: &Path) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(cloud).ok()?).ok()?;
+    let token = value.get("token")?.as_str()?;
+    (!token.trim().is_empty()).then(|| token_sha256(token))
+}
+
+/// The user id `cloud.json` holds, unless vapor.town rejected the credential it still
+/// holds. Use this, not [`read_user_id`], for the user events are recorded under.
+pub fn current_user(paths: &Paths) -> Option<String> {
+    let user = read_user_id(&paths.cloud)?;
+    match state::LocalState::load_rejected(&paths.state_dir) {
+        Some(rejected)
+            if cloud_token_sha256(&paths.cloud).as_ref() == Some(&rejected.token_sha256) =>
+        {
+            None
+        }
+        _ => Some(user),
+    }
+}
+
+/// What [`Recorder::device_rejected`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The identity was forgotten: queued events dropped, a new install id.
+    Forgotten,
+    /// Nothing to forget, or this credential was already forgotten.
+    Unchanged,
+    /// `cloud.json` no longer holds the rejected token (a new sign-in, or none), so
+    /// nothing changed; the caller should load the current credential.
+    Stale,
+}
+
 /// The vapor.town user id `cloud.json` holds, when it holds a well-formed one.
 pub fn read_user_id(cloud: &Path) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(cloud).ok()?).ok()?;
@@ -113,13 +158,6 @@ pub fn read_user_id(cloud: &Path) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'));
     ok.then(|| id.to_owned())
-}
-
-/// The user id `cloud.json` holds, unless vapor.town rejected that user's device.
-fn current_user(paths: &Paths) -> Option<String> {
-    let user = read_user_id(&paths.cloud)?;
-    (state::LocalState::load_rejected(&paths.state_dir).as_deref() != Some(user.as_str()))
-        .then_some(user)
 }
 
 struct Inner {
@@ -141,7 +179,10 @@ pub struct Recorder {
 
 impl Recorder {
     /// A recorder for `context`. With no override in force a missing consent file is
-    /// created; with one, nothing is written.
+    /// created. With one, the recorder never creates a file and records nothing; it
+    /// only rewrites files that already exist for privacy steps: a new install id on
+    /// sign-out ([`Recorder::signed_out`]) or device rejection
+    /// ([`Recorder::device_rejected`]).
     pub fn new(context: Context, paths: Paths, overrides: Vec<Override>, debug: bool) -> Self {
         let consent = if overrides.is_empty() {
             consent::load_or_create(&paths.consent)
@@ -312,22 +353,17 @@ impl Recorder {
     /// (`$identify`), then records `account_signed_in` under the user id.
     pub fn signed_in(&self) {
         let mut inner = self.lock();
-        // A new sign-in, even to the same account, ends an earlier rejection.
-        if state::LocalState::load_rejected(&self.paths.state_dir).is_some()
-            && let Some(install) = Self::install_id(&inner)
-            && let Some(_lock) = self.state_lock()
-        {
-            let mut local = state::LocalState::load(&self.paths.state_dir, install);
-            local.rejected_user = None;
-            let _ = local.save(&self.paths.state_dir);
-        }
         inner.user_id = current_user(&self.paths);
         if inner.state != State::On && !self.debug {
             return;
         }
-        let install = Self::install_id(&inner).unwrap_or("unknown").to_owned();
         if let Some(user) = inner.user_id.clone() {
             let _lock = self.state_lock();
+            // vapord may have started a new install id since this process read it.
+            if self.paths.consent.exists() {
+                inner.consent = consent::load(&self.paths.consent);
+            }
+            let install = Self::install_id(&inner).unwrap_or("unknown").to_owned();
             let mut local = state::LocalState::load(&self.paths.state_dir, &install);
             if local.identified.as_deref() != Some(user.as_str()) {
                 self.emit(
@@ -370,33 +406,86 @@ impl Recorder {
         }
     }
 
-    /// After vapor.town rejects this device (a 401, a revoked device, or the account
-    /// deleted from the web or iOS): forgets the telemetry identity. Events queued under
-    /// the user id are dropped, the install id starts over, and nothing links to the
-    /// user again until a new sign-in, even while `cloud.json` still names it. Records
-    /// nothing; repeated rejections of the same user change nothing more.
-    pub fn device_rejected(&self) {
+    /// After vapor.town rejects the device token `token` (HTTP 401: the device was
+    /// revoked or the account deleted): forgets the telemetry identity, but only while
+    /// `cloud.json` still holds that token. Queued events are dropped, the install id
+    /// starts over, and events stay anonymous until `cloud.json` holds another token.
+    /// Records nothing. The check and every write happen under the consent lock; with
+    /// no consent file nothing is written.
+    pub fn device_rejected(&self, token: &str) -> Rejection {
         let mut inner = self.lock();
+        let digest = token_sha256(token);
+        let holds = || cloud_token_sha256(&self.paths.cloud).as_deref() == Some(digest.as_str());
+        if !self.paths.consent.exists() {
+            return if holds() {
+                Rejection::Unchanged
+            } else {
+                Rejection::Stale
+            };
+        }
+        let Some(_lock) = self.state_lock() else {
+            return Rejection::Unchanged;
+        };
+        if !holds() {
+            return Rejection::Stale;
+        }
+        let rejected = state::LocalState::load_rejected(&self.paths.state_dir);
+        if rejected.as_ref().is_some_and(|r| r.token_sha256 == digest) {
+            return Rejection::Unchanged;
+        }
+        inner.consent = consent::load(&self.paths.consent);
         let identified = Self::install_id(&inner)
             .and_then(|install| state::LocalState::load(&self.paths.state_dir, install).identified);
-        let Some(user) = current_user(&self.paths)
-            .or_else(|| inner.user_id.clone())
-            .or(identified)
-        else {
-            return;
+        let Some(user) = read_user_id(&self.paths.cloud).or(identified) else {
+            return Rejection::Unchanged;
         };
         inner.user_id = None;
         spool::clear(&self.paths.state_dir);
-        self.rotate_install_id(&mut inner);
-        // The marker lives next to the consent file's state; with no consent file
-        // (an override in force) nothing is written.
-        if let Some(install) = Self::install_id(&inner)
-            && let Some(_lock) = self.state_lock()
+        if let Ok(Some(consent)) =
+            consent::update_locked(&self.paths.consent, consent::Mode::Existing, |c| {
+                c.rotate();
+                true
+            })
         {
+            inner.consent = Loaded::Found(consent);
+        }
+        inner.state = self.decide(&inner.consent);
+        if let Some(install) = Self::install_id(&inner) {
             let mut local = state::LocalState::load(&self.paths.state_dir, install);
-            local.rejected_user = Some(user);
+            local.rejected = Some(state::Rejected {
+                user,
+                token_sha256: digest,
+            });
             let _ = local.save(&self.paths.state_dir);
         }
+        Rejection::Forgotten
+    }
+
+    /// After vapor.town accepts the device token `token` again: a rejection recorded
+    /// for that token was transient, so the user id applies again.
+    pub fn device_accepted(&self, token: &str) {
+        let mut inner = self.lock();
+        let digest = token_sha256(token);
+        if !state::LocalState::load_rejected(&self.paths.state_dir)
+            .is_some_and(|r| r.token_sha256 == digest)
+        {
+            return;
+        }
+        let Some(_lock) = self.state_lock() else {
+            return;
+        };
+        if let Some(install) = Self::install_id(&inner) {
+            let mut local = state::LocalState::load(&self.paths.state_dir, install);
+            if local
+                .rejected
+                .as_ref()
+                .is_some_and(|r| r.token_sha256 == digest)
+            {
+                local.rejected = None;
+                let _ = local.save(&self.paths.state_dir);
+            }
+        }
+        inner.user_id = current_user(&self.paths);
     }
 
     /// Notes the CLI command this process runs, so a panic can record it.
@@ -771,50 +860,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_rejected_device_forgets_the_user_until_the_next_sign_in() {
-        let dir = temp("rejected");
-        let p = paths(&dir);
-        let r = Recorder::new(context(), p.clone(), vec![], false);
-        r.mark_notice_shown().unwrap();
+    fn sign_in(p: &Paths, token: &str, user: &str) {
         std::fs::write(
             &p.cloud,
-            br#"{"relay_url":"x","token":"t","user_id":"acct_gone"}"#,
+            format!(r#"{{"relay_url":"x","token":"{token}","user_id":"{user}"}}"#),
         )
         .unwrap();
+    }
+
+    fn rejected_daemon(dir: &Path) -> (Paths, Recorder, String) {
+        let p = paths(dir);
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        r.mark_notice_shown().unwrap();
+        sign_in(&p, "tok-old", "acct_gone");
         r.signed_in();
         r.record(Event::AppDailyActive);
         let before = install_id_of(&p);
+        assert_eq!(r.device_rejected("tok-old"), Rejection::Forgotten);
+        assert_ne!(install_id_of(&p), before);
+        assert!(queued(dir).is_empty());
+        (p, r, before)
+    }
 
-        // vapor.town answers 401: queued events under the user id are dropped and the
-        // install id starts over, though cloud.json still names the user.
-        r.device_rejected();
+    #[test]
+    fn a_rejected_device_stays_anonymous_while_cloud_json_holds_its_token() {
+        let dir = temp("rejected");
+        let (p, r, _) = rejected_daemon(&dir);
         let after = install_id_of(&p);
-        assert_ne!(before, after);
-        assert!(queued(&dir).is_empty());
         // A rejection repeated on every reconnect changes nothing more.
-        r.device_rejected();
+        assert_eq!(r.device_rejected("tok-old"), Rejection::Unchanged);
         assert_eq!(install_id_of(&p), after);
-
-        // The daemon rereads its files before each send and stays anonymous.
+        // The daemon rereads its files before each send and stays anonymous, as does
+        // a later process.
         r.refresh();
         r.record(Event::AppDailyActive);
-        let later = Recorder::new(context(), p.clone(), vec![], false);
-        later.record(Event::AppDailyActive);
+        Recorder::new(context(), p.clone(), vec![], false).record(Event::AppDailyActive);
         let events = queued(&dir);
         assert_eq!(events.len(), 2);
         for e in &events {
             assert_eq!(e["distinct_id"].as_str(), Some(after.as_str()));
             assert_eq!(e["properties"]["$process_person_profile"], false);
         }
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(!text.contains("acct_gone") && !text.contains("tok-old"));
+        assert!(
+            !std::fs::read_to_string(dir.join("state/state.json"))
+                .unwrap()
+                .contains("tok-old")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn logout_after_a_rejection_does_not_name_the_rejected_user() {
+        let dir = temp("rejected-logout");
+        let (p, _daemon, _) = rejected_daemon(&dir);
+        // `vapor logout` in another process: the prior user it records under is read
+        // the way the CLI reads it.
+        let cli = Recorder::new(context(), p.clone(), vec![], false);
+        let prior = current_user(&p);
+        assert_eq!(prior, None);
+        std::fs::remove_file(&p.cloud).unwrap();
+        cli.signed_out(prior.as_deref());
+        let events = queued(&dir);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "account_signed_out");
+        assert_eq!(events[0]["properties"]["$process_person_profile"], false);
         assert!(
             !serde_json::to_string(&events)
                 .unwrap()
                 .contains("acct_gone")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // Signing in again, even to the same account, links it once more.
-        r.signed_in();
+    #[test]
+    fn a_stale_rejection_after_a_new_login_changes_nothing() {
+        let dir = temp("rejected-stale");
+        let p = paths(&dir);
+        let daemon = Recorder::new(context(), p.clone(), vec![], false);
+        daemon.mark_notice_shown().unwrap();
+        sign_in(&p, "tok-old", "acct_one");
+        daemon.signed_in();
+        let _ = queued(&dir);
+        // `vapor login` writes a new token and links it while vapord still holds the
+        // old one in memory.
+        let cli = Recorder::new(context(), p.clone(), vec![], false);
+        sign_in(&p, "tok-new", "acct_one");
+        cli.signed_in();
+        let install = install_id_of(&p);
+        // vapord's next reconnect with the old token gets a 401.
+        assert_eq!(daemon.device_rejected("tok-old"), Rejection::Stale);
+        assert_eq!(install_id_of(&p), install);
+        assert!(state::LocalState::load_rejected(&p.state_dir).is_none());
+        let names: Vec<_> = queued(&dir).iter().map(|e| e["event"].clone()).collect();
+        assert_eq!(names, ["account_signed_in"]);
+        daemon.refresh();
+        daemon.record(Event::AppDailyActive);
+        assert_eq!(queued(&dir)[0]["distinct_id"], "acct_one");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_login_after_a_rejection_links_the_user_again() {
+        let dir = temp("rejected-relogin");
+        let (p, _daemon, _) = rejected_daemon(&dir);
+        let after = install_id_of(&p);
+        let cli = Recorder::new(context(), p.clone(), vec![], false);
+        sign_in(&p, "tok-new", "acct_gone");
+        cli.signed_in();
         let events = queued(&dir);
         assert_eq!(events[0]["event"], "$identify");
         assert_eq!(events[0]["distinct_id"], "acct_gone");
@@ -826,11 +980,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rejection_without_a_user_or_consent_file_writes_nothing() {
+    fn a_successful_handshake_clears_the_rejection() {
+        let dir = temp("rejected-accepted");
+        let (p, r, _) = rejected_daemon(&dir);
+        r.device_accepted("tok-other");
+        assert!(state::LocalState::load_rejected(&p.state_dir).is_some());
+        r.device_accepted("tok-old");
+        assert!(state::LocalState::load_rejected(&p.state_dir).is_none());
+        r.record(Event::AppDailyActive);
+        assert_eq!(queued(&dir)[0]["distinct_id"], "acct_gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejection_without_a_consent_file_writes_nothing() {
         let dir = temp("rejected-none");
-        let r = Recorder::new(context(), paths(&dir), vec![Override::DoNotTrack], false);
-        r.device_rejected();
-        assert!(!dir.join("config").exists());
+        let p = paths(&dir);
+        let r = Recorder::new(context(), p.clone(), vec![Override::DoNotTrack], false);
+        assert_eq!(r.device_rejected("tok"), Rejection::Stale);
+        std::fs::create_dir_all(p.cloud.parent().unwrap()).unwrap();
+        sign_in(&p, "tok", "acct_x");
+        assert_eq!(r.device_rejected("tok"), Rejection::Unchanged);
+        assert!(!p.consent.exists());
+        assert!(!dir.join("config/telemetry.lock").exists());
         assert!(!dir.join("state").exists());
         let _ = std::fs::remove_dir_all(dir);
     }

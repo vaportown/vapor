@@ -283,6 +283,8 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
         None
     };
 
+    // Whether the relay token came from cloud.json, which a later `vapor login` rewrites.
+    let mut token_from_cloud = false;
     let relay_config = if relay_requested {
         let relay_url = cfg
             .relay_url
@@ -291,6 +293,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
             .filter(|url| !url.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_RELAY_URL.to_string());
         let origin = crate::relay::http_to_ws_origin(&relay_url)?;
+        token_from_cloud = cfg.relay_token.is_none() && env_relay_token.is_none();
         let token = cfg
             .relay_token
             .or(env_relay_token)
@@ -531,11 +534,15 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
         None
     };
 
+    let cloud_json = token_from_cloud
+        .then(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")))
+        .flatten()
+        .map(|home| crate::relay::cloud_config_path(&PathBuf::from(home)));
     let relay_handle = relay_config.map(|relay_cfg| {
         let state_clone = state.clone();
         let rx = shutdown_rx.clone();
         crate::spawn_background(async move {
-            run_relay_agent(relay_cfg, state_clone, rx).await;
+            run_relay_agent(relay_cfg, state_clone, rx, cloud_json).await;
         })
     });
 

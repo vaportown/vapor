@@ -87,11 +87,20 @@ pub(crate) fn note_pool_event(event: &PoolEvent) {
     }
 }
 
-/// vapor.town rejected this device's credentials: telemetry forgets the user id, so
-/// events stop arriving under a revoked device or a deleted account.
-pub(crate) fn device_rejected() {
+/// vapor.town rejected the device token `token`: while `cloud.json` still holds it,
+/// telemetry forgets the user id, so events stop arriving under a revoked device or a
+/// deleted account.
+pub(crate) fn device_rejected(token: &str) {
     if let Some(recorder) = telemetry::global() {
-        recorder.device_rejected();
+        recorder.device_rejected(token);
+    }
+}
+
+/// vapor.town accepted the device token `token`: an earlier rejection of it was
+/// transient.
+pub(crate) fn device_accepted(token: &str) {
+    if let Some(recorder) = telemetry::global() {
+        recorder.device_accepted(token);
     }
 }
 

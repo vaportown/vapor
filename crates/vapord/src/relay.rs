@@ -209,8 +209,8 @@ struct RpcResponseMessage<T> {
 pub enum RelaySessionOutcome {
     Shutdown,
     PaymentRequired,
-    /// vapor.town refused the device credentials (HTTP 401 or 403): the device was
-    /// revoked or the account deleted.
+    /// vapor.town refused the device token (HTTP 401): the device was revoked or the
+    /// account deleted. A 403 means a host mismatch or an edge refusal, not this.
     Rejected,
     Disconnected(String),
 }
@@ -220,7 +220,39 @@ pub enum RelaySessionOutcome {
 pub async fn run_relay_agent(
     cfg: RelayConfig,
     state: DaemonState,
+    shutdown_rx: watch::Receiver<bool>,
+    cloud_json: Option<PathBuf>,
+) {
+    run_relay_agent_with(
+        cfg,
+        state,
+        shutdown_rx,
+        cloud_json,
+        &crate::telemetry::device_rejected,
+    )
+    .await;
+}
+
+/// The token `cloud_json` now holds for the same relay and host as `cfg`, when it
+/// differs from the one `cfg` holds: a `vapor login` since vapord started.
+fn reloaded_token(cfg: &RelayConfig, cloud_json: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(cloud_json).ok()?;
+    let saved = serde_json::from_str::<CloudConfig>(&raw).ok()?;
+    let token = saved.token.trim();
+    let same_relay =
+        http_to_ws_origin(&saved.relay_url).ok() == http_to_ws_origin(&cfg.relay_url).ok();
+    let same_host = saved.host_id.as_deref().is_none_or(|h| h == cfg.host_id);
+    (same_relay && same_host && !token.is_empty() && token != cfg.token).then(|| token.to_owned())
+}
+
+/// [`run_relay_agent`] with the action taken when vapor.town rejects the token
+/// (`cloud_json` is where the token came from, when it came from `cloud.json`).
+async fn run_relay_agent_with(
+    mut cfg: RelayConfig,
+    state: DaemonState,
     mut shutdown_rx: watch::Receiver<bool>,
+    cloud_json: Option<PathBuf>,
+    on_rejected: &(dyn Fn(&str) + Sync),
 ) {
     let mut backoff_secs = INITIAL_BACKOFF_SECS;
     let mut logged_payment_required = false;
@@ -247,6 +279,14 @@ pub async fn run_relay_agent(
                 backoff_secs = PAYMENT_REQUIRED_BACKOFF_SECS;
             }
             RelaySessionOutcome::Rejected => {
+                // A sign-in since vapord started left a new token in cloud.json: use it
+                // rather than retry the one vapor.town just refused.
+                if let Some(token) = cloud_json.as_deref().and_then(|p| reloaded_token(&cfg, p)) {
+                    eprintln!("vapord relay: using the device token from a newer sign-in");
+                    cfg.token = token;
+                    backoff_secs = INITIAL_BACKOFF_SECS;
+                    continue;
+                }
                 if !logged_rejected {
                     eprintln!(
                         "vapord relay: vapor.town rejected this device (signed out or account \
@@ -254,7 +294,7 @@ pub async fn run_relay_agent(
                     );
                     logged_rejected = true;
                 }
-                crate::telemetry::device_rejected();
+                on_rejected(&cfg.token);
                 backoff_secs = MAX_BACKOFF_SECS;
             }
             RelaySessionOutcome::Disconnected(reason) => {
@@ -363,7 +403,7 @@ pub async fn run_relay_session(
             Ok(Err(WsError::Http(resp))) if resp.status().as_u16() == 402 => {
                 return RelaySessionOutcome::PaymentRequired;
             }
-            Ok(Err(WsError::Http(resp))) if matches!(resp.status().as_u16(), 401 | 403) => {
+            Ok(Err(WsError::Http(resp))) if resp.status().as_u16() == 401 => {
                 return RelaySessionOutcome::Rejected;
             }
             Ok(Err(err))=>return RelaySessionOutcome::Disconnected(format!("connect failed: {err}")),
@@ -377,6 +417,7 @@ pub async fn run_relay_session(
     };
 
     eprintln!("vapord relay: connected to {}", cfg.relay_url);
+    crate::telemetry::device_accepted(&cfg.token);
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -1232,31 +1273,130 @@ mod tests {
         server_handle.abort();
     }
 
+    async fn serve(router: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, handle)
+    }
+
+    fn test_cfg(addr: std::net::SocketAddr, token: &str) -> RelayConfig {
+        RelayConfig {
+            relay_url: format!("http://{addr}"),
+            token: token.to_string(),
+            host_id: "h1".to_string(),
+            host_name: "h1".to_string(),
+        }
+    }
+
     #[tokio::test]
-    async fn relay_reports_a_rejected_device_on_http_401_and_403() {
-        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+    async fn relay_reports_a_rejected_device_on_401_only() {
+        for (status, rejected) in [
+            (StatusCode::UNAUTHORIZED, true),
+            (StatusCode::FORBIDDEN, false),
+        ] {
             let mock = Router::new().route(
                 "/api/relay/agent/ws",
-                get(move || async move { (status, "device revoked").into_response() }),
+                get(move || async move { (status, "refused").into_response() }),
             );
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server_handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, mock).await;
-            });
-
+            let (addr, server_handle) = serve(mock).await;
             let state = DaemonState::new(RoutingPolicy::default(), None, None);
             let (_tx, mut rx) = watch::channel(false);
-            let cfg = RelayConfig {
-                relay_url: format!("http://{addr}"),
-                token: "tok".to_string(),
-                host_id: "h1".to_string(),
-                host_name: "h1".to_string(),
-            };
-
-            let outcome = run_relay_session(&cfg, &state, &mut rx).await;
-            assert_eq!(outcome, RelaySessionOutcome::Rejected, "{status}");
+            let outcome = run_relay_session(&test_cfg(addr, "tok"), &state, &mut rx).await;
+            assert_eq!(
+                outcome == RelaySessionOutcome::Rejected,
+                rejected,
+                "{status}"
+            );
             server_handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn the_agent_reports_a_rejected_token() {
+        let mock = Router::new().route(
+            "/api/relay/agent/ws",
+            get(|| async { (StatusCode::UNAUTHORIZED, "revoked").into_response() }),
+        );
+        let (addr, server_handle) = serve(mock).await;
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let (tx, rx) = watch::channel(false);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_rejected = |token: &str| {
+            seen.lock().unwrap().push(token.to_owned());
+            let _ = tx.send(true);
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_relay_agent_with(test_cfg(addr, "tok-old"), state, rx, None, &on_rejected),
+        )
+        .await
+        .expect("the agent stops");
+        assert_eq!(*seen.lock().unwrap(), ["tok-old"]);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn the_agent_switches_to_the_token_of_a_newer_sign_in() {
+        let (tx, rx) = watch::channel(false);
+        let tx = std::sync::Arc::new(tx);
+        let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mock = {
+            let tx = tx.clone();
+            let presented = presented.clone();
+            Router::new().route(
+                "/api/relay/agent/ws",
+                get(move |headers: axum::http::HeaderMap| {
+                    let tx = tx.clone();
+                    let presented = presented.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        presented.lock().unwrap().push(auth.clone());
+                        if auth == "Bearer tok-new" {
+                            let _ = tx.send(true);
+                            return (StatusCode::PAYMENT_REQUIRED, "stop").into_response();
+                        }
+                        (StatusCode::UNAUTHORIZED, "revoked").into_response()
+                    }
+                }),
+            )
+        };
+        let (addr, server_handle) = serve(mock).await;
+        let dir = std::env::temp_dir().join(format!("vapord-relay-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cloud_json = dir.join("cloud.json");
+        std::fs::write(
+            &cloud_json,
+            format!(r#"{{"relay_url":"http://{addr}","token":"tok-new","host_id":"h1"}}"#),
+        )
+        .unwrap();
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let rejected = std::sync::Mutex::new(0);
+        let on_rejected = |_: &str| *rejected.lock().unwrap() += 1;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_relay_agent_with(
+                test_cfg(addr, "tok-old"),
+                state,
+                rx,
+                Some(cloud_json),
+                &on_rejected,
+            ),
+        )
+        .await
+        .expect("the agent stops");
+        assert_eq!(*rejected.lock().unwrap(), 0);
+        assert_eq!(
+            *presented.lock().unwrap(),
+            ["Bearer tok-old", "Bearer tok-new"]
+        );
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
