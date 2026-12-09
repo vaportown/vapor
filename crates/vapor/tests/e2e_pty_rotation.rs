@@ -1795,8 +1795,6 @@ mod unix_e2e {
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)],
             "the outcome is reported, and reported again when the message comes back"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The client draws the typed message and, in the same write, a dialog over it that
@@ -1847,8 +1845,6 @@ mod unix_e2e {
             ],
             "the message was typed and never submitted"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A writer for the host terminal that fails once the client prints `GONE`, as a
@@ -1936,8 +1932,6 @@ mod unix_e2e {
             })
             .is_err()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A client that takes the first Enter without starting a turn, the message still in
@@ -1975,8 +1969,6 @@ mod unix_e2e {
             settled,
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
