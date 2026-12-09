@@ -250,20 +250,33 @@ fn renewed_credentials_remake_a_lost_allocation() {
 #[test]
 fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_turn() {
     for seed in [41u64, 42] {
-        let link = Link {
+        let lossy = Link {
             delay: Duration::from_millis(20),
             jitter: Duration::from_millis(15),
             loss: 0.03,
             reorder: 0.05,
         };
+        // The channel opens over a link with the same delay and jitter but no loss
+        // or reordering, and the loss and reordering start once it is open. A lost
+        // handshake packet makes the stack retransmit on timers jittered by its own
+        // random source, which the seed does not reach, so a lossy handshake shifts
+        // which later packets the seeded model drops, and the run no longer follows
+        // the seed. Some of those runs left the view relayed over TCP, where nothing
+        // is lost or reordered, past the window. Without loss, every run of a seed
+        // sends the same packets at the same virtual times.
+        let calm = Link {
+            loss: 0.0,
+            reorder: 0.0,
+            ..lossy
+        };
         let topology = nats(NatKind::Symmetric, NatKind::Symmetric);
-        let mut pair = Pair::with(seed, link, Firewall::default(), Policy::Any, topology);
-        // Lost handshake packets (TURN, DTLS, SCTP) retransmit on timers of a
-        // second or more, so the channel can take several seconds to open here.
-        let open = pair.run_until(Duration::from_secs(40), |p| {
+        let mut pair = Pair::with(seed, calm, Firewall::default(), Policy::Any, topology);
+        let open = pair.run_until(Duration::from_secs(15), |p| {
             p.channel_open && p.viewer_channel_open && p.rungs.last() == Some(&UDP)
         });
         assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
+        pair.net.link = lossy;
+        let dropped_before = pair.net.dropped;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let marker = b"PROBE-TEXT-7f3a";
         let mut sent = Vec::new();
@@ -283,6 +296,10 @@ fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_tur
             pair.to_host.len()
         );
         assert_eq!(pair.to_host, sent, "seed {seed}: data channel bytes differ");
+        assert!(
+            pair.net.dropped > dropped_before,
+            "seed {seed}: no packet was lost while the bytes crossed"
+        );
         let seen = &pair.turn.seen;
         assert!(
             !seen.windows(marker.len()).any(|w| w == marker),

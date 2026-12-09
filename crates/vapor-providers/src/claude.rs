@@ -841,19 +841,45 @@ impl ProviderAdapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::claude_usage::PrivateTempDir;
     use vapor_proto::{AccountId, AccountReadiness};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// A temporary folder for one test, removed when it drops, a failing test
+    /// included. The crate's private temp folder makes a new folder and moves to
+    /// another name when one exists, so a folder left by an earlier process with the
+    /// same id is never reused.
+    struct TempRoot(PrivateTempDir);
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "vapor-claude-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    fn unique_temp_dir() -> TempRoot {
+        TempRoot(PrivateTempDir::create().expect("create temp dir"))
+    }
+
+    #[test]
+    fn a_test_folder_is_new_and_goes_when_the_test_fails() {
+        let (first, second) = (unique_temp_dir(), unique_temp_dir());
+        assert_ne!(first.to_path_buf(), second.to_path_buf());
+        assert_eq!(fs::read_dir(&*first).unwrap().count(), 0);
+        let mut path = None;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let root = unique_temp_dir();
+            fs::write(root.join("leftover"), "x").unwrap();
+            path = Some(root.to_path_buf());
+            std::panic::resume_unwind(Box::new("the test failed"));
+        }));
+        assert!(unwound.is_err());
+        let path = path.unwrap();
+        assert!(!path.exists(), "{} was left behind", path.display());
+        let kept = first.to_path_buf();
+        drop(first);
+        assert!(!kept.exists());
     }
 
     fn claude_account(id: &str, config_dir: Option<&Path>) -> AccountRecord {
@@ -1004,7 +1030,7 @@ mod tests {
 
     #[test]
     fn the_signed_in_email_is_the_profiles_own() {
-        let root = unique_temp_dir("signed-in");
+        let root = unique_temp_dir();
         let (profile, home) = (root.join("profile"), root.join("home"));
         fs::create_dir_all(&profile).unwrap();
         fs::create_dir_all(&home).unwrap();
@@ -1042,7 +1068,7 @@ mod tests {
 
     #[test]
     fn the_copied_conversation_is_the_one_new_transcript_owned_by_login() {
-        let root = unique_temp_dir("copied");
+        let root = unique_temp_dir();
         let (cwd, original) = ("/w/p", "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab");
         let branch = "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab";
         let since = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5_000);
@@ -1131,7 +1157,7 @@ mod tests {
 
     #[test]
     fn placing_a_conversation_copies_it_to_the_leased_account() {
-        let root = unique_temp_dir("place-copy");
+        let root = unique_temp_dir();
         let (src, dst, cwd, id) = (
             root.join("a"),
             root.join("b"),
@@ -1157,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_placement_is_taken_back_only_while_nobody_changed_it() {
-        let root = unique_temp_dir("place-undo");
+        let root = unique_temp_dir();
         let (src, dst, cwd, id) = (
             root.join("a"),
             root.join("b"),
@@ -1181,7 +1207,7 @@ mod tests {
         assert!(placed.moved_aside.as_ref().unwrap().is_file());
 
         // Same length, other bytes, same time: still a change.
-        let root = unique_temp_dir("place-undo-bytes");
+        let root = unique_temp_dir();
         let (src, dst) = (root.join("a"), root.join("b"));
         write_at(&conversation_path(&src, cwd, id), "aaaa\n", 3_000);
         let placed = place_conversation(&src, &dst, cwd, id, 1).unwrap();
@@ -1198,7 +1224,7 @@ mod tests {
 
         // Something appeared where the older copy goes back: it stays, and so does the
         // older copy.
-        let root = unique_temp_dir("place-undo-taken");
+        let root = unique_temp_dir();
         let (src, dst) = (root.join("a"), root.join("b"));
         write_at(&conversation_path(&src, cwd, id), "new\n", 3_000);
         write_at(&conversation_path(&dst, cwd, id), "old\n", 1_000);
@@ -1211,7 +1237,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&aside).unwrap(), "old\n");
 
         // The source is gone: the placed copy is the last one, and stays.
-        let root = unique_temp_dir("place-undo-source");
+        let root = unique_temp_dir();
         let (src, dst) = (root.join("a"), root.join("b"));
         write_at(&conversation_path(&src, cwd, id), "only\n", 3_000);
         let placed = place_conversation(&src, &dst, cwd, id, 5).unwrap();
@@ -1220,7 +1246,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&placed.path).unwrap(), "only\n");
 
         // The moved-aside copy went missing: nothing is removed.
-        let root = unique_temp_dir("place-undo-aside");
+        let root = unique_temp_dir();
         let (src, dst) = (root.join("a"), root.join("b"));
         write_at(&conversation_path(&src, cwd, id), "new\n", 3_000);
         write_at(&conversation_path(&dst, cwd, id), "old\n", 1_000);
@@ -1232,7 +1258,7 @@ mod tests {
 
     #[test]
     fn only_an_unused_copy_of_the_original_is_removed() {
-        let root = unique_temp_dir("copy-remove");
+        let root = unique_temp_dir();
         let (cwd, original, copy) = (
             "/w/p",
             "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
@@ -1307,7 +1333,7 @@ mod tests {
 
     #[test]
     fn placing_a_conversation_never_loses_a_copy_the_target_already_has() {
-        let root = unique_temp_dir("place-keep");
+        let root = unique_temp_dir();
         let (src, dst, cwd, id) = (
             root.join("a"),
             root.join("b"),
@@ -1329,7 +1355,7 @@ mod tests {
 
     #[test]
     fn placing_a_conversation_refuses_unknown_and_unsafe_ids() {
-        let root = unique_temp_dir("place-refuse");
+        let root = unique_temp_dir();
         let (src, dst) = (root.join("a"), root.join("b"));
         let missing = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
         assert!(place_conversation(&src, &dst, "/w/p", missing, 1).is_err());
@@ -1385,10 +1411,7 @@ mod tests {
 
     #[test]
     fn workflow_approval_honors_explicit_settings_and_the_prompt_separator() {
-        let dir = std::env::temp_dir().join(format!(
-            "vapor-claude-workflow-{:032x}",
-            rand::random::<u128>()
-        ));
+        let dir = unique_temp_dir();
         fs::create_dir_all(dir.join(".claude")).unwrap();
         let account = AccountRecord {
             facets: Default::default(),
@@ -1451,7 +1474,6 @@ mod tests {
         );
         fs::write(dir.join("settings.json"), "{not json").unwrap();
         assert!(args(&[]).is_empty());
-        let _ = fs::remove_dir_all(dir);
     }
     #[test]
     fn build_spawn_spec_rejects_wrong_provider() {
@@ -1467,7 +1489,7 @@ mod tests {
 
     #[test]
     fn build_handoff_stages_transcript_writes_json_and_builds_prompt() {
-        let dir = unique_temp_dir("handoff");
+        let dir = unique_temp_dir();
         let src_cfg = dir.join("src-claude");
         let handoff_dir = dir.join("handoffs");
         let cwd = "/Users/dev/src/vapor";
@@ -1515,7 +1537,5 @@ mod tests {
         let decoded: HandoffBundle =
             serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(decoded, bundle);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
