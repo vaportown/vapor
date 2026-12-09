@@ -4,6 +4,7 @@
 mod support;
 
 mod event_log;
+mod landings;
 mod reports;
 mod triggers;
 
@@ -639,7 +640,7 @@ async fn plugins_list_and_test_endpoints() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let manifest = format!(
-        "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
+        "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
         script.display()
     );
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
@@ -711,7 +712,7 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"./observe.sh\"]\n";
+    let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"observe.sh\"]\n";
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
 
     let registry = PluginRegistry::load_from_dir(dir.path());
@@ -933,7 +934,7 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let manifest = format!(
-        "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"{}\"]\n",
+        "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
         script.display()
     );
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
@@ -1695,6 +1696,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {
+        native_session_id: None,
         pid: 9876,
         host_id: Some(attach_host),
         session_id: SessionId("sess-task-1".into()),
@@ -1852,6 +1854,7 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
 
     let here = state.host_id().clone();
     let adopt = |session: &str, pid: u32| AdoptSessionRequest {
+        native_session_id: None,
         pid,
         host_id: Some(here.clone()),
         session_id: SessionId(session.into()),
@@ -2000,6 +2003,7 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
     let (addr, handle) = spawn_test_server(state.clone()).await;
     let here = state.host_id().clone();
     let adopt = |session: &str, pid: u32, block: &str| AdoptSessionRequest {
+        native_session_id: None,
         pid,
         host_id: Some(here.clone()),
         session_id: SessionId(session.into()),
@@ -2120,6 +2124,7 @@ async fn a_pid_taken_over_by_a_newer_process_is_settled_when_the_daemon_starts()
     let here = state.host_id().clone();
     let session = SessionId("sess-before-reboot".into());
     let request = AdoptSessionRequest {
+        native_session_id: None,
         // This test process stands in for whatever now holds the wrapper's old number.
         pid: std::process::id(),
         host_id: Some(here),
@@ -2420,7 +2425,7 @@ async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing
 name = "smart-router"
 mode = "hook"
 capabilities = ["route_dispatch"]
-command = ["{}"]
+command = ["/bin/sh", "{}"]
 timeout_secs = 5
 "#,
             script_path.display()
@@ -2516,7 +2521,7 @@ async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
 name = "broken-router"
 mode = "hook"
 capabilities = ["route_dispatch"]
-command = ["{}"]
+command = ["/bin/sh", "{}"]
 timeout_secs = 5
 "#,
             script_path.display()
@@ -3102,6 +3107,7 @@ async fn attach(state: &DaemonState, task: &TaskRecord, session: &str) {
         .attach_task(
             &task.id,
             AttachTaskRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
@@ -3487,7 +3493,7 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
     std::fs::write(
         dir.join("plugin.toml"),
         format!(
-            "name = \"{name}\"\ncommand = [\"./run.sh\"]\ntimeout_secs = 5\n{manifest_extra}\n"
+            "name = \"{name}\"\ncommand = [\"/bin/sh\", \"run.sh\"]\ntimeout_secs = 5\n{manifest_extra}\n"
         ),
     )
     .unwrap();
@@ -4087,4 +4093,187 @@ fn a_black_box_installer_replaces_paths_without_rewriting_a_running_daemon() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A pid no process holds: a child that already exited and was reaped.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+#[tokio::test]
+async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
+    let (state, dir) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
+    // A rule that would move or switch any session mentioning "Resume" cannot move one.
+    let config = dir.join("home").join(".config").join("vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("routing.toml"),
+        "[[rules]]\nprompt_contains = [\"Resume\"]\nset_provider = \"codex\"\nset_cwd = \"/tmp\"\n",
+    )
+    .unwrap();
+    let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
+    let lost = state
+        .dispatch_task(dispatch_req("train the model"))
+        .await
+        .unwrap()
+        .task;
+    let plain = state
+        .dispatch_task(dispatch_req("no conversation reported"))
+        .await
+        .unwrap()
+        .task;
+    for (task, native) in [(&lost, Some(conversation)), (&plain, None)] {
+        state
+            .attach_task(
+                &task.id,
+                AttachTaskRequest {
+                    native_session_id: native.map(str::to_owned),
+                    pid: dead_pid(),
+                    host_id: Some(state.host_id().clone()),
+                    session_id: SessionId(format!("sess-{}", task.id)),
+                    account_id: AccountId("claude:work".into()),
+                    rex_block: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("task exists");
+    }
+
+    // The machine went down: both wrappers are gone.
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 2);
+    let failed = state.get_task(&lost.id).unwrap();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert_eq!(failed.resumable_conversation(), Some(conversation));
+    assert!(failed.headline.contains("vapor sessions resume"));
+    assert_eq!(
+        state.get_task(&plain.id).unwrap().headline,
+        "Session ended unexpectedly"
+    );
+
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{}/resume", lost.id);
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let resumed = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
+        .unwrap()
+        .task;
+    assert_eq!(
+        resumed.id,
+        format!("{}-resume-{}", lost.id, failed.updated_at_secs)
+    );
+    assert_eq!(resumed.provider, ProviderKind::Claude);
+    assert_eq!(resumed.cwd, failed.cwd);
+    assert_eq!(
+        resumed.facets[vapor_proto::RESUME_FACET],
+        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work"})
+    );
+    assert_eq!(
+        resumed.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
+        conversation,
+        "a resume that never starts can itself be resumed"
+    );
+    assert_eq!(
+        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
+        state.get_task(&resumed.id)
+    );
+    let settled = state.get_task(&lost.id).unwrap();
+    assert_eq!(settled.state, TaskState::Exited);
+    assert_eq!(settled.headline, format!("Resumed as {}", resumed.id));
+
+    // Asking again answers with the same session; one without a conversation is refused.
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
+    assert_eq!(again.task.id, resumed.id);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/resume", plain.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+    let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/resume", None).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        state
+            .list_tasks()
+            .iter()
+            .filter(|t| t.id.contains("-resume-"))
+            .count(),
+        1,
+        "one resumed session"
+    );
+
+    // The resumed session's wrapper could not start: it can be resumed in turn.
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/launch-failed", resumed.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+    let stalled = state.get_task(&resumed.id).unwrap();
+    assert_eq!(stalled.state, TaskState::Failed);
+    assert_eq!(stalled.resumable_conversation(), Some(conversation));
+    assert!(
+        stalled.headline.contains("Could not resume"),
+        "{}",
+        stalled.headline
+    );
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/resume", resumed.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let retried = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
+        .unwrap()
+        .task;
+    assert_eq!(
+        retried.id,
+        format!("{}-resume-{}", lost.id, stalled.updated_at_secs)
+    );
+
+    // A session that ended on its own with an error was not lost.
+    let ended = state
+        .dispatch_task(dispatch_req("exits with an error"))
+        .await
+        .unwrap()
+        .task;
+    state
+        .attach_task(
+            &ended.id,
+            AttachTaskRequest {
+                native_session_id: Some(conversation.into()),
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("sess-ended".into()),
+                account_id: AccountId("claude:work".into()),
+                rex_block: None,
+            },
+        )
+        .await
+        .unwrap();
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("sess-ended".into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/tmp".into(),
+        exit_code: 1,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+    let ended = state.get_task(&ended.id).unwrap();
+    assert_eq!(ended.state, TaskState::Failed);
+    assert_eq!(ended.resumable_conversation(), None);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
 }

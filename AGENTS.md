@@ -54,6 +54,7 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 | **`vapor-tui`** | Headless `ratatui::TestBackend` snapshots + **`proptest` PBT** (resize, fuzz, and key-sequence crash freedom, Kitty APC chunking, OSC 8 safety) + **DST chaos snapshots** in `vapor-sim` | **No TLA+, Lean 4, or Kani** (high-velocity visual UI; CBMC chokes on floats and UI crates) |
 | **`vapord`** | Loopback HTTP/WS + Unix-socket integration tests + `PoolLedger::verify_invariants()` + `vapor-plugin-host` tests | Lean 4, Kani |
 | **`vapor`** | CLI parser unit tests + live-PTY end-to-end swap tests (`portable-pty` + mock CLIs) | Lean 4, Kani |
+| **`vapor-view`** | Seeded network simulation in virtual time (`tests/simulation.rs`, with a loopback TURN server and NAT models) + **`proptest` PBT** on every parser + the wire fixture `fixtures/view-v1.json`. The WebRTC peer simulations, the TURN client's server-input PBT over UDP, TCP, and TLS, and `view_loopback_ms_p50` live in the test-only crate `vapor-view-peers`: macOS runs them with the system crypto; Linux runs them with test-only crypto in their own job (`scripts/check-view-peers.sh`, budget `view_peer_tests_ms`), and the timed workspace run excludes the crate | TLA+, Lean 4, Kani |
 | **`vapor-sim`** | Seeded DST (`FaultConfig::aggressive()`, determinism check, and `specs/validate_trace.py` trace validation against TLA+) | None |
 
 ---

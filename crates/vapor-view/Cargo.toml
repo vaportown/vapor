@@ -1,0 +1,33 @@
+[package]
+name = "vapor-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The transport of a remote browser view, without I/O: the signalling wire types,
+# flow control, the WebRTC peer, the TURN client, and the transport ladder. Callers
+# own every socket and every clock reading; this crate takes time and datagrams as
+# inputs and returns the datagrams to send.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+str0m = { version = "=0.26.0", default-features = false }
+turn-client-proto = { version = "=0.8.0", default-features = false, features = ["std"] }
+
+# WebRTC's DTLS and SRTP use the system's CryptoKit, CommonCrypto, and Security
+# frameworks on Apple platforms, the only targets the peer ships on. Other targets
+# build the peer but have no crypto provider to give it; the peer tests in
+# `vapor-view-peers` use a test-only one there. See EVALUATION.md.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m-apple-crypto = { version = "=0.7.0" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+turn-server-proto = { version = "=0.8.0", default-features = false, features = ["std"] }
+turn-server-rustls = { version = "=0.2.0" }

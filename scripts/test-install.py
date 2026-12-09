@@ -51,9 +51,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
     # Release archives ship stripped binaries. Exercise the real executable and
     # its leases while avoiding repeated packaging of test-only symbol tables.
     shipped_daemon = payload / "vapord"
-    shutil.copy2(daemon_binary, shipped_daemon)
     if sys.platform.startswith("linux") and cli_binary is None:
-        subprocess.run(["strip", "--strip-all", str(shipped_daemon)], check=True)
+        # Strip straight into the payload: a copy of the debug binary first cost a
+        # read and a write of all its symbol tables.
+        subprocess.run(["strip", "--strip-all", "-o", str(shipped_daemon), str(daemon_binary)], check=True)
+        shipped_daemon.chmod(0o755)
+    else:
+        shutil.copy2(daemon_binary, shipped_daemon)
     shutil.copy2(shipped_daemon, installed / "vapord")
     executable(installed / "vapor", "#!/bin/sh\nprintf 'previous CLI\\n'\n")
     if cli_binary:
@@ -62,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary.with_name("vapor-plugin-host"), payload / "vapor-plugin-host")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.2.0"
+    companion = "vapor-trail-0.3.0"
     (payload / companion).write_bytes(b"fixture companion")
     expected_names = {"vapor", "vapord", companion, ".vapor-install.user-owned"}
     if cli_binary:
@@ -81,7 +85,7 @@ archive = payload / name
 # Stored gzip still exercises real extraction and checksums; release
 # compression ratio is not part of this inode/state regression.
 with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.2.0"):
+    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.0"):
         if (payload / binary).exists():
             package.add(payload / binary, arcname=f"{directory}/{binary}")
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()

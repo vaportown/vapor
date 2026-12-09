@@ -1,0 +1,141 @@
+{
+  "challenge_request": {
+    "viewer": "dev_ios_4f2",
+    "target": {
+      "kind": "handoff",
+      "id": "hr_9c1"
+    },
+    "action": "open"
+  },
+  "challenge_answer": {
+    "view": "rv_01JEQ2",
+    "challenge": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "expires_in_ms": 60000
+  },
+  "open_request": {
+    "view": "rv_01JEQ2",
+    "seq": 1,
+    "sent_ms": 1000000,
+    "body": {
+      "kind": "open",
+      "challenge": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "proof": {
+        "view_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ",
+        "time_ms": 1000000,
+        "sig": "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA"
+      },
+      "mode": "control",
+      "viewport": {
+        "w": 402,
+        "h": 760,
+        "scale": 2
+      },
+      "offer": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 6B:8B:13:F8:2C:A4:B1:93:0E:62:B9:1C:42:9C:3A:61:5A:63:DC:3D:A1:73:F0:0D:5E:11:27:7A:8A:62:9A:C9\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtpmap:96 H264/90000\r\na=candidate:1 1 udp 2130706175 10.2.0.2 5000 typ host\r\n"
+    }
+  },
+  "open_signed": {
+    "payload": "eyJ2aWV3IjoicnZfMDFKRVEyIiwic2VxIjoxLCJzZW50X21zIjoxMDAwMDAwLCJib2R5Ijp7ImtpbmQiOiJvcGVuIiwiY2hhbGxlbmdlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsInByb29mIjp7InZpZXdfa2V5IjoiQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRIiwidGltZV9tcyI6MTAwMDAwMCwic2lnIjoiTURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNQSJ9LCJtb2RlIjoiY29udHJvbCIsInZpZXdwb3J0Ijp7InciOjQwMiwiaCI6NzYwLCJzY2FsZSI6Mn0sIm9mZmVyIjoidj0wXHJcbm89LSAxIDIgSU4gSVA0IDAuMC4wLjBcclxucz0tXHJcbnQ9MCAwXHJcbmE9Z3JvdXA6QlVORExFIDBcclxuYT1maW5nZXJwcmludDpzaGEtMjU2IDZCOjhCOjEzOkY4OjJDOkE0OkIxOjkzOjBFOjYyOkI5OjFDOjQyOjlDOjNBOjYxOjVBOjYzOkRDOjNEOkExOjczOkYwOjBEOjVFOjExOjI3OjdBOjhBOjYyOjlBOkM5XHJcbm09dmlkZW8gOSBVRFAvVExTL1JUUC9TQVZQRiA5NlxyXG5jPUlOIElQNCAwLjAuMC4wXHJcbmE9bWlkOjBcclxuYT1yZWN2b25seVxyXG5hPXJ0cG1hcDo5NiBIMjY0LzkwMDAwXHJcbmE9Y2FuZGlkYXRlOjEgMSB1ZHAgMjEzMDcwNjE3NSAxMC4yLjAuMiA1MDAwIHR5cCBob3N0XHJcbiJ9fQ",
+    "sig": "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA"
+  },
+  "open_answer": {
+    "view": "rv_01JEQ2",
+    "seq": 1,
+    "body": {
+      "kind": "open",
+      "answer": "v=0\r\n",
+      "host_view_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ",
+      "turn": {
+        "urls": [
+          "turn:turn.test:3478?transport=udp",
+          "turns:turn.test:443?transport=tcp"
+        ],
+        "username": "1700000000:dev_ios_4f2",
+        "credential": "fixture-credential",
+        "ttl_s": 600
+      },
+      "limits": {
+        "idle_ms": 900000,
+        "absolute_ms": 3600000
+      }
+    }
+  },
+  "restart_request": {
+    "view": "rv_01JEQ2",
+    "seq": 2,
+    "sent_ms": 1000200,
+    "body": {
+      "kind": "restart",
+      "offer": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 6B:8B:13:F8:2C:A4:B1:93:0E:62:B9:1C:42:9C:3A:61:5A:63:DC:3D:A1:73:F0:0D:5E:11:27:7A:8A:62:9A:C9\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtpmap:96 H264/90000\r\na=candidate:1 1 udp 2130706175 10.2.0.2 5000 typ host\r\n"
+    }
+  },
+  "take_request": {
+    "view": "rv_01JEQ2",
+    "seq": 5,
+    "sent_ms": 1000500,
+    "body": {
+      "kind": "control",
+      "op": "take",
+      "challenge": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    }
+  },
+  "close_request": {
+    "view": "rv_01JEQ2",
+    "seq": 6,
+    "sent_ms": 1000600,
+    "body": {
+      "kind": "close",
+      "reason": "returned"
+    }
+  },
+  "refused_answer": {
+    "view": "rv_01JEQ2",
+    "seq": 2,
+    "body": {
+      "kind": "refused",
+      "reason": "replayed"
+    }
+  },
+  "offer_fingerprint": "sha-256 6B:8B:13:F8:2C:A4:B1:93:0E:62:B9:1C:42:9C:3A:61:5A:63:DC:3D:A1:73:F0:0D:5E:11:27:7A:8A:62:9A:C9",
+  "offer_fingerprint_sha256": "pzKt2fII4B1V0QTe3Eu1pYeWEU7-1y8QTOSektfRrZA",
+  "presence_statement": "AAAAFnZhcG9yLXZpZXctcHJlc2VuY2UtdjIAAAALZGV2X21hY18xYTIAAAALZGV2X2lvc180ZjIAAAAgAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAEb3BlbgAAAAdjb250cm9sAAAAA3RhYgAAAAJ0NwAAACCnMq3Z8gjgHVXRBN7cS7Wlh5YRTv7XLxBM5J6S19GtkAAAAEEEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAAAAAgAAAAAAA9CQA",
+  "host_open_statement": "AAAAF3ZhcG9yLXZpZXctaG9zdC1vcGVuLXYxAAAAC2Rldl9tYWNfMWEyAAAAC2Rldl9pb3NfNGYyAAAACXJ2XzAxSkVRMgAAACAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHwAAACCnMq3Z8gjgHVXRBN7cS7Wlh5YRTv7XLxBM5J6S19GtkAAAACCnMq3Z8gjgHVXRBN7cS7Wlh5YRTv7XLxBM5J6S19GtkAAAAEEEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAAAAAJ7fQ",
+  "request_signing_bytes": "AAAAFXZhcG9yLXZpZXctcmVxdWVzdC12MQAAAwp7InZpZXciOiJydl8wMUpFUTIiLCJzZXEiOjEsInNlbnRfbXMiOjEwMDAwMDAsImJvZHkiOnsia2luZCI6Im9wZW4iLCJjaGFsbGVuZ2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4IiwicHJvb2YiOnsidmlld19rZXkiOiJCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVEiLCJ0aW1lX21zIjoxMDAwMDAwLCJzaWciOiJNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01BIn0sIm1vZGUiOiJjb250cm9sIiwidmlld3BvcnQiOnsidyI6NDAyLCJoIjo3NjAsInNjYWxlIjoyfSwib2ZmZXIiOiJ2PTBcclxubz0tIDEgMiBJTiBJUDQgMC4wLjAuMFxyXG5zPS1cclxudD0wIDBcclxuYT1ncm91cDpCVU5ETEUgMFxyXG5hPWZpbmdlcnByaW50OnNoYS0yNTYgNkI6OEI6MTM6Rjg6MkM6QTQ6QjE6OTM6MEU6NjI6Qjk6MUM6NDI6OUM6M0E6NjE6NUE6NjM6REM6M0Q6QTE6NzM6RjA6MEQ6NUU6MTE6Mjc6N0E6OEE6NjI6OUE6QzlcclxubT12aWRlbyA5IFVEUC9UTFMvUlRQL1NBVlBGIDk2XHJcbmM9SU4gSVA0IDAuMC4wLjBcclxuYT1taWQ6MFxyXG5hPXJlY3Zvbmx5XHJcbmE9cnRwbWFwOjk2IEgyNjQvOTAwMDBcclxuYT1jYW5kaWRhdGU6MSAxIHVkcCAyMTMwNzA2MTc1IDEwLjIuMC4yIDUwMDAgdHlwIGhvc3RcclxuIn19",
+  "seq_cases": [
+    {
+      "seq": 2,
+      "sent_ms": 1000500,
+      "host_ms": 1005500,
+      "accepted": true
+    },
+    {
+      "seq": 2,
+      "sent_ms": 1000600,
+      "host_ms": 1005600,
+      "accepted": false
+    },
+    {
+      "seq": 4,
+      "sent_ms": 1001000,
+      "host_ms": 1006000,
+      "accepted": true
+    },
+    {
+      "seq": 3,
+      "sent_ms": 1000900,
+      "host_ms": 1006000,
+      "accepted": false
+    },
+    {
+      "seq": 5,
+      "sent_ms": 1001000,
+      "host_ms": 1067001,
+      "accepted": false
+    },
+    {
+      "seq": 5,
+      "sent_ms": 1062000,
+      "host_ms": 1067001,
+      "accepted": true
+    }
+  ]
+}
