@@ -897,8 +897,9 @@ mod unix_e2e {
 
     /// A Codex client at its limit gets one earned reset redeemed in place. The client
     /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
-    /// again. Once the person submits a turn and the client refuses it, that limit is a new
-    /// one, and a reset is claimed for it, though no screen at work was read between.
+    /// again. Once the person types a turn at the prompt and submits it, and the client
+    /// refuses it, that limit is a new one, and a reset is claimed for it, though no screen
+    /// at work was read between.
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
@@ -908,13 +909,14 @@ mod unix_e2e {
         account.provider = ProviderKind::Codex;
         store.upsert_account(account).unwrap();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script = dir.join("mock_codex.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\ncat '{refusal}'\nsleep 0.1\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
-                 printf 'WAITING'\nIFS= read -r line\ncat '{refusal}'\nsleep 0.1\n\
+                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line\ncat '{refusal}'\nsleep 0.1\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n"
             ),
         );
