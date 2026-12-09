@@ -1,8 +1,10 @@
 //! `RexClient` abstraction and `CliRexClient` implementation for driving Rex sessions/windows/blocks.
 
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vapor_core::{RexBlockSlot, RexSessionInfo, RexWindowInfo, SplitDirection};
@@ -125,7 +127,17 @@ pub enum BlockProcess {
 pub struct CliRexClient {
     explicit_binary: Option<PathBuf>,
     daemon_url: Option<String>,
+    query_deadline: Option<Duration>,
 }
+
+/// How long one `rex` query may run before vapord stops it. Rex's own `--timeout=2s`
+/// bounds the request, not the process: on a Mac whose cores are all busy, the CLI can
+/// take longer than that to start, and a query that never returns would hold whatever
+/// waits on it (a dispatch, the project list) for as long.
+const REX_QUERY_DEADLINE: Duration = Duration::from_secs(6);
+
+/// Sessions inspected at once by [`RexClient::list_sessions`].
+const REX_INSPECT_CONCURRENCY: usize = 8;
 
 impl CliRexClient {
     /// Creates a `CliRexClient` that discovers `rex` via `PATH` or `Rex.app`.
@@ -137,6 +149,7 @@ impl CliRexClient {
         Self {
             explicit_binary: None,
             daemon_url,
+            query_deadline: None,
         }
     }
 
@@ -145,7 +158,15 @@ impl CliRexClient {
         Self {
             explicit_binary: Some(path),
             daemon_url: None,
+            query_deadline: None,
         }
+    }
+
+    /// Replaces how long a query may run (tests use a short one).
+    #[cfg(test)]
+    fn with_query_deadline(mut self, deadline: Duration) -> Self {
+        self.query_deadline = Some(deadline);
+        self
     }
 
     /// Configures the `VAPOR_DAEMON_URL` passed to Rex-spawned `vapor` panes.
@@ -189,6 +210,69 @@ impl CliRexClient {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// [`Self::run_rex`] for a query: the process is stopped once it has run for the
+    /// query deadline, and that counts as a failed query.
+    fn run_rex_query(&self, args: &[String]) -> Result<String, String> {
+        let bin = self.resolve_binary()?;
+        let deadline = self.query_deadline.unwrap_or(REX_QUERY_DEADLINE);
+        let name = args.first().map(String::as_str).unwrap_or("");
+        let mut child = Command::new(&bin)
+            .args(args)
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_WINDOW")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to run `{}`: {e}", bin.display()))?;
+        // Read both pipes while waiting, so a long answer cannot fill one and stall.
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    // The readers end when the pipes close; they are not waited for, in
+                    // case something the CLI started still holds them.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "rex {name:?} did not answer within {} ms",
+                        deadline.as_millis()
+                    ));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed to wait for `{}`: {e}", bin.display()));
+                }
+            }
+        };
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(format!("rex {name:?} failed ({status}): {detail}"));
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
     fn rename_block_best_effort(&self, session_id: &str, block_id: &str, pane_label: &str) {
         let _ = self.rename_block(session_id, block_id, pane_label);
     }
@@ -199,7 +283,7 @@ impl CliRexClient {
         let mut argv: Vec<String> = args.iter().map(ToString::to_string).collect();
         argv.push("--autostart=false".to_string());
         argv.push("--timeout=2s".to_string());
-        self.run_rex(&argv)
+        self.run_rex_query(&argv)
     }
 }
 
@@ -213,32 +297,30 @@ impl RexClient for CliRexClient {
     }
 
     fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-        let raw = self.run_rex(&[
-            "session".to_string(),
-            "ls".to_string(),
-            "--json".to_string(),
-            "--autostart=false".to_string(),
-            "--timeout=2s".to_string(),
-        ])?;
+        let raw = self.query_rex(&["session", "ls", "--json"])?;
         let mut sessions = parse_sessions_json(&raw)?;
-        for session in &mut sessions {
-            if let Ok(inspect_raw) = self.run_rex(&[
-                "session".to_string(),
-                "inspect".to_string(),
-                session.id.clone(),
-                "--json".to_string(),
-                "--autostart=false".to_string(),
-                "--timeout=2s".to_string(),
-            ]) && let Ok((inspected_cwd, inspected_windows)) =
-                parse_session_inspect_json(&inspect_raw)
-            {
-                if session.cwd.is_none() {
-                    session.cwd = inspected_cwd;
+        // One `rex session inspect` per session. Run together, the list costs about one
+        // process however many sessions are open, not one after another.
+        for batch in sessions.chunks_mut(REX_INSPECT_CONCURRENCY) {
+            std::thread::scope(|scope| {
+                for session in batch {
+                    scope.spawn(move || {
+                        let Ok(raw) =
+                            self.query_rex(&["session", "inspect", &session.id, "--json"])
+                        else {
+                            return;
+                        };
+                        if let Ok((cwd, windows)) = parse_session_inspect_json(&raw) {
+                            if session.cwd.is_none() {
+                                session.cwd = cwd;
+                            }
+                            if !windows.is_empty() {
+                                session.windows = windows;
+                            }
+                        }
+                    });
                 }
-                if !inspected_windows.is_empty() {
-                    session.windows = inspected_windows;
-                }
-            }
+            });
         }
         Ok(sessions)
     }
@@ -1501,6 +1583,143 @@ esac
         assert!(log.contains("-C gui:dead do session.select session_id=sess:1 window_id=win:1"));
         assert!(log.contains("-C gui:live do session.select session_id=sess:1 window_id=win:1"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    fn fake_rex(label: &str, script: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vapor-rex-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("rex");
+        std::fs::write(&bin, script.replace("{dir}", &dir.to_string_lossy())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    /// Each fake `inspect` answers only once all three have started, so the list comes
+    /// back whole only when the sessions are inspected together. One after another, the
+    /// first would give up and the sessions would come back without their windows.
+    #[cfg(unix)]
+    #[test]
+    fn list_sessions_inspects_sessions_together() {
+        let (dir, bin) = fake_rex(
+            "together",
+            r#"#!/bin/sh
+case "$1 $2" in
+  "session ls")
+    echo '{"sessions":[{"session_id":"sess:a","label":"a"},{"session_id":"sess:b","label":"b"},{"session_id":"sess:c","label":"c"}]}'
+    ;;
+  "session inspect")
+    : > "{dir}/started-$3"
+    i=0
+    while [ "$(ls "{dir}" | grep -c '^started-')" -lt 3 ] && [ "$i" -lt 150 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    [ "$(ls "{dir}" | grep -c '^started-')" -ge 3 ] || exit 1
+    echo "{\"session_id\":\"$3\",\"cwd\":\"/tmp/$3\",\"windows\":[{\"window_id\":\"win:$3\",\"label\":\"w\",\"block_ids\":[\"blk:$3\"]}]}"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+        let sessions = CliRexClient::with_binary(bin)
+            .list_sessions()
+            .expect("list_sessions");
+        let seen: Vec<_> = sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.id.as_str(),
+                    s.cwd.clone().unwrap_or_default(),
+                    s.windows.iter().map(|w| w.id.clone()).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "sess:a",
+                    "/tmp/sess:a".to_string(),
+                    vec!["win:sess:a".to_string()]
+                ),
+                (
+                    "sess:b",
+                    "/tmp/sess:b".to_string(),
+                    vec!["win:sess:b".to_string()]
+                ),
+                (
+                    "sess:c",
+                    "/tmp/sess:c".to_string(),
+                    vec!["win:sess:c".to_string()]
+                ),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `rex` process that never answers is stopped at the deadline. Before, the query
+    /// (and the dispatch or project list waiting on it) lasted as long as the process.
+    #[cfg(unix)]
+    #[test]
+    fn a_rex_query_that_never_answers_is_stopped_at_the_deadline() {
+        let (dir, bin) = fake_rex(
+            "hung",
+            r#"#!/bin/sh
+case "$1 $2" in
+  "session ls")
+    echo '{"sessions":[{"session_id":"sess:1","label":"vapor"}]}'
+    ;;
+  *)
+    : > "{dir}/hung-$$"
+    exec sleep 30
+    ;;
+esac
+"#,
+        );
+        let client = CliRexClient::with_binary(bin).with_query_deadline(Duration::from_millis(150));
+        let started = Instant::now();
+
+        let err = client
+            .block_exists("blk:1")
+            .expect_err("a hung query fails");
+        assert!(err.contains("did not answer within 150 ms"), "{err}");
+
+        // The session is still listed: only its windows are unknown.
+        let sessions = client.list_sessions().expect("list_sessions");
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].windows.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Both hung processes were stopped, not left behind.
+        let hung: Vec<i32> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("hung-")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(hung.len(), 2);
+        for pid in hung {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(!alive, "rex process {pid} outlived its deadline");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ pub mod http;
 pub mod inbox;
 mod missions;
 mod routing_preview;
+mod shared_pass;
 
 #[cfg(test)]
 mod forum_search_fixture;

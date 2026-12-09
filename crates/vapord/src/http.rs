@@ -541,17 +541,20 @@ async fn probe_usage(
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
     crate::probe::invalidate_negative_claude_reset_caches();
     state
-        .probe_local_usage()
+        .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
-        .map(Json)
-        .map_err(internal_error)
+        .map_err(internal_error)?;
+    Ok(Json(state.snapshot().await))
 }
 
 async fn local_probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
     crate::probe::invalidate_negative_claude_reset_caches();
-    state.probe_local_usage().await.map_err(internal_error)?;
+    state
+        .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
+        .await
+        .map_err(internal_error)?;
     Ok(Json(state.local_snapshot().await))
 }
 
@@ -621,9 +624,17 @@ async fn dispatch_task(
     State(state): State<DaemonState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
-    state
-        .dispatch_task(req)
+    // The launch belongs to the daemon, not the request. A client that stops waiting part
+    // way (the apps give a dispatch 60 seconds) used to end it there: after the session
+    // record was written and before its pane opened, or the other way round.
+    crate::spawn_background(async move { state.dispatch_task(req).await })
         .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the dispatch stopped before it finished: {err}"),
+            )
+        })?
         .map(Json)
         .map_err(|err| match err {
             DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
@@ -830,4 +841,183 @@ async fn send_event(socket: &mut WebSocket, event: &PoolEvent) -> Result<(), ()>
 
 fn internal_error(err: io::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex_client::{RexClient, RexSpawnResult};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+    use vapor_core::{RexSessionInfo, RoutingPolicy, SplitDirection};
+    use vapor_proto::ProviderKind;
+
+    /// A Rex that lists its sessions only once the test lets it, and says what it opened.
+    struct GatedRex {
+        listing: Mutex<Sender<()>>,
+        answer: Mutex<Receiver<()>>,
+        opened: Mutex<Sender<String>>,
+    }
+
+    impl RexClient for GatedRex {
+        fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+            let _ = self.listing.lock().unwrap().send(());
+            let _ = self.answer.lock().unwrap().recv();
+            Ok(Vec::new())
+        }
+        fn create_session(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            task_id: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            let _ = self.opened.lock().unwrap().send(task_id.to_string());
+            Ok(RexSpawnResult {
+                session_id: "session:1".into(),
+                window_id: Some("window:1".into()),
+                block_id: Some("block:1".into()),
+            })
+        }
+        fn create_window(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            Err("this test opens one session".into())
+        }
+        fn split_block(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: SplitDirection,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: ProviderKind,
+        ) -> Result<RexSpawnResult, String> {
+            Err("this test opens one session".into())
+        }
+        fn focus_block(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<FocusTaskResponse, String> {
+            Err("this test focuses nothing".into())
+        }
+    }
+
+    /// The apps give a dispatch 60 seconds. On a busy machine Rex can take longer to
+    /// answer, the client hangs up, and the server drops the request's future where it
+    /// stands. The launch used to stop there. It belongs to the daemon and goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispatch_finishes_after_its_client_stops_waiting() {
+        let home = std::env::temp_dir().join(format!(
+            "vapord-http-test-dispatch-detached-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (listing, listing_started) = channel();
+        let (let_rex_answer, answer) = channel();
+        let (opened, opened_task) = channel();
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.clone())
+            .with_rex_client(Arc::new(GatedRex {
+                listing: Mutex::new(listing),
+                answer: Mutex::new(answer),
+                opened: Mutex::new(opened),
+            }));
+        let mut events = state.subscribe();
+
+        let request = DispatchRequest {
+            prompt: "fix the flaky upload test".into(),
+            project: None,
+            cwd: None,
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        let mut waiting = Box::pin(dispatch_task(State(state.clone()), Json(request)));
+        let listing_started = tokio::task::spawn_blocking(move || {
+            listing_started.recv_timeout(Duration::from_secs(10))
+        });
+        tokio::select! {
+            _ = &mut waiting => panic!("the dispatch answered before Rex did"),
+            started = listing_started => started.unwrap().expect("the dispatch asks Rex for its sessions"),
+        }
+
+        // The client hangs up while Rex is still answering. Then Rex answers.
+        drop(waiting);
+        let_rex_answer.send(()).unwrap();
+        drop(let_rex_answer);
+
+        let task_id =
+            tokio::task::spawn_blocking(move || opened_task.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("the launch goes on without its client");
+        let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(PoolEvent::TaskUpdated(task)) if task.rex_block.is_some() => break task,
+                    Ok(_) => {}
+                    Err(err) => panic!("event stream ended: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("the session record gets its pane");
+        assert_eq!(recorded.id, task_id);
+        assert_eq!(recorded.rex_session, "session:1");
+        assert_eq!(recorded.rex_block.as_deref(), Some("block:1"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The apps ask for the project list and the host summary often, and both at once.
+    /// Each used to list Rex's sessions for itself: a `rex` process per session, per
+    /// request. Reads within a moment of each other share one listing.
+    #[tokio::test(start_paused = true)]
+    async fn project_and_host_reads_share_one_rex_listing() {
+        let home = std::env::temp_dir().join(format!(
+            "vapord-http-test-shared-listing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (listing, listings) = channel();
+        // With the sender gone, a listing answers at once.
+        let (_, answer) = channel();
+        let (opened, _opened) = channel();
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.clone())
+            .with_rex_client(Arc::new(GatedRex {
+                listing: Mutex::new(listing),
+                answer: Mutex::new(answer),
+                opened: Mutex::new(opened),
+            }));
+
+        let (projects, hosts, again) = tokio::join!(
+            list_projects(State(state.clone())),
+            list_hosts(State(state.clone())),
+            list_projects(State(state.clone())),
+        );
+        assert_eq!(hosts.0.len(), 1);
+        assert_eq!(projects.0, again.0);
+        assert_eq!(listings.try_iter().count(), 1);
+
+        // Once the listing is no longer recent, the next read asks Rex again.
+        tokio::time::advance(crate::state::REX_SESSIONS_FRESH).await;
+        let _ = list_hosts(State(state.clone())).await;
+        assert_eq!(listings.try_iter().count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

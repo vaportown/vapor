@@ -205,6 +205,8 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     <key>PATH</key>
     <string>{path_env}</string>
   </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -220,6 +222,38 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
 </plist>
 "#
     )
+}
+
+/// Adds `ProcessType = Interactive` to an installed LaunchAgent plist that has no
+/// `ProcessType`, and returns the new document. `None` when the plist already names one
+/// (a value set by hand stays) or is not a property list this function can place a key in.
+///
+/// Without the key `launchd` starts `vapord` as a background daemon: on a Mac whose cores
+/// are all busy (a build, several sessions compiling), it and every `rex`, `claude`, and
+/// `codex` process it starts are scheduled behind that work, and requests the app is
+/// waiting on take tens of seconds. `vapord` answers a person, so it runs like an app.
+pub fn upgrade_launch_agent_plist(xml: &str) -> Option<String> {
+    const KEY: &str = "  <key>ProcessType</key>\n  <string>Interactive</string>\n";
+    if xml.contains("<key>ProcessType</key>") {
+        return None;
+    }
+    let at = match xml.find("  <key>RunAtLoad</key>") {
+        Some(at) => at,
+        None => {
+            let end = xml.rfind("</dict>")?;
+            // Only the top-level dictionary's own closing tag, on a line of its own.
+            let line = xml[..end].rfind('\n').map_or(0, |i| i + 1);
+            if !xml[line..end].trim().is_empty() || !xml[end..].contains("</plist>") {
+                return None;
+            }
+            line
+        }
+    };
+    let mut out = String::with_capacity(xml.len() + KEY.len());
+    out.push_str(&xml[..at]);
+    out.push_str(KEY);
+    out.push_str(&xml[at..]);
+    Some(out)
 }
 
 fn xml_escape(raw: &str) -> String {
@@ -303,6 +337,43 @@ fn run_launchctl(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("failed to invoke `launchctl {}`: {e}", args.join(" ")))
 }
 
+/// `launchctl bootstrap`, retried briefly: straight after `bootout`, `launchd` can still be
+/// taking the old job down and answers "Input/output error" until it is gone.
+#[cfg(target_os = "macos")]
+fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..15 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let output = run_launchctl(&["bootstrap", domain, plist])?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    }
+    Err(format!(
+        "`launchctl bootstrap {domain} {plist}` failed: {last}"
+    ))
+}
+
+/// Brings an installed plist written by an earlier `vapor` up to date. `Ok(true)` when the
+/// file changed, so the caller reloads it: `launchd` keeps the job as it was bootstrapped.
+#[cfg(target_os = "macos")]
+fn upgrade_installed_launch_agent(plist_path: &Path) -> Result<bool, String> {
+    let Ok(xml) = fs::read_to_string(plist_path) else {
+        return Ok(false);
+    };
+    let Some(upgraded) = upgrade_launch_agent_plist(&xml) else {
+        return Ok(false);
+    };
+    let staged = plist_path.with_extension("plist.tmp");
+    fs::write(&staged, upgraded)
+        .and_then(|()| fs::rename(&staged, plist_path))
+        .map_err(|e| format!("failed to update plist `{}`: {e}", plist_path.display()))?;
+    Ok(true)
+}
+
 /// Installs and bootstraps the `town.vapor.vapord` LaunchAgent on macOS.
 pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     if opts.listen.parse::<SocketAddr>().is_err() {
@@ -378,13 +449,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         let _ = run_launchctl(&["bootout", &service]);
 
         let plist_str = plist_path.to_string_lossy().into_owned();
-        let output = run_launchctl(&["bootstrap", &domain, &plist_str])?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!(
-                "`launchctl bootstrap {domain} {plist_str}` failed: {stderr}"
-            ));
-        }
+        bootstrap_launch_agent(&domain, &plist_str)?;
 
         println!("Installed LaunchAgent `{LAUNCH_AGENT_LABEL}`");
         println!("  Plist:   {}", plist_path.display());
@@ -414,6 +479,17 @@ pub fn start_daemon() -> Result<(), String> {
         let service = launchctl_service_target()?;
 
         let print_out = run_launchctl(&["print", &service])?;
+        let plist_str = plist_path.to_string_lossy().into_owned();
+        if upgrade_installed_launch_agent(&plist_path)? {
+            // `kickstart` would restart the job `launchd` already holds, without the key.
+            if print_out.status.success() {
+                let _ = run_launchctl(&["bootout", &service]);
+            }
+            bootstrap_launch_agent(&domain, &plist_str)?;
+            println!("Updated the LaunchAgent to run `vapord` at interactive priority.");
+            println!("Started `{LAUNCH_AGENT_LABEL}`.");
+            return Ok(());
+        }
         if print_out.status.success() {
             let kick = run_launchctl(&["kickstart", "-k", &service])?;
             if !kick.status.success() {
@@ -432,14 +508,7 @@ pub fn start_daemon() -> Result<(), String> {
                 plist_path.display()
             ));
         }
-        let plist_str = plist_path.to_string_lossy().into_owned();
-        let boot = run_launchctl(&["bootstrap", &domain, &plist_str])?;
-        if !boot.status.success() {
-            let stderr = String::from_utf8_lossy(&boot.stderr).trim().to_string();
-            return Err(format!(
-                "`launchctl bootstrap {domain} {plist_str}` failed: {stderr}"
-            ));
-        }
+        bootstrap_launch_agent(&domain, &plist_str)?;
         println!("Started `{LAUNCH_AGENT_LABEL}`.");
         Ok(())
     }
@@ -550,6 +619,17 @@ pub async fn status_daemon() -> Result<i32, String> {
         );
     }
 
+    if plist_installed
+        && let Some(ref plist) = plist_path
+        && fs::read_to_string(plist)
+            .ok()
+            .is_some_and(|xml| upgrade_launch_agent_plist(&xml).is_some())
+    {
+        println!(
+            "Priority:         background (run `vapor daemon restart` to run vapord at interactive priority)"
+        );
+    }
+
     if let Some(ref lc) = launchctl_status {
         if lc.loaded {
             let state = lc.state.as_deref().unwrap_or("loaded");
@@ -619,6 +699,63 @@ mod tests {
         assert!(xml.contains(
             "<key>StandardErrorPath</key>\n  <string>/Users/alice/Library/Logs/vapord.log</string>"
         ));
+    }
+
+    fn sample_config() -> LaunchAgentConfig {
+        let home = Path::new("/Users/alice");
+        LaunchAgentConfig {
+            label: LAUNCH_AGENT_LABEL.to_string(),
+            vapord_bin: PathBuf::from("/opt/homebrew/bin/vapord"),
+            listen: "127.0.0.1:7845".to_string(),
+            state_path: default_state_path(home),
+            log_path: default_log_path(home),
+            path_env: default_launch_agent_path(home),
+            relay: true,
+        }
+    }
+
+    /// A LaunchAgent with no `ProcessType` is scheduled as a background daemon, behind
+    /// every build on a busy Mac, and so is each process `vapord` starts.
+    #[test]
+    fn plist_runs_vapord_at_interactive_priority() {
+        let xml = render_launch_agent_plist(&sample_config());
+        assert!(xml.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+        assert_eq!(upgrade_launch_agent_plist(&xml), None);
+    }
+
+    #[test]
+    fn upgrades_an_installed_plist_without_changing_anything_else() {
+        let current = render_launch_agent_plist(&sample_config());
+        let key = "  <key>ProcessType</key>\n  <string>Interactive</string>\n";
+        let installed = current.replace(key, "");
+        assert_ne!(installed, current);
+
+        let upgraded = upgrade_launch_agent_plist(&installed).expect("adds the key");
+        assert_eq!(upgraded, current);
+        assert_eq!(upgrade_launch_agent_plist(&upgraded), None);
+    }
+
+    #[test]
+    fn upgrade_keeps_a_process_type_set_by_hand_and_skips_what_it_cannot_parse() {
+        let by_hand = render_launch_agent_plist(&sample_config()).replace(
+            "<string>Interactive</string>",
+            "<string>Background</string>",
+        );
+        assert_eq!(upgrade_launch_agent_plist(&by_hand), None);
+
+        // No `RunAtLoad`: the key goes in before the dictionary's closing tag.
+        let minimal = "<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>x</string>\n</dict>\n</plist>\n";
+        assert_eq!(
+            upgrade_launch_agent_plist(minimal).as_deref(),
+            Some(
+                "<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>x</string>\n  <key>ProcessType</key>\n  <string>Interactive</string>\n</dict>\n</plist>\n"
+            )
+        );
+        assert_eq!(upgrade_launch_agent_plist("not a plist"), None);
+        assert_eq!(
+            upgrade_launch_agent_plist("<dict><key>a</key></dict>"),
+            None
+        );
     }
 
     #[test]
