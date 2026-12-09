@@ -1,0 +1,30 @@
+[package]
+name = "vapor-view-peers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Tests only: two WebRTC peers of `vapor-view` through the seeded network, the TURN
+# client's server input, and the loopback measurement. No crate depends on this one.
+# It holds the test-only crypto that runs the peers off Apple platforms, so the
+# timed workspace run excludes it (`--exclude vapor-view-peers`) and never builds
+# that crypto; CI runs it in its own job (`scripts/check-view-peers.sh`).
+[dependencies]
+
+[dev-dependencies]
+vapor-view = { path = "../vapor-view" }
+proptest = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+sha2 = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+str0m = { version = "=0.26.0", default-features = false }
+turn-server-proto = { version = "=0.8.0", default-features = false, features = ["std"] }
+turn-server-rustls = { version = "=0.2.0" }
+
+# Test-only crypto for the peers off Apple platforms. It must never reach a normal or
+# build graph; scripts/verify-repo.sh checks that.
+[target.'cfg(not(target_vendor = "apple"))'.dev-dependencies]
+str0m-rust-crypto = { version = "=0.7.0" }
