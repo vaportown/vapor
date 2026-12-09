@@ -93,17 +93,22 @@ if command -v cargo >/dev/null 2>&1; then
   fi
 fi
 
-# 5. Every workspace crate's tests run in a timed step: the workspace run, or the step a
-#    budget names it for. A budget with a "crate" takes it out of the workspace run
-#    (scripts/check-budgets.sh), so each such crate must be a workspace member, be named
-#    by one budget only, and be timed: a "linux" budget by scripts/check-budgets.sh, a
-#    "linux-peers" one by scripts/check-view-peers.sh, which must name the crate.
+# 5. Every workspace crate's tests run in a timed step. The timed workspace run in
+#    scripts/check-budgets.sh may leave a crate out only if a budget names it with
+#    "crate", and that budget's step must run the crate's tests: a "cargo test" command
+#    line (not a comment) in its runner's script that selects the crate with -p.
+#    Test builds open SQLite only through vapor-store's sqlite_ffi, which turns off
+#    memory statistics before the first connection (open_raw_for_tests for raw ones).
 if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
   cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
-import json, sys
+import json, re, sys
 members = {p["name"] for p in json.load(sys.stdin)["packages"]}
 budgets = json.load(open(sys.argv[1]))["budgets"]
-peers = open(sys.argv[2]).read()
+scripts = {"linux-peers": sys.argv[2]}
+def commands(path):
+    # Shell lines without comments, with backslash continuations joined.
+    text = re.sub(r"\\\n", " ", open(path).read())
+    return [re.sub(r"(^|\s)#.*", "", line).strip() for line in text.splitlines()]
 errs, seen = [], {}
 for key, spec in budgets.items():
     crate = spec.get("crate")
@@ -115,18 +120,25 @@ for key, spec in budgets.items():
     if crate in seen:
         errs.append(f"budgets {seen[crate]} and {key} both name {crate}")
     seen[crate] = key
-    if runner == "linux-peers" and f"-p {crate} " not in peers:
-        errs.append(f"budget {key} runs on linux-peers but scripts/check-view-peers.sh does not test {crate}")
-    elif runner not in ("linux", "linux-peers"):
+    script = scripts.get(runner)
+    if script is None:
         errs.append(f"budget {key} names {crate} on runner {runner}, where no step tests it")
+        continue
+    runs = [c for c in commands(script)
+            if re.match(r"cargo test\b", c) and re.search(rf"(^|\s)-p\s+\"?{re.escape(crate)}\"?(\s|$)", c) and "--no-run" not in c]
+    if not runs:
+        errs.append(f"budget {key}: {script} has no cargo test command that runs {crate}")
+for line in commands(sys.argv[3]):
+    for crate in re.findall(r"--exclude(?:=|\s+)(\S+)", line):
+        if crate not in seen:
+            errs.append(f"scripts/check-budgets.sh leaves {crate} out of the timed workspace run, and no budget names it")
+for path, line in ((p, l) for p in sys.argv[4:] for l in open(p)):
+    if re.search(r"Connection::open", line) and not path.endswith("sqlite_ffi.rs"):
+        errs.append(f"{path} opens SQLite directly; use vapor_store::sqlite_ffi::open_raw_for_tests")
 for e in errs:
     print("FAIL:", e, file=sys.stderr)
 sys.exit(1 if errs else 0)
-' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" || FAIL=1
-  if grep -n -- '--exclude' "$ROOT_DIR/scripts/check-budgets.sh" | grep -v 'EXCLUDES' >/dev/null; then
-    echo "FAIL: scripts/check-budgets.sh leaves a crate out of the workspace run by name, not by its budget" >&2
-    FAIL=1
-  fi
+' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

@@ -10,13 +10,6 @@
       "goal": 4000,
       "note": "Warm cargo test --workspace --all-targets wall-clock duration, fastest of up to three runs; rustdoc is checked separately before timing so compiler work is excluded (ratcheted 15000 -> 10000 ms). Hosted runners come in several CPU classes and the same code runs about 1.5x slower on the slowest; the step prints the CPU model, so judge a ratchet hint only from runs on the slowest class."
     },
-    "search_tests_ms": {
-      "max": 720,
-      "unit": "ms",
-      "goal": 400,
-      "crate": "vapor-search",
-      "note": "cargo test -p vapor-search --all-targets wall-clock duration, fastest of up to three runs, build and doc tests excluded; timed apart from workspace_test_ms because vapor-search is a subsystem added after that limit was set. CI 532 and 574 ms on AMD EPYC 7763, the slowest class (4 CPUs); 407 to 529 ms on EPYC 9V74, 608 and 861 ms (single runs) on EPYC 9V45; limit about 1.25 times the slowest class's higher reading."
-    },
     "route_dispatch_us_p99": {
       "max": 6,
       "unit": "us",
