@@ -212,6 +212,87 @@ struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
     last_typed_ms: Arc<AtomicU64>,
+    /// Enters by which the person submitted a new turn ([`TurnKeys`]).
+    enters: Arc<AtomicU64>,
+    /// What the person's keys have drafted since the last submit.
+    keys: Arc<Mutex<TurnKeys>>,
+    /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
+    at_limit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reads the person's keys for the one thing the limit latch needs: whether an Enter
+/// submits a new turn.
+///
+/// An Enter submits a new turn only when all three hold:
+/// - the screen is not a limit screen or limit picker of either client (an Enter there
+///   answers the picker, or does nothing);
+/// - something was typed or pasted since the latch was set or the last submit, so a draft
+///   exists (an Enter on an empty editor sends nothing);
+/// - the Enter is not inside a bracketed paste (a newline in pasted text is part of the
+///   draft).
+///
+/// Arrow keys, function keys, and other escape sequences draft nothing.
+/// [`TurnKeys::escape`] after `ESC O`: one more byte ends the sequence.
+const SS3: u8 = u8::MAX;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TurnKeys {
+    drafted: bool,
+    in_paste: bool,
+    /// Bytes of an escape sequence read so far: 0 outside one.
+    escape: u8,
+    /// The CSI parameters read so far, to find the paste markers `200~` and `201~`.
+    csi: [u8; 4],
+}
+
+impl TurnKeys {
+    /// Reads `bytes` from the person and returns how many Enters in them submit a turn.
+    fn read(&mut self, bytes: &[u8], at_limit: bool) -> u64 {
+        let mut submits = 0;
+        for &b in bytes {
+            match self.escape {
+                0 => match b {
+                    0x1b => self.escape = 1,
+                    b'\r' | b'\n' if self.in_paste => self.drafted = true,
+                    b'\r' | b'\n' => {
+                        if self.drafted && !at_limit {
+                            submits += 1;
+                        }
+                        self.drafted = false;
+                    }
+                    0x20..=0x7e | 0x80..=0xff | b'\t' => self.drafted = true,
+                    _ => {}
+                },
+                1 => {
+                    self.escape = match b {
+                        b'[' => 2,
+                        b'O' => SS3,
+                        _ => 0,
+                    };
+                    self.csi = [0; 4];
+                }
+                SS3 => self.escape = 0,
+                _ => {
+                    if (0x40..=0x7e).contains(&b) {
+                        let params = &self.csi[..usize::from(self.escape - 2).min(4)];
+                        if b == b'~' && params == b"200" {
+                            self.in_paste = true;
+                        } else if b == b'~' && params == b"201" {
+                            self.in_paste = false;
+                        }
+                        self.escape = 0;
+                    } else {
+                        let at = usize::from(self.escape - 2);
+                        if at < self.csi.len() {
+                            self.csi[at] = b;
+                        }
+                        self.escape = self.escape.saturating_add(1).min(SS3 - 1);
+                    }
+                }
+            }
+        }
+        submits
+    }
 }
 
 impl InputRouter {
@@ -220,6 +301,22 @@ impl InputRouter {
             target: Arc::new(Mutex::new(target)),
             started: Instant::now(),
             last_typed_ms: Arc::new(AtomicU64::new(0)),
+            enters: Arc::new(AtomicU64::new(0)),
+            keys: Arc::new(Mutex::new(TurnKeys::default())),
+            at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Records whether the screen just read is a limit screen or a limit picker.
+    fn set_at_limit(&self, at_limit: bool) {
+        self.at_limit.store(at_limit, Ordering::Relaxed);
+    }
+
+    /// Forgets the person's draft: called when the limit latch is set, so only what is
+    /// typed after it makes a draft.
+    fn forget_draft(&self) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.drafted = false;
         }
     }
 
@@ -233,6 +330,10 @@ impl InputRouter {
         if !is_terminal_report(bytes) {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
+            if let Ok(mut keys) = self.keys.lock() {
+                let submitted = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                self.enters.fetch_add(submitted, Ordering::Relaxed);
+            }
         }
         let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
             return;
@@ -241,6 +342,11 @@ impl InputRouter {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         };
+    }
+
+    /// How many times a person has pressed Enter in the session.
+    fn enters(&self) -> u64 {
+        self.enters.load(Ordering::Relaxed)
     }
 
     /// Time since a person last typed into the session, or `None` if they never have.
@@ -252,6 +358,11 @@ impl InputRouter {
         let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Some(Duration::from_millis(now.saturating_sub(at)))
     }
+}
+
+/// Whether `bytes` Vapor sends to submit a turn hold its Enter.
+fn submits(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
 /// Returns `true` when `bytes` holds only replies a terminal generates by itself: answers
@@ -495,6 +606,8 @@ struct LivePty {
     reported: Option<Status>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    /// Enters Vapor has written to this client.
+    enters_written: std::cell::Cell<u64>,
     /// Answers Claude Code's questions about a conversation another account started.
     copier: AccountCopier,
     /// Looks for the conversation the client made when it copied one to this account.
@@ -570,7 +683,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
-        cmd.env("VAPOR_SESSION_ID", &session_id.0);
+        cmd.env(SESSION_ID_ENV, &session_id.0);
 
         let child = pair
             .slave
@@ -662,6 +775,7 @@ impl LivePty {
             native_status: false,
             reported: None,
             blocked_handoff: None,
+            enters_written: std::cell::Cell::new(0),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
@@ -799,6 +913,9 @@ impl LivePty {
     /// and the answer is `false`. Every automated key goes through here.
     ///
     /// A frame part-way drawn is not read, so nothing is sent then either.
+    ///
+    /// Keys sent here never count as submitting a turn: answers to a folder question or an
+    /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
@@ -807,6 +924,17 @@ impl LivePty {
             return Ok(false);
         }
         self.write_bytes(bytes).map(|()| true)
+    }
+
+    /// Sends keys that type and submit a turn on the person's behalf (a handoff, a
+    /// continue sentence, a queued message), as [`Self::send_keys`] does. An Enter among
+    /// them that is written counts as a submitted turn for the limit latch.
+    fn send_turn(&self, bytes: &[u8]) -> io::Result<bool> {
+        let sent = self.send_keys(bytes)?;
+        if sent && submits(bytes) {
+            self.enters_written.set(self.enters_written.get() + 1);
+        }
+        Ok(sent)
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
@@ -952,7 +1080,7 @@ impl LivePty {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self
-                .send_keys(b"\r")
+                .send_turn(b"\r")
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
                 return Ok(PromptDelivery::Withheld { typed: true });
@@ -1412,13 +1540,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
-        // Set when a walk of the pool found no harness to take over. A redraw of the same
-        // limit (the client's own repaint, a resize) is not a new limit: another walk would
-        // retry every harness and hold the terminal again. Cleared once the screen leaves
-        // its limit state.
-        let mut walked_this_limit = false;
         let mut reset_tried_epoch: Option<u64> = None;
-        let mut reset_redeemed_active = false;
+        let mut limit = LimitLatch::default();
         let mut last_resize_check = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
@@ -1514,12 +1637,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
-                    if limit_reason.is_none() {
-                        reset_redeemed_active = false;
-                        walked_this_limit = false;
-                        if tracker.hold_kind() == Some(AttentionKind::Limit) {
-                            tracker.set_hold(None);
+                    router.set_at_limit(limit_reason.is_some());
+                    match limit.read(cls, router.enters() + active.enters_written.get()) {
+                        LimitHold::Release => {
+                            if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                tracker.set_hold(None);
+                            }
                         }
+                        LimitHold::Keep(reason) => {
+                            if tracker.hold_kind().is_none() {
+                                tracker.set_hold(Some(Status::needs_you(
+                                    AttentionKind::Limit,
+                                    rotation_failed_headline(
+                                        reason,
+                                        claude_limited_model(&active.screen).as_ref(),
+                                        &self.switch_misses.borrow(),
+                                    ),
+                                )));
+                            }
+                        }
+                        LimitHold::Leave => {}
                     }
                     // Once the child reports its own status (`OSC 7501`), it is the
                     // authority for working/idle/blocked; Vapor then only reports what the
@@ -1531,7 +1668,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.blocked_handoff.is_none()
                         && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
-                        && !(reset_redeemed_active && status == ProgramStatus::Blocked)
+                        && !(limit.redeemed && status == ProgramStatus::Blocked)
                         && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
                         && !(view.approval.is_some()
                             && status == ProgramStatus::Blocked
@@ -1547,10 +1684,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     if rotation.phase() == RotationPhase::Running
                         && active.blocked_handoff.is_none()
-                        && !reset_redeemed_active
+                        && !limit.redeemed
                         && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
-                        && !walked_this_limit
+                        && !limit.walked
                     {
                         let screen_epoch = active.screen.screen_epoch();
                         self.emit_event(PoolEvent::LimitHit {
@@ -1572,7 +1709,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && let Some(cb) = &self.on_claim_reset
                         {
                             reset_tried_epoch = Some(screen_epoch);
-                            if let Some(resp) = cb(&active.account)
+                            let resp = cb(&active.account);
+                            if let Some(notice) = resp
+                                .as_ref()
+                                .and_then(|resp| reset_not_redeemed_notice(resp, &active.account))
+                            {
+                                host_out
+                                    .write_all(notice.as_bytes())
+                                    .and_then(|()| host_out.flush())
+                                    .map_err(|e| {
+                                        format!("failed to write earned-reset notice: {e}")
+                                    })?;
+                            }
+                            if let Some(resp) = resp
                                 && resp.status == ClaimResetStatus::Restored
                             {
                                 let banner = format!(
@@ -1592,7 +1741,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut last_osc_status,
                                 )?;
                                 suppressed_limit_epoch = Some(screen_epoch);
-                                reset_redeemed_active = true;
+                                router.forget_draft();
+                                limit.set_redeemed(router.enters() + active.enters_written.get());
                                 continue;
                             }
                         }
@@ -1613,6 +1763,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                         self.switch_reason.replace(Some(reason.to_string()));
                         self.switch_misses.borrow_mut().clear();
+                        // An Enter sent while the walk ran begins a new turn.
+                        router.forget_draft();
+                        let enters_before = router.enters() + active.enters_written.get();
                         let swapped = self.drive_rotation_effects(
                             effects,
                             &mut rotation,
@@ -1631,7 +1784,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if swapped {
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
-                            reset_redeemed_active = false;
+                            limit = LimitLatch::default();
                             // A new client is on screen; it was admitted before the swap.
                             answerer = FolderAnswerer::finished(Instant::now());
                             continuation.client_replaced(unix_ms(active.started_at));
@@ -1645,10 +1798,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
-                            walked_this_limit = true;
+                            limit.set_walked(enters_before);
                             // The rotation may have taken in more of the client's output
-                            // while it waited.
+                            // while it waited: a turn that began meanwhile ends the latch.
                             view = ScreenView::read(&active);
+                            router.set_at_limit(is_limit_state(view.classification).is_some());
+                            let _ = limit.read(
+                                view.classification,
+                                router.enters() + active.enters_written.get(),
+                            );
                             // Nothing to switch to: only a person can get this moving.
                             if is_limit_state(view.classification).is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
@@ -1921,7 +2079,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let _ = active.send_keys(&bytes);
+                    let _ = active.send_turn(&bytes);
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
@@ -1947,7 +2105,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut draft_shown =
                     |text: &str| view.approval.is_none() && active.shows_prompt(text);
                 match inbox.tick(seen, &active.modes, &mut draft_shown) {
-                    InboxAction::Type(bytes) => match active.send_keys(&bytes) {
+                    InboxAction::Type(bytes) => match active.send_turn(&bytes) {
                         Ok(true) => {}
                         Ok(false) => inbox.withheld(),
                         Err(_) => inbox.write_failed(),
@@ -3118,6 +3276,88 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
     }
 }
 
+/// What a session remembers about the limit on its screen until a new turn begins. A
+/// redraw of the same limit (the client's own repaint, a resize) is not a new limit, and a
+/// redraw can pass through screens that read as no state or even as a prompt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LimitLatch {
+    /// A walk of the pool found no harness to take over. Another walk would retry every
+    /// harness and hold the terminal again.
+    walked: bool,
+    /// An earned reset was redeemed for this limit. Another claim could spend another.
+    redeemed: bool,
+    /// The Enters sent to the client when the latch was set.
+    enters_at: u64,
+}
+
+/// The environment variable that names the session to the client Vapor starts in it.
+pub(crate) const SESSION_ID_ENV: &str = "VAPOR_SESSION_ID";
+
+/// What the session tells the person when the daemon redeemed no earned reset because one
+/// was redeemed for this limit window already: why, and how to redeem another by hand.
+fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord) -> Option<String> {
+    (resp.status == ClaimResetStatus::NotClaimed
+        && resp.reason_code == Some(vapor_proto::ClaimResetReason::SpentOnThisWindow))
+    .then(|| {
+        format!(
+            "\r\n[vapor] No earned reset was redeemed on {}: one was redeemed for this limit \
+             window already. To redeem another, run `vapor harness claim-reset {}` in your own \
+             terminal, outside this session.\r\n",
+            account.label, account.id.0
+        )
+    })
+}
+
+/// What a read of the screen does to the hold that tells the person a walk found no
+/// harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitHold {
+    /// No walk is remembered: a Limit hold ends.
+    Release,
+    /// The limit a walk was made for is on screen: the hold stands, or is set again.
+    Keep(&'static str),
+    /// Nothing to change.
+    Leave,
+}
+
+impl LimitLatch {
+    fn set_walked(&mut self, enters: u64) {
+        self.walked = true;
+        self.enters_at = enters;
+    }
+
+    fn set_redeemed(&mut self, enters: u64) {
+        self.redeemed = true;
+        self.enters_at = enters;
+    }
+
+    /// Takes in one read of the screen and the count of Enters sent to the client so far.
+    /// The limit is forgotten only on evidence that a new turn began: a screen at work,
+    /// or an Enter sent since the latch was set. While a walk is remembered the hold
+    /// stays, whatever the screen reads, so the person is told once per limit.
+    fn read(&mut self, cls: ScreenClassification, enters: u64) -> LimitHold {
+        if (self.walked || self.redeemed) && (at_work(cls) || enters != self.enters_at) {
+            *self = Self::default();
+        }
+        match is_limit_state(cls) {
+            Some(reason) if self.walked => LimitHold::Keep(reason),
+            _ if self.walked => LimitHold::Leave,
+            Some(_) => LimitHold::Leave,
+            None => LimitHold::Release,
+        }
+    }
+}
+
+/// Whether the screen shows a turn at work. No part of a limit screen reads as one.
+fn at_work(cls: ScreenClassification) -> bool {
+    matches!(
+        cls,
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Working)
+            | ScreenClassification::Codex(CodexState::Working)
+            | ScreenClassification::Antigravity(AntigravityState::Working)
+    )
+}
+
 /// Why a harness that a rotation tried did not take over the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchMiss {
@@ -3330,6 +3570,280 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_claim_refused_for_its_window_tells_the_person_why_and_how_to_claim() {
+        let dir = unique_temp_dir("reset-refused");
+        let account = codex_account("codex:a", "Codex A", &dir, true);
+        let mut resp = ClaimResetResponse {
+            account_id: account.id.clone(),
+            provider: ProviderKind::Codex,
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some("worded by the daemon".into()),
+            reason_code: Some(vapor_proto::ClaimResetReason::SpentOnThisWindow),
+            claim_url: None,
+            source: "native:codex".into(),
+        };
+        let notice = reset_not_redeemed_notice(&resp, &account).unwrap();
+        assert!(
+            notice.contains("No earned reset was redeemed on Codex A"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("`vapor harness claim-reset codex:a`"),
+            "{notice}"
+        );
+        // Any other answer is not this notice.
+        // The code decides, not the wording; any other code is not this notice.
+        resp.reason = Some(vapor_providers::codex_rpc::already_spent_on_this_window(
+            "codex:a",
+        ));
+        resp.reason_code = Some(vapor_proto::ClaimResetReason::Other);
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+        resp.reason_code = None;
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+        resp.status = ClaimResetStatus::Restored;
+        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+    }
+
+    /// Every state a screen can read as, but a turn at work.
+    const NOT_AT_WORK: [ScreenClassification; 12] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox),
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+        ScreenClassification::Codex(CodexState::UsageLimitRefusal),
+        ScreenClassification::Codex(CodexState::EmptyInputBox),
+        ScreenClassification::Codex(CodexState::Unknown),
+        ScreenClassification::Antigravity(AntigravityState::WorkspaceTrustDialog),
+        ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt),
+        ScreenClassification::Antigravity(AntigravityState::EmptyInputBox),
+        ScreenClassification::Antigravity(AntigravityState::Unknown),
+    ];
+
+    const AT_WORK: [ScreenClassification; 3] = [
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Working),
+        ScreenClassification::Codex(CodexState::Working),
+        ScreenClassification::Antigravity(AntigravityState::Working),
+    ];
+
+    const SET: LimitLatch = LimitLatch {
+        walked: true,
+        redeemed: true,
+        enters_at: 3,
+    };
+
+    #[test]
+    fn a_limit_is_kept_until_a_turn_is_at_work_or_an_enter_is_sent() {
+        // Any run of up to four reads that show no work, with no Enter sent, keeps it.
+        let mut runs: Vec<Vec<ScreenClassification>> = vec![Vec::new()];
+        for len in 0..4 {
+            let longer: Vec<_> = runs
+                .iter()
+                .filter(|run| run.len() == len)
+                .flat_map(|run| {
+                    NOT_AT_WORK.iter().map(move |cls| {
+                        let mut next = run.clone();
+                        next.push(*cls);
+                        next
+                    })
+                })
+                .collect();
+            runs.extend(longer);
+        }
+        for run in &runs {
+            let mut latch = SET;
+            for cls in run {
+                latch.read(*cls, 3);
+                assert_eq!(latch, SET, "{run:?}");
+            }
+            // A turn at work ends it.
+            for work in AT_WORK {
+                let mut after = latch;
+                after.read(work, 3);
+                assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
+            }
+            // So does an Enter, even when no screen at work is ever read: the next limit
+            // is a new one, and is walked and claimed for.
+            let mut after = latch;
+            let limit = ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+            assert_eq!(after.read(limit, 4), LimitHold::Leave);
+            assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
+        }
+    }
+
+    #[test]
+    fn the_limit_hold_stands_while_a_walk_is_remembered_whatever_the_screen_reads() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog);
+        let mut latch = LimitLatch {
+            walked: true,
+            redeemed: false,
+            enters_at: 0,
+        };
+        for cls in NOT_AT_WORK {
+            let expected = match is_limit_state(cls) {
+                Some(reason) => LimitHold::Keep(reason),
+                None => LimitHold::Leave,
+            };
+            assert_eq!(latch.read(cls, 0), expected, "{cls:?}");
+        }
+        assert_eq!(
+            latch.read(limit, 0),
+            LimitHold::Keep("Claude usage limit reached")
+        );
+        // Once a turn begins, the hold ends at the first screen that is not a limit.
+        latch.read(AT_WORK[0], 0);
+        assert_eq!(
+            latch.read(
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+                0
+            ),
+            LimitHold::Release
+        );
+        // A limit no walk was made for is left to the walk.
+        assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+    }
+
+    #[test]
+    fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
+        let submits = |chunks: &[&[u8]], at_limit: bool| {
+            let mut keys = TurnKeys::default();
+            chunks.iter().map(|c| keys.read(c, at_limit)).sum::<u64>()
+        };
+        assert_eq!(submits(&[b"go\r"], false), 1);
+        assert_eq!(submits(&[b"g", b"o", b"\r"], false), 1);
+        // An empty editor, arrows, and function keys draft nothing.
+        assert_eq!(submits(&[b"\r"], false), 0);
+        assert_eq!(submits(&[b"\x1b[A\x1b[B\x1bOP\x1b[15~\r"], false), 0);
+        // Newlines inside a bracketed paste, even split across reads, are the draft.
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[2", b"01~"], false), 0);
+        assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[201~", b"\r"], false), 1);
+        // On a limit screen or picker, an Enter answers it.
+        assert_eq!(submits(&[b"go\r"], true), 0);
+        assert_eq!(submits(&[b"\x1b[B\r"], true), 0);
+        // One Enter submits once; the next needs a new draft.
+        assert_eq!(submits(&[b"go\r\r\r"], false), 1);
+    }
+
+    /// The latch after the person's `keys` on the screen `before`, then a redraw of
+    /// `limit` in two reads split at every byte, as the read handler takes them.
+    fn after_keys_and_a_redraw(
+        provider: vapor_vt::ProviderKind,
+        before: &str,
+        keys: &[u8],
+        limit: &str,
+    ) -> Vec<LimitLatch> {
+        let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
+        drawn.feed(before.as_bytes());
+        let at_limit = is_limit_state(classify(provider, &drawn)).is_some();
+        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit);
+        let bytes = limit.as_bytes();
+        (0..=bytes.len())
+            .map(|split| {
+                let mut screen = drawn.clone();
+                let mut latch = SET;
+                for part in [&bytes[..split], &bytes[split..]] {
+                    screen.feed(part);
+                    latch.read(classify(provider, &screen), enters);
+                }
+                latch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_that_submit_no_turn_leave_one_walk_and_one_claim_for_a_redrawn_limit() {
+        use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let paste: &[u8] = b"\x1b[200~first line\rsecond line\n\x1b[201~";
+        let no_turn: [&[u8]; 5] = [b"\r", paste, b"2\r", b"\x1b[B\r", b"\x1b[B\x1b[B\r"];
+        for (provider, first, redraw) in limit_redraws() {
+            let idle = match provider {
+                vapor_vt::ProviderKind::Codex => CODEX_IDLE,
+                _ => CLAUDE_IDLE,
+            };
+            // On the limit screen or its picker, any keys; at the prompt, an Enter on an
+            // empty editor, a paste with newlines, or arrows.
+            let at_prompt = [no_turn[0], no_turn[1], no_turn[3]];
+            let cases = no_turn
+                .iter()
+                .map(|k| (first, *k))
+                .chain(at_prompt.map(|k| (idle, k)));
+            for (before, keys) in cases {
+                for latch in after_keys_and_a_redraw(provider, before, keys, &redraw) {
+                    assert_eq!(latch, SET, "{provider:?} {keys:?} on {before:?}");
+                }
+            }
+            // A drafted turn submitted away from the limit makes the next limit a new one.
+            for latch in after_keys_and_a_redraw(provider, idle, b"go\r", &redraw) {
+                assert_eq!(latch, LimitLatch::default(), "{provider:?}");
+            }
+        }
+    }
+
+    /// A limit screen, and redraws of it in the orders a client may paint it.
+    fn limit_redraws() -> Vec<(vapor_vt::ProviderKind, &'static str, String)> {
+        use vapor_vt::samples::{CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_WAIT, CODEX_USAGE_LIMIT};
+        let claude = vapor_vt::ProviderKind::ClaudeCode;
+        let codex = vapor_vt::ProviderKind::Codex;
+        // The editor and its footer first, then the notice above them.
+        let (notice, editor) = CODEX_USAGE_LIMIT
+            .strip_prefix("\x1b[2J\x1b[H")
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        let editor_first = format!("\x1b[2J\x1b[3;1H{editor}\x1b[1;1H{notice}");
+        // Over the old frame without clearing it, top to bottom.
+        let menu_over = CLAUDE_LIMIT_MENU.replacen("\x1b[2J", "", 1);
+        let wait_over = CLAUDE_LIMIT_WAIT.replacen("\x1b[2J", "", 1);
+        vec![
+            (claude, CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_MENU.to_string()),
+            (claude, CLAUDE_LIMIT_MENU, menu_over),
+            (claude, CLAUDE_LIMIT_WAIT, CLAUDE_LIMIT_WAIT.to_string()),
+            (claude, CLAUDE_LIMIT_WAIT, wait_over),
+            (codex, CODEX_USAGE_LIMIT, CODEX_USAGE_LIMIT.to_string()),
+            (codex, CODEX_USAGE_LIMIT, editor_first),
+        ]
+    }
+
+    #[test]
+    fn a_limit_redraw_split_at_any_byte_starts_no_second_walk_or_claim() {
+        // The read handler: the screen model, its classification, then the latch, once
+        // per read. The redraw arrives as two reads split at every byte.
+        let mut seen = std::collections::HashSet::new();
+        for (provider, first, redraw) in limit_redraws() {
+            let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
+            drawn.feed(first.as_bytes());
+            assert!(is_limit_state(classify(provider, &drawn)).is_some());
+            let bytes = redraw.as_bytes();
+            for split in 0..=bytes.len() {
+                let mut screen = drawn.clone();
+                let mut latch = SET;
+                for part in [&bytes[..split], &bytes[split..]] {
+                    screen.feed(part);
+                    let cls = classify(provider, &screen);
+                    seen.insert(cls);
+                    assert!(!at_work(cls), "{provider:?} split at {split}: {cls:?}");
+                    latch.read(cls, 3);
+                    assert_eq!(
+                        latch, SET,
+                        "{provider:?} {redraw:?} split at {split}: {cls:?}"
+                    );
+                }
+                // The whole redraw is the limit again, which the latch keeps from a walk
+                // or a claim.
+                assert!(
+                    is_limit_state(classify(provider, &screen)).is_some(),
+                    "{redraw:?}"
+                );
+            }
+        }
+        // Half-drawn limit screens that read as a prompt are among them.
+        assert!(seen.contains(&ScreenClassification::ClaudeCode(
+            ClaudeCodeState::EmptyInputBox
+        )));
+        assert!(seen.contains(&ScreenClassification::Codex(CodexState::EmptyInputBox)));
+    }
 
     thread_local! {
         /// Runs once when the session loop, having seen the client exit, starts waiting
@@ -4063,6 +4577,7 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
                     provider: acc.provider,
                     status: ClaimResetStatus::Restored,
                     reason: Some("redeemed".into()),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:codex".into(),
                 })

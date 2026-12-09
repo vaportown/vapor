@@ -129,7 +129,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 ## CLI reference
 
-This table describes the main branch. Every command in it is in Vapor 0.7.8, the latest release.
+This table describes the main branch. Every command in it is in Vapor 0.7.9, the latest release.
 
 | Command | Action |
 | --- | --- |
@@ -180,7 +180,7 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
   <img alt="Terminal showing Codex continuing on the same harness after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. It redeems at most one per limit window: if the limit shows again before that window resets, the session says so and leaves the next reset to you (`vapor harness claim-reset <harness-id>`, run in your own terminal, outside a session). This rule guards against a faulty or repeated automatic claim; it is not a check on who asks. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
 
 ### Rex session dispatch and `routing.toml`
 

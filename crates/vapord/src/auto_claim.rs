@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
+use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::state::DaemonState;
 
@@ -75,7 +76,10 @@ impl DaemonState {
             {
                 continue;
             }
-            match self.claim_codex_reset(row, codex_bin).await {
+            match self
+                .claim_codex_reset(row, codex_bin, ClaimRequester::Unattended)
+                .await
+            {
                 Ok(response) => eprintln!(
                     "vapord: automatic reset claim for {}: {:?} ({})",
                     id.0,

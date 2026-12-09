@@ -3682,7 +3682,8 @@ mod tests {
         };
         let of = |task: &vapor_proto::TaskRecord, trust| {
             let event = vapor_proto::PoolEvent::TaskUpdated(task.clone());
-            crate::events_v2::effective_origin(&state, &event, origin(trust), None)
+            let deadline = state.event_log().deadline();
+            crate::events_v2::effective_origin(&state, &event, origin(trust), None, &deadline)
         };
         use vapor_events::Trust::{Internal, Legacy};
         assert_eq!(
@@ -3756,6 +3757,7 @@ mod tests {
                         Some(&key),
                         None,
                         false,
+                        &state.event_log().deadline(),
                     )
                     .unwrap();
                     assert_eq!(event_at(&state, seq).cause, None);
@@ -3779,6 +3781,7 @@ mod tests {
                         None,
                         None,
                         false,
+                        &state.event_log().deadline(),
                     )
                     .unwrap();
                     let event = event_at(&state, seq);
