@@ -846,6 +846,26 @@ const ZWJ: char = '\u{200D}';
 const BLACK_FLAG: char = '\u{1F3F4}';
 const CANCEL_TAG: char = '\u{E007F}';
 
+/// The most tag letters and digits a subdivision flag may carry.
+const MAX_TAG_SPEC: usize = 16;
+
+/// The number of tag characters right after a black flag when they form a well-formed
+/// emoji tag sequence: 1 to [`MAX_TAG_SPEC`] tag letters or digits, then the cancel tag.
+/// Zero otherwise, and then every tag character of the run is removed.
+fn tag_sequence_len(after_flag: impl Iterator<Item = char>) -> usize {
+    for (spec, ch) in after_flag.take(MAX_TAG_SPEC + 1).enumerate() {
+        if ch == CANCEL_TAG {
+            return if spec > 0 { spec + 1 } else { 0 };
+        }
+        let letter_or_digit =
+            ('\u{E0030}'..='\u{E0039}').contains(&ch) || ('\u{E0061}'..='\u{E007A}').contains(&ch);
+        if !letter_or_digit {
+            return 0;
+        }
+    }
+    0
+}
+
 fn tag(ch: char) -> bool {
     ('\u{E0020}'..='\u{E007F}').contains(&ch)
 }
@@ -861,20 +881,32 @@ fn emoji_part(ch: char) -> bool {
 
 /// Control and hidden format characters are removed, runs of white space become one
 /// space, and the ends are trimmed. A joiner is kept only between two parts of an emoji
-/// sequence, and tag characters only in an emoji tag sequence (a black flag, tags, and
-/// the cancel tag). Stops reading once past `max` characters.
+/// sequence, and tag characters only in a well-formed emoji tag sequence (see
+/// [`tag_sequence_len`]); any other tag character, which is invisible and can spell
+/// hidden text, is removed. Stops reading once past `max` characters, looking at most
+/// [`MAX_TAG_SPEC`] + 1 characters ahead of a black flag.
 fn clean(text: &str, max: usize) -> String {
     let mut out = String::with_capacity(text.len().min(4 * SENTENCE_LIMIT + 4));
     let mut count = 0_usize;
     let mut space = false;
     let mut last: Option<char> = None;
+    // Tag characters still to keep: the rest of a well-formed tag sequence.
+    let mut tags_left = 0_usize;
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch == BLACK_FLAG {
+            tags_left = tag_sequence_len(chars.clone());
+        }
         let keep = if ch == ZWJ {
             last.is_some_and(emoji_part) && chars.peek().copied().is_some_and(emoji_part)
         } else if tag(ch) {
-            last.is_some_and(|l| l == BLACK_FLAG || (tag(l) && l != CANCEL_TAG))
+            let kept = tags_left > 0;
+            tags_left = tags_left.saturating_sub(1);
+            kept
         } else {
+            if ch != BLACK_FLAG {
+                tags_left = 0;
+            }
             !is_hidden_format(ch)
         };
         if !keep {

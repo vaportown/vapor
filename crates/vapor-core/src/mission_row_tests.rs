@@ -943,6 +943,80 @@ fn the_sentence_and_title_drop_every_hidden_format_character() {
     assert_eq!(super::row(&input, CLOCK).title, format!("ab{england}"));
 }
 
+/// The tag character spelling `ascii`.
+fn tags(ascii: &str) -> String {
+    ascii
+        .chars()
+        .map(|c| char::from_u32(0xE0000 + u32::from(c)).unwrap())
+        .collect()
+}
+
+#[test]
+fn only_well_formed_tag_sequences_survive() {
+    const FLAG: char = '\u{1F3F4}';
+    const CANCEL: char = '\u{E007F}';
+    let shown = |text: &str| {
+        let mut input = kept(Vec::new());
+        input.title = format!("t {text} t");
+        input.decisions.push(mission_record(&format!("d {text} d")));
+        let row = super::row(&input, CLOCK);
+        let title = row
+            .title
+            .trim_start_matches("t ")
+            .trim_end_matches(" t")
+            .to_owned();
+        let sentence = row
+            .sentence
+            .trim_start_matches("Needs you: d ")
+            .trim_end_matches(" d")
+            .to_owned();
+        assert_eq!(title, sentence, "{text:?}");
+        title
+    };
+    // The three subdivision flags are kept whole.
+    for spec in ["gbeng", "gbsct", "gbwls"] {
+        let flag = format!("{FLAG}{}{CANCEL}", tags(spec));
+        assert_eq!(shown(&flag), flag, "{spec}");
+    }
+    let removed = [
+        format!("{FLAG}{}", tags("gbeng")),
+        format!("{FLAG}{}x", tags("gbeng")),
+        format!("{FLAG}{}{CANCEL}", tags(&"a".repeat(17))),
+        format!("{FLAG}{}{CANCEL}", tags("gb eng")),
+        format!("{FLAG}{}{CANCEL}", tags("GBENG")),
+        format!("{FLAG}{}{CANCEL}", tags("gb-eng")),
+        format!("{FLAG}{CANCEL}"),
+        format!("{FLAG}{}", tags(&"hidden text ".repeat(50))),
+    ];
+    for text in &removed {
+        let kept = shown(text);
+        assert!(!kept.chars().any(tag), "{text:?} kept {kept:?}");
+        assert!(kept.starts_with(FLAG), "{text:?}: the flag stays");
+    }
+    assert_eq!(shown(&format!("x{CANCEL}y{}", tags("gbeng"))), "xy");
+    // 16 is the most a flag carries.
+    let sixteen = format!("{FLAG}{}{CANCEL}", tags(&"a".repeat(16)));
+    assert_eq!(shown(&sixteen), sixteen);
+    // A kept sequence is never split by the cut.
+    let england = format!("{FLAG}{}{CANCEL}", tags("gbeng"));
+    for n in 60..80 {
+        let mut input = kept(Vec::new());
+        input.decisions.push(mission_record(&format!(
+            "{}{england}{}",
+            "a".repeat(n),
+            "b".repeat(10)
+        )));
+        let sentence = super::sentence(&input, CLOCK);
+        let has_flag = sentence.contains(FLAG);
+        assert_eq!(
+            has_flag,
+            sentence.contains(england.as_str()),
+            "{n}: {sentence:?}"
+        );
+        assert!(has_flag || !sentence.chars().any(tag), "{n}: {sentence:?}");
+    }
+}
+
 #[test]
 fn the_sentence_drops_hidden_characters() {
     let text = "pay\u{202E}ment\u{200B}\u{0007}\u{2066}due\u{2069}?";
