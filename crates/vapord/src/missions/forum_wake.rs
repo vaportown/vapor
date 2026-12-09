@@ -25,6 +25,13 @@ impl DaemonState {
         self.forum_wake_flag().load(Ordering::Relaxed)
     }
 
+    /// Whether this daemon records a registered type: the registry's mark, and
+    /// `forum.post.changed` while the switch is on.
+    pub(crate) fn records_event_type(&self, name: &str) -> bool {
+        vapor_events::lookup(name).is_some_and(|(_, spec)| spec.emitted)
+            || (name == "forum.post.changed" && self.forum_wake_by_event())
+    }
+
     /// Turns the switch on or off in a test, as the variable does at start.
     #[cfg(test)]
     pub(crate) fn set_forum_wake_by_event(&self, on: bool) {
@@ -35,12 +42,19 @@ impl DaemonState {
             .unwrap();
     }
 
-    /// Has a store the daemon opened record Forum events when the switch is on.
-    pub(crate) fn follow_forum_switch(&self, db: &VaporStore) -> Result<(), String> {
+    /// Has a store the daemon opened record Forum events when the switch is on. When
+    /// the store cannot, the switch turns off whole, so the supervisor never waits
+    /// for events nothing records; the SQL triggers keep waking Missions.
+    pub(crate) fn follow_forum_switch(&self, db: &VaporStore) {
         if !self.forum_wake_by_event() {
-            return Ok(());
+            return;
         }
-        db.record_forum_events(Some(&self.host_id().0), Self::now_secs() * 1000)
+        if let Err(err) = db.record_forum_events(Some(&self.host_id().0), Self::now_secs() * 1000) {
+            self.forum_wake_flag().store(false, Ordering::Relaxed);
+            eprintln!(
+                "vapord: forum.wake_by_event is off: the store cannot record Forum events: {err}"
+            );
+        }
     }
 
     /// At start, with the switch on: records the event for each waiting Mission whose

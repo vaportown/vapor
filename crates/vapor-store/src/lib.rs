@@ -1562,7 +1562,7 @@ impl VaporStore {
                     host,
                     &updated,
                     Some("open"),
-                    None,
+                    false,
                     now_ms,
                 )?;
             }

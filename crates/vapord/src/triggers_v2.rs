@@ -832,7 +832,11 @@ fn request_id(map: &serde_json::Map<String, Value>) -> Result<String, Refusal> {
 
 /// Reads a command body into a store command, taking the owner from the writer.
 // spec[impl trigger.owner.from-token]
-fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<String>), Refusal> {
+fn parse_command(
+    state: &DaemonState,
+    writer: &Writer,
+    body: &Bytes,
+) -> Result<(TriggerCommand, Vec<String>), Refusal> {
     let map = body_object(body)?;
     let bad = |message: String| error(StatusCode::BAD_REQUEST, message);
     if field(&map, "owner").is_some() {
@@ -903,7 +907,7 @@ fn parse_command(writer: &Writer, body: &Bytes) -> Result<(TriggerCommand, Vec<S
         for source in &parsed.on {
             if let vapor_triggers::Types::Exact(names) = &source.types {
                 for name in names {
-                    if vapor_events::lookup(name).is_some_and(|(_, spec)| !spec.emitted) {
+                    if vapor_events::lookup(name).is_some() && !state.records_event_type(name) {
                         warnings.push(format!(
                             "{name} is registered but this daemon does not record it yet, so the trigger will not fire on it"
                         ));
@@ -971,7 +975,7 @@ pub(crate) fn command(
     writer: &Writer,
     body: &Bytes,
 ) -> Result<Value, Refusal> {
-    let (cmd, warnings) = parse_command(writer, body)?;
+    let (cmd, warnings) = parse_command(state, writer, body)?;
     // Built-in triggers keep their names and definitions: a person enables or
     // disables one, and copies it under another name to change it.
     let built_in = |name: &str| name.starts_with(vapor_notify::BUILT_IN_PREFIX);

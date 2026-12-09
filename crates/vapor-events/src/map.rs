@@ -410,8 +410,8 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
     out.into_iter().collect()
 }
 
-/// The subject kind of a Forum question post.
-pub const FORUM_QUESTION: &str = "forum-question";
+/// The subject kind of a Forum post, a question among them.
+pub const POST: &str = "post";
 
 /// The state a Forum question post is in: `open` until it has an answer.
 pub fn question_state(question: &ForumQuestion) -> &'static str {
@@ -423,8 +423,9 @@ pub fn question_state(question: &ForumQuestion) -> &'static str {
 }
 
 /// The `forum.post.changed` event for a question post that moved from `from_state`
-/// (`None` when this store had no row for it) to its state in `question`, naming
-/// the Mission it belongs to, if any.
+/// (`None` when unknown: this store had no row for it, or the event is recorded at
+/// start for a change made without one, `reconciled`) to its state in `question`,
+/// naming the Mission it belongs to, if any.
 ///
 /// The data holds the post's reference, `kind`, the two states, and the Mission:
 /// never the question, the answer, or who answered. A question whose id the
@@ -434,8 +435,9 @@ pub fn forum_question_changed(
     question: &ForumQuestion,
     from_state: Option<&str>,
     mission: Option<&str>,
+    reconciled: bool,
 ) -> Option<Draft> {
-    let subject = subject(FORUM_QUESTION, &question.id)?;
+    let subject = subject(POST, &question.id)?;
     let mut data = json!({
         "post": subject.to_string(),
         "kind": "question",
@@ -444,6 +446,9 @@ pub fn forum_question_changed(
     });
     if let Some(mission) = mission {
         data["mission"] = json!(mission);
+    }
+    if reconciled {
+        data["reconciled"] = json!(true);
     }
     draft(
         "forum.post.changed",
@@ -649,11 +654,11 @@ mod tests {
             ]
             .map(String::from),
         );
-        let forum = forum_question_changed(&question, Some("open"), Some("m-1")).unwrap();
+        let forum = forum_question_changed(&question, Some("open"), Some("m-1"), false).unwrap();
         assert_eq!(forum.event_type, "forum.post.changed");
         assert_eq!(
             forum.data,
-            json!({"post": "forum-question/q-1", "kind": "question", "from_state": "open",
+            json!({"post": "post/q-1", "kind": "question", "from_state": "open",
                 "to_state": "answered", "mission": "m-1"})
         );
         forbidden.retain(|text| !text.is_empty());

@@ -668,9 +668,7 @@ impl DaemonState {
         if let Err(err) = db.enable_search_log() {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
-        if let Err(err) = self.follow_forum_switch(&db) {
-            eprintln!("vapord: Forum answers will not reach the event log: {err}");
-        }
+        self.follow_forum_switch(&db);
         *slot = Some(db.clone());
         Ok(db)
     }
