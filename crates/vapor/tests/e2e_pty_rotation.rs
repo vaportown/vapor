@@ -7,13 +7,20 @@
 //! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
 //! than that starves the mocks: at four PTY tests per CPU, mock commands started late
 //! enough to miss the session's settle windows. It takes libtest's usual arguments (name
-//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`),
+//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`, and
+//! `--report-time`, which prints each test's time as libtest does),
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`. Do not mark it `#[test]`: this harness would never run it, so the
-//! harness refuses to start while this file holds a test attribute or an unlisted
-//! `real_pty_` function.
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over a second
+//! waiting. Do not mark it `#[test]`: this harness would never run it, so the harness
+//! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
+//! function, or a test named in both lists.
+//!
+//! The harness treats `LONG_RUN` as libtest treats ignored tests: a plain run leaves
+//! those tests out and counts them as ignored, `--ignored` runs them alone, and
+//! `--include-ignored` runs every test. CI's timed run is a plain run; the same jobs run
+//! `--ignored` right after it, in `scripts/check-budgets.sh` and the macOS smoke job.
 
 /// `(name, function)` pairs whose names cannot drift from the functions they run.
 #[cfg(unix)]
@@ -25,7 +32,7 @@ macro_rules! trials {
 
 fn main() {
     #[cfg(unix)]
-    std::process::exit(harness::run(unix_e2e::TRIALS));
+    std::process::exit(harness::run(unix_e2e::TRIALS, unix_e2e::LONG_RUN));
     #[cfg(not(unix))]
     println!(
         "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
@@ -52,7 +59,15 @@ mod harness {
 
     /// Every `real_pty_` function in this file is listed, and no test attribute is left
     /// for libtest, which does not run this binary.
-    fn check_registry(trials: &[Trial]) -> Result<(), String> {
+    fn check_registry(trials: &[Trial], long_run: &[Trial]) -> Result<(), String> {
+        if let Some((name, _)) = long_run
+            .iter()
+            .find(|(name, _)| trials.iter().any(|(listed, _)| listed == name))
+        {
+            return Err(format!(
+                "{name} is named in both TRIALS and LONG_RUN; name it in one"
+            ));
+        }
         let attributes = [concat!("#[", "test"), concat!("#[", "tokio::test")];
         if let Some(line) = SOURCE.lines().map(str::trim).find(|line| {
             attributes
@@ -71,7 +86,11 @@ mod harness {
                 "unix_e2e::real_pty_{}",
                 rest.split('(').next().unwrap_or_default()
             );
-            if !trials.iter().any(|(listed, _)| *listed == name) {
+            if !trials
+                .iter()
+                .chain(long_run)
+                .any(|(listed, _)| *listed == name)
+            {
                 return Err(format!(
                     "{name} is not named in trials!, so it would never run"
                 ));
@@ -89,6 +108,8 @@ mod harness {
         terse: bool,
         help: bool,
         ignored_only: bool,
+        include_ignored: bool,
+        report_time: bool,
         threads: Option<usize>,
     }
 
@@ -131,9 +152,11 @@ mod harness {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
+                "--include-ignored" => args.include_ignored = true,
+                "--report-time" => args.report_time = true,
                 "-h" | "--help" => args.help = true,
-                "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
-                | "--show-output" | "--bench" | "--test" => {}
+                "-q" | "--quiet" | "--nocapture" | "--no-capture" | "--show-output" | "--bench"
+                | "--test" => {}
                 "--skip" => args.skips.push(value()?),
                 "--test-threads" => {
                     args.threads = Some(parse_threads(&value()?, "--test-threads")?);
@@ -168,8 +191,25 @@ mod harness {
         }
     }
 
-    pub fn run(trials: &'static [Trial]) -> i32 {
-        if let Err(problem) = check_registry(trials) {
+    /// Runs `trials`, and `long_run` only when asked with `--ignored` (those alone) or
+    /// `--include-ignored` (both), as libtest does with ignored tests.
+    /// This file cannot hold a test of its own harness, so the harness checks, before
+    /// each run, that its registry refuses a test named in both lists.
+    fn registry_refuses_a_test_in_both_lists() -> Result<(), String> {
+        fn nothing() {}
+        let one: &[Trial] = &[("unix_e2e::twice", nothing)];
+        match check_registry(one, one) {
+            Err(problem) if problem.contains("named in both TRIALS and LONG_RUN") => Ok(()),
+            other => Err(format!(
+                "the registry check let a test in both lists through: {other:?}"
+            )),
+        }
+    }
+
+    pub fn run(trials: &'static [Trial], long_run: &'static [Trial]) -> i32 {
+        if let Err(problem) =
+            registry_refuses_a_test_in_both_lists().and_then(|()| check_registry(trials, long_run))
+        {
             eprintln!("e2e_pty_rotation: {problem}");
             return 101;
         }
@@ -183,30 +223,41 @@ mod harness {
         if args.help {
             println!(
                 "Usage: e2e_pty_rotation [FILTERS...] [--exact] [--skip FILTER] [--list] \
-                 [--format pretty|terse] [--test-threads N]\n\n\
+                 [--format pretty|terse] [--test-threads N] [--report-time]\n\n\
                  Runs up to {TESTS_PER_CPU} real-PTY tests per CPU at once."
             );
             return 0;
         }
-        let selected: Vec<Trial> = trials
-            .iter()
-            .copied()
-            .filter(|_| !args.ignored_only)
-            .filter(|(name, _)| {
-                args.filters.is_empty() || args.filters.iter().any(|f| matches(name, f, args.exact))
-            })
-            .filter(|(name, _)| !args.skips.iter().any(|s| matches(name, s, args.exact)))
-            .collect();
-        let filtered_out = trials.len() - selected.len();
+        let wanted = |(name, _): &Trial| {
+            (args.filters.is_empty() || args.filters.iter().any(|f| matches(name, f, args.exact)))
+                && !args.skips.iter().any(|s| matches(name, s, args.exact))
+        };
+        // The long-run tests are the slowest, so they start first when they run.
+        let long: Vec<Trial> = long_run.iter().copied().filter(wanted).collect();
+        let timed: Vec<Trial> = trials.iter().copied().filter(wanted).collect();
+        let (selected, left_out): (Vec<Trial>, Vec<Trial>) = if args.ignored_only {
+            (long, Vec::new())
+        } else if args.include_ignored {
+            (long.into_iter().chain(timed).collect(), Vec::new())
+        } else {
+            (timed, long)
+        };
+        let ignored = left_out.len();
+        let filtered_out = trials.len() + long_run.len() - selected.len() - ignored;
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         if args.list {
-            let mut names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+            // As in libtest, a list names the ignored tests too.
+            let mut names: Vec<&str> = selected
+                .iter()
+                .chain(&left_out)
+                .map(|(name, _)| *name)
+                .collect();
             names.sort_unstable();
-            for name in names {
+            for name in &names {
                 println!("{name}: test");
             }
             if !args.terse {
-                let n = selected.len();
+                let n = names.len();
                 let gap = if n == 0 { "" } else { "\n" };
                 println!("{gap}{n} test{}, 0 benchmarks", plural(n));
             }
@@ -247,8 +298,14 @@ mod harness {
         let (tx, rx) = mpsc::channel();
         let mut failed = Vec::new();
         let mut passed = 0;
-        let mut report = |(name, ok): (&'static str, bool)| {
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        let report_time = args.report_time;
+        let mut report = |(name, ok, took): (&'static str, bool, std::time::Duration)| {
+            let time = if report_time {
+                format!(" <{:.3}s>", took.as_secs_f64())
+            } else {
+                String::new()
+            };
+            println!("test {name} ... {}{time}", if ok { "ok" } else { "FAILED" });
             if ok {
                 passed += 1;
             } else {
@@ -269,11 +326,13 @@ mod harness {
             std::thread::Builder::new()
                 .name(name.to_string())
                 .spawn(move || {
+                    let began = Instant::now();
                     let ok = panic::catch_unwind(test).is_ok();
+                    let took = began.elapsed();
                     let (free, wake) = &*slots;
                     *free.lock().unwrap() += 1;
                     wake.notify_one();
-                    let _ = tx.send((name, ok));
+                    let _ = tx.send((name, ok, took));
                 })
                 .expect("spawn test thread");
         }
@@ -297,7 +356,7 @@ mod harness {
             }
         }
         println!(
-            "\ntest result: {}. {passed} passed; {} failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s\n",
+            "\ntest result: {}. {passed} passed; {} failed; {ignored} ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s\n",
             if failed.is_empty() { "ok" } else { "FAILED" },
             failed.len(),
             started.elapsed().as_secs_f64(),
@@ -2463,7 +2522,9 @@ mod unix_e2e {
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
-    /// second for one key, and reports the key it got. Once `stop` exists it listens for
+    /// second for one key, and reports the key it got. After a key it shows its prompt
+    /// for a moment before it clears the screen to report, as a client that runs on
+    /// does: a request is settled approved only once Vapor sees the client move on. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
     /// after the session hands the request to the person. With `redraw`, it keeps writing
     /// empty frames while it waits, as Codex does under an MCP tool approval.
@@ -2495,6 +2556,7 @@ mod unix_e2e {
                  done\n\
                  {stop_redraw}\n\
                  cat '{idle}'\n\
+                 [ -n \"$keys\" ] && sleep 0.2\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
                  exit 0\n",
                 question = frame_file(dir, "approval", frame),
@@ -2698,11 +2760,8 @@ mod unix_e2e {
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
             fs::create_dir_all(cfg).unwrap();
         }
-        fs::write(
-            cfg_b.join(".claude.json"),
-            r#"{"oauthAccount":{"emailAddress":"User@Example.com"}}"#,
-        )
-        .unwrap();
+        // B's profile keeps no record of its login: the client names it, a second after
+        // it is asked, while the replacement waits to be admitted.
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
@@ -2733,11 +2792,14 @@ mod unix_e2e {
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         let read_key =
             |n: usize| format!("$(dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -d ' \\n')");
+        let found = dir.join("copy-found");
+        let found_at = found.clone();
         let script_b = dir.join("mock_claude_b.sh");
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
@@ -2751,9 +2813,10 @@ mod unix_e2e {
                  IFS= read -r line\n\
                  printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
                  cat '{working}'\n\
-                 sleep 1\n\
+                 n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
                  cat '{limit}'\n\
                  sleep 30\n",
+                found = found.display(),
                 f0 = frames[0],
                 f1 = frames[1],
                 f2 = frames[2],
@@ -2805,6 +2868,7 @@ mod unix_e2e {
         ];
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
+        let (events, sink) = event_log();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2815,7 +2879,12 @@ mod unix_e2e {
                     .unwrap();
                 spec
             })
+            .with_event_callback(sink)
             .with_spawn_callback(move |_, _, account, native| {
+                // The session found the copy: the mock on B reaches its limit only then.
+                if native == Some(copy) {
+                    fs::write(&found_at, "").unwrap();
+                }
                 seen.lock()
                     .unwrap()
                     .push((account.0.clone(), native.map(str::to_owned)));
@@ -2823,6 +2892,12 @@ mod unix_e2e {
             .run_with_writer(host_out.clone(), None)
             .expect("the session should copy the conversation and switch twice");
         let captured = host_out.as_string();
+        // The mock on B waits at most 5 s for the session to report the copy it found.
+        assert!(
+            !captured.contains("COPY_NEVER_FOUND"),
+            "the session never reported the copied conversation (no spawn callback with \
+             it within 5 s); captured:\n{captured}"
+        );
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(2), "captured:\n{captured}");
@@ -2845,27 +2920,62 @@ mod unix_e2e {
         );
         // The original stays where it was.
         assert!(projects_a.join(format!("{original}.jsonl")).is_file());
+        // The copy is recorded for the session's activity and the event log.
+        let copies: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::NativeSessionCopied(copy) => Some(copy.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].session_id, SessionId("e2e-account-copy".into()));
+        assert_eq!(copies[0].account_id, AccountId("claude:b".into()));
+        assert_eq!(copies[0].from_id, original);
+        assert_eq!(copies[0].to_id.as_deref(), Some(copy));
+        assert_eq!(
+            copies[0].outcome,
+            vapor_proto::NativeSessionCopyOutcome::Continued
+        );
+        assert!(copies[0].copied_at_secs > 0);
     }
 
     /// The first launch of `vapor claude --resume <id>` copies the conversation only to
     /// the account the profile is signed in to. Signed in to another account, or with no
     /// account on record, the question is left for the person and the session says so.
+    /// The login is read from the profile's `.claude.json` and from `claude auth status`:
+    /// either alone will do, and when they disagree nothing is answered.
     fn real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account() {
-        // The three launches run at once: two of them wait out the mock's read.
-        let runs: Vec<_> = [Some("user@example.com"), Some("other@example.com"), None]
-            .into_iter()
-            .map(|signed_in| std::thread::spawn(move || check_launch_copy(signed_in)))
-            .collect();
+        // The launches run at once: those left to the person wait out the mock's read.
+        let user = Some("user@example.com");
+        let other = Some("other@example.com");
+        let runs: Vec<_> = [
+            (user, None, true),
+            (other, None, false),
+            (None, None, false),
+            (None, user, true),
+            (user, user, true),
+            (user, other, false),
+        ]
+        .into_iter()
+        .map(|(file, client, answers)| {
+            std::thread::spawn(move || check_launch_copy(file, client, answers))
+        })
+        .collect();
         for run in runs {
             run.join().expect("launch copy case");
         }
     }
 
-    fn check_launch_copy(signed_in: Option<&'static str>) {
+    /// `file` is the login `.claude.json` names, `client` the one `claude auth status`
+    /// reports (with none, the command fails), and `answers` whether the copy is answered.
+    fn check_launch_copy(file: Option<&'static str>, client: Option<&'static str>, answers: bool) {
         let dir = unique_temp_dir("launch-copy");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        if let Some(login) = signed_in {
+        if let Some(login) = file {
             fs::write(
                 cfg.join(".claude.json"),
                 format!(r#"{{"oauthAccount":{{"emailAddress":"{login}"}}}}"#),
@@ -2881,11 +2991,18 @@ mod unix_e2e {
         let question = frame_file(&dir, "question", &account_copy_frame(false, 0));
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let script = dir.join("mock_claude.sh");
+        let status = match client {
+            Some(login) => format!(
+                "printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"{login}\",\"configDirectory\":\"%s\"}}\\n' \"$CLAUDE_CONFIG_DIR\"; exit 0"
+            ),
+            None => "exit 1".to_string(),
+        };
         // The first key, or none within a second and a half.
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
+                     [ \"$*\" = 'auth status --json' ] && {{ {status}; }}\n\
                      {WATCHDOG}\n\
                      stty -icanon -echo min 0 time 15\n\
                      cat '{question}'\n\
@@ -2919,7 +3036,7 @@ mod unix_e2e {
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         let needs_you = needs_you_kinds(&events.lock().unwrap());
-        if signed_in == Some("user@example.com") {
+        if answers {
             assert!(
                 captured.contains("FIRST_KEY=1b5b42."),
                 "captured:\n{captured}"
@@ -2928,28 +3045,25 @@ mod unix_e2e {
         } else {
             assert!(
                 captured.contains("FIRST_KEY=."),
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
             assert_eq!(
                 needs_you,
                 vec![AttentionKind::Permission],
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
         }
     }
 
-    /// Every test in this file. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list. It starts the tests in this
+    /// Every test in the timed run. The harness at the top refuses to run while a
+    /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
-        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
-        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_escalates_a_hard_floor_command_without_a_key,
@@ -2972,8 +3086,18 @@ mod unix_e2e {
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
-        real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
+    ];
+
+    /// Tests the timed run leaves out, as libtest leaves out an ignored test. Each one
+    /// spends over a second waiting, most of it in windows that prove a key is never
+    /// sent, so they run on their own after the timed run (`--ignored`), in the same
+    /// required CI jobs. A test listed here is a test this file has, like any other.
+    pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
+        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
     ];
 }

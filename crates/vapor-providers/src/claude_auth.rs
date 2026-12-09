@@ -26,6 +26,43 @@ pub fn status(bin: &str, profile: &Path, timeout: Duration) -> Option<Value> {
     (exit.success() || (!logged_in && exit.code() == Some(1))).then_some(v)
 }
 
+/// Who a profile is signed in to, as `claude auth status --json` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusLogin {
+    /// Signed in, with this email address.
+    SignedIn(String),
+    /// The client says no one is signed in.
+    SignedOut,
+    /// No usable answer: the command failed, timed out, or named no email address.
+    Unknown,
+}
+
+/// The login a `claude auth status --json` answer names, read from its `loggedIn` and
+/// `email` fields only. `status` is what [`status`] returned.
+pub fn status_login(status: Option<&Value>) -> StatusLogin {
+    let Some(status) = status else {
+        return StatusLogin::Unknown;
+    };
+    match status.get("loggedIn").and_then(Value::as_bool) {
+        Some(false) => StatusLogin::SignedOut,
+        Some(true) => status
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|email| {
+                email.len() <= 254
+                    && email.split_once('@').is_some_and(|(name, domain)| {
+                        !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+                    })
+                    && email.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .map_or(StatusLogin::Unknown, |email| {
+                StatusLogin::SignedIn(email.to_owned())
+            }),
+        None => StatusLogin::Unknown,
+    }
+}
+
 pub fn unverified() -> AccountReadiness {
     AccountReadiness::Limited {
         resets_at_secs: None,
@@ -107,4 +144,40 @@ pub fn finish_unhold(
         row = ledger.clear_account_usage(id)?;
     }
     Some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_status_login_is_the_signed_in_email_or_nothing() {
+        let signed_in =
+            json!({"loggedIn": true, "authMethod": "claude.ai", "email": " User@Example.com "});
+        assert_eq!(
+            status_login(Some(&signed_in)),
+            StatusLogin::SignedIn("User@Example.com".into())
+        );
+        assert_eq!(
+            status_login(Some(&json!({"loggedIn": false, "authMethod": "none"}))),
+            StatusLogin::SignedOut
+        );
+        for unusable in [
+            json!({"loggedIn": true, "authMethod": "api_key"}),
+            json!({"loggedIn": true, "email": "no-at-sign"}),
+            json!({"loggedIn": true, "email": "two@at@signs"}),
+            json!({"loggedIn": true, "email": "a b@example.com"}),
+            json!({"loggedIn": true, "email": "@example.com"}),
+            json!({"loggedIn": true, "email": 7}),
+            json!({"email": "user@example.com"}),
+        ] {
+            assert_eq!(
+                status_login(Some(&unusable)),
+                StatusLogin::Unknown,
+                "{unusable}"
+            );
+        }
+        assert_eq!(status_login(None), StatusLogin::Unknown);
+    }
 }

@@ -172,6 +172,13 @@ pub trait ProviderAdapter: Send + Sync {
         model: Option<&str>,
         extra_args: &[String],
     ) -> Result<SpawnSpec, String>;
+    /// The arguments that give a new session its first prompt. They follow every option.
+    ///
+    /// A prompt is prose: it may begin with a dash or span lines. The default puts it
+    /// after `--`, which Claude Code and Codex read as the prompt.
+    fn first_prompt_args(&self, prompt: &str) -> Vec<String> {
+        vec!["--".to_string(), prompt.to_string()]
+    }
     fn build_handoff(
         &self,
         session_id: &SessionId,

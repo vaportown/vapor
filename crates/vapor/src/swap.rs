@@ -18,8 +18,10 @@ use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
     ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, InboxMessage, LeaseToken,
-    ModelTier, PoolEvent, ProviderKind, QueuedPrompt, SessionActivity, SessionId, SwapEpoch,
+    ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind, QueuedPrompt,
+    SessionActivity, SessionId, SwapEpoch,
 };
+use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, TurnFailure, claude_turn_failure, codex_turn_failure,
@@ -34,7 +36,7 @@ use vapor_vt::{
     read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
 };
 
-use crate::approvals::{ApprovalSettings, Approver, SessionFacts};
+use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
     Pace, Status, StatusTracker, TermModes,
@@ -615,11 +617,13 @@ struct LivePty {
     /// The conversations the profile held for this folder at launch, for a launch that
     /// resumes one: the copy is the one that was not there.
     known_conversations: Option<std::collections::BTreeSet<String>>,
+    /// Finds the login the copier may answer for, once the client asks about a copy.
+    login_lookup: Option<LoginLookup>,
 }
 
-/// How long after the copy its new conversation is looked for, and how often.
+/// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
+/// says how often).
 const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
-const COPY_WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// The search for the conversation Claude Code made when it copied `original` to this
 /// account's profile.
@@ -779,6 +783,7 @@ impl LivePty {
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
+            login_lookup: None,
         })
     }
 
@@ -789,6 +794,18 @@ impl LivePty {
         question: Option<&AccountCopyQuestion>,
         person_typed: bool,
     ) {
+        // The login is looked up once the client asks, so a launch the client never asks
+        // about costs nothing. Until the lookup ends the copier waits.
+        if let Some(lookup) = self.login_lookup.as_mut() {
+            if question.is_some() && !lookup.started() {
+                lookup.start(now);
+                self.copier.await_login();
+            }
+            if let Some(login) = lookup.poll(now) {
+                self.copier.learn_login(login);
+                self.login_lookup = None;
+            }
+        }
         if let Some(key) = self.copier.observe(
             now,
             question,
@@ -801,15 +818,36 @@ impl LivePty {
     }
 
     /// Once the client copied a conversation to this account, looks for the copy's id.
-    /// Returns that id when it is found: from then on it is the conversation this client
-    /// continues.
-    fn find_copy(&mut self, now: Instant, cwd: &str) -> Option<String> {
+    /// Returns the copied conversation's id and the copy's when the copy is found: from
+    /// then on the copy is the conversation this client continues. Returns the copied
+    /// conversation's id alone, once, when the copy cannot be looked for or was not found
+    /// in time.
+    fn find_copy(
+        &mut self,
+        now: Instant,
+        cwd: &str,
+        every: Duration,
+    ) -> Option<(String, Option<String>)> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.native_id.clone()
-            && let Some(profile) = provider_config_dir(&self.account, ProviderKind::Claude)
-            && let Some(known) = self.known_conversations.take()
         {
+            let (Some(profile), Some(known)) = (
+                provider_config_dir(&self.account, ProviderKind::Claude),
+                self.known_conversations.take(),
+            ) else {
+                // Nothing to look in: the copy is recorded without its id.
+                self.copy_watch = Some(CopyWatch {
+                    profile: PathBuf::new(),
+                    original: original.clone(),
+                    known: Default::default(),
+                    since: at,
+                    until: now,
+                    next: now,
+                    found: true,
+                });
+                return Some((original, None));
+            };
             self.copy_watch = Some(CopyWatch {
                 profile,
                 original,
@@ -822,10 +860,14 @@ impl LivePty {
             });
         }
         let watch = self.copy_watch.as_mut()?;
-        if watch.found || now < watch.next || now > watch.until {
+        if watch.found || now < watch.next {
             return None;
         }
-        watch.next = now + COPY_WATCH_EVERY;
+        if now > watch.until {
+            watch.found = true;
+            return Some((watch.original.clone(), None));
+        }
+        watch.next = now + every;
         let copy = claude::find_copied_conversation(
             &watch.profile,
             cwd,
@@ -835,7 +877,7 @@ impl LivePty {
         )?;
         watch.found = true;
         self.native_id = Some(copy.clone());
-        Some(copy)
+        Some((watch.original.clone(), Some(copy)))
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -917,13 +959,23 @@ impl LivePty {
     /// Keys sent here never count as submitting a turn: answers to a folder question or an
     /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(failed) = key_hooks::KEYS_FAIL.with(|path| path.borrow().clone()) {
+            let _ = std::fs::write(failed, b"");
+            return Err(io::Error::other("the test fails every key write"));
+        }
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
             || offers_paid_usage(&self.screen)
         {
             return Ok(false);
         }
-        self.write_bytes(bytes).map(|()| true)
+        self.write_bytes(bytes)?;
+        #[cfg(test)]
+        if let Some(written) = key_hooks::KEYS_WRITTEN.with(|path| path.borrow().clone()) {
+            let _ = std::fs::write(written, b"");
+        }
+        Ok(true)
     }
 
     /// Sends keys that type and submit a turn on the person's behalf (a handoff, a
@@ -1209,6 +1261,38 @@ struct InboxLink {
 /// client exiting or by an error such as the person's terminal closing, the daemon
 /// hears what became of every message still in hand, so none it counts as handed
 /// over is left without an outcome.
+/// The session's approver, which settles the request on screen when the session is over,
+/// however the run is left: an early error return or a panic reports it withdrawn, since
+/// the last screen was never read. The normal end settles it first, from the last screen.
+struct ApproverAtExit {
+    approver: Approver,
+    on_event: Option<EventCallback>,
+}
+
+impl std::ops::Deref for ApproverAtExit {
+    type Target = Approver;
+
+    fn deref(&self) -> &Approver {
+        &self.approver
+    }
+}
+
+impl std::ops::DerefMut for ApproverAtExit {
+    fn deref_mut(&mut self) -> &mut Approver {
+        &mut self.approver
+    }
+}
+
+impl Drop for ApproverAtExit {
+    fn drop(&mut self) {
+        if let Some(record) = self.approver.client_exited(now_secs(), LastScreen::Unread)
+            && let Some(cb) = &self.on_event
+        {
+            cb(PoolEvent::ApprovalUpdated(record));
+        }
+    }
+}
+
 struct InboxAtExit<'a> {
     inbox: Inbox,
     link: Option<&'a InboxLink>,
@@ -1576,12 +1660,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let judge_deadline = judges.timeout
             * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
             + Duration::from_secs(15);
-        let mut approver = Approver::new(
-            self.config.approvals.mode,
-            self.config.session_id.clone(),
-            self.config.pace,
-        )
-        .with_judge_deadline(judge_deadline);
+        // Dropped when the session is over, however this function is left.
+        let mut approver = ApproverAtExit {
+            approver: Approver::new(
+                self.config.approvals.mode,
+                self.config.session_id.clone(),
+                self.config.pace,
+            )
+            .with_judge_deadline(judge_deadline),
+            on_event: self.on_event.clone(),
+        };
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
             cwd: self.config.cwd.clone(),
@@ -1602,6 +1690,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         let mut checkpoint_check = Instant::now();
         let mut exit_requested = false;
+        // Whether the client's output reached its end after the client exited.
+        let mut output_ended = true;
         let exit_code = loop {
             let mut client_reported = false;
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
@@ -1833,6 +1923,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         // delivers goes where the live output goes, in the same order.
                         let wait = exit_output_wait();
                         let (rest, ended) = output_after_exit(&active.rx, wait);
+                        output_ended = ended;
                         for chunk in rest {
                             let _ = host_out.write_all(&chunk);
                             let _ = host_out.flush();
@@ -1874,7 +1965,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if let Some(copy) = active.find_copy(now, &self.config.cwd) {
+            let mut found_copy = None;
+            if let Some((original, copy)) =
+                active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+            {
+                found_copy.clone_from(&copy);
+                self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+                    session_id: self.config.session_id.clone(),
+                    account_id: active.account.id.clone(),
+                    provider: active.provider,
+                    from_id: original,
+                    to_id: copy.clone(),
+                    copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
+                    outcome: NativeSessionCopyOutcome::Continued,
+                }));
+            }
+            if let Some(copy) = found_copy {
                 // The copy is the conversation from here on: a later switch resumes it,
                 // and the daemon is told, so `vapor sessions resume` does too.
                 self.copied.replace(Some(ResumeConversation {
@@ -1908,6 +2014,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     now,
                     now_secs(),
                     view.approval.as_ref(),
+                    view.at_empty_prompt,
                     now.duration_since(active.last_change),
                     typed_ago,
                     active.provider,
@@ -1916,8 +2023,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &tail,
                     &active.modes,
                 );
-                if let Some(key) = step.keys {
-                    let _ = active.send_keys(key);
+                // An Enter counts as pressed only once it is written whole: one the screen
+                // withheld or the write lost is not an answer the client could have taken.
+                if let Some(key) = step.keys
+                    && let Ok(true) = active.send_keys(key)
+                {
+                    approver.key_written(now);
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
@@ -2120,6 +2231,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
+        // The client has exited, and Vapor has seen it exit: no key is written from here
+        // on. The request on its last screen is settled by what that screen shows, when all
+        // of the client's output arrived and the screen is whole.
+        let last = ScreenView::read(&active);
+        let last_screen = LastScreen::of(
+            output_ended && active.screen.frame_complete() && active.screen.drawn_since_resize(),
+            last.approval.as_ref(),
+            last.at_empty_prompt,
+        );
+        if let Some(record) = approver.client_exited(now_secs(), last_screen) {
+            // The daemon hears of it even if the host terminal is gone.
+            let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
+        }
         // A title the client set shortly before it exited is its last name.
         if let Some(title) = titles.take_last() {
             self.emit_event(PoolEvent::SessionTitle {
@@ -2683,7 +2807,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // profile's record of its login can be large, so it is read for those alone.
         let resumes = lease.provider == ProviderKind::Claude
             && claude::resumed_conversation(&spec.argv).is_some();
-        let login = resumes.then(|| claude_login(&account)).flatten();
+        let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
         // profile did not hold.
         let known = resumes
@@ -2703,11 +2827,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
             self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
-            login,
+            None,
             pty.started,
             self.config.pace,
         );
         pty.known_conversations = known;
+        // The client's own answer for who is signed in, beside the profile's record. A
+        // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
+        // would move, so the client is not asked about it.
+        pty.login_lookup = (resumes && pty.copier.enabled()).then(|| LoginLookup {
+            file: file_login,
+            client: claude_profile_dir(&pty.account).map(|profile| {
+                (
+                    LoginKey {
+                        account: pty.account.id.clone(),
+                        profile,
+                        program: spec.program.clone(),
+                    },
+                    LOGIN_STATUS_TIMEOUT,
+                )
+            }),
+            rx: None,
+            deadline: None,
+        });
         Ok(pty)
     }
 
@@ -2720,6 +2862,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
     ) -> Result<(), String> {
+        // The daemon is told first: a host terminal that is gone must not keep the record
+        // from it.
+        self.emit_event(PoolEvent::ApprovalUpdated(record.clone()));
         if !active.native_status {
             let summary: String = record.summary.chars().take(120).collect();
             match record.state {
@@ -2738,7 +2883,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 _ => {}
             }
         }
-        self.emit_event(PoolEvent::ApprovalUpdated(record));
         Ok(())
     }
 
@@ -2828,8 +2972,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
         {
-            extra.push("--".to_string());
-            extra.push(prompt.to_string());
+            extra.extend(adapter.first_prompt_args(prompt));
         }
         if include_initial_prompt && let Some(resume) = &self.config.resume {
             self.place_resumed_conversation(resume, account)?;
@@ -2886,11 +3029,18 @@ fn wait_for_replacement_admission(
     timeout: Duration,
     mut answerer: FolderAnswerer,
 ) -> AdmissionResult {
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
     let mut view = ScreenView::default();
+    let mut last = Instant::now();
 
     loop {
         let now = Instant::now();
+        // The time spent looking up the login the copy question may be answered for is
+        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
+        if rep.copier.awaits_login() {
+            deadline += now.saturating_duration_since(last);
+        }
+        last = now;
         if now >= deadline {
             return AdmissionResult::TimedOut;
         }
@@ -3466,14 +3616,121 @@ fn default_handoff_dir() -> PathBuf {
 
 /// The email address a Claude harness's profile is signed in to, when it can be read.
 fn claude_login(account: &AccountRecord) -> Option<String> {
-    let dir = account
+    let dir = claude_profile_dir(account);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude::signed_in_email(dir.as_deref(), home.as_deref())
+}
+
+/// The folder a Claude harness's profile is named by: its own, or `CLAUDE_CONFIG_DIR`.
+/// `None` for the client's default profile.
+fn claude_profile_dir(account: &AccountRecord) -> Option<PathBuf> {
+    account
         .config_dir
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    claude::signed_in_email(dir.as_deref(), home.as_deref())
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+}
+
+/// How long `claude auth status` may take to name the signed-in login.
+const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the login the client reported for a harness is used before it is asked again.
+const LOGIN_STATUS_KEPT: Duration = Duration::from_secs(300);
+
+/// One harness, as the client is asked about it: the pool's id, the profile, and the
+/// client program.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LoginKey {
+    account: AccountId,
+    profile: PathBuf,
+    program: String,
+}
+
+type LoginCache = Mutex<std::collections::HashMap<LoginKey, (Instant, StatusLogin)>>;
+
+/// The login the client reported for each harness lately. Only an answer that names a
+/// login is kept: a sign-out or a lookup that failed is asked again.
+fn login_cache() -> &'static LoginCache {
+    static CACHE: std::sync::OnceLock<LoginCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Finds the login Claude Code's copy question may be answered for, from two sources: the
+/// profile's `.claude.json` (`file`) and `claude auth status --json` (`client`). The
+/// client is asked on its own thread, at most once per harness every
+/// [`LOGIN_STATUS_KEPT`], and given up on after its timeout.
+struct LoginLookup {
+    file: Option<String>,
+    client: Option<(LoginKey, Duration)>,
+    rx: Option<mpsc::Receiver<StatusLogin>>,
+    deadline: Option<Instant>,
+}
+
+impl LoginLookup {
+    fn started(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    fn start(&mut self, now: Instant) {
+        let Some((key, timeout)) = self.client.clone() else {
+            self.deadline = Some(now);
+            return;
+        };
+        // A little past the command's own timeout, which kills it.
+        self.deadline = Some(now + timeout + Duration::from_secs(1));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let kept = login_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+            .filter(|(at, _)| at.elapsed() < LOGIN_STATUS_KEPT)
+            .map(|(_, login)| login);
+        if let Some(login) = kept {
+            let _ = tx.send(login);
+            return;
+        }
+        std::thread::spawn(move || {
+            let status = vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
+            let login = vapor_providers::claude_auth::status_login(status.as_ref());
+            // A sign-out is not kept: a person may sign in again any moment.
+            if matches!(login, StatusLogin::SignedIn(_))
+                && let Ok(mut cache) = login_cache().lock()
+            {
+                cache.insert(key, (Instant::now(), login.clone()));
+            }
+            let _ = tx.send(login);
+        });
+    }
+
+    /// The login to answer for once the lookup has ended, `Some(None)` when there is none
+    /// to trust; `None` while it runs.
+    fn poll(&mut self, now: Instant) -> Option<Option<String>> {
+        let deadline = self.deadline?;
+        let client = match self.rx.as_ref().map(mpsc::Receiver::try_recv) {
+            None => StatusLogin::Unknown,
+            Some(Ok(login)) => login,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) if now >= deadline => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) => return None,
+        };
+        Some(agreed_login(self.file.take(), &client))
+    }
+}
+
+/// The login both sources agree on. The client's answer stands in when the profile's
+/// record names none, and the record stands alone when the client gave no usable answer.
+/// When they disagree, or the client says no one is signed in, there is none to trust.
+fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
+    match (file, client) {
+        (Some(file), StatusLogin::SignedIn(client)) => {
+            file.eq_ignore_ascii_case(client).then_some(file)
+        }
+        (Some(_), StatusLogin::SignedOut) => None,
+        (Some(file), StatusLogin::Unknown) => Some(file),
+        (None, StatusLogin::SignedIn(client)) => Some(client.clone()),
+        (None, _) => None,
+    }
 }
 
 /// The directory a client keeps its conversations under for `account`.
@@ -3513,20 +3770,112 @@ fn discover_latest_transcript(
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    unix_secs(SystemTime::now())
+}
+
+fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Test hooks on a session's key writes, kept out of the platform's test module so
+/// [`LivePty::send_keys`] reads them on every platform.
+#[cfg(test)]
+mod key_hooks {
+    use std::path::PathBuf;
+
+    thread_local! {
+        /// When set, each key a session on this thread writes whole creates this file.
+        pub(super) static KEYS_WRITTEN: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        /// When set, every key write of a session on this thread fails, after creating
+        /// this file.
+        pub(super) static KEYS_FAIL: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_to_answer_for_is_the_one_both_sources_agree_on() {
+        let file = || Some("User@Example.com".to_string());
+        let client = |email: &str| StatusLogin::SignedIn(email.into());
+        assert_eq!(
+            agreed_login(file(), &client("user@example.com")),
+            file(),
+            "the same login, in another case"
+        );
+        assert_eq!(agreed_login(file(), &client("other@example.com")), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::Unknown), file());
+        assert_eq!(
+            agreed_login(None, &client("user@example.com")),
+            Some("user@example.com".into())
+        );
+        assert_eq!(agreed_login(None, &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(None, &StatusLogin::Unknown), None);
+    }
+
+    #[test]
+    fn a_login_lookup_ends_with_the_client_or_its_deadline() {
+        // No client to ask: the profile's record at once.
+        let mut lookup = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: None,
+            deadline: None,
+        };
+        let now = Instant::now();
+        assert_eq!(lookup.poll(now), None, "not started");
+        lookup.start(now);
+        assert_eq!(lookup.poll(now), Some(Some("user@example.com".into())));
+
+        // A client that never answers is given up on at the deadline, and the record
+        // stands alone.
+        let (_tx, rx) = mpsc::channel();
+        let mut slow = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: Some(rx),
+            deadline: Some(now + Duration::from_secs(1)),
+        };
+        assert_eq!(slow.poll(now), None);
+        assert_eq!(
+            slow.poll(now + Duration::from_secs(2)),
+            Some(Some("user@example.com".into()))
+        );
+
+        // A kept answer for the harness is used without asking the client again.
+        let key = LoginKey {
+            account: AccountId("claude:kept".into()),
+            profile: PathBuf::from("/nonexistent/vapor-login-kept"),
+            program: "/nonexistent/claude".into(),
+        };
+        login_cache().lock().unwrap().insert(
+            key.clone(),
+            (
+                Instant::now(),
+                StatusLogin::SignedIn("other@example.com".into()),
+            ),
+        );
+        let mut kept = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: Some((key, Duration::from_secs(5))),
+            rx: None,
+            deadline: None,
+        };
+        kept.start(now);
+        assert_eq!(kept.poll(now), Some(None), "the sources disagree");
+    }
     use crate::client::LocalPoolStore;
     use std::fs;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3921,6 +4270,283 @@ mod tests {
         assert!(shown.contains("last line"), "{shown}");
         assert!(!shown.contains("may be missing"), "{shown}");
         assert_eq!(titles, ["Last topic"]);
+    }
+
+    /// The sh lines that wait for a file to exist.
+    fn wait_for(file: &str) -> String {
+        format!("while [ ! -f '{file}' ]; do sleep 0.01; done\n")
+    }
+
+    /// Clears the screen, as a client does when it takes an answer and moves on.
+    const CLEAR: &str = "printf '\\033[H\\033[2J> '\n";
+
+    /// A session in automatic approval mode whose client runs `body`, with `judge`
+    /// deciding and `host` as the host terminal. In `body`, `$QUESTION` is a file holding a
+    /// command approval, `$IDLE` one holding the client's empty prompt, `$JUDGED` a file
+    /// created when the judge is called, `$WRITTEN` one created when Vapor has written a
+    /// key whole, and `$DIR` a folder for the test's own files. Returns the approval states the session reported,
+    /// in order, and how the run ended.
+    fn run_approval_with<F>(
+        label: &str,
+        body: &str,
+        judge: F,
+        host: impl Write,
+    ) -> (Vec<ApprovalState>, Result<SessionOutcome, String>)
+    where
+        F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
+    {
+        let dir = unique_temp_dir(label);
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:a",
+                &dir.join("a"),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let question = frame_file(&dir, "question", vapor_vt::samples::CLAUDE_COMMAND_APPROVAL);
+        let judged = dir.join("judged");
+        let written = dir.join("written");
+        super::key_hooks::KEYS_WRITTEN.with(|path| *path.borrow_mut() = Some(written.clone()));
+        let idle = frame_file(&dir, "idle", vapor_vt::samples::CLAUDE_IDLE);
+        let script = dir.join("client.sh");
+        write_script(
+            &script,
+            &body
+                .replace("$QUESTION", &question)
+                .replace("$JUDGED", &judged.to_string_lossy())
+                .replace("$WRITTEN", &written.to_string_lossy())
+                .replace("$IDLE", &idle)
+                .replace("$DIR", &dir.to_string_lossy()),
+        );
+        let program = script.to_string_lossy().into_owned();
+        let states: Arc<Mutex<Vec<ApprovalState>>> = Arc::default();
+        let seen = Arc::clone(&states);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.cols = 200;
+        config.pace = Pace::default().faster(10);
+        config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+        let result = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec.argv.clear();
+                spec.env.clear();
+                spec
+            })
+            .with_judge(move |prompt| {
+                fs::write(&judged, b"").unwrap();
+                judge(prompt)
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::ApprovalUpdated(record) = event {
+                    seen.lock().unwrap().push(record.state);
+                }
+            })
+            .run_with_writer(host, None);
+        super::key_hooks::KEYS_WRITTEN.with(|path| *path.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&dir);
+        let states = states.lock().unwrap().clone();
+        (states, result)
+    }
+
+    /// [`run_approval_with`] with a host terminal that takes everything, for a run that
+    /// ends with the client.
+    fn run_approval_session<F>(label: &str, body: &str, judge: F) -> Vec<ApprovalState>
+    where
+        F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
+    {
+        let (states, result) = run_approval_with(label, body, judge, BufWriter::default());
+        assert_eq!(result.expect("session runs").exit_code, 0);
+        states
+    }
+
+    fn approves(_: &str) -> JudgeResult {
+        Ok((
+            vapor_core::approval::Verdict::Approve {
+                rationale: "Writes a marker file.".into(),
+            },
+            vapor_proto::ApprovalJudge {
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+                account_id: AccountId("claude:judge".into()),
+            },
+        ))
+    }
+
+    /// A host terminal whose writes fail once `fails` says so for the bytes written.
+    struct FailingHost<F: FnMut(&[u8]) -> bool>(F);
+
+    impl<F: FnMut(&[u8]) -> bool> Write for FailingHost<F> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if (self.0)(buf) {
+                return Err(io::Error::other("the host terminal is gone"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_request_answered_just_before_the_client_exits_is_reported_approved() {
+        // The client takes Vapor's Enter, shows its prompt, and exits at once.
+        let states = run_approval_session(
+            "approved-at-exit",
+            "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+             dd bs=1 count=1 >/dev/null 2>&1\ncat '$IDLE'\nexit 0\n",
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
+    }
+
+    #[test]
+    fn a_request_still_on_the_last_screen_is_withdrawn_though_its_enter_was_written() {
+        // The client reads Vapor's Enter, then exits without showing it took it.
+        let states = run_approval_session(
+            "shown-at-exit",
+            "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+             dd bs=1 count=1 >/dev/null 2>&1\nexit 0\n",
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_client_that_never_reads_its_input_is_not_reported_approved() {
+        // The client never reads, so the Enter Vapor writes sits unread in the terminal.
+        // It exits once Vapor has written it.
+        let states = run_approval_session(
+            "never-reads",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}exit 0\n",
+                wait_for("$WRITTEN")
+            ),
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_client_that_clears_its_screen_at_exit_is_not_reported_approved() {
+        // The client never reads the Enter; it clears its screen as it exits.
+        let states = run_approval_session(
+            "clears-at-exit",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}\
+                 printf '\\033[H\\033[2J'\nexit 0\n",
+                wait_for("$WRITTEN")
+            ),
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_client_whose_last_output_scrolls_the_request_away_is_not_reported_approved() {
+        // The client never reads the Enter; it prints a long trace as it exits.
+        let states = run_approval_session(
+            "scrolls-at-exit",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}\
+                 i=0; while [ $i -lt 80 ]; do printf 'trace line %s\\r\\n' $i; i=$((i+1)); done\n\
+                 exit 0\n",
+                wait_for("$WRITTEN")
+            ),
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn an_enter_whose_write_failed_is_not_reported_approved() {
+        // Every key write fails. The client clears the request once Vapor tried to press
+        // it, so only the failed write stands between the request and Approved.
+        let dir = unique_temp_dir("key-write-failed");
+        let failed = dir.join("failed");
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
+        let states = run_approval_session(
+            "key-write-failed-run",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}{CLEAR}exit 0\n",
+                wait_for(&failed.to_string_lossy())
+            ),
+            approves,
+        );
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_request_still_with_the_judge_at_the_exit_is_withdrawn() {
+        // The judge answers only after the session has ended; the client exits once the
+        // judge has been called.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        let states = run_approval_session(
+            "withdrawn-at-exit",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}exit 0\n",
+                wait_for("$JUDGED")
+            ),
+            move |prompt| {
+                let _ = done_rx.lock().unwrap().recv();
+                approves(prompt)
+            },
+        );
+        drop(done_tx);
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_request_open_when_the_session_ends_on_an_error_is_withdrawn() {
+        // Once the judge is called the host terminal fails, so the session ends on the
+        // error from forwarding the client's next output, with the request open.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        let gone = Arc::new(AtomicBool::new(false));
+        let judge_gone = Arc::clone(&gone);
+        // Created once the host terminal has failed: the client prints only after that.
+        let dir = unique_temp_dir("error-return-gate");
+        let failed = dir.join("host-failed");
+        let failed_at = failed.clone();
+        let (states, result) = run_approval_with(
+            "error-return",
+            &format!(
+                "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}printf more\nsleep 1\n",
+                wait_for(&failed.to_string_lossy())
+            ),
+            move |prompt| {
+                judge_gone.store(true, Ordering::SeqCst);
+                fs::write(&failed_at, b"").unwrap();
+                let _ = done_rx.lock().unwrap().recv();
+                approves(prompt)
+            },
+            FailingHost(move |_: &[u8]| gone.load(Ordering::SeqCst)),
+        );
+        drop(done_tx);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+    }
+
+    #[test]
+    fn a_settled_request_reaches_the_daemon_though_its_status_line_cannot_be_written() {
+        // The client takes Vapor's Enter and shows its prompt while it runs on; the
+        // status line "Vapor approved" fails to reach the host terminal.
+        let (states, result) = run_approval_with(
+            "status-line-fails",
+            "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+             dd bs=1 count=1 >/dev/null 2>&1\ncat '$IDLE'\nsleep 1\n",
+            approves,
+            // The status line's message is base64: this is "Vapor approved:".
+            FailingHost(|buf: &[u8]| {
+                String::from_utf8_lossy(buf).contains(":msg=VmFwb3IgYXBwcm92ZWQ6")
+            }),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
     }
 
     #[test]
@@ -4497,6 +5123,46 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
             Some((0, Some(rollout_file.to_string_lossy().into_owned())))
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_antigravity_session_gets_its_first_prompt_from_the_interactive_option() {
+        // `agy` refuses a bare prompt argument and exits with status 2.
+        let dir = unique_temp_dir("agy-first-prompt");
+        let script = dir.join("agy.sh");
+        write_script(&script, "#!/bin/sh\nexit 0\n");
+        let program = script.to_string_lossy().into_owned();
+        let store = LocalPoolStore::in_memory();
+        let mut account = codex_account("agy:a", "Antigravity A", &dir.join("a"), false);
+        account.provider = ProviderKind::Antigravity;
+        store.upsert_account(account).unwrap();
+
+        let prompt = "--flag-like prompt\n\nAttached files:\n- /tmp/a b.png";
+        let mut config =
+            RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
+        config.initial_prompt = Some(prompt.to_string());
+        config.pace = Pace::default().faster(10);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_cb = Arc::clone(&seen);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                seen_cb.lock().unwrap().clone_from(&spec.argv);
+                spec.program = program.clone();
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(BufWriter::default(), None)
+            .expect("session runs");
+        assert_eq!(outcome.exit_code, 0);
+
+        let argv = seen.lock().unwrap().clone();
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some(format!("--prompt-interactive={prompt}").as_str()),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a == "--" || a == prompt), "{argv:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

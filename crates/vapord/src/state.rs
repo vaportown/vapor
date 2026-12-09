@@ -32,27 +32,6 @@ use vapor_store::VaporStore;
 
 use crate::spawn_background;
 
-/// Whether a process with this pid still exists. A pid we may not signal still exists.
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    use nix::errno::Errno;
-    use nix::sys::signal::kill;
-    use nix::unistd::Pid;
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 0 {
-        return false;
-    }
-    !matches!(kill(Pid::from_raw(raw), None), Err(Errno::ESRCH))
-}
-
-/// Without a way to ask, assume the process is alive: never settle a task on a guess.
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
-}
-
 pub use crate::tasks::{CLOSED_FROM_VAPOR, CLOSED_IN_REX};
 
 /// Why a session could not be closed or stopped.
@@ -69,56 +48,11 @@ pub enum TaskControlError {
 /// the task's own (clock steps, coarse `ps` timing).
 const PID_REUSE_SLACK_SECS: u64 = 120;
 
-/// How long the process `pid` has been running, in seconds, or `None` when that cannot be
-/// learned (no such process, no `ps`).
-#[cfg(unix)]
-fn process_age_secs(pid: u32) -> Option<u64> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "etime=", "-p", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_elapsed(std::str::from_utf8(&out.stdout).ok()?)
-}
-
-#[cfg(not(unix))]
-fn process_age_secs(_pid: u32) -> Option<u64> {
-    None
-}
-
 /// Whether a session last heard from at `updated_at` went down with the machine: it
 /// started again (at `booted_at`) since. Its pane is then gone because Rex restarted,
 /// not because a person closed it, so the session was lost, not closed.
 fn lost_in_restart(updated_at: u64, booted_at: Option<u64>) -> bool {
     booted_at.is_some_and(|booted| updated_at < booted)
-}
-
-/// Parses the elapsed time `ps` prints, `[[dd-]hh:]mm:ss`, into seconds.
-fn parse_elapsed(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (days, clock) = match text.split_once('-') {
-        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-        None => (0, text),
-    };
-    let parts: Vec<u64> = clock
-        .split(':')
-        .map(|part| part.parse::<u64>().ok())
-        .collect::<Option<_>>()?;
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [minutes, seconds] => (0, *minutes, *seconds),
-        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
-        _ => return None,
-    };
-    if minutes > 59 || seconds > 59 {
-        return None;
-    }
-    days.checked_mul(86_400)?
-        .checked_add(hours.checked_mul(3600)?)?
-        .checked_add(minutes * 60 + seconds)
 }
 
 /// Whether a process that has run for `age_secs` started after a task was last heard from,
@@ -1094,10 +1028,17 @@ impl DaemonState {
             self.observe_terminal_title(session_id, title);
         }
         if let PoolEvent::ApprovalUpdated(approval) = &event {
-            self.inner.runtime.approvals.record(approval);
+            // A report that would reopen a settled request is not kept, sent to Trail,
+            // logged, or broadcast.
+            if !self.inner.runtime.approvals.record(approval) {
+                return (None, None);
+            }
             if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
+        }
+        if let PoolEvent::SessionEnded { session_id, .. } = &event {
+            self.settle_open_approvals(&session_id.0);
         }
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
@@ -4356,11 +4297,25 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// Marks the open requests of a session that ended, or whose process is gone, as
+    /// withdrawn, and hands each change to Trail: no one can answer them there.
+    fn settle_open_approvals(&self, session_id: &str) {
+        let approvals = &self.inner.runtime.approvals;
+        for record in approvals.settle_open(session_id, Self::now_secs()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                approvals.send_to_trail(record);
+            }
+        }
+    }
+
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
-        self.settle_tasks_where(true, |_, pid| !process_is_alive(pid))
-            .await
+        // A process whose liveness is unknown is never settled on a guess.
+        self.settle_tasks_where(true, |_, pid| {
+            vapor_os::process::is_alive(pid) == Some(false)
+        })
+        .await
     }
 
     /// Settles tasks whose process id now belongs to a process that started after the task
@@ -4371,7 +4326,7 @@ impl DaemonState {
         let now = Self::now_secs();
         // After a restart Rex may not have the panes back yet: never call them closed.
         self.settle_tasks_where(false, |task, pid| {
-            process_age_secs(pid)
+            vapor_os::process::age_secs(pid)
                 .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
         })
         .await
@@ -4448,12 +4403,13 @@ impl DaemonState {
         let booted_at = if closed_panes.is_empty() {
             None
         } else {
-            crate::blocking::run(|| process_age_secs(1))
+            crate::blocking::run(|| vapor_os::process::age_secs(1))
                 .await
                 .ok()
                 .flatten()
                 .map(|age| now.saturating_sub(age))
         };
+        let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
@@ -4482,6 +4438,9 @@ impl DaemonState {
                     } else {
                         store.session_lost(current.session_id.as_ref()?, now)?
                     };
+                    if let Some(session) = &current.session_id {
+                        ended_sessions.push(session.0.clone());
+                    }
                     Some(if store.get(&task.id).is_none() {
                         PoolEvent::TaskRemoved { task_id: task.id }
                     } else {
@@ -4490,6 +4449,9 @@ impl DaemonState {
                 })
                 .collect()
         };
+        for session in &ended_sessions {
+            self.settle_open_approvals(session);
+        }
         if settled.is_empty() {
             return Ok(0);
         }
@@ -5231,26 +5193,7 @@ mod tests {
         assert!(!lost_in_restart(3_000, Some(2_000)));
         // When the start time is unknown, a gone pane counts as closed, as before.
         assert!(!lost_in_restart(1_000, None));
-        // The machine's start, read from pid 1, is in the past.
-        let now = DaemonState::now_secs();
-        let age = process_age_secs(1);
-        if cfg!(unix) {
-            assert!(age.is_some_and(|a| a > 0 && a < now), "{age:?}");
-        }
-    }
-
-    #[test]
-    fn elapsed_times_from_ps_are_read_in_all_their_shapes() {
-        assert_eq!(parse_elapsed("00:07"), Some(7));
-        assert_eq!(parse_elapsed("  12:34\n"), Some(754));
-        assert_eq!(parse_elapsed("01:02:03"), Some(3723));
-        assert_eq!(
-            parse_elapsed("3-04:05:06"),
-            Some(3 * 86_400 + 4 * 3600 + 5 * 60 + 6)
-        );
-        for junk in ["", "7", "aa:bb", "1:2:3:4", "00:99", "-00:01", "1-"] {
-            assert_eq!(parse_elapsed(junk), None, "{junk:?}");
-        }
+        // The machine's start, read from pid 1: vapor_os::process tests it.
     }
 
     #[test]

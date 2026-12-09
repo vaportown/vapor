@@ -3,13 +3,13 @@ use crate::{adapter_for, antigravity, claude_usage, codex_rpc, managed_codex, tr
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
+use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, missions::WorkClass};
 
 const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -127,12 +127,7 @@ pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Resul
     let dir = path.parent().expect("preferences directory");
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".mission-routing-{:032x}", rand::random::<u128>()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let mut file = private_file::open(&tmp, Create::New).map_err(|e| e.to_string())?;
     let result = (|| {
         serde_json::to_writer_pretty(&mut file, prefs)?;
         file.write_all(b"\n")?;
@@ -151,7 +146,7 @@ fn executable(name: &str) -> Option<PathBuf> {
     let usable = |p: &Path| {
         p.is_absolute()
             && p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .is_ok_and(|m| m.is_file() && vapor_os::process::is_executable(&m) == Some(true))
     };
     if path.is_absolute() {
         return usable(path).then(|| path.to_owned());
@@ -484,13 +479,7 @@ fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
     }
     let dir = home.join(".cache/vapor/cli-refresh");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut stamp = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(kind.as_str()))
+    let mut stamp = private_file::open(&dir.join(kind.as_str()), Create::OpenOrCreate)
         .map_err(|e| e.to_string())?;
     stamp
         .try_lock()

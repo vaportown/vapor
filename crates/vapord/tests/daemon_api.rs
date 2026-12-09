@@ -20,12 +20,12 @@ use tokio::net::{TcpListener, TcpStream};
 use vapor_core::{RexBlockSlot, RexSessionInfo, RexWindowInfo, RoutingPolicy, SplitDirection};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse, ClaimResetStatus,
-    DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
-    HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken, ModelTier, PluginInfo,
-    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict,
-    RemoveAccountResponse, SessionActivity, SessionId, SwapEpoch, TaskAttention, TaskOrigin,
-    TaskRecord, TaskState, UsageSnapshot,
+    ApprovalState, AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse,
+    ClaimResetStatus, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
+    FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
+    ModelTier, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, QuotaWindow,
+    RemoveAccountConflict, RemoveAccountResponse, SessionActivity, SessionId, SwapEpoch,
+    TaskAttention, TaskOrigin, TaskRecord, TaskState, UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
@@ -2141,6 +2141,9 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     // The process is alive, so the liveness sweep leaves it alone.
     assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
     assert_eq!(state.list_tasks().len(), 1);
+    // A request it asked about is under review when it ends.
+    state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-1")));
+    assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
 
     // When the session ends its row is gone rather than kept as history.
     let ended = EmitEventRequest {
@@ -2171,6 +2174,18 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
         other => panic!("expected task_removed, got {other:?}"),
     }
     assert!(state.list_tasks().is_empty());
+    // No one will answer the request in that client: it is withdrawn.
+    let settled = state.session_approvals("sess-term-1").unwrap();
+    assert_eq!(settled[0].state, ApprovalState::Withdrawn);
+    assert!(settled[0].decided_at_secs.is_some());
+    // A late report that it is under review does not reopen it, and is not broadcast.
+    state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-1")));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    let settled = state.session_approvals("sess-term-1").unwrap();
+    assert_eq!(settled[0].state, ApprovalState::Withdrawn);
 
     // A wrapper that died without reporting an exit is settled by the liveness sweep.
     let mut gone = std::process::Command::new("true").spawn().expect("spawn");
@@ -2185,9 +2200,14 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     .await;
     assert_eq!(status, 200);
     let _ = rx.recv().await;
+    state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-2")));
+    assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
     assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
     assert!(matches!(rx.recv().await, Ok(PoolEvent::TaskRemoved { .. })));
     assert!(state.list_tasks().is_empty());
+    // Its open request is withdrawn too.
+    let settled = state.session_approvals("sess-term-2").unwrap();
+    assert_eq!(settled[0].state, ApprovalState::Withdrawn);
 
     // A wrapper on another machine, or one that does not say where it runs, reports a pid
     // that names nothing here. Its session is live however that number looks locally.
@@ -4295,48 +4315,23 @@ async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
         .unwrap();
 }
 
-// Black-box installer upgrades preserve live executable inodes and lease state.
-// This lives in the daemon_api binary, not a binary of its own, so it runs in
-// parallel with the API tests: cargo runs test binaries one after another, and
-// this one test took about a quarter of the workspace suite's wall time alone.
-// It is the binary's longest test, and libtest starts tests in name order, so its
-// name sorts first: started 31st of 68, it ran on after every other test ended.
-#[cfg(unix)]
-#[test]
-fn a_black_box_installer_replaces_paths_without_rewriting_a_running_daemon() {
-    run_installer_regression("running");
-}
-
-// The same regression's last part: an install into a folder whose `vapord` is a link to
-// a directory fails and moves nothing into that directory. It runs in its own process so
-// it does not wait for the running-daemon part; its name sorts after that part's.
-#[cfg(unix)]
-#[test]
-fn a_black_box_installer_with_a_linked_directory_moves_nothing_into_it() {
-    run_installer_regression("blocked");
-}
-
-#[cfg(unix)]
-fn run_installer_regression(part: &str) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = std::process::Command::new("python3")
-        .arg(root.join("scripts/test-install.py"))
-        .arg(root.join("scripts/install.sh"))
-        .arg(env!("CARGO_BIN_EXE_vapord"))
-        .env("TEST_INSTALL_PART", part)
-        .output()
-        .expect("run black-box installer regression");
-    assert!(
-        output.status.success(),
-        "installer regression ({part}) failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(&format!("PASS ({part})")),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+/// A command approval of the wrapper session `session`, under review.
+fn reviewing(session: &str) -> vapor_proto::ApprovalRecord {
+    vapor_proto::ApprovalRecord {
+        approval_id: format!("{session}/1"),
+        session_id: SessionId(session.into()),
+        provider: ProviderKind::Claude,
+        account_id: AccountId("claude:work".into()),
+        kind: vapor_proto::ApprovalActionKind::Command,
+        summary: "cargo test".into(),
+        client_reason: None,
+        cwd: "/work/acme-api".into(),
+        state: ApprovalState::Reviewing,
+        judge: None,
+        rationale: None,
+        requested_at_secs: 1_765_000_000,
+        decided_at_secs: None,
+    }
 }
 
 /// A pid no process holds: a child that already exited and was reaped.

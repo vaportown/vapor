@@ -174,9 +174,11 @@ pub fn name_failure_line(plugin: &str, cause: &str) -> String {
     )
 }
 
-/// `text` for one log line: at most 128 characters kept, and every character but printable
-/// ASCII escaped (`\n`, `\u{202e}`), so neither a control character nor a Unicode format
-/// character such as a bidirectional override can split the line or change how it reads.
+/// `text` for one log line: at most 128 characters kept, and every control character,
+/// Unicode format character (bidirectional embeddings, overrides and isolates, zero-width
+/// characters), and separator other than the ASCII space escaped (`\n`, `\u{202e}`), so
+/// none can split the line or change how it reads. Letters and marks in any script are
+/// kept as written.
 pub fn log_safe(text: &str) -> String {
     let mut out = String::new();
     for (i, c) in text.chars().enumerate() {
@@ -184,13 +186,44 @@ pub fn log_safe(text: &str) -> String {
             out.push_str("...");
             break;
         }
-        if !(c.is_ascii_graphic() || c == ' ') {
+        if c != ' ' && (c.is_control() || is_format_or_separator(c)) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// The Unicode format characters (general category Cf) and the separators (Zs, Zl, Zp).
+fn is_format_or_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}'
+            | '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{1680}'
+            | '\u{180e}'
+            | '\u{2000}'..='\u{200f}'
+            | '\u{2028}'..='\u{202f}'
+            | '\u{205f}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{3000}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// The daemon's warnings for the helper's lines about `name_task` plugins it could not
@@ -361,6 +394,87 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
     ))
 }
 
+static PROTECTED: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Records the folders no sandboxed helper may take as its root or hold: the daemon's
+/// home folder and every folder it keeps files in. Set once, at startup.
+pub fn set_protected_folders(folders: Vec<std::path::PathBuf>) {
+    let _ = PROTECTED.set(folders);
+}
+
+/// The daemon's own folders for `home`, with the state file, socket, plugins folder and
+/// database it was started with: what `--native-helper` is told to protect. A relative
+/// state, socket, plugins or database path is resolved against `working`, the daemon's
+/// working folder at startup, so the folder it names is protected rather than dropped;
+/// with no working folder it is left out. A home that is not absolute names nothing.
+pub fn daemon_folders(
+    home: &std::path::Path,
+    working: Option<&std::path::Path>,
+    state: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
+    plugins: &std::path::Path,
+    database: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let resolve = |path: &std::path::Path| {
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            working.map(|w| w.join(path))
+        }
+    };
+    let parent = |file: Option<&std::path::Path>| {
+        file.and_then(resolve)
+            .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+    };
+    let mut folders = Vec::new();
+    if home.is_absolute() {
+        folders.extend([
+            home.to_path_buf(),
+            home.join(".config/vapor"),
+            home.join(".local/share/vapor"),
+            home.join(".local/state/vapor"),
+            home.join(".cache/vapor"),
+        ]);
+    }
+    folders.extend(resolve(plugins));
+    folders.extend(parent(state));
+    folders.extend(parent(socket));
+    folders.extend(parent(database));
+    folders.retain(|f| f.is_absolute() && f.parent().is_some());
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|f| seen.insert(f.clone()));
+    folders
+}
+
+/// `vapor-plugin-host --native-helper` with the daemon's folders to protect, as
+/// arguments the daemon builds before the policy, which neither a plugin's manifest
+/// nor its environment can reach. A daemon that was not started through `vapord`'s
+/// command line (tests, embedding) protects its home folder's standard folders.
+pub(crate) fn native_helper_command() -> Result<tokio::process::Command, String> {
+    let mut cmd = helper_command()?;
+    cmd.arg("--native-helper");
+    let fallback;
+    let folders = match PROTECTED.get() {
+        Some(folders) => folders,
+        None => {
+            let home = crate::state::default_home_dir();
+            fallback = daemon_folders(
+                &home,
+                None,
+                None,
+                None,
+                &crate::plugins::default_plugins_dir(&home),
+                None,
+            );
+            &fallback
+        }
+    };
+    for folder in folders {
+        cmd.arg("--protect").arg(folder);
+    }
+    Ok(cmd)
+}
+
 pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("unknown installation directory")?;
@@ -461,6 +575,17 @@ mod art_tests {
             flipped.starts_with("name_task plugin demo/\\u{202e}gnimaner\\u{200b} stopped"),
             "{flipped}"
         );
+        let spaced = name_failure_line("a\u{2066}b\u{2029}c\u{a0}d\u{85}e", "the memory cap");
+        assert!(
+            spaced.starts_with("name_task plugin a\\u{2066}b\\u{2029}c\\u{a0}d\\u{85}e stopped"),
+            "{spaced}"
+        );
+        // Letters and marks in any script read as written.
+        let named = name_failure_line("local/日本語-café-नमस्ते", "the memory cap");
+        assert!(
+            named.starts_with("name_task plugin local/日本語-café-नमस्ते stopped"),
+            "{named}"
+        );
         let long = name_failure_line(&"a".repeat(1000), "the memory cap");
         assert!(long.contains(&format!("{}... stopped by the memory cap", "a".repeat(128))));
         assert!(long.len() < 200);
@@ -534,5 +659,92 @@ mod art_tests {
             answer.facets.keys().collect::<Vec<_>>(),
             vec!["session-art"]
         );
+    }
+}
+
+#[cfg(test)]
+mod protected_folder_tests {
+    use super::daemon_folders;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_daemon_protects_its_home_its_folders_and_a_state_file_elsewhere() {
+        let folders = daemon_folders(
+            Path::new("/home/user"),
+            Some(Path::new("/work")),
+            Some(Path::new("/srv/vapor-state/pool.json")),
+            Some(Path::new("/run/vapor/vapord.sock")),
+            Path::new("/home/user/.config/vapor/plugins"),
+            Some(Path::new("/srv/vapor-state/vapor.db")),
+        );
+        let expect = [
+            "/home/user",
+            "/home/user/.config/vapor",
+            "/home/user/.local/share/vapor",
+            "/home/user/.local/state/vapor",
+            "/home/user/.cache/vapor",
+            "/home/user/.config/vapor/plugins",
+            "/srv/vapor-state",
+            "/run/vapor",
+        ];
+        assert_eq!(folders, expect.map(PathBuf::from));
+        // A home that is not absolute (no HOME at all) names nothing relative.
+        let folders = daemon_folders(
+            Path::new("."),
+            None,
+            Some(Path::new("pool.json")),
+            None,
+            Path::new("./plugins"),
+            None,
+        );
+        assert!(folders.is_empty(), "{folders:?}");
+    }
+
+    /// `vapord --state pool.json`: the state file's folder is the working folder, and
+    /// it is protected, not passed as an empty argument that would refuse every helper.
+    #[test]
+    fn a_relative_state_file_protects_the_working_folder_and_plugins_still_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let working = base.join("work");
+        let package = base.join("package");
+        std::fs::create_dir_all(working.join("run")).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let folders = daemon_folders(
+            &base.join("home"),
+            Some(&working),
+            Some(Path::new("pool.json")),
+            Some(Path::new("run/vapord.sock")),
+            Path::new("plugins"),
+            Some(Path::new("pool.db")),
+        );
+        assert!(
+            folders
+                .iter()
+                .all(|f| f.is_absolute() && !f.as_os_str().is_empty()),
+            "{folders:?}"
+        );
+        assert!(folders.contains(&working), "{folders:?}");
+        assert!(folders.contains(&working.join("run")), "{folders:?}");
+        assert!(folders.contains(&working.join("plugins")), "{folders:?}");
+        use vapor_os::sandbox::{Confinement, Profile};
+        // The helper accepts the list: a plugin's own folder runs.
+        Confinement::new(Profile::NoNetwork, &package, None, &folders).unwrap();
+        // And the working folder holding the state file cannot be a root.
+        let refused = Confinement::new(Profile::NoNetwork, &working, None, &folders).unwrap_err();
+        assert!(
+            refused.contains("holds the home or Vapor state folder"),
+            "{refused}"
+        );
+        // With no working folder a relative path is left out, never passed relative.
+        let folders = daemon_folders(
+            &base.join("home"),
+            None,
+            Some(Path::new("pool.json")),
+            None,
+            Path::new("plugins"),
+            None,
+        );
+        assert!(folders.iter().all(|f| f.is_absolute()), "{folders:?}");
     }
 }
