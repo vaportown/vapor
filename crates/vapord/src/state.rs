@@ -2641,6 +2641,11 @@ impl DaemonState {
         if let Some(resumed) = self.get_task(&new_id) {
             return self.settle_resumed(&lost, resumed).await.map(Some);
         }
+        // Settling the lost record moves its last change, so a request after that second
+        // derives another id from it: find the session by the record it resumes.
+        if let Some(resumed) = self.session_resumed_from(&lost.id) {
+            return self.settle_resumed(&lost, resumed).await.map(Some);
+        }
         let (Some(conversation), Some(account)) =
             (lost.resumable_conversation(), lost.conversation_account())
         else {
@@ -2704,6 +2709,17 @@ impl DaemonState {
             },
         };
         self.settle_resumed(&lost, resumed).await.map(Some)
+    }
+
+    /// The session opened to resume the conversation of the record `lost_id`, if any.
+    fn session_resumed_from(&self, lost_id: &str) -> Option<TaskRecord> {
+        self.list_tasks().into_iter().find(|task| {
+            task.facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|resume| resume.get("from"))
+                .and_then(|from| from.as_str())
+                == Some(lost_id)
+        })
     }
 
     /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
@@ -4827,6 +4843,40 @@ mod tests {
             .unwrap()
             .id;
         (state, record)
+    }
+
+    #[tokio::test]
+    async fn asking_again_for_a_resumed_session_finds_it_after_the_second_has_passed() {
+        let (state, id) = adopted("wrapper-lost").await;
+        let mut lost = state.get_task(&id).unwrap();
+        // The session was lost at 100 and resumed at 200, which is when its record last
+        // changed: the id of the session that took over carries 100.
+        let mut resumed = lost.clone();
+        resumed.id = format!("{id}-resume-100");
+        resumed.facets.insert(
+            vapor_proto::RESUME_FACET.to_owned(),
+            serde_json::json!({"from": id}),
+        );
+        lost.state = TaskState::Exited;
+        lost.headline = format!("Resumed as {}", resumed.id);
+        lost.updated_at_secs = 200;
+        {
+            let mut store = state.inner.tasks.write().unwrap();
+            store.upsert(lost);
+            store.upsert(resumed.clone());
+        }
+
+        let again = state.resume_task(&id).await.unwrap().unwrap();
+        assert_eq!(again.id, resumed.id);
+        assert_eq!(
+            state
+                .list_tasks()
+                .iter()
+                .filter(|task| task.id.contains("-resume-"))
+                .count(),
+            1,
+            "asking again opens no second session"
+        );
     }
 
     /// Removes the record, as a dismissal does, the first time a session change reaches

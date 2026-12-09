@@ -30,8 +30,31 @@ $ vapor land --cancel [<number> | <url>] [--repo <owner/name>]
 
 - With no argument, the pull request is the one `gh pr view` finds for the branch in the current folder. A `github.com` pull request URL names the repository and the number without asking `gh`. A number takes the repository from `--repo`, or from the current folder.
 - `--no-merge` watches and reports the checks and queues no merge. A landing registered that way stays watch only, whoever registers the pull request afterwards. To merge it, cancel the landing and run `vapor land` again.
-- `--list` prints each landing on this host with its phase and how many checks passed.
-- `--cancel` stops watching. With no argument it cancels the running landing that the calling session registered, so it needs a number or URL outside a session or when the session has several. The daemon answers at once: when it is reading the forge for that landing, that read ends the landing. A merge it was queueing at that moment cannot be recalled, and a merge the forge already holds stays queued there: run `gh pr merge --disable-auto <number>` to withdraw it.
+- `--list` prints each landing on this host with its phase and how many checks passed. A landing whose session [cannot be messaged](#sessions-that-cannot-be-messaged) ends with `cannot message its session`.
+- `--cancel` stops watching and recalls the merge the landing queued. With no argument it cancels the running landing that the calling session registered, so it needs a number or URL outside a session or when the session has several.
+
+### What a cancel does to a queued merge
+
+A cancelled landing that queued a merge withdraws it with `gh pr merge --disable-auto <number> -R <owner/name>`, so the pull request does not merge after the cancel. The command waits up to 45 seconds for that and prints what became of the merge:
+
+```console
+$ vapor land --cancel
+Stopped watching: vaportown/vapor#84  abandoned  5/5 checks  cancelled; merge recalled
+The merge vapord queued is recalled. The pull request does not merge on its own.
+```
+
+| The second line says | Meaning |
+| --- | --- |
+| The merge is recalled | The forge holds no queued merge for the pull request. |
+| The pull request merged before the queued merge could be recalled | The cancel came too late. The landing ends as `merged` with the detail `cancelled; the pull request merged first`, and the session gets the line a merge sends. |
+| `vapord` could not recall the merge | `gh` failed or the forge refused, and the merge may be queued. The line names the command to run by hand. The landing ends all the same. |
+| A queued merge may remain | The landing showed `merging` for a merge it did not queue, such as one you queued yourself. The daemon leaves that merge alone, and the line names the command. |
+
+After it asks the forge to withdraw the merge, the daemon reads the pull request and takes the outcome from that read, not from how `gh` exited: a merged pull request is merged, one with no queued merge is recalled, and anything else, a pull request that could not be read included, is a merge that could not be recalled.
+
+The daemon answers a cancel without waiting on the forge. It ends a landing with no merge to recall at once. Otherwise it stores the cancel with the landing and the supervisor ends it: after the read in progress, which then queues nothing, or after the recall. A merge that was being queued while the cancel arrived is recalled right after it is queued. The stored cancel outlives the daemon: one that stops before it ended the landing ends it when it starts again. Until then `vapor land --list` shows the landing with `cancelling`. A forge that answers takes a few seconds; one that does not can hold the landing for seven `gh` calls of 20 seconds each. When the 45 seconds pass first, the command says so, and `vapor land --list` shows the result later.
+
+A cancel that waits wins over `vapor land` for the same pull request: the daemon refuses the registration and says to run `vapor land` again once the landing ended. The pull request then gets a new landing.
 
 `vapor land` exits with an error and one sentence of advice when it runs outside a Vapor session, when the daemon is not running, and when the daemon cannot read the pull request with `gh` (not installed, not signed in, or no access to the repository). The daemon reads the pull request once before it accepts a landing, so that failure arrives while the agent is in its turn.
 
@@ -53,7 +76,7 @@ Copy this paragraph into a repository's `AGENTS.md`:
 
 ## Phases
 
-Each registered session's record carries the landing in its `vapor.landing` facet, and Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
+Each registered session's record carries the landing in its `vapor.landing` facet: `repo`, `pr`, `url`, `phase`, `checks_passed`, `checks_total`, `detail` when there is one, and `merge`, which is `false` for a landing that only watches. A facet without `merge`, written by Vapor 0.7.8, is a landing that merges. `merge_refused` is `true`, and absent otherwise, once the forge refused the merge of the head commit three times: the merge is then yours to make. Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
 
 | Phase | Meaning | Leaves when |
 | --- | --- | --- |
@@ -66,7 +89,7 @@ Each registered session's record carries the landing in its `vapor.landing` face
 
 ## When the merge is queued
 
-The daemon queues the merge with `gh pr merge <number> -R <owner/name> --squash --auto --match-head-commit <sha>`, where `<sha>` is the head commit whose checks it read. That is the only call it makes that changes anything on the forge. It makes the call when all of these hold on one read:
+The daemon queues the merge with `gh pr merge <number> -R <owner/name> --squash --auto --match-head-commit <sha>`, where `<sha>` is the head commit whose checks it read. That call and the recall of that merge after a cancel are the only two it makes that change anything on the forge. It queues the merge when all of these hold on one read:
 
 - The pull request is open, is not a draft, carries no `hold` label, and has no merge queued.
 - No check on the head commit failed or was cancelled, required or not.
@@ -85,11 +108,25 @@ The state of each landing is stored in Vapor's database before the next read, af
 
 ## What reaches the session
 
-A line typed into a session is one of five fixed sentences. The parts that vary are the pull request number, seven hex digits of the commit, the check's name reduced to at most 40 ASCII letters, digits, `.`, `_`, and `-`, and the path of the log file. Text from a check's log, a pull request's title, or a label never enters a line, because anyone who can push to the pull request controls that text.
+A line typed into a session is one of five fixed sentences. The parts that vary are the pull request number, seven hex digits of the commit, the check's name reduced to at most 80 ASCII letters, digits, `.`, `_`, and `-`, and the path of the log file. Text from a check's log, a pull request's title, or a label never enters a line, because anyone who can push to the pull request controls that text.
 
-The log file holds the last 100 lines of the failed job's log, with control characters removed, cut to 16 KiB. It is written under `~/.local/state/vapor/landings/<landing-id>/` and is readable only by your user. The file is what CI printed, which anyone who can push to the pull request controls, so the line that names it tells the agent to read it as data. The daemon deletes a landing and its log folder seven days after the landing ends. A check that is not a GitHub Actions job has no log to save, and the line says to run `gh pr checks` instead.
+The log file holds the last 100 lines of the failed job's log, with control characters removed, cut to 16 KiB. It is written under `~/.local/state/vapor/landings/<landing-id>/` and is readable only by your user. Its name is the commit's seven digits and the check's name, cut to 40 characters so the path stays short enough to name in the line. The file is what CI printed, which anyone who can push to the pull request controls, so the line that names it tells the agent to read it as data. The daemon deletes a landing and its log folder seven days after the landing ends. A check that is not a GitHub Actions job has no log to save, and the line says to run `gh pr checks` instead.
 
-Lines go to the newest registered session that is running. When none is, the landing's detail reads `no live session to message`, and Vapor starts no session to receive it. The line waits for an empty prompt and is typed by the session's own wrapper, under the same guards as its other automatic input.
+Lines go to the newest registered session that is running and [can be messaged](#sessions-that-cannot-be-messaged), or else to the newest that is running. When none is, the landing's detail reads `no live session to message`, and Vapor starts no session to receive it. The line waits for an empty prompt and is typed by the session's own wrapper, under the same guards as its other automatic input.
+
+### Sessions that cannot be messaged
+
+A session's wrapper is the `vapor` process that started it, and it types the lines. A wrapper started before Vapor 0.7.8 does not ask the daemon for lines, even after a newer `vapor` is installed, so a landing registered from that session would message nobody. `vapor land` registers the landing all the same, since the merge and the session lists work without lines, and tells the agent to watch the checks:
+
+```console
+$ vapor land
+vapord is watching https://github.com/vaportown/vapor/pull/84 and queues the merge when the required checks pass.
+This session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks 84 -R vaportown/vapor --watch --required --fail-fast`. A session started again receives the lines.
+```
+
+The daemon decides this from two signs. A wrapper from a release after 0.7.8 sets `VAPOR_SESSION_LINES=1` in its session, and `vapor land` passes that on. A 0.7.8 wrapper sets nothing, and the daemon records each wrapper session that asks for a line, which a wrapper does every five seconds while its session waits at an empty prompt. The record is kept across daemon restarts. A 0.7.8 session that has not waited at an empty prompt since the daemon last learned of it, for example one in its first turn, gets this warning although its lines arrive.
+
+`vapor land` answers for the session that ran it: a session whose wrapper types no line gets the warning even when another session on the landing receives the lines. `vapor land --list` marks a landing only when no running session registered on it is known to type its lines.
 
 ## Routes
 
@@ -97,9 +134,9 @@ The routes are served on this host only. Cloud Relay refuses them with 403. They
 
 | Route | Does |
 | --- | --- |
-| `POST /v1/landings` | Registers a pull request. The repository is stored in lowercase, so one pull request has one landing however its name is typed. Body: `{"repo": "owner/name", "pr": 84, "url": "https://github.com/owner/name/pull/84", "session_id": "<VAPOR_SESSION_ID>", "merge": true}`. Answers `{"landing": {...}, "created": true}`; `created` is `false` when the session joined a running landing. 400 for a repository, number, or URL a landing does not take, 404 for a session the daemon does not know, 502 when `gh` cannot read the pull request. |
+| `POST /v1/landings` | Registers a pull request. The repository is stored in lowercase, so one pull request has one landing however its name is typed. Body: `{"repo": "owner/name", "pr": 84, "url": "https://github.com/owner/name/pull/84", "session_id": "<VAPOR_SESSION_ID>", "merge": true, "types_lines": true}`, where `types_lines` says the session's wrapper set `VAPOR_SESSION_LINES`. Answers `{"landing": {...}, "created": true}`; `created` is `false` when the session joined a running landing. 400 for a repository, number, or URL a landing does not take, 404 for a session the daemon does not know, 409 while a cancel of the pull request's landing waits to be carried out, 502 when `gh` cannot read the pull request. |
 | `GET /v1/landings` | Lists this host's newest 100 landings, the newest first. With `?session_id=<VAPOR_SESSION_ID>`, only those that session registered. |
-| `DELETE /v1/landings/{id}` | Cancels a landing. 200 with the landing once it is over, 202 with it as it stands while a read in flight ends it, 404 for an unknown id. |
+| `DELETE /v1/landings/{id}` | Cancels a landing. 200 with the landing once it is over, 202 with it as it stands when the cancel is stored for the supervisor, which ends the landing after the read in flight or the recall of its merge, 404 for an unknown id. |
 
 A landing in a list looks like this:
 
@@ -120,13 +157,17 @@ A landing in a list looks like this:
 }
 ```
 
+Four more fields appear only when they apply: `"merge_queued": true` while a merge the landing queued is on the forge, `"cancelling": true` while a stored cancel waits to be carried out, `"merge_recall"` on a cancelled landing that had a merge (`"recalled"`, `"merged"`, or `"failed"`), and `"cannot_message": true` while no running session registered on the landing is known to type its lines.
+
 ## Limits
 
 - GitHub only, on `github.com`, through `gh`. A pull request on GitHub Enterprise Server or another forge is refused.
 - The merge is always a squash merge with auto-merge. A repository that does not allow auto-merge refuses it: after three refusals for one commit the session is told, and the landing keeps watching without merging.
-- A queued merge belongs to the forge. If a commit is pushed after the merge is queued, GitHub decides whether the queued merge stays; the landing shows `checking` for the new commit and reports its failures, and it does not withdraw the merge.
+- A queued merge belongs to the forge. If a commit is pushed after the merge is queued, GitHub decides whether the queued merge stays; the landing shows `checking` for the new commit and reports its failures, and it withdraws the merge only when the landing is cancelled.
+- A cancel recalls the merge the daemon recorded as its own. The daemon records the head commit before it asks the forge and forgets it only when the forge refuses, so a daemon that stopped while it queued a merge, or a `gh` that gave no answer, leaves a merge the cancel recalls. A pull request whose landing was never asked to merge it keeps a merge somebody else queued.
+- Repositories with a GitHub merge queue are not covered by the recall. `gh pr merge --disable-auto` does not take a pull request out of a merge queue, and `gh pr view` reports nothing about the queue, so a cancelled landing can read `merge recalled` for a pull request that is in the queue and merges. Take it out of the queue on GitHub.
 - The landing does not follow the merge commit's checks on the base branch.
 - The daemon learns of a failure at its next read, up to a minute after the check ends.
-- A session started outside Vapor cannot be messaged, so `vapor land` refuses to run there.
+- A session started outside Vapor cannot be messaged, so `vapor land` refuses to run there. A session whose wrapper started before Vapor 0.7.8 [cannot be messaged](#sessions-that-cannot-be-messaged) either: its landing is registered, and `vapor land` says to watch the checks.
 - Each line is typed once, at an empty prompt. A line that could not be confirmed as sent, because the session ended or the person was typing, is recorded as failed and is not sent again. A session that ended does not receive lines sent after it.
 - A line is at most 500 characters. A log file whose path is longer than 180 characters, or holds `@`, is not named in the line; the line says the file is under `~/.local/state/vapor/landings`.

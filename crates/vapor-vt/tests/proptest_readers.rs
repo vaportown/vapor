@@ -4,8 +4,9 @@ use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_limited_model_lines, read_approval_request, read_approval_request_lines,
-    read_folder_question, read_folder_question_lines,
+    claude_limited_model_lines, read_account_copy_question, read_account_copy_question_lines,
+    read_approval_request, read_approval_request_lines, read_folder_question,
+    read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -118,7 +119,28 @@ const FRAGMENTS: &[&str] = &[
     "  Press enter to confirm or esc to cancel",
     "Reason: The command sends an HTTP POST request.",
     "   curl -s -X POST https://example.com",
+    COPY_RULE,
+    "  This session belongs to another account",
+    "  Started as    another account",
+    "  Logged in as  user@example.com",
+    "  ❯ Exit Claude Code",
+    "    Exit Claude Code",
+    "    Change login",
+    "  ❯ Change login",
+    "    Copy to user@example.com and continue",
+    "  ❯ Copy to user@example.com and continue",
+    "  Enter to confirm · Esc to exit",
+    "  Copy this session to user@example.com?",
+    "  Continuing this conversation in a new account shares its history.",
+    "    Continue",
+    "  ❯ Continue",
+    "    Go Back",
+    "  ❯ Go Back",
+    "  Enter to confirm · Esc to cancel",
 ];
+
+/// The rule Claude Code draws over its question about another account's conversation.
+const COPY_RULE: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
 
 fn row() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -182,6 +204,33 @@ const BLOCKS: &[&[&str]] = &[
         RULE,
         "  ⚠ Usage limit reached · limit resets 10pm",
         "    Continuing automatically at 10pm · Esc to cancel",
+    ],
+    // Claude Code's two questions about a conversation another account started.
+    &[
+        COPY_RULE,
+        "  This session belongs to another account",
+        "",
+        "  Started as    another account",
+        "  Logged in as  user@example.com",
+        "",
+        "  ❯ Exit Claude Code",
+        "    Change login",
+        "    Copy to user@example.com and continue",
+        "",
+        "",
+        "  Enter to confirm · Esc to exit",
+    ],
+    &[
+        COPY_RULE,
+        "  Copy this session to user@example.com?",
+        "",
+        "  Continuing this conversation in a new account shares its history.",
+        "",
+        "    Continue",
+        "  ❯ Go Back",
+        "",
+        "",
+        "  Enter to confirm · Esc to cancel",
     ],
     // Codex: the folder question, the refusal above an editor, and both limit pickers.
     &[
@@ -368,10 +417,11 @@ fn read(provider: ProviderKind, lines: &[String]) -> (bool, bool) {
 fn every_block_alone_is_a_dialog_or_a_limit() {
     for block in BLOCKS {
         let lines: Vec<String> = block.iter().map(|row| (*row).to_owned()).collect();
-        let read_by_some = PROVIDERS.iter().any(|provider| {
-            read(*provider, &lines).0
-                || read_folder_question_lines(*provider, &lines, 200).is_some()
-        });
+        let read_by_some = read_account_copy_question_lines(&lines, 200).is_some()
+            || PROVIDERS.iter().any(|provider| {
+                read(*provider, &lines).0
+                    || read_folder_question_lines(*provider, &lines, 200).is_some()
+            });
         assert!(read_by_some, "{block:#?}");
     }
 }
@@ -392,6 +442,17 @@ proptest! {
                 prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::LimitDialog);
             }
             None => {}
+        }
+        if let Some(question) = read_account_copy_question_lines(&lines, cols) {
+            prop_assert!(question.selected < question.choice_count);
+            prop_assert!(question.accept < question.choice_count);
+            prop_assert_eq!(question.login.matches('@').count(), 1);
+            prop_assert!(question.copies_to(&question.login.to_uppercase()));
+            let _ = question.next_step().key_bytes();
+            // Width only ever takes a reading away, and the dialog is never another state.
+            let wide = read_account_copy_question_lines(&lines, usize::MAX);
+            prop_assert_eq!(wide.as_ref(), Some(&question));
+            prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
         }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
@@ -461,6 +522,7 @@ proptest! {
             let (dialog_or_limit, empty) = read(provider, &lines);
             prop_assert!(!dialog_or_limit, "{:?} {:?}: {:#?}", provider, live, lines);
             prop_assert!(!(live == Live::Draft && empty), "{:?}: {:#?}", provider, lines);
+            prop_assert_eq!(read_account_copy_question_lines(&lines, 200), None);
             for reader in PROVIDERS {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
                 prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
@@ -474,6 +536,7 @@ proptest! {
             prop_assert!(!(live == Live::Draft && empty), "{:?} drawn: {:#?}", provider, lines);
             prop_assert_eq!(read_folder_question(provider, &screen), None);
             prop_assert_eq!(read_approval_request(provider, &screen), None);
+            prop_assert_eq!(read_account_copy_question(&screen), None);
             prop_assert_eq!(claude_limited_model_lines(&lines), None);
             let _ = classify(provider, &screen);
         }
