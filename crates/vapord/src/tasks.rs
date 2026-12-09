@@ -43,6 +43,18 @@ fn note_conversation(
                 NATIVE_SESSION_FACET.to_owned(),
                 serde_json::json!({"provider": provider, "id": id, "account_id": account}),
             );
+            // A session opened to resume a conversation resumes the copy the client made
+            // of it from here on, so the record names the copy and the harness it is on.
+            if provider == ProviderKind::Claude
+                && vapor_proto::is_conversation_id(id)
+                && let Some(resume) = task
+                    .facets
+                    .get_mut(vapor_proto::RESUME_FACET)
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                resume.insert("id".to_owned(), id.into());
+                resume.insert("account_id".to_owned(), account.0.clone().into());
+            }
         }
         None => {
             task.facets.remove(NATIVE_SESSION_FACET);
@@ -680,6 +692,39 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_resumed_session_follows_the_copy_its_client_made() {
+        let (from, copy) = (
+            "0f8e6c1a-1111-4222-8333-444455556666",
+            "0f8e6c1a-9999-4222-8333-444455556666",
+        );
+        let mut task = sample_task("t", 1, TaskState::Launching);
+        task.facets.insert(
+            vapor_proto::RESUME_FACET.into(),
+            serde_json::json!({"from": "lost", "id": from, "account_id": "claude:a"}),
+        );
+        let (b, c) = (AccountId("claude:b".into()), AccountId("claude:c".into()));
+        note_conversation(&mut task, ProviderKind::Claude, &b, Some(copy));
+        assert_eq!(
+            task.facets[vapor_proto::RESUME_FACET],
+            serde_json::json!({"from": "lost", "id": copy, "account_id": "claude:b"})
+        );
+        assert_eq!(task.facets[NATIVE_SESSION_FACET]["id"], copy);
+        // Nothing that is not a Claude conversation id replaces it, and a switch that
+        // names none leaves it.
+        note_conversation(&mut task, ProviderKind::Claude, &c, Some("../x"));
+        note_conversation(&mut task, ProviderKind::Claude, &c, None);
+        assert_eq!(task.facets[vapor_proto::RESUME_FACET]["id"], copy);
+        assert_eq!(
+            task.facets[vapor_proto::RESUME_FACET]["account_id"],
+            "claude:b"
+        );
+        // A session not opened to resume one gets no resume record.
+        let mut plain = sample_task("p", 1, TaskState::Launching);
+        note_conversation(&mut plain, ProviderKind::Claude, &b, Some(copy));
+        assert!(!plain.facets.contains_key(vapor_proto::RESUME_FACET));
     }
 
     // The table itself says when a session a trigger started stops running: once

@@ -21,6 +21,7 @@ use vapor_proto::{
     ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind, QueuedPrompt,
     SessionActivity, SessionId, SwapEpoch,
 };
+use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, TurnFailure, claude_turn_failure, codex_turn_failure,
@@ -616,6 +617,11 @@ struct LivePty {
     /// The conversations the profile held for this folder at launch, for a launch that
     /// resumes one: the copy is the one that was not there.
     known_conversations: Option<std::collections::BTreeSet<String>>,
+    /// Finds the login the copier may answer for, once the client asks about a copy.
+    login_lookup: Option<LoginLookup>,
+    /// The conversation Vapor placed in this harness's profile for this launch to resume,
+    /// so a launch the switch passes over can take it back.
+    placement: Option<claude::Placement>,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -780,6 +786,8 @@ impl LivePty {
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
+            login_lookup: None,
+            placement: None,
         })
     }
 
@@ -790,6 +798,18 @@ impl LivePty {
         question: Option<&AccountCopyQuestion>,
         person_typed: bool,
     ) {
+        // The login is looked up once the client asks, so a launch the client never asks
+        // about costs nothing. Until the lookup ends the copier waits.
+        if let Some(lookup) = self.login_lookup.as_mut() {
+            if question.is_some() && !lookup.started() {
+                lookup.start(now);
+                self.copier.await_login();
+            }
+            if let Some(login) = lookup.poll(now) {
+                self.copier.learn_login(login);
+                self.login_lookup = None;
+            }
+        }
         if let Some(key) = self.copier.observe(
             now,
             question,
@@ -1231,6 +1251,58 @@ impl LivePty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Takes back what Vapor left in this harness's profile for a launch the switch passed
+    /// over, once its client is gone: the copy the client made when Vapor answered its copy
+    /// question, and the conversation Vapor placed for it to resume. Each goes only while
+    /// nothing used it; otherwise it stays. Returns the copy's record, when Vapor had the
+    /// client make one.
+    fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
+        let copy = self.take_back_copy(cwd, ended);
+        if let Some(placement) = self.placement.take() {
+            // A placement the client changed stays; so does the copy it moved aside.
+            let _ = claude::undo_placement(&placement);
+        }
+        copy
+    }
+
+    fn take_back_copy(&self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
+        let at = self.copier.copied_at()?;
+        let original = self.native_id.clone()?;
+        let profile = provider_config_dir(&self.account, ProviderKind::Claude);
+        let copy = profile
+            .as_ref()
+            .zip(self.known_conversations.as_ref())
+            .and_then(|(profile, known)| {
+                // A file system that keeps whole seconds can date the copy before Enter.
+                let since = at.checked_sub(Duration::from_secs(2)).unwrap_or(at);
+                claude::find_copied_conversation(profile, cwd, &original, known, since)
+            });
+        let removed = profile
+            .as_ref()
+            .zip(copy.as_ref())
+            .is_some_and(|(profile, id)| {
+                claude::remove_unused_copy(profile, cwd, &original, id, ended).is_ok()
+            });
+        Some(CopyTakenBack {
+            from_id: original,
+            to_id: copy,
+            copied_at: at,
+            outcome: if removed {
+                NativeSessionCopyOutcome::Removed
+            } else {
+                NativeSessionCopyOutcome::Kept
+            },
+        })
+    }
+}
+
+/// A copy Vapor had the client of a passed-over launch make, and what became of it.
+struct CopyTakenBack {
+    from_id: String,
+    to_id: Option<String>,
+    copied_at: SystemTime,
+    outcome: NativeSessionCopyOutcome,
 }
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
@@ -1323,6 +1395,11 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// The Claude conversation a launch that resumes one continues, once the client copied
     /// it to another account under a new id, and the harness that holds the copy.
     copied: RefCell<Option<ResumeConversation>>,
+    /// The id the session's `--fork-session` launch gave its fork, which later launches
+    /// resume.
+    fork: RefCell<Option<String>>,
+    /// The conversation the last spawn spec placed for its launch to resume.
+    placed: RefCell<Option<claude::Placement>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -1350,6 +1427,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
             copied: RefCell::new(None),
+            fork: RefCell::new(None),
+            placed: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -2240,6 +2319,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         if let Some(mut rep) = pending_pty.take() {
             rep.kill_and_reap();
+            self.take_back_passed_over(&mut rep);
         }
 
         if let Some(active_lease) = rotation.active_lease() {
@@ -2499,6 +2579,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     if let Some(mut rep) = pending_pty.take() {
                         rep.kill_and_reap();
+                        self.take_back_passed_over(&mut rep);
                     }
                     if !discard_handoff_id.is_empty() {
                         let path =
@@ -2771,6 +2852,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
+        // A conversation placed for a launch that never started is taken back.
+        let spawned = self.spawn_placed(lease, account, initial);
+        let placement = self.placed.take();
+        match spawned {
+            Ok(mut pty) => {
+                pty.placement = placement;
+                Ok(pty)
+            }
+            Err(err) => {
+                if let Some(placement) = placement {
+                    let _ = claude::undo_placement(&placement);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn spawn_placed(
+        &self,
+        lease: &vapor_proto::Lease,
+        account: AccountRecord,
+        initial: bool,
+    ) -> Result<LivePty, String> {
         let mut spec = self.build_spawn_spec(&account, initial)?;
         give_session_token(
             &mut spec,
@@ -2791,7 +2895,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // profile's record of its login can be large, so it is read for those alone.
         let resumes = lease.provider == ProviderKind::Claude
             && claude::resumed_conversation(&spec.argv).is_some();
-        let login = resumes.then(|| claude_login(&account)).flatten();
+        let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
         // profile did not hold.
         let known = resumes
@@ -2811,12 +2915,46 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
             self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
-            login,
+            None,
             pty.started,
             self.config.pace,
         );
         pty.known_conversations = known;
+        // The client's own answer for who is signed in, beside the profile's record. A
+        // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
+        // would move, so the client is not asked about it.
+        pty.login_lookup = (resumes && pty.copier.enabled()).then(|| LoginLookup {
+            file: file_login,
+            client: claude_profile_dir(&pty.account).map(|profile| {
+                (
+                    LoginKey {
+                        account: pty.account.id.clone(),
+                        profile,
+                        program: spec.program.clone(),
+                    },
+                    LOGIN_STATUS_TIMEOUT,
+                )
+            }),
+            rx: None,
+            deadline: None,
+        });
         Ok(pty)
+    }
+
+    /// Takes back what a stopped launch the session passed over was left, and records the
+    /// copy Vapor had its client make, if any.
+    fn take_back_passed_over(&self, rep: &mut LivePty) {
+        if let Some(copy) = rep.take_back(&self.config.cwd, SystemTime::now()) {
+            self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+                session_id: self.config.session_id.clone(),
+                account_id: rep.account.id.clone(),
+                provider: rep.provider,
+                from_id: copy.from_id,
+                to_id: copy.to_id,
+                copied_at_secs: unix_secs(copy.copied_at),
+                outcome: copy.outcome,
+            }));
+        }
     }
 
     /// Reports a change to an approval request: the event for the daemon, and for a client
@@ -2880,14 +3018,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Ok(account) => profile(&account)?,
             Err(_) => target.clone(),
         };
-        vapor_providers::claude::place_conversation(
+        let placement = vapor_providers::claude::place_conversation(
             &source,
             &target,
             &self.config.cwd,
             &resume.id,
             now_secs(),
-        )
-        .map(|_| ())
+        )?;
+        if placement.wrote.is_some() {
+            self.placed.replace(Some(placement));
+        }
+        Ok(())
     }
 
     /// The harness whose profile holds the newest copy of Claude conversation `id` of this
@@ -2940,23 +3081,59 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             extra.extend(adapter.first_prompt_args(prompt));
         }
-        if include_initial_prompt && let Some(resume) = &self.config.resume {
-            self.place_resumed_conversation(resume, account)?;
+        self.placed.replace(None);
+        // A session opened to resume a conversation resumes it on every launch, as one
+        // whose command line names it does.
+        if let Some(resume) = &self.config.resume
+            && claude::resumed_conversation(&extra).is_none()
+            && claude::forked_conversation(&extra).is_none()
+        {
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
             extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
-        } else if account.provider == ProviderKind::Claude
+        }
+        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
+            && let Some((_, source)) = claude::forked_conversation(&extra)
+        {
+            // A fork is made once, under an id Vapor gives it, and later launches resume
+            // that fork, unless it was never written.
+            let fork = self.fork.borrow().clone();
+            let made = fork.as_ref().is_some_and(|fork| {
+                self.copied.borrow().is_some() || self.holder_of(fork).is_some()
+            });
+            match fork {
+                Some(fork) if made => {
+                    claude::continue_fork(&mut extra, &fork);
+                }
+                fork => {
+                    let id = fork.unwrap_or_else(vapor_providers::trail::random_conversation_id);
+                    if let Some(id) = claude::pin_fork(&mut extra, &id) {
+                        self.fork.replace(Some(id));
+                    }
+                    if let Some(resume) = self.holder_of(&source) {
+                        self.place_resumed_conversation(&resume, account)?;
+                    }
+                }
+            }
+        }
+        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
             && let Some((_, named)) = claude::resumed_conversation(&extra)
         {
-            // A command line that resumes a conversation by id resumes it on whichever
-            // harness is leased, and after the client copied it to another account, resumes
-            // the copy.
+            // A conversation resumed by id resumes on whichever harness is leased, and
+            // after the client copied it to another account, resumes the copy. The first
+            // launch of a session opened to resume one takes it from the harness it names.
             let copied = self.copied.borrow().clone();
+            let opened = self
+                .config
+                .resume
+                .clone()
+                .filter(|resume| resume.id == named);
             let resume = match copied {
                 Some(copy) => {
                     claude::resume_instead(&mut extra, &copy.id);
                     Some(copy)
                 }
-                None => self.holder_of(&named),
+                None if include_initial_prompt && opened.is_some() => opened,
+                None => self.holder_of(&named).or(opened),
             };
             if let Some(resume) = resume {
                 self.place_resumed_conversation(&resume, account)?;
@@ -2995,11 +3172,18 @@ fn wait_for_replacement_admission(
     timeout: Duration,
     mut answerer: FolderAnswerer,
 ) -> AdmissionResult {
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
     let mut view = ScreenView::default();
+    let mut last = Instant::now();
 
     loop {
         let now = Instant::now();
+        // The time spent looking up the login the copy question may be answered for is
+        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
+        if rep.copier.awaits_login() {
+            deadline += now.saturating_duration_since(last);
+        }
+        last = now;
         if now >= deadline {
             return AdmissionResult::TimedOut;
         }
@@ -3575,14 +3759,121 @@ fn default_handoff_dir() -> PathBuf {
 
 /// The email address a Claude harness's profile is signed in to, when it can be read.
 fn claude_login(account: &AccountRecord) -> Option<String> {
-    let dir = account
+    let dir = claude_profile_dir(account);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude::signed_in_email(dir.as_deref(), home.as_deref())
+}
+
+/// The folder a Claude harness's profile is named by: its own, or `CLAUDE_CONFIG_DIR`.
+/// `None` for the client's default profile.
+fn claude_profile_dir(account: &AccountRecord) -> Option<PathBuf> {
+    account
         .config_dir
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    claude::signed_in_email(dir.as_deref(), home.as_deref())
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+}
+
+/// How long `claude auth status` may take to name the signed-in login.
+const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the login the client reported for a harness is used before it is asked again.
+const LOGIN_STATUS_KEPT: Duration = Duration::from_secs(300);
+
+/// One harness, as the client is asked about it: the pool's id, the profile, and the
+/// client program.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LoginKey {
+    account: AccountId,
+    profile: PathBuf,
+    program: String,
+}
+
+type LoginCache = Mutex<std::collections::HashMap<LoginKey, (Instant, StatusLogin)>>;
+
+/// The login the client reported for each harness lately. Only an answer that names a
+/// login is kept: a sign-out or a lookup that failed is asked again.
+fn login_cache() -> &'static LoginCache {
+    static CACHE: std::sync::OnceLock<LoginCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Finds the login Claude Code's copy question may be answered for, from two sources: the
+/// profile's `.claude.json` (`file`) and `claude auth status --json` (`client`). The
+/// client is asked on its own thread, at most once per harness every
+/// [`LOGIN_STATUS_KEPT`], and given up on after its timeout.
+struct LoginLookup {
+    file: Option<String>,
+    client: Option<(LoginKey, Duration)>,
+    rx: Option<mpsc::Receiver<StatusLogin>>,
+    deadline: Option<Instant>,
+}
+
+impl LoginLookup {
+    fn started(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    fn start(&mut self, now: Instant) {
+        let Some((key, timeout)) = self.client.clone() else {
+            self.deadline = Some(now);
+            return;
+        };
+        // A little past the command's own timeout, which kills it.
+        self.deadline = Some(now + timeout + Duration::from_secs(1));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let kept = login_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+            .filter(|(at, _)| at.elapsed() < LOGIN_STATUS_KEPT)
+            .map(|(_, login)| login);
+        if let Some(login) = kept {
+            let _ = tx.send(login);
+            return;
+        }
+        std::thread::spawn(move || {
+            let status = vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
+            let login = vapor_providers::claude_auth::status_login(status.as_ref());
+            // A sign-out is not kept: a person may sign in again any moment.
+            if matches!(login, StatusLogin::SignedIn(_))
+                && let Ok(mut cache) = login_cache().lock()
+            {
+                cache.insert(key, (Instant::now(), login.clone()));
+            }
+            let _ = tx.send(login);
+        });
+    }
+
+    /// The login to answer for once the lookup has ended, `Some(None)` when there is none
+    /// to trust; `None` while it runs.
+    fn poll(&mut self, now: Instant) -> Option<Option<String>> {
+        let deadline = self.deadline?;
+        let client = match self.rx.as_ref().map(mpsc::Receiver::try_recv) {
+            None => StatusLogin::Unknown,
+            Some(Ok(login)) => login,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) if now >= deadline => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) => return None,
+        };
+        Some(agreed_login(self.file.take(), &client))
+    }
+}
+
+/// The login both sources agree on. The client's answer stands in when the profile's
+/// record names none, and the record stands alone when the client gave no usable answer.
+/// When they disagree, or the client says no one is signed in, there is none to trust.
+fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
+    match (file, client) {
+        (Some(file), StatusLogin::SignedIn(client)) => {
+            file.eq_ignore_ascii_case(client).then_some(file)
+        }
+        (Some(_), StatusLogin::SignedOut) => None,
+        (Some(file), StatusLogin::Unknown) => Some(file),
+        (None, StatusLogin::SignedIn(client)) => Some(client.clone()),
+        (None, _) => None,
+    }
 }
 
 /// The directory a client keeps its conversations under for `account`.
@@ -3651,6 +3942,78 @@ mod key_hooks {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_to_answer_for_is_the_one_both_sources_agree_on() {
+        let file = || Some("User@Example.com".to_string());
+        let client = |email: &str| StatusLogin::SignedIn(email.into());
+        assert_eq!(
+            agreed_login(file(), &client("user@example.com")),
+            file(),
+            "the same login, in another case"
+        );
+        assert_eq!(agreed_login(file(), &client("other@example.com")), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::Unknown), file());
+        assert_eq!(
+            agreed_login(None, &client("user@example.com")),
+            Some("user@example.com".into())
+        );
+        assert_eq!(agreed_login(None, &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(None, &StatusLogin::Unknown), None);
+    }
+
+    #[test]
+    fn a_login_lookup_ends_with_the_client_or_its_deadline() {
+        // No client to ask: the profile's record at once.
+        let mut lookup = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: None,
+            deadline: None,
+        };
+        let now = Instant::now();
+        assert_eq!(lookup.poll(now), None, "not started");
+        lookup.start(now);
+        assert_eq!(lookup.poll(now), Some(Some("user@example.com".into())));
+
+        // A client that never answers is given up on at the deadline, and the record
+        // stands alone.
+        let (_tx, rx) = mpsc::channel();
+        let mut slow = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: Some(rx),
+            deadline: Some(now + Duration::from_secs(1)),
+        };
+        assert_eq!(slow.poll(now), None);
+        assert_eq!(
+            slow.poll(now + Duration::from_secs(2)),
+            Some(Some("user@example.com".into()))
+        );
+
+        // A kept answer for the harness is used without asking the client again.
+        let key = LoginKey {
+            account: AccountId("claude:kept".into()),
+            profile: PathBuf::from("/nonexistent/vapor-login-kept"),
+            program: "/nonexistent/claude".into(),
+        };
+        login_cache().lock().unwrap().insert(
+            key.clone(),
+            (
+                Instant::now(),
+                StatusLogin::SignedIn("other@example.com".into()),
+            ),
+        );
+        let mut kept = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: Some((key, Duration::from_secs(5))),
+            rx: None,
+            deadline: None,
+        };
+        kept.start(now);
+        assert_eq!(kept.poll(now), Some(None), "the sources disagree");
+    }
     use crate::client::LocalPoolStore;
     use std::fs;
     use std::path::Path;
