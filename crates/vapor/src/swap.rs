@@ -2938,6 +2938,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rx: None,
             deadline: None,
         });
+        // The lease heartbeat's sampler also records the source, but on its own thread,
+        // which a pass that ends within a moment can outrun. A segment left without a
+        // source cannot be measured, and the daemon then waits minutes to try again.
+        if let (Some(source), Some(home)) = (&pty.trail_source, std::env::var_os("HOME")) {
+            source.record_mission_source(Path::new(&home), lease.token);
+        }
         Ok(pty)
     }
 
@@ -5150,6 +5156,85 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
             ["claude-fable-20-1", "gemini-22-carbon-high"]
         );
         assert!(history.iter().all(|r| r.observed_model.is_none()));
+    }
+
+    /// A Mission pass whose client checkpointed and exited within a moment of starting
+    /// left `segment-1` without `source-1` when the lease heartbeat's sampler thread had
+    /// not run yet. The daemon could not measure the pass and retried five minutes later,
+    /// which failed the release smoke test with "second pass did not settle". No Trail
+    /// executable sits beside this test binary, so the sampler never starts here, and the
+    /// source must come from the launch itself.
+    #[test]
+    fn mission_pass_that_ends_at_once_still_names_its_transcript() {
+        const TEST: &str = "swap::tests::mission_pass_that_ends_at_once_still_names_its_transcript";
+        if std::env::var_os("VAPOR_TEST_MISSION_SOURCE_CHILD").is_none() {
+            let home = unique_temp_dir("mission-source");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VAPOR_TEST_MISSION_SOURCE_CHILD", "1")
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(vapor_providers::trail::executable_path().is_err());
+        let claude = home.join("claude-profile");
+        fs::create_dir_all(&claude).unwrap();
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+    echo '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","orgId":"test","accountId":"fixture"}'
+elif [ ! -t 0 ]; then
+    read -r request
+    echo '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"fable","resolvedModel":"claude-fable-20-1","supportedEffortLevels":["high","max"]}]}}}'
+fi
+"#,
+        );
+        let store = LocalPoolStore::in_memory();
+        let installation = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+        let mut account = codex_account("claude:fixture", "Fixture", &claude, false);
+        account.provider = ProviderKind::Claude;
+        account.host_id = Some(installation);
+        account.pinned_host = Some(HostId("local".into()));
+        store.upsert_account(account).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_str().unwrap());
+        config.mission_class = Some(WorkClass::Taste);
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        vapor_providers::mission_receipts::prepare(&home, run).unwrap();
+        config.mission_run_id = Some(run.into());
+        config.admission_timeout = Duration::from_secs(3);
+        let outcome = PtySessionRunner::new(config, store)
+            .run_with_writer(BufWriter::default(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        let sources = vapor_providers::mission_receipts::sources(&home, run)
+            .unwrap()
+            .expect("every segment of the pass names its transcript");
+        let [(_, source)] = sources.as_slice() else {
+            panic!("one segment expected: {sources:?}");
+        };
+        assert_eq!(source.harness, "claude");
+        assert_eq!(
+            source.path,
+            claude
+                .canonicalize()
+                .unwrap()
+                .join("projects")
+                .join(vapor_providers::claude::slug_for_cwd(
+                    home.to_str().unwrap()
+                ))
+                .join(format!("{}.jsonl", source.id))
+        );
     }
 
     #[test]
