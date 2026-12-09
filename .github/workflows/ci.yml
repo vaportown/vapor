@@ -124,11 +124,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        set: [group, group-ar, group-puppets, liar, liar-ar, liar-split, removal, removal-kept, removal-liar, recovery, recovery-liar]
+        set: [group, group-ar, group-puppets, group-puppet-wait, liar, liar-ar, liar-split, removal, removal-kept, removal-liar, recovery, recovery-liar]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

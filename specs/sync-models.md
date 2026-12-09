@@ -16,7 +16,7 @@ bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux 
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs the TLA+ models in twelve jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). Each heavy configuration has a job of its own, or shares one with configurations that together fit the job's 25 minutes; the bounds below are the ones that show each property, not ones shrunk to fit a job.
+CI runs the TLA+ models in thirteen jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `group-puppet-wait`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). Each heavy configuration has a job of its own, or shares one with configurations that together fit; a heavy job may run 90 minutes, since `GroupChainPuppets` and `RemovalLiarSafe` each pass 25 minutes on one runner and a single configuration cannot be split. The bounds below are the ones that show each property, not ones shrunk to fit a job.
 
 ## What a failing configuration means
 
@@ -81,13 +81,13 @@ Every property is one line of the design's list. "Any relay" means the property 
 | `GroupRecovery` | `PuppetNeverConfirms` | Any | `GroupRecovery`, `GroupRecoveryLiar` | `GroupRecoveryConfirmAny`: a puppet added after the proposal confirms it |
 | `GroupRecovery` | `RecoveryCancels` | Any | `GroupRecovery`, `GroupRecoveryLiar` | `GroupRecoveryNoCancelOnRefound`: a re-founding keeping R leaves the change pending, and R confirms it |
 | `GroupRecovery` | `NeverLockedOut` | Rule-following | `GroupRecovery` | `GroupRecoveryRelayDropsPrevLocked`: the person re-founds with the previous key, the relay refuses it, and the thief's final ends the person's power |
-| `Removal` | `NoPostRemovalData` | Any | `Removal`, `RemovalNoLink`, `RemovalKept`, `RemovalLiarSafe` | `RemovalCounter`: validity by counter without the `prev` link |
-| `Removal` | `HonestRowsKept` | Rule-following | `Removal`, `RemovalNoLink`, `RemovalKept` | `RemovalNoAsk`, `RemovalNoDescend`; fails with the lying relay (`RemovalLiar`, an assumption) |
+| `Removal` | `NoPostRemovalData` | Any | `Removal`, `RemovalKept`, `RemovalLiarSafe` | `RemovalCounter`: validity by counter without the `prev` link |
+| `Removal` | `HonestRowsKept` | Rule-following, with the relay's link check | `Removal`, `RemovalKept` | `RemovalNoAsk`, `RemovalNoDescend`; fails with the lying relay (`RemovalLiar`, an assumption) |
 | `Removal` | `RemovalNeverWaits` | Any | `Removal`, `RemovalLiarSafe` | `RemovalWait` |
-| `Removal` | `EquivocationShown` | Any (the list part, rule-following) | `Removal`, `RemovalNoLink`, `RemovalKept`, `RemovalLiarSafe` | `RemovalNoForkCheck` |
+| `Removal` | `EquivocationShown` | Any (the list part, rule-following) | `Removal`, `RemovalKept`, `RemovalLiarSafe` | `RemovalNoForkCheck` |
 | `Removal` | `RejudgeConverges` | Rule-following | `RemovalKept`, `RemovalRejudge` | `RemovalKeepReplaced`: the first store |
 | `Removal` | `OldEpochToFace` | Any | `Removal`, `RemovalKept`, `RemovalLiarSafe` | `RemovalAckThenDrop`: no `epoch_stale` |
-| `Removal` | `DeviceLinkCheck` | Any | `Removal`, `RemovalNoLink`, `RemovalKept`, `RemovalLiarSafe` (lying relay, relay link check off) | `RemovalNoDeviceLink`: members skip the check; the thief's item that does not link wins |
+| `Removal` | `DeviceLinkCheck` | Any | `Removal`, `RemovalKept`, `RemovalLiarSafe` (lying relay, relay link check off) | `RemovalNoDeviceLink`: members skip the check; the thief's item that does not link wins |
 | `ClockSkew` | `LaterEditWins` | Rule-following | `ClockSkew`, `ClockSkewAllNew` | `ClockSkewFlagStaysOn` |
 | `ClockSkew` | `FlagOffFirst` | Rule-following | `ClockSkew` | `ClockSkewFlagLate` |
 | `ClockSkew` | `ClockRecovers` | Rule-following | `ClockSkew` (the bound's own millisecond included) | `ClockSkewNoLower` |
@@ -113,22 +113,21 @@ States are distinct states; times are CI wall times.
 
 | Configuration | Set | Bound | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `GroupChain` | `group` | Scenario `R`, rule-following relay, up to 5 versions, start included | pending | pending |
-| `GroupChainAR` | `group-ar` | Scenario `AR`, up to 4 versions | pending | pending |
+| `GroupChain` | `group` | Scenario `R`, rule-following relay, up to 5 versions, start included | 22,833,638 | 15 min |
+| `GroupChainAR` | `group-ar` | Scenario `AR`, up to 4 versions | 20,234,704 | 18.5 min |
 | `GroupChainPuppets` | `group-puppets` | Scenario `R`, puppets X and Y (a two-level cascade below R), up to 4 versions | pending | pending |
-| `GroupChainPuppetRecoveryWait` | `group-puppets` | Scenario `R`, puppet X, up to 5 versions, `AlwaysRecoverable` and `RecoveryKeyKept` | pending | pending |
-| `GroupChainLiar` | `liar` | Lying relay, scenario `R`, up to 4 versions | pending | pending |
-| `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | pending | pending |
-| `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | pending | pending |
+| `GroupChainPuppetRecoveryWait` | `group-puppet-wait` | Scenario `R`, puppet X, up to 5 versions, `AlwaysRecoverable` and `RecoveryKeyKept` | pending | pending |
+| `GroupChainLiar` | `liar` | Lying relay, scenario `R`, up to 4 versions | 14,957,120 | 10 min |
+| `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | 7,953,340 | 7.5 min |
+| `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | 24,184,216 | 10 min |
 | `GroupChainLiarRefound` | `main` | Lying relay, scenario `R`, up to 3 versions (the stale re-founding needs 3), `RemovalBindsSeen` | 151,158 | seconds |
 | `GroupChainBadBox` | `main` | Rule-following relay, `BadBox`, up to 4 versions | 803,436 | seconds |
 | `GroupChainLiarBadBox` | `main` | Lying relay, `BadBox`, `Compare`, puppet X, up to 3 versions | 423,852 | seconds |
-| `GroupRecovery` | `recovery` | Rule-following relay, puppet X, `Jumps`, wait `W` 2 ticks, final limit `F` 2 ticks, time up to 4, up to 5 versions, clock offsets within 2 | pending | pending |
-| `GroupRecoveryLiar` | `recovery-liar` | Lying relay (recorded times 0 or 4, reported times 0, 4, or 6), puppet X, time up to 4, up to 5 versions | pending | pending |
-| `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | pending | pending |
-| `RemovalNoLink` | `removal` | As `Removal`, with the relay's link check off | pending | pending |
-| `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | pending | pending |
-| `RemovalRejudge` | `removal-kept` | Field `x`, no thief, kept store | pending | pending |
+| `GroupRecovery` | `recovery` | Rule-following relay, puppet X, `Jumps`, wait `W` 2 ticks, final limit `F` 2 ticks, time up to 4, up to 5 versions, clock offsets within 2 | 11,462,735 | 2 min |
+| `GroupRecoveryLiar` | `recovery-liar` | Lying relay (recorded times 0 or 4, reported times 0, 4, or 6), puppet X, time up to 4, up to 5 versions | 14,995,659 | 6 min |
+| `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | 15,042,521 | 11.5 min |
+| `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | 9,304,587 | 6.5 min |
+| `RemovalRejudge` | `removal-kept` | Field `x`, no thief, kept store | 1,808,613 | 1 min |
 | `RemovalLiarSafe` | `removal-liar` | As `Removal` with the lying relay and its link check off | pending | pending |
 | `ClockSkew` | `main` | 2 ms of relay time, bound 1 ms, 2 stamps per ms, 3 writes | 1,416,012 | under 1 min |
 | `ClockRepair`, `ClockRepairEdge1` | `main` | Replicas a and b, `R` 2, bound 1, rule `max` | 1,664 each | seconds |
@@ -145,6 +144,7 @@ The design states the chain model's bounds as an assumption: longer chains and d
 | `GroupChainPuppetRecovery` | `AlwaysRecoverable` | The earlier rule (`Mutant = "two_signers"`): the thief, holding the sole genesis member R, adds its puppet X with `approves`, then R and X sign `recovery_set` | Made: the immediate `recovery_set` needs the current recovery key, and the members-only one waits (`GroupRecovery`). `GroupChainPuppetRecoveryWait` passes |
 | `GroupChainLiarSplitAsWorded` | `OneChainAsWorded` | A lying relay gives P one removal and N another version at the same number; the devices have not compared heads | Made: `OneChain` holds among devices that compared heads, and with a relay that follows its rules as worded |
 | `GroupChainLiarRefoundAddedRemover` | `AddedRemoverHolds` | P removes R; the lying relay shows N the chain without it; the person re-founds on N naming R; P accepts and R is back | Made: `RemovalBindsSeen`. P holds R back, seals nothing, and asks the person (`GroupChainLiarRefound` passes) |
+| `RemovalNoLink` | `HonestRowsKept` | The relay's link check off, members' own on. The thief signs R's item 1 first; R's owner signs its own item 1 (refused as equivocation) and item 2 linked to it, which the relay takes. A holds item 2 when it signs the removal; A's own check refuses it as not linking to the item 1 A holds, so R's own item is invalid everywhere | Members' check does not replace the relay's: R's owner learns of the refusal only when the relay refuses item 2 to its face. Keep both (`Removal` passes with both) |
 | `RemovalLiar` | `HonestRowsKept` | With a lying relay, the thief's second chain from an old position reaches A; A shows the fork and takes the branch with more held items; R's own items on the other branch are invalid | Inherent in choosing a branch: stated as an assumption |
 | `RemovalKeep0` | `RejudgeConverges` | `Keep` 0, so the keep runs out at every tick; only the no-drop rule (a member holding a removal it has not applied drops nothing) keeps items. A applies R's removal. A's write and R's later write reach both members; at B, R's write replaces A's. A tick passes, and B, which does not hold the removal yet, drops A's write. B then applies the removal, refuses R's write, and has nothing to recompute from; A shows its own write, and nothing re-sends it to B | The no-drop rule protects only a member that holds the removal before its keep runs out. A member that receives a removal after its keep ran out (offline longer than 30 days) loses another member's write for good. Not tested: on applying a removal that refuses a winner with nothing kept, the member fetches that field's items again from the relay's per-device item lists, which the design keeps for the freeze |
 | `RemovalKeepReplaced` | `RejudgeConverges` | The first store keeps a replaced item only when another device's item replaced it; B drops R's r1, applies the removal, and refuses r2; A shows r1 | Made: keep every replaced and losing item (`KeepRule = "all"`) |
@@ -153,7 +153,6 @@ The design states the chain model's bounds as an assumption: longer chains and d
 | `ClockSkewAlways`, `ClockSkewFlagWithReleased`, `ClockRepairAsWritten`, `OwnRecordScrubTie`, `RemovalAtStamp`, `RemovalFreezeMax` | Their properties | Earlier rules, each replaced | Made |
 | `SyncMergeLegacyFence` | `Converge` | In the legacy shape a field write carries the row fence, so order matters | None for sealed rows |
 
-`RemovalNoLink` passes: with members' own link check, the relay's is not needed for `HonestRowsKept`. It failed in the previous round, when only the relay tested the link.
 
 ## Tamarin models
 
