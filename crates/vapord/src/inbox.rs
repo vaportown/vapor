@@ -8,6 +8,11 @@
 //! `POST /v1/sessions/{id}/inbox/{message}`. Both routes are local only: the cloud
 //! relay does not serve them.
 //!
+//! A wrapper from before the inbox never asks, and a message queued for it would
+//! wait unread. The daemon therefore remembers which wrapper sessions asked, or
+//! said they would ([`DaemonState::note_inbox_reader`]), and
+//! [`DaemonState::reads_inbox`] tells a sender whether a session is one of them.
+//!
 //! Delivery is at least once. A claim the wrapper never settles returns to the
 //! queue after two minutes, and a key is stored once, so a sender that repeats
 //! itself after a restart sends one message.
@@ -122,7 +127,68 @@ impl DaemonState {
         })
     }
 
+    /// Remembers that wrapper session `wrapper_session` types its messages: it
+    /// asked for one, or its registration said so. Kept in the store, so a daemon
+    /// started again knows it while the session is busy and not asking. Only a
+    /// session the daemon has a running record of is remembered.
+    pub(crate) fn note_inbox_reader(&self, wrapper_session: &str) {
+        let readers = &self.landing_notes().readers;
+        if readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(wrapper_session)
+        {
+            return;
+        }
+        let live = self.list_tasks().into_iter().any(|task| {
+            task.session_id
+                .as_ref()
+                .is_some_and(|s| s.0 == wrapper_session)
+                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+        });
+        if !live {
+            return;
+        }
+        let stored = self
+            .vapor_store()
+            .map_err(|e| e.to_string())
+            .and_then(|db| db.inbox_reader_put(wrapper_session, Self::now_secs()));
+        match stored {
+            Ok(()) => {
+                readers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(wrapper_session.to_owned());
+            }
+            Err(err) => eprintln!("vapord: could not record a session that reads its inbox: {err}"),
+        }
+    }
+
+    /// Whether wrapper session `wrapper_session` is known to type its messages.
+    /// `false` for one that never asked: a message for it may reach nobody.
+    pub(crate) fn reads_inbox(&self, wrapper_session: &str) -> bool {
+        let readers = &self.landing_notes().readers;
+        if readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(wrapper_session)
+        {
+            return true;
+        }
+        let stored = self
+            .vapor_store()
+            .is_ok_and(|db| db.inbox_reader(wrapper_session).unwrap_or(false));
+        if stored {
+            readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(wrapper_session.to_owned());
+        }
+        stored
+    }
+
     fn claim_session_message(&self, wrapper_session: &str) -> io::Result<Option<InboxMessage>> {
+        self.note_inbox_reader(wrapper_session);
         let claimed = self
             .vapor_store()?
             .inbox_claim(wrapper_session, Self::now_secs())
@@ -281,12 +347,17 @@ mod tests {
         let router = crate::http::router(state.clone());
 
         // Nothing waits, and a session the daemon never saw gets the same answer.
+        assert!(!state.reads_inbox("wrapper-1"));
         for path in ["/v1/sessions/wrapper-1/inbox", "/v1/sessions/unknown/inbox"] {
             assert_eq!(
                 call(&router, get(path)).await,
                 (StatusCode::OK, "null".into())
             );
         }
+        // Asking once marks a running session as one that types its messages.
+        assert!(state.reads_inbox("wrapper-1") && !state.reads_inbox("unknown"));
+        let db = state.vapor_store().unwrap();
+        assert!(db.inbox_reader("wrapper-1").unwrap() && !db.inbox_reader("unknown").unwrap());
 
         let queued = state.queue_session_message(&record, KEY, "A check\nfailed.");
         assert_eq!(queued.unwrap(), Queued::Queued);
