@@ -35,11 +35,11 @@
 ## How Vapor routes sessions
 
 - **Pools your local subscriptions.** Run `vapor claude`, `vapor codex`, or `vapor agy` in any terminal; `vapord` assigns the harness with the most 5-hour and weekly headroom.
-- **Rotates in the same pane.** At a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
+- **Rotates in the same pane.** When Claude Code or Codex reaches a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
 
-Free on one machine under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/pricing) ($10/month) links multiple Macs and Linux hosts over Cloud Relay, along with an iPhone app you build from source.
+Free on one machine under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/pricing) ($10/month) links multiple Macs and Linux hosts over Cloud Relay.
 
 ## Install
 
@@ -76,7 +76,7 @@ vapord --state ~/.config/vapor/pool.json
 On either platform, import your sign-ins as harnesses, then start Claude Code on the harness with the most headroom.
 
 ```bash
-vapor harness import
+vapor pool import
 vapor claude
 ```
 
@@ -85,12 +85,12 @@ Vapor checks the provider CLIs and supported local profile managers. Run the imp
 ```text
 Claude (default) · claude · Added to the pool
 Studio · codex · Already in the pool
-Work · codex · Verify with `vapor harness qualify <managed-codex-id>`
+Work · codex · Verify with `vapor pool qualify <managed-codex-id>`
 ```
 
 Codex sessions on managed harnesses use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local harness view shows the Google email and plan reported by the native status line. The daemon checks again on the first usage probe after 11 minutes. The displayed identity expires after 15 minutes or when a new check cannot verify it. Syncing harnesses clears it and requests a fresh check.
 
-Run `vapor harness status` to see harnesses, readiness, and active session counts.
+Run `vapor pool status` to see harnesses, readiness, and active session counts.
 
 `vapord` polls 5-hour and weekly usage, coordinates harness assignments, claims Codex resets, and runs plugins. Without `vapord`, `vapor claude` launches and switches harnesses at a limit using enrollment order instead of live usage headroom.
 
@@ -129,7 +129,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 ## CLI reference
 
-In Vapor 0.7.7 the `harness` commands are under `vapor pool`. `vapor sessions`, `vapor event`, and `vapor trigger` arrive in the next release.
+This table describes the main branch. In Vapor 0.7.7, the latest release, the harness commands are under `vapor pool` and the Sessions tab of `vapor tui` lists sessions; `vapor sessions`, `vapor event`, and `vapor trigger` are not released yet.
 
 | Command | Action |
 | --- | --- |
@@ -161,7 +161,7 @@ In Vapor 0.7.7 the `harness` commands are under `vapor pool`. `vapor sessions`, 
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
 
-On each quota check, `vapord` records subscription usage in [Vapor Trail](https://github.com/vaportown/vapor-trail)'s local SQLite database. The Pool tab and `vapor harness status` then display projected wall-clock runway before reset. Codex reports its provider login ID directly, Claude reports its signed-in provider login and organization, and Antigravity requires a provider login ID with a single local harness. `vapor trail advise` compares a proposed fuel budget against Vapor's routing order using live window data.
+On each quota check, `vapord` records subscription usage in [Vapor Trail](https://github.com/vaportown/vapor-trail)'s local SQLite database. The Pool tab and `vapor pool status` then display projected wall-clock runway before reset. Codex reports its provider login ID directly, Claude reports its signed-in provider login and organization, and Antigravity requires a provider login ID with a single local harness. `vapor trail advise` compares a proposed fuel budget against Vapor's routing order using live window data.
 
 Vapor attributes session tokens to a subscription only when the client confirms the same provider login before and after the run. It matches Claude's session ID or the active Codex rollout file; shared servers, custom billing routes, and unconfirmed sign-ins stay unassigned. When installing from Cargo source, run `bash scripts/stage-trail.sh /path/to/bin` to place the verified `trail` companion beside `vapor` and `vapord`.
 
@@ -179,14 +179,14 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
   <img alt="Terminal showing Codex continuing on the same harness after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held and Diocles-managed harnesses are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor harness claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
 
 ### Rex session dispatch and `routing.toml`
 
 ```bash
 vapor dispatch --project api "fix the flaky sync test"
 vapor dispatch "@api audit the websocket backoff"
-vapor sessions
+vapor tui
 ```
 
 Vapor resolves the repository and routes each prompt into a Rex tab for its work bucket (`ci`, `ui`, `auth`, or `main`). Each tab tiles up to four panes in a 2×2 grid (`max_panes_per_window = 4`), and a fifth session opens `main-2`. Tabs with an open slot fill first; when every tab is full, an exited session's pane is reused before opening another tab. Customize buckets, pane limits, and provider overrides in `~/.config/vapor/routing.toml`:
@@ -234,10 +234,10 @@ To share one harness ledger across two machines over SSH, forward port `7845` an
 ```bash
 ssh -N -L 17845:127.0.0.1:7845 you@first-machine
 export VAPOR_DAEMON_URL=http://127.0.0.1:17845
-vapor harness status
+vapor pool status
 ```
 
-`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs, Linux hosts, and iPhone without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
+`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
 
 ## Limits
 
