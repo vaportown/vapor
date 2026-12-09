@@ -8,9 +8,18 @@ build script of the same crate sets with `rustc-cfg=`. Each `rustc-cfg` a build 
 prints counts too, and so does each `CARGO_CFG_` variable naming the platform that it
 reads. A body ends at its balancing parenthesis or, when a parenthesis inside a string
 leaves it open, at the first `;`, brace, or bracket, so one stray `cfg(` cannot hide the
-conditionals after it. Files in crates/vapor-os and in a crate's own `tests/` folder
-(its integration tests) are not counted.
-scripts/platform-ledger.json holds the count for every other file that has one.
+conditionals after it. Also counted: each `[target.<triple>]` table in a TOML file, each
+read of `TARGET` (`env!("TARGET")`, `var("TARGET")`, `var_os("TARGET")`), and, in any
+`.cargo/config` or `.cargo/config.toml` in the repository, each `--cfg` flag. Files in
+crates/vapor-os and in a crate's own `tests/` folder (its integration tests) are not
+counted. scripts/platform-ledger.json holds the count for every other file that has one.
+
+Known limits, so the count is a ratchet against drift and not a proof:
+- a predicate a macro builds from its arguments, `#[cfg($p)]` inside `macro_rules!` with
+  the platform named at the call site, is counted only where the call site itself writes
+  a `cfg(` body;
+- exclusion goes by where a file sits, so `#[path = "..."]` can compile a file from a
+  `tests/` folder or from crates/vapor-os into another crate's library uncounted.
 
 The check fails when a file's count rises, when a file the ledger does not name gains one,
 and when the ledger is higher than the code (so the ledger always says where things
@@ -31,6 +40,10 @@ OPEN = re.compile(r"\bcfg(?:_attr)?\s*(?:!\s*)?\(")
 ALIAS = re.compile(r"rustc-cfg=([A-Za-z_][A-Za-z0-9_]*)")
 SETS_CFG = re.compile(r"rustc-cfg")
 READS_CFG = re.compile(r"\bCARGO_CFG_(?:UNIX|WINDOWS|TARGET_(?:OS|FAMILY|ENV|VENDOR))\b")
+TRIPLE_TABLE = re.compile(r"^\s*\[\s*target\.\s*[\"']?[A-Za-z0-9_.]+-[A-Za-z0-9_.-]+", re.M)
+READS_TARGET = re.compile(r"\b(?:env!|var(?:_os)?)\s*\(\s*\"TARGET\"")
+CFG_FLAG = re.compile(r"--cfg\b")
+CARGO_CONFIG = re.compile(r"(?:^|/)\.cargo/config(?:\.toml)?$")
 # A cfg predicate never holds these; reaching one means the body was never closed.
 OUTSIDE = set(";{}[]")
 LEDGER = "scripts/platform-ledger.json"
@@ -43,6 +56,8 @@ DESCRIPTION = (
 
 def counted(name):
     parts = name.split("/")
+    if CARGO_CONFIG.search(name):
+        return True
     return parts[0] == "crates" and parts[1:2] != ["vapor-os"] and parts[2:3] != ["tests"]
 
 
@@ -67,15 +82,22 @@ def bodies(text):
         yield text[match.end() : i]
 
 
-def conditionals(text, aliases):
+def conditionals(name, text, aliases):
     words = PLATFORM + "".join("|" + re.escape(a) for a in sorted(aliases))
     platform = re.compile(rf"\b(?:{words})\b")
     found = sum(1 for body in bodies(text) if platform.search(body))
-    return found + len(SETS_CFG.findall(text)) + len(READS_CFG.findall(text))
+    found += len(SETS_CFG.findall(text)) + len(READS_CFG.findall(text)) + len(READS_TARGET.findall(text))
+    if name.endswith(".toml") or CARGO_CONFIG.search(name):
+        found += len(TRIPLE_TABLE.findall(text))
+    if CARGO_CONFIG.search(name):
+        found += len(CFG_FLAG.findall(text))
+    return found
 
 
 def counts(root):
-    names = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", "crates"]).decode()
+    names = subprocess.check_output(
+        ["git", "-C", str(root), "ls-files", "-z", "--", "crates", ".cargo", "**/.cargo"]
+    ).decode()
     texts = {}
     for name in filter(None, names.split("\0")):
         try:
@@ -88,7 +110,7 @@ def counts(root):
     found = {}
     for name, text in texts.items():
         if counted(name):
-            n = conditionals(text, aliases.get(name.split("/")[1], set()))
+            n = conditionals(name, text, aliases.get(name.split("/")[1], set()))
             if n:
                 found[name] = n
     return found

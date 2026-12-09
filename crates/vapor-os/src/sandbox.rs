@@ -26,6 +26,11 @@ use std::path::{Path, PathBuf};
 /// shows, on each platform, that a helper under it cannot bind, listen, write outside its
 /// folder, or start a second process; until then [`Confinement::new`] and
 /// [`exec_confined`] both refuse it.
+///
+/// That qualification must also answer whether a network client may reach loopback
+/// addresses. As written, both platforms allow it (`remote ip "*:*"` on macOS, any
+/// `AF_INET` or `AF_INET6` address on Linux), so a helper could reach the daemon's
+/// loopback port or any other local service.
 pub const NETWORK_CLIENT_QUALIFIED: bool = false;
 
 /// The error for a profile that is not qualified yet.
@@ -69,11 +74,23 @@ pub struct Confinement {
 impl Confinement {
     /// A confinement under `profile` that reads `root` and writes only `writable`.
     ///
-    /// `root` must be an absolute path to a folder, other than `/`, that exists; it is
-    /// resolved, so `/usr/..` is refused as `/`. `writable`, when given, must be an
-    /// absolute path to a folder that exists strictly inside the resolved root. A profile
-    /// that is not qualified yet is refused.
+    /// `root` must be an absolute path to a folder that exists; it is resolved, so
+    /// `/usr/..` is refused as `/`. The resolved root may not be `/`, the root of a
+    /// volume, or the person's home folder, Vapor's state folder, or a folder above
+    /// either. `writable`, when given, must be an absolute path, not a link, to a folder
+    /// that exists strictly inside the resolved root. A profile that is not qualified yet
+    /// is refused.
     pub fn new(profile: Profile, root: &Path, writable: Option<&Path>) -> Result<Self, String> {
+        Self::within(profile, root, writable, &protected_folders())
+    }
+
+    /// [`Confinement::new`] with the folders a root may not be or contain passed in.
+    fn within(
+        profile: Profile,
+        root: &Path,
+        writable: Option<&Path>,
+        protected: &[PathBuf],
+    ) -> Result<Self, String> {
         qualified(profile)?;
         if !root.is_absolute() {
             return Err("sandbox needs an absolute folder".into());
@@ -82,11 +99,26 @@ impl Confinement {
         if root.parent().is_none() || !root.is_dir() {
             return Err("sandbox needs a folder of its own".into());
         }
+        if is_volume_root(&root) {
+            return Err("sandbox folder is the root of a volume".into());
+        }
+        for folder in protected {
+            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+            if folder.starts_with(&root) {
+                return Err("sandbox folder holds the home or Vapor state folder".into());
+            }
+        }
         let writable = match writable {
             None => None,
             Some(dir) => {
                 if !dir.is_absolute() {
                     return Err("the sandbox's writable folder must be an absolute path".into());
+                }
+                // The name itself first: a link there is refused wherever it leads.
+                let named = std::fs::symlink_metadata(dir)
+                    .map_err(|e| format!("sandbox writable folder: {e}"))?;
+                if named.file_type().is_symlink() {
+                    return Err("the sandbox's writable folder is a link".into());
                 }
                 let dir = std::fs::canonicalize(dir)
                     .map_err(|e| format!("sandbox writable folder: {e}"))?;
@@ -115,6 +147,38 @@ impl Confinement {
     /// The resolved folder the helper may write in, if any.
     pub fn writable(&self) -> Option<&Path> {
         self.writable.as_deref()
+    }
+}
+
+/// The folders a sandbox root may not be or contain: the home folder and Vapor's state
+/// folder, where they are known.
+fn protected_folders() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let state = crate::paths::Folders::current().map(|f| f.state);
+    home.into_iter().chain(state).collect()
+}
+
+/// Whether `dir` is the root of a mounted volume: its parent is on another device.
+fn is_volume_root(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parent) = dir.parent() else {
+            return true;
+        };
+        match (std::fs::metadata(dir), std::fs::metadata(parent)) {
+            (Ok(dir), Ok(parent)) => dir.dev() != parent.dev(),
+            // Unknown is refused.
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No profile can be applied here: exec_confined refuses every confinement.
+        let _ = dir;
+        false
     }
 }
 
@@ -587,13 +651,13 @@ mod tests {
     fn a_root_that_is_relative_missing_or_resolves_to_slash_is_refused() {
         let t = temp("root");
         for root in ["/", "/usr/..", "relative/folder", ""] {
-            let made = Confinement::new(Profile::NoNetwork, Path::new(root), None);
+            let made = Confinement::within(Profile::NoNetwork, Path::new(root), None, &[]);
             assert!(made.is_err(), "{root:?} was accepted");
         }
         let missing = t.0.join("missing");
-        assert!(Confinement::new(Profile::NoNetwork, &missing, None).is_err());
+        assert!(Confinement::within(Profile::NoNetwork, &missing, None, &[]).is_err());
         let file = t.0.join("root/file");
-        assert!(Confinement::new(Profile::NoNetwork, &file, None).is_err());
+        assert!(Confinement::within(Profile::NoNetwork, &file, None, &[]).is_err());
     }
 
     #[test]
@@ -611,28 +675,75 @@ mod tests {
             PathBuf::from("data"),
         ];
         for writable in &refused {
-            let made = Confinement::new(Profile::NoNetwork, &root, Some(writable));
+            let made = Confinement::within(Profile::NoNetwork, &root, Some(writable), &[]);
             assert!(made.is_err(), "{writable:?} was accepted");
         }
         #[cfg(unix)]
         {
-            // A link inside the root that leads out of it is judged by where it leads.
+            // A link at the writable name is refused, wherever it leads.
             let link = root.join("out");
             std::os::unix::fs::symlink(t.0.join("beside"), &link).unwrap();
-            assert!(Confinement::new(Profile::NoNetwork, &root, Some(&link)).is_err());
+            assert!(Confinement::within(Profile::NoNetwork, &root, Some(&link), &[]).is_err());
         }
         // The plugin host's shape: the root and its data folder, both resolved.
-        let made = Confinement::new(Profile::NoNetwork, &root, Some(&root.join("data"))).unwrap();
+        let made =
+            Confinement::within(Profile::NoNetwork, &root, Some(&root.join("data")), &[]).unwrap();
         let resolved = std::fs::canonicalize(&root).unwrap();
         assert_eq!(made.root(), resolved);
         assert_eq!(made.writable(), Some(resolved.join("data").as_path()));
         assert_eq!(made.profile(), Profile::NoNetwork);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_writable_name_is_refused_even_when_it_leads_inside_the_root() {
+        let t = temp("writable-link");
+        let root = t.0.join("root");
+        let link = root.join("data-link");
+        std::os::unix::fs::symlink(root.join("data"), &link).unwrap();
+        let made = Confinement::within(Profile::NoNetwork, &root, Some(&link), &[]);
+        assert_eq!(made.unwrap_err(), "the sandbox's writable folder is a link");
+    }
+
+    #[test]
+    fn a_root_that_holds_the_home_or_state_folder_is_refused() {
+        let t = temp("protected");
+        let home = t.0.join("root/home");
+        let state = t.0.join("beside/state/vapor");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let protected = [home.clone(), state.clone()];
+        let refused = "sandbox folder holds the home or Vapor state folder";
+        // The home folder itself, a folder above it, the state folder, and one above it.
+        for root in [&home, &t.0.join("root"), &state, &t.0.join("beside")] {
+            let made = Confinement::within(Profile::NoNetwork, root, None, &protected);
+            assert_eq!(made.unwrap_err(), refused, "{root:?}");
+        }
+        // A folder inside the home folder, or beside both, is a root of its own.
+        let inside = home.join("plugin");
+        std::fs::create_dir(&inside).unwrap();
+        assert!(Confinement::within(Profile::NoNetwork, &inside, None, &protected).is_ok());
+        assert!(
+            Confinement::within(Profile::NoNetwork, &t.0.join("root/data"), None, &protected)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_root_of_a_volume_is_refused() {
+        // /dev is a file system of its own on macOS and Linux.
+        let made = Confinement::within(Profile::NoNetwork, Path::new("/dev"), None, &[]);
+        assert_eq!(made.unwrap_err(), "sandbox folder is the root of a volume");
+        assert!(is_volume_root(Path::new("/dev")));
+        let t = temp("volume");
+        assert!(!is_volume_root(&t.0.join("root")));
+    }
+
     #[test]
     fn network_client_is_refused_until_qualified() {
         let t = temp("client");
-        let made = Confinement::new(Profile::NetworkClient, &t.0.join("root"), None);
+        let made = Confinement::within(Profile::NetworkClient, &t.0.join("root"), None, &[]);
         if NETWORK_CLIENT_QUALIFIED {
             assert!(made.is_ok());
         } else {
@@ -657,8 +768,9 @@ mod tests {
             };
             let args = ["-c".to_string(), "exit 7".to_string()];
             let refused = exec_confined(&confinement, "/bin/sh", &args);
+            // A code of its own, so a child that never reached this line cannot pass.
             std::process::exit(match refused {
-                Err(e) if e == NOT_QUALIFIED => 0,
+                Err(e) if e == NOT_QUALIFIED => 42,
                 _ => 1,
             });
         }
@@ -677,7 +789,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(0),
+            Some(42),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );

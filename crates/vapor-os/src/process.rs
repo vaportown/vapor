@@ -237,11 +237,7 @@ enum Sample {
 fn sample(pid: u32) -> Sample {
     #[cfg(target_os = "linux")]
     {
-        match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Sample::Ended,
-            Err(_) => Sample::Unknown,
-            Ok(status) => linux_sample(&status),
-        }
+        linux_read(std::fs::read_to_string(format!("/proc/{pid}/status")))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -250,8 +246,22 @@ fn sample(pid: u32) -> Sample {
     }
 }
 
+/// The result of reading a Linux `/proc/<pid>/status` file, as a sample. A file that
+/// cannot be read, missing included, proves nothing: where `/proc` is not mounted or not
+/// visible a running helper has none. It is `Unknown`, and the watchdog asks whether the
+/// process exists before it counts that as a breach.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_read(status: io::Result<String>) -> Sample {
+    status.map_or(Sample::Unknown, |status| linux_sample(&status))
+}
+
 /// A Linux `/proc/<pid>/status` file read as a sample: a zombie (`Z`) or a dead (`X`)
 /// process has ended, and has no resident set line.
+///
+/// This relies on a confined helper having one thread: the seccomp list denies `clone`
+/// and `clone3`. A thread-group leader that exits while its other threads run also reads
+/// `Z` and has no resident set line, although the process is alive. If a profile ever
+/// allows threads, this rule must change (for example, to look at `/proc/<pid>/task`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn linux_sample(status: &str) -> Sample {
     let state = status
@@ -301,7 +311,10 @@ impl Limits {
 /// Samples a helper's memory and wall time on a thread of its own, and ends the helper's
 /// whole process group the first time it passes a limit. Memory is measured on the group's
 /// leader only (a confined helper cannot fork). A helper that has exited, collected or
-/// not, has ended: the watch stops without a kill. The operating system's own resource
+/// not, has ended: the watch stops without a kill. It is taken as ended only on evidence
+/// (`kill(pid, 0)` finds no such process, or Linux reports it a zombie; see
+/// `linux_sample` for the one-thread assumption that rests on); a helper that exists but
+/// cannot be measured counts as past its limit. The operating system's own resource
 /// limits are not relied on: macOS does not enforce one on memory.
 pub struct Watchdog {
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -548,6 +561,50 @@ mod tests {
         let running = "State:\tR (running)\nVmRSS:\t  8 kB\n";
         assert_eq!(linux_sample(running), Sample::Bytes(8192));
         assert_eq!(linux_sample("State:\tS (sleeping)\n"), Sample::Unknown);
+    }
+
+    /// Linux sampling without a real `/proc`: the reader's result is injected. Ended only
+    /// on positive evidence; an unreadable status while the process exists is a breach.
+    #[test]
+    fn a_linux_helper_is_ended_only_when_gone_or_a_zombie_and_unreadable_is_a_breach() {
+        let limits = Limits {
+            memory_bytes: 1 << 30,
+            wall: Duration::from_secs(3600),
+        };
+        let missing = || Err(io::Error::from(io::ErrorKind::NotFound));
+        let run = |alive: [Option<bool>; 2], read: &dyn Fn() -> io::Result<String>| {
+            let mut alive = alive.into_iter();
+            let mut killed = false;
+            let breach = watch(
+                &limits,
+                || false,
+                || alive.next().unwrap(),
+                || linux_read(read()),
+                || Duration::ZERO,
+                || killed = true,
+            );
+            (breach, killed)
+        };
+        // Gone: kill(pid, 0) says no such process once the status cannot be read.
+        assert_eq!(run([Some(true), Some(false)], &missing), (None, false));
+        // A zombie: its state says so, and it is not killed.
+        let zombie = || Ok("Name:\tx\nState:\tZ (zombie)\n".to_string());
+        assert_eq!(run([Some(true), Some(true)], &zombie), (None, false));
+        // Missing or hidden /proc while the process exists: unmeasurable, so a breach.
+        assert_eq!(
+            run([Some(true), Some(true)], &missing),
+            (Some(Breach::Unmeasured), true)
+        );
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            run([Some(true), Some(true)], &denied),
+            (Some(Breach::Unmeasured), true)
+        );
+        // Unknown liveness is not proof of an end either.
+        assert_eq!(
+            run([Some(true), None], &missing),
+            (Some(Breach::Unmeasured), true)
+        );
     }
 
     #[cfg(unix)]

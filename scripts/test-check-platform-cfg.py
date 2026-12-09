@@ -99,12 +99,22 @@ SHAPES = {
     # A build script that sets a cfg it builds the name of, or reads the target.
     "crates/e/build.rs": ('fn main() {\n    let name = "mac";\n    println!("cargo::rustc-cfg={name}");\n'
                           '    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {}\n}\n', 2),
+    # A dependency table for one target triple, in single, double, or no quotes.
+    "crates/e/Cargo.toml": ('[target.x86_64-unknown-linux-gnu.dependencies]\nlibc = "1"\n'
+                            '[target."aarch64-apple-darwin".dependencies]\n', 2),
+    # A build script that generates code from the target it builds for.
+    "crates/f/build.rs": ('fn main() {\n    let t = std::env::var("TARGET").unwrap();\n'
+                          '    let h = env!("TARGET");\n}\n', 2),
+    # A cfg flag set for the whole repository, with or without a target table.
+    ".cargo/config.toml": ('[target.x86_64-unknown-linux-gnu]\nrustflags = ["--cfg", "glibc"]\n'
+                           '[build]\nrustflags = ["--cfg=mac"]\n', 3),
 }
 for name, (body, n) in SHAPES.items():
     done, _ = run({**FILES, name: body}, EXACT)
     assert done.returncode == 1 and f"{name}: {n} platform conditionals, the ledger allows 0" in done.stderr, (name, done.stderr)
 print("catches: target_env, not(windows), a multi-line cfg_attr, target_family, cfg ! ( ), a cfg( left open in a string, "
-      "src/tests/, and a build script's computed rustc-cfg and CARGO_CFG_TARGET_OS")
+      "src/tests/, and a build script's computed rustc-cfg and CARGO_CFG_TARGET_OS; "
+      "target-triple tables, TARGET reads, and --cfg in .cargo/config.toml")
 
 done, _ = run(FILES, {**EXACT, "crates/a/src/lib.rs": 3, "crates/gone.rs": 1})
 assert done.returncode == 1 and "crates/a/src/lib.rs: the ledger says 3, the code has 2" in done.stderr, done.stderr
