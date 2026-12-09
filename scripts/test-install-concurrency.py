@@ -111,7 +111,7 @@ def assert_installed(directory, source, version, same_image=True):
         path = directory / name
         # A link through `current` into the release's own folder.
         assert path.resolve().name == name and path.is_symlink(), path
-        assert path.resolve().parent.name == version[1:], (path, path.resolve())
+        assert path.resolve().parent.name.split("+")[0] == version[1:], (path, path.resolve())
         assert path.read_bytes() == (source / name).read_bytes(), (version, name)
         if name != "vapor-plugin-host":
             actual = subprocess.check_output([str(path.resolve()), "--version"], text=True, timeout=5)
@@ -143,7 +143,7 @@ def check(installer, pair):
               ("Linux", "aarch64"): "aarch64-unknown-linux-musl"}[(system, machine)]
     with tempfile.TemporaryDirectory(prefix="vapor-race-", dir="/tmp") as temp:
         root = Path(temp).resolve()
-        for name in ("tools", "home", "tmp", "plugins", "bin"):
+        for name in ("tools", "home", "tmp", "plugins", "home/bin"):
             (root / name).mkdir()
         initial = make_release(root, version, target, pair)
         first, second = (make_release(root, v, target) for v in newer)
@@ -153,7 +153,7 @@ def check(installer, pair):
             executable(root / "tools" / command, "#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
         environment = dict(HOME=str(root / "home"), TMPDIR=str(root / "tmp"), TEST_ROOT=str(root),
                            PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
-                           VAPOR_INSTALL_DIR=str(root / "bin"), VAPOR_TARGET=target)
+                           VAPOR_INSTALL_DIR=str(root / "home/bin"), VAPOR_TARGET=target)
         children = []
         def install(tag, run, pause=""):
             child = subprocess.Popen(["sh", str(installer)], env=dict(environment, VAPOR_VERSION=tag,
@@ -164,7 +164,7 @@ def check(installer, pair):
         def finish(child):
             output, _ = child.communicate(timeout=30)
             assert child.returncode == 0, output
-        directory = root / "bin"
+        directory = root / "home/bin"
         endpoint = root / "host.sock"
         daemon = None
         try:
