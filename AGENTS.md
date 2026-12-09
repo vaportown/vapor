@@ -49,6 +49,7 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 | **`vapor-vt`** | Rust types + **`proptest` PBT** (arbitrary byte-chunk invariance) + **Kani** (bounded memory, index, and panic freedom on untrusted terminal bytes) | TLA+, Lean 4 |
 | **`vapor-app-core`** | Presenter, slot-advice, worktree folding, and QuickJS-NG TypeScript lens tests + UniFFI C-ABI checks | Lean 4, Kani |
 | **`vapor-store`** | SQLite WAL, FTS5, vector index, Ed25519 `.vpkg` bundle verification, and outbox/sync unit tests | Lean 4, Kani |
+| **`vapor-search`** | `search.db` schema, seeding, and rebuild tests + **`proptest` PBT** (following the log equals a rebuild; query, identifier, and document id parsers) + ranking unit tests + the `/v1/forum/search` byte fixture in `vapord` | Lean 4, Kani |
 | **`vapor-providers`** | Unit fixtures + **`proptest` PBT** on parsers (`agy`, Codex rollout, and Claude transcripts) + live-PTY E2E | TLA+, Lean 4, Kani |
 | **`vapor-tui`** | Headless `ratatui::TestBackend` snapshots + **`proptest` PBT** (resize, fuzz, and key-sequence crash freedom, Kitty APC chunking, OSC 8 safety) + **DST chaos snapshots** in `vapor-sim` | **No TLA+, Lean 4, or Kani** (high-velocity visual UI; CBMC chokes on floats and UI crates) |
 | **`vapord`** | Loopback HTTP/WS + Unix-socket integration tests + `PoolLedger::verify_invariants()` + `vapor-plugin-host` tests | Lean 4, Kani |

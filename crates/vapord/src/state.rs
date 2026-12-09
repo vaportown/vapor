@@ -383,6 +383,8 @@ struct RuntimeNotes {
     sync_wake: tokio::sync::Notify,
     mission_wake: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
+    /// `search.db` beside `vapor.db`, opened on first use.
+    search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
     naming: StdMutex<HashMap<String, NamingNote>>,
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
@@ -411,6 +413,7 @@ impl Default for RuntimeNotes {
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
+            search: std::sync::OnceLock::new(),
             sync_wake: tokio::sync::Notify::new(),
             mission_wake: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -606,6 +609,24 @@ impl DaemonState {
         }
     }
 
+    /// The search index derived from `vapor.db`. A daemon without a state file keeps
+    /// both in memory.
+    pub fn search(&self) -> Arc<vapor_search::SearchHandle> {
+        self.inner
+            .runtime
+            .search
+            .get_or_init(|| {
+                let path = self
+                    .inner
+                    .tasks_path
+                    .as_ref()
+                    .and_then(|_| self.database_path())
+                    .map(|db| db.with_file_name("search.db"));
+                Arc::new(vapor_search::SearchHandle::new(path))
+            })
+            .clone()
+    }
+
     pub fn vapor_store(&self) -> io::Result<VaporStore> {
         let mut slot = self
             .inner
@@ -629,6 +650,11 @@ impl DaemonState {
             }
         }
         .map_err(io::Error::other)?;
+        // The daemon follows the search log; a store without it still serves everything
+        // but search.
+        if let Err(err) = db.enable_search_log() {
+            eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
+        }
         *slot = Some(db.clone());
         Ok(db)
     }

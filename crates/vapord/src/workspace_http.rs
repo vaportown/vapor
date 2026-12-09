@@ -620,19 +620,101 @@ async fn search(
         .await
         .and_then(|mut items| items.pop());
     let model = if embedded.is_some() {
-        "embeddinggemma-2"
+        vapor_search::SERVICE_MODEL
     } else {
-        "vapor-hash-256d-v1"
+        vapor_search::HASH_MODEL
     };
-    let hits = stored(state, &Scope::default(), move |db| {
-        let project = (!search.project.is_empty()).then_some(search.project.as_str());
-        match embedded {
-            Some((v, b)) => db.hybrid_search_with_embedding(project, &query, &v, &b, limit),
-            None => db.hybrid_search(project, &query, limit),
+    let hits = forum_search_hits(state, search.project, query, embedded, limit).await?;
+    Ok(Json(forum_search_body(model, &hits)))
+}
+
+/// The route's body: the model the query was embedded with, and the hits.
+fn forum_search_body(model: &str, hits: &[vapor_proto::HybridSearchHit]) -> serde_json::Value {
+    serde_json::json!({"model_id":model,"hits":hits})
+}
+
+/// Ranks Forum, session record, and media documents from `search.db` when it is
+/// current, and from `vapor.db` when it is not.
+async fn forum_search_hits(
+    state: DaemonState,
+    project: String,
+    query: String,
+    embedded: Option<([i8; 256], [u8; 32])>,
+    limit: usize,
+) -> Result<Vec<vapor_proto::HybridSearchHit>, Error> {
+    crate::blocking::run(move || {
+        let store = state
+            .vapor_store()
+            .map_err(|error| vapor_search::SearchError::Store(error.to_string()))?;
+        let project = (!project.is_empty()).then_some(project.as_str());
+        // The route's body has no `partial` field: until the index is current, the
+        // answer comes from `vapor.db` as before `search.db`.
+        state.search().forum_search(
+            &store,
+            project,
+            &query,
+            embedded.as_ref().map(|(v, b)| (v, b)),
+            limit,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace worker failed".into(),
+        )
+    })?
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace storage unavailable".into(),
+        )
+    })
+}
+
+/// How long one background step of search upkeep waits for the store's lock.
+const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Keeps `search.db` current in the background: soon after start (so the first search
+/// finds it seeded), then once a minute, which also prunes the change log. Each step
+/// runs on the blocking pool and waits at most `SEARCH_WAIT` for the store; a busy
+/// store is tried again a few seconds later. Daemon start never waits on it.
+pub(crate) fn spawn_search_upkeep(
+    state: DaemonState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    use std::time::Duration;
+    crate::spawn_background(async move {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = Duration::from_secs(60);
+            let closing = shutdown.clone();
+            let state = state.clone();
+            let refreshed = crate::blocking::run(move || {
+                let store = state
+                    .vapor_store()
+                    .map_err(|error| vapor_search::SearchError::Store(error.to_string()))?;
+                state
+                    .search()
+                    .refresh(&store, SEARCH_WAIT, &|| *closing.borrow())
+            })
+            .await;
+            match refreshed {
+                Ok(Ok(progress)) if !progress.current => delay = Duration::from_secs(5),
+                Ok(Ok(_)) => {}
+                Ok(Err(vapor_search::SearchError::Store(_))) => delay = Duration::from_secs(5),
+                Ok(Err(err)) => {
+                    eprintln!("vapord: search index upkeep failed: {err}");
+                    delay = Duration::from_secs(60);
+                }
+                Err(err) => eprintln!("vapord: search index upkeep stopped: {err}"),
+            }
         }
     })
-    .await?;
-    Ok(Json(serde_json::json!({"model_id":model,"hits":hits})))
 }
 
 #[cfg(target_os = "macos")]
@@ -1066,5 +1148,70 @@ mod tests {
                 .as_ref(),
             br#"{"error":"missing"}"#
         );
+    }
+
+    use crate::forum_search_fixture;
+
+    /// Every case's body, after the scenario, as `vapor search` prints it too.
+    async fn render_cases(state: &DaemonState, ids: &[(String, String)]) -> String {
+        let mut bodies = Vec::new();
+        for &(project, q, model, limit) in forum_search_fixture::CASES {
+            let embedded = model.then(forum_search_fixture::model_vector);
+            let hits = forum_search_hits(state.clone(), project.into(), q.into(), embedded, limit)
+                .await
+                .unwrap();
+            let model_id = if model {
+                vapor_search::SERVICE_MODEL
+            } else {
+                vapor_search::HASH_MODEL
+            };
+            bodies.push(serde_json::to_vec(&forum_search_body(model_id, &hits)).unwrap());
+        }
+        let mut bodies = bodies.into_iter();
+        forum_search_fixture::render(ids, |_, _, _, _| bodies.next().unwrap())
+    }
+
+    /// `GET /v1/forum/search` returns, from `search.db`, the bytes it returned when it
+    /// ranked inside `vapor.db` (`tests/fixtures/forum-search.json`, recorded from the
+    /// previous implementation with the same scenario), and so does `vapor search`
+    /// (the statement's old form, here served by the new daemon). It does so from an
+    /// index that followed the log after every write, and from `vapor.db` before
+    /// upkeep has seeded the index.
+    // spec[verify search.cli.old-form]
+    #[tokio::test]
+    async fn forum_search_route_returns_the_bytes_it_returned_before_search_db() {
+        let expected = std::fs::read_to_string(forum_search_fixture::fixture_path()).unwrap();
+        let upkeep = |state: &DaemonState| {
+            let db = state.vapor_store().unwrap();
+            let progress = state
+                .search()
+                .refresh(&db, std::time::Duration::from_secs(5), &|| false)
+                .unwrap();
+            assert!(progress.current);
+        };
+
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let db = state.vapor_store().unwrap();
+        assert!(
+            db.search_log_enabled(),
+            "the daemon's store keeps the search log"
+        );
+        let ids = forum_search_fixture::scenario(&db, &mut || {});
+        assert_eq!(render_cases(&state, &ids).await, expected);
+
+        let followed = DaemonState::new(RoutingPolicy::default(), None, None);
+        let db = followed.vapor_store().unwrap();
+        upkeep(&followed);
+        let ids = forum_search_fixture::scenario(&db, &mut || upkeep(&followed));
+        assert_eq!(render_cases(&followed, &ids).await, expected);
+
+        let (status, bytes) = call(
+            &crate::http::router_with_auth(state, Some("local-test".into())),
+            "/v1/forum/search?q=%20&limit=5",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(&bytes[..], b"Supply a query and a limit between 1 and 100");
     }
 }

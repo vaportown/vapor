@@ -4227,6 +4227,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-search"
+version = "0.7.7"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "vapor-proto",
+ "vapor-store",
+]
+
+[[package]]
 name = "vapor-sim"
 version = "0.7.7"
 dependencies = [
@@ -4239,6 +4250,7 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-proto",
+ "vapor-search",
  "vapor-store",
  "vapor-triggers",
  "vapor-tui",
@@ -4359,6 +4371,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-search",
  "vapor-store",
  "vapor-triggers",
  "webpki-roots 0.26.11",
