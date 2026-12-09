@@ -2522,7 +2522,9 @@ mod unix_e2e {
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
-    /// second for one key, and reports the key it got. Once `stop` exists it listens for
+    /// second for one key, and reports the key it got. After a key it shows its prompt
+    /// for a moment before it clears the screen to report, as a client that runs on
+    /// does: a request is settled approved only once Vapor sees the client move on. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
     /// after the session hands the request to the person. With `redraw`, it keeps writing
     /// empty frames while it waits, as Codex does under an MCP tool approval.
@@ -2554,6 +2556,7 @@ mod unix_e2e {
                  done\n\
                  {stop_redraw}\n\
                  cat '{idle}'\n\
+                 [ -n \"$keys\" ] && sleep 0.2\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
                  exit 0\n",
                 question = frame_file(dir, "approval", frame),
