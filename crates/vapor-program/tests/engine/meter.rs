@@ -35,6 +35,7 @@ fn reading(run: &Run) -> (RunKind, u32, usize, Option<String>) {
 }
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn polls_and_peak_bytes_are_identical_across_repeated_runs() {
     let kinds = [RunKind::StepLimit, RunKind::Ok, RunKind::Ok, RunKind::Ok];
     // One thread per program, to keep the timed run short; each thread is its own engine.
@@ -58,6 +59,7 @@ fn polls_and_peak_bytes_are_identical_across_repeated_runs() {
 }
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn the_review_loop_stops_one_poll_past_the_limit_every_time() {
     let outcome = super::step(LOOP, PLAIN_INPUT);
     assert_eq!(outcome.kind, StepKind::Run(RunKind::StepLimit));
@@ -71,6 +73,7 @@ const NEAR_STACK: &str = "let depth = 0;\nfunction down(n) { depth = n; return d
     function step(s) { try { down(0); } catch (e) {} return { state: { depth }, effects: [] }; }";
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn a_second_run_after_many_kept_runtimes_reads_like_the_first() {
     let mut engine = Engine::new(Limits::SCALED);
     let heap_first = reading(&engine.run_once(&request(NEAR_HEAP)));
@@ -162,6 +165,7 @@ fn stalling_clock() -> Option<Duration> {
 }
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn a_backstop_in_either_run_is_a_backstop_and_never_nondeterministic() {
     // The clock is read once when a run starts and once at every poll, the host's
     // included, so one run of this program reads it `1 + polls + host_polls` times; the
@@ -193,6 +197,7 @@ fn a_backstop_in_either_run_is_a_backstop_and_never_nondeterministic() {
 }
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn without_a_cpu_backstop_no_clock_is_read() {
     fn never() -> Option<Duration> {
         panic!("the clock was read")
@@ -208,6 +213,7 @@ fn without_a_cpu_backstop_no_clock_is_read() {
 /// would fill the output limit within half the host's budget. Checking costs the same per
 /// item, so a sixteenth of the limit is measured and scaled up.
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn the_largest_results_are_written_within_half_the_hosts_budget() {
     let sources = [
         "function step(s) { const a = []; for (let i = 0; i < 5500; i++) a.push({}); return { state: { a }, effects: [] }; }",

@@ -499,7 +499,36 @@ const CASES: &[Case] = &[
     ),
 ];
 
+/// The timed run's share of the corpus, so a broken engine fails early: one case of each
+/// common way out, and the tag getter under arrays.
+const QUICK: &[&str] = &[
+    "an infinite loop",
+    "catching out of memory and returning",
+    "deep recursion",
+    "a cyclic result",
+    "a step defined as a global getter",
+    "a Symbol.toStringTag getter on a prototype placed under Array.prototype, to do work while the host writes the result",
+];
+
 #[test]
+fn a_few_hostile_cases_end_as_their_kind_in_both_runs() {
+    for tries in QUICK {
+        let case = CASES
+            .iter()
+            .find(|case| case.tries == *tries)
+            .unwrap_or_else(|| panic!("no case tries {tries}"));
+        let outcome = step(case.source, PLAIN_INPUT);
+        assert_eq!(
+            outcome.kind,
+            StepKind::Run(case.expect),
+            "{tries}: {:?}",
+            outcome.runs[0].summary()
+        );
+    }
+}
+
+#[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn every_hostile_case_ends_as_its_kind_in_both_runs() {
     // Cases run on several threads, each with its own engines, so the corpus costs the
     // timed run its longest share rather than its sum.
@@ -742,6 +771,7 @@ fn code_after_a_limit_cannot_change_the_outcome_or_the_output() {
 /// heap, well under half the smallest compile ceiling. Compiling only counts; it never
 /// refuses. (The largest measured shape is the next test's.)
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn full_size_programs_of_ordinary_shapes_compile_under_the_production_heap() {
     let shapes: [(&str, &str); 4] = [
         ("()=>()=>()=>0;\n", "nested arrow functions"),
@@ -779,6 +809,7 @@ const CURRIED: &str = "a=>b=>c=>d=>e=>f=>g=>h=>i=>j=>k=>l=>m=>n=>o=>p=>0;";
 /// any code runs, the same in both runs: here the largest ordinary full-size program
 /// measured, under the 8 MiB heap floor. It needs well under half the smallest ceiling.
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn a_compile_past_the_heap_but_under_the_ceiling_ends_as_memory_limit() {
     let step_fn = "function step(s) { return { state: {}, effects: [] }; }\n";
     let room = vapor_program::MAX_SOURCE_BYTES - step_fn.len();

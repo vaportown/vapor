@@ -1,9 +1,12 @@
 //! The engine's tests: the allowlist snapshot, the hostile corpus, meter equality, the
-//! sample tasks, and arbitrary input. One test binary, so the timed workspace run pays
-//! for one process.
+//! sample tasks, arbitrary input, and the compile ceiling. One test binary, so the timed
+//! workspace run pays for one process. The costly tests run after the timed run; see
+//! `long_run`.
 
 mod allowlist;
+mod ceiling;
 mod corpus;
+mod long_run;
 mod meter;
 mod props;
 mod tasks;

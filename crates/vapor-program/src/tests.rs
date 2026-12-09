@@ -239,49 +239,6 @@ fn the_build_id_names_the_rust_profile_and_the_caught_overflow_depth() {
     );
 }
 
-/// Past the compile ceiling the process ends; it never refuses inside the compiler and
-/// never returns. Run in a child, which must abort before the run returns.
-#[test]
-fn a_compile_past_the_ceiling_ends_the_process() {
-    const CHILD: &str = "VAPOR_PROGRAM_COMPILE_CEILING_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        // Built directly, under the validated floor, so a program of an ordinary shape
-        // passes it quickly: nested arrow functions compile to about 8.3 MB here.
-        let limits = Limits {
-            compile_ceiling_bytes: 4 * 1024 * 1024,
-            ..Limits::SCALED
-        };
-        let unit = "()=>()=>()=>0;\n";
-        let source = unit.repeat(crate::MAX_SOURCE_BYTES / unit.len());
-        let run = Engine::new(limits).run_once(&request(&source));
-        // A code of its own, so a child that returned cannot pass.
-        eprintln!("returned {:?}", run.summary());
-        std::process::exit(42);
-    }
-    // Through `sh`, only to turn off a core file for the abort; `exec` keeps the signal.
-    let out = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "ulimit -c 0; exec \"$0\" \"$@\"",
-            &std::env::current_exe().unwrap().to_string_lossy(),
-            "--exact",
-            "tests::a_compile_past_the_ceiling_ends_the_process",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    // Ended by a signal (the abort), not by an exit code.
-    assert_eq!(out.status.code(), None, "{stderr}");
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("past the compile ceiling of 4194304; ending the process"),
-        "{stderr}"
-    );
-}
-
 #[test]
 fn limits_are_refused_below_their_floors_and_the_built_in_ones_obey_them() {
     use crate::{LimitsError, MIN_HEAP_BYTES, MIN_POLLS, MIN_STACK_BYTES};

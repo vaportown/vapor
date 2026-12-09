@@ -40,6 +40,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
 
     #[test]
+    #[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
     fn arbitrary_state_and_entry_give_a_classified_deterministic_outcome(
         state in json(), entry in json(), which in 0..PROGRAMS.len()
     ) {

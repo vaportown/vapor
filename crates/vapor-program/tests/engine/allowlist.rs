@@ -11,6 +11,7 @@ const WALK: &str = include_str!("../programs/allowlist_walk.js");
 const SNAPSHOT: &str = "tests/allowlist.snapshot";
 
 #[test]
+#[ignore = "long run: scripts/check-budgets.sh runs it after the timed run"]
 fn everything_a_program_can_reach_matches_the_reviewed_snapshot() {
     // The walk is a program like any other; it needs more meter than a step.
     let limits = Limits::PRODUCTION.with_polls(1_000).unwrap();
