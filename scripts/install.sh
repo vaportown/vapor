@@ -472,7 +472,12 @@ main() {
     mkdir "$stage_dir/previous"
     for name in $names; do
         if [ -f "$INSTALL_DIR/$name" ] || [ -L "$INSTALL_DIR/$name" ]; then
-            ln -P "$INSTALL_DIR/$name" "$stage_dir/previous/$name"
+            # A link is copied as a link (BusyBox ln has no -P); a file is hard-linked.
+            if [ -L "$INSTALL_DIR/$name" ]; then
+                ln -s "$(readlink "$INSTALL_DIR/$name")" "$stage_dir/previous/$name"
+            else
+                ln "$INSTALL_DIR/$name" "$stage_dir/previous/$name"
+            fi
         elif [ -e "$INSTALL_DIR/$name" ]; then
             err "install destination must be a file: $INSTALL_DIR/$name"
         else
