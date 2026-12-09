@@ -2947,22 +2947,37 @@ mod unix_e2e {
     /// The first launch of `vapor claude --resume <id>` copies the conversation only to
     /// the account the profile is signed in to. Signed in to another account, or with no
     /// account on record, the question is left for the person and the session says so.
+    /// The login is read from the profile's `.claude.json` and from `claude auth status`:
+    /// either alone will do, and when they disagree nothing is answered.
     fn real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account() {
-        // The three launches run at once: two of them wait out the mock's read.
-        let runs: Vec<_> = [Some("user@example.com"), Some("other@example.com"), None]
-            .into_iter()
-            .map(|signed_in| std::thread::spawn(move || check_launch_copy(signed_in)))
-            .collect();
+        // The launches run at once: those left to the person wait out the mock's read.
+        let user = Some("user@example.com");
+        let other = Some("other@example.com");
+        let runs: Vec<_> = [
+            (user, None, true),
+            (other, None, false),
+            (None, None, false),
+            (None, user, true),
+            (user, user, true),
+            (user, other, false),
+        ]
+        .into_iter()
+        .map(|(file, client, answers)| {
+            std::thread::spawn(move || check_launch_copy(file, client, answers))
+        })
+        .collect();
         for run in runs {
             run.join().expect("launch copy case");
         }
     }
 
-    fn check_launch_copy(signed_in: Option<&'static str>) {
+    /// `file` is the login `.claude.json` names, `client` the one `claude auth status`
+    /// reports (with none, the command fails), and `answers` whether the copy is answered.
+    fn check_launch_copy(file: Option<&'static str>, client: Option<&'static str>, answers: bool) {
         let dir = unique_temp_dir("launch-copy");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        if let Some(login) = signed_in {
+        if let Some(login) = file {
             fs::write(
                 cfg.join(".claude.json"),
                 format!(r#"{{"oauthAccount":{{"emailAddress":"{login}"}}}}"#),
@@ -2978,11 +2993,18 @@ mod unix_e2e {
         let question = frame_file(&dir, "question", &account_copy_frame(false, 0));
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let script = dir.join("mock_claude.sh");
+        let status = match client {
+            Some(login) => format!(
+                "printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"{login}\",\"configDirectory\":\"%s\"}}\\n' \"$CLAUDE_CONFIG_DIR\"; exit 0"
+            ),
+            None => "exit 1".to_string(),
+        };
         // The first key, or none within a second and a half.
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
+                     [ \"$*\" = 'auth status --json' ] && {{ {status}; }}\n\
                      {WATCHDOG}\n\
                      stty -icanon -echo min 0 time 15\n\
                      cat '{question}'\n\
@@ -3016,7 +3038,7 @@ mod unix_e2e {
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         let needs_you = needs_you_kinds(&events.lock().unwrap());
-        if signed_in == Some("user@example.com") {
+        if answers {
             assert!(
                 captured.contains("FIRST_KEY=1b5b42."),
                 "captured:\n{captured}"
@@ -3025,12 +3047,12 @@ mod unix_e2e {
         } else {
             assert!(
                 captured.contains("FIRST_KEY=."),
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
             assert_eq!(
                 needs_you,
                 vec![AttentionKind::Permission],
-                "{signed_in:?}:\n{captured}"
+                "{file:?} {client:?}:\n{captured}"
             );
         }
     }

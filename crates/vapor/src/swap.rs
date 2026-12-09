@@ -21,6 +21,7 @@ use vapor_proto::{
     ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind, QueuedPrompt,
     SessionActivity, SessionId, SwapEpoch,
 };
+use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::conversation::session_conversation;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, TurnFailure, claude_turn_failure, codex_turn_failure,
@@ -616,6 +617,8 @@ struct LivePty {
     /// The conversations the profile held for this folder at launch, for a launch that
     /// resumes one: the copy is the one that was not there.
     known_conversations: Option<std::collections::BTreeSet<String>>,
+    /// Finds the login the copier may answer for, once the client asks about a copy.
+    login_lookup: Option<LoginLookup>,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -780,6 +783,7 @@ impl LivePty {
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
+            login_lookup: None,
         })
     }
 
@@ -790,6 +794,18 @@ impl LivePty {
         question: Option<&AccountCopyQuestion>,
         person_typed: bool,
     ) {
+        // The login is looked up once the client asks, so a launch the client never asks
+        // about costs nothing. Until the lookup ends the copier waits.
+        if let Some(lookup) = self.login_lookup.as_mut() {
+            if question.is_some() && !lookup.started() {
+                lookup.start(now);
+                self.copier.await_login();
+            }
+            if let Some(login) = lookup.poll(now) {
+                self.copier.learn_login(login);
+                self.login_lookup = None;
+            }
+        }
         if let Some(key) = self.copier.observe(
             now,
             question,
@@ -2791,7 +2807,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // profile's record of its login can be large, so it is read for those alone.
         let resumes = lease.provider == ProviderKind::Claude
             && claude::resumed_conversation(&spec.argv).is_some();
-        let login = resumes.then(|| claude_login(&account)).flatten();
+        let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
         // profile did not hold.
         let known = resumes
@@ -2811,11 +2827,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
             self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
-            login,
+            None,
             pty.started,
             self.config.pace,
         );
         pty.known_conversations = known;
+        // The client's own answer for who is signed in, beside the profile's record. A
+        // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
+        // would move, so the client is not asked about it.
+        pty.login_lookup = (resumes && pty.copier.enabled()).then(|| LoginLookup {
+            file: file_login,
+            client: claude_profile_dir(&pty.account).map(|profile| {
+                (
+                    LoginKey {
+                        account: pty.account.id.clone(),
+                        profile,
+                        program: spec.program.clone(),
+                    },
+                    LOGIN_STATUS_TIMEOUT,
+                )
+            }),
+            rx: None,
+            deadline: None,
+        });
         Ok(pty)
     }
 
@@ -3576,14 +3610,120 @@ fn default_handoff_dir() -> PathBuf {
 
 /// The email address a Claude harness's profile is signed in to, when it can be read.
 fn claude_login(account: &AccountRecord) -> Option<String> {
-    let dir = account
+    let dir = claude_profile_dir(account);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude::signed_in_email(dir.as_deref(), home.as_deref())
+}
+
+/// The folder a Claude harness's profile is named by: its own, or `CLAUDE_CONFIG_DIR`.
+/// `None` for the client's default profile.
+fn claude_profile_dir(account: &AccountRecord) -> Option<PathBuf> {
+    account
         .config_dir
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    claude::signed_in_email(dir.as_deref(), home.as_deref())
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+}
+
+/// How long `claude auth status` may take to name the signed-in login.
+const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the login the client reported for a harness is used before it is asked again.
+const LOGIN_STATUS_KEPT: Duration = Duration::from_secs(300);
+
+/// One harness, as the client is asked about it: the pool's id, the profile, and the
+/// client program.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LoginKey {
+    account: AccountId,
+    profile: PathBuf,
+    program: String,
+}
+
+type LoginCache = Mutex<std::collections::HashMap<LoginKey, (Instant, StatusLogin)>>;
+
+/// The login the client reported for each harness lately. Only an answer that names a
+/// login or says no one is signed in is kept: a lookup that failed is tried again.
+fn login_cache() -> &'static LoginCache {
+    static CACHE: std::sync::OnceLock<LoginCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Finds the login Claude Code's copy question may be answered for, from two sources: the
+/// profile's `.claude.json` (`file`) and `claude auth status --json` (`client`). The
+/// client is asked on its own thread, at most once per harness every
+/// [`LOGIN_STATUS_KEPT`], and given up on after its timeout.
+struct LoginLookup {
+    file: Option<String>,
+    client: Option<(LoginKey, Duration)>,
+    rx: Option<mpsc::Receiver<StatusLogin>>,
+    deadline: Option<Instant>,
+}
+
+impl LoginLookup {
+    fn started(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    fn start(&mut self, now: Instant) {
+        let Some((key, timeout)) = self.client.clone() else {
+            self.deadline = Some(now);
+            return;
+        };
+        // A little past the command's own timeout, which kills it.
+        self.deadline = Some(now + timeout + Duration::from_secs(1));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let kept = login_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+            .filter(|(at, _)| at.elapsed() < LOGIN_STATUS_KEPT)
+            .map(|(_, login)| login);
+        if let Some(login) = kept {
+            let _ = tx.send(login);
+            return;
+        }
+        std::thread::spawn(move || {
+            let status = vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
+            let login = vapor_providers::claude_auth::status_login(status.as_ref());
+            if login != StatusLogin::Unknown
+                && let Ok(mut cache) = login_cache().lock()
+            {
+                cache.insert(key, (Instant::now(), login.clone()));
+            }
+            let _ = tx.send(login);
+        });
+    }
+
+    /// The login to answer for once the lookup has ended, `Some(None)` when there is none
+    /// to trust; `None` while it runs.
+    fn poll(&mut self, now: Instant) -> Option<Option<String>> {
+        let deadline = self.deadline?;
+        let client = match self.rx.as_ref().map(mpsc::Receiver::try_recv) {
+            None => StatusLogin::Unknown,
+            Some(Ok(login)) => login,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) if now >= deadline => StatusLogin::Unknown,
+            Some(Err(mpsc::TryRecvError::Empty)) => return None,
+        };
+        Some(agreed_login(self.file.take(), &client))
+    }
+}
+
+/// The login both sources agree on. The client's answer stands in when the profile's
+/// record names none, and the record stands alone when the client gave no usable answer.
+/// When they disagree, or the client says no one is signed in, there is none to trust.
+fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
+    match (file, client) {
+        (Some(file), StatusLogin::SignedIn(client)) => {
+            file.eq_ignore_ascii_case(client).then_some(file)
+        }
+        (Some(_), StatusLogin::SignedOut) => None,
+        (Some(file), StatusLogin::Unknown) => Some(file),
+        (None, StatusLogin::SignedIn(client)) => Some(client.clone()),
+        (None, _) => None,
+    }
 }
 
 /// The directory a client keeps its conversations under for `account`.
@@ -3652,6 +3792,78 @@ mod key_hooks {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_to_answer_for_is_the_one_both_sources_agree_on() {
+        let file = || Some("User@Example.com".to_string());
+        let client = |email: &str| StatusLogin::SignedIn(email.into());
+        assert_eq!(
+            agreed_login(file(), &client("user@example.com")),
+            file(),
+            "the same login, in another case"
+        );
+        assert_eq!(agreed_login(file(), &client("other@example.com")), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(file(), &StatusLogin::Unknown), file());
+        assert_eq!(
+            agreed_login(None, &client("user@example.com")),
+            Some("user@example.com".into())
+        );
+        assert_eq!(agreed_login(None, &StatusLogin::SignedOut), None);
+        assert_eq!(agreed_login(None, &StatusLogin::Unknown), None);
+    }
+
+    #[test]
+    fn a_login_lookup_ends_with_the_client_or_its_deadline() {
+        // No client to ask: the profile's record at once.
+        let mut lookup = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: None,
+            deadline: None,
+        };
+        let now = Instant::now();
+        assert_eq!(lookup.poll(now), None, "not started");
+        lookup.start(now);
+        assert_eq!(lookup.poll(now), Some(Some("user@example.com".into())));
+
+        // A client that never answers is given up on at the deadline, and the record
+        // stands alone.
+        let (_tx, rx) = mpsc::channel();
+        let mut slow = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: None,
+            rx: Some(rx),
+            deadline: Some(now + Duration::from_secs(1)),
+        };
+        assert_eq!(slow.poll(now), None);
+        assert_eq!(
+            slow.poll(now + Duration::from_secs(2)),
+            Some(Some("user@example.com".into()))
+        );
+
+        // A kept answer for the harness is used without asking the client again.
+        let key = LoginKey {
+            account: AccountId("claude:kept".into()),
+            profile: PathBuf::from("/nonexistent/vapor-login-kept"),
+            program: "/nonexistent/claude".into(),
+        };
+        login_cache().lock().unwrap().insert(
+            key.clone(),
+            (
+                Instant::now(),
+                StatusLogin::SignedIn("other@example.com".into()),
+            ),
+        );
+        let mut kept = LoginLookup {
+            file: Some("user@example.com".into()),
+            client: Some((key, Duration::from_secs(5))),
+            rx: None,
+            deadline: None,
+        };
+        kept.start(now);
+        assert_eq!(kept.poll(now), Some(None), "the sources disagree");
+    }
     use crate::client::LocalPoolStore;
     use std::fs;
     use std::path::Path;
