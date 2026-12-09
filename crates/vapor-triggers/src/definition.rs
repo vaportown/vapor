@@ -12,8 +12,8 @@
 //! ```
 //!
 //! Parts of the design that are not built yet (schedules, checks, webhooks,
-//! conditions, flow control, mission triggers, and the `wake`, `call`, `deliver`,
-//! `send`, and `answer` actions) are refused by name, so a definition is never
+//! conditions, flow control, mission triggers, and the `wake`, `call`, `send`, and
+//! `answer` actions) are refused by name, so a definition is never
 //! stored with a part the daemon would ignore.
 
 use serde_json::{Map, Value, json};
@@ -45,6 +45,8 @@ pub const MAX_RUN_SECS: u32 = 600;
 pub const MAX_PROMPT_BYTES: usize = 8192;
 /// The longest project folder a `start` action may name, in bytes.
 pub const MAX_PROJECT_BYTES: usize = 1024;
+/// The surfaces a `deliver` action may name. `present` is wherever the person is.
+pub const SURFACES: &[&str] = &["present", "mac", "tui", "ios"];
 /// The providers a `start` action may name; routing picks one when it names none.
 pub const PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 
@@ -299,6 +301,10 @@ pub enum Action {
     /// Record a notification with this title on the firing. Notification records
     /// and their delivery come later; until then the firing holds it.
     Notify { title: String },
+    /// Show the notification the event is about on these surfaces: one delivery
+    /// row per surface for the record's round. Valid only on `notification.*`
+    /// events.
+    Deliver { surfaces: Vec<String> },
     /// Run a command in the plugin sandbox with the event on standard input.
     Run {
         /// The program and its arguments, never a shell string.
@@ -322,7 +328,7 @@ pub enum Action {
     },
 }
 
-const LATER_ACTIONS: &[&str] = &["wake", "call", "deliver", "send", "answer"];
+const LATER_ACTIONS: &[&str] = &["wake", "call", "send", "answer"];
 
 /// Keys of a `start` action that are not built, and what to say about each.
 const LATER_START_KEYS: &[(&str, &str)] = &[
@@ -475,7 +481,7 @@ impl Action {
             .ok_or_else(|| fail(at, "is an object such as {\"emit\": \"name\"}"))?;
         if let Some(kind) = LATER_ACTIONS.iter().find(|k| field(map, k).is_some()) {
             return Err(format!(
-                "{at}: the {kind} action is not built yet; this daemon runs emit, notify, run, and start"
+                "{at}: the {kind} action is not built yet; this daemon runs emit, notify, deliver, run, and start"
             ));
         }
         if let Some(start) = field(map, "start") {
@@ -492,6 +498,27 @@ impl Action {
             }
             return parse_start(start, at);
         }
+        if let Some(surfaces) = field(map, "deliver") {
+            if let Some(extra) = map.keys().find(|k| k.as_str() != "deliver") {
+                return Err(fail(at, &format!("unknown key {extra:?}")));
+            }
+            let surfaces = strings(surfaces, at)
+                .ok()
+                .filter(|list| {
+                    list.len() <= SURFACES.len()
+                        && list
+                            .iter()
+                            .enumerate()
+                            .all(|(i, s)| SURFACES.contains(&s.as_str()) && !list[..i].contains(s))
+                })
+                .ok_or_else(|| {
+                    fail(
+                        at,
+                        "deliver is a list of surfaces, each once: present, mac, tui, or ios",
+                    )
+                })?;
+            return Ok(Self::Deliver { surfaces });
+        }
         let allowed: &[&str] = if field(map, "emit").is_some() {
             &["emit", "data"]
         } else if field(map, "notify").is_some() {
@@ -499,7 +526,10 @@ impl Action {
         } else if field(map, "run").is_some() {
             &["run", "timeout_secs", "safe_to_repeat"]
         } else {
-            return Err(fail(at, "names no action; use emit, notify, run, or start"));
+            return Err(fail(
+                at,
+                "names no action; use emit, notify, deliver, run, or start",
+            ));
         };
         if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
             return Err(fail(at, &format!("unknown key {extra:?}")));
@@ -567,6 +597,7 @@ impl Action {
         match self {
             Self::Emit { .. } => "emit",
             Self::Notify { .. } => "notify",
+            Self::Deliver { .. } => "deliver",
             Self::Run { .. } => "run",
             Self::Start { .. } => "start",
         }
@@ -583,6 +614,7 @@ impl Action {
                 data: None,
             } => json!({ "emit": event_type }),
             Self::Notify { title } => json!({ "notify": title }),
+            Self::Deliver { surfaces } => json!({ "deliver": surfaces }),
             Self::Run {
                 argv,
                 timeout_secs,
@@ -725,6 +757,16 @@ impl Definition {
         if starts > 1 {
             return Err(format!(
                 "do holds {starts} start actions; a trigger starts at most one session"
+            ));
+        }
+        // A delivery shows the notification an event is about, so every source
+        // listens for notification events.
+        if actions.iter().any(|a| matches!(a, Action::Deliver { .. }))
+            && let Some(source) = on.iter().find(|s| !s.event.starts_with("notification."))
+        {
+            return Err(format!(
+                "deliver acts on notification events; source {:?} listens for {}",
+                source.id, source.event
             ));
         }
         if reentrant && starts > 0 {
@@ -965,7 +1007,7 @@ mod tests {
         assert!(base(("mission", json!("deps"))).contains("not built yet"));
         assert!(base(("owner", json!("core"))).contains("comes from the token"));
         assert!(base(("colour", json!(1))).contains("unknown key"));
-        for action in ["wake", "call", "deliver"] {
+        for action in ["wake", "call", "send"] {
             let err = def(
                 json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{ action: "./x" }]}),
             )
@@ -1221,5 +1263,37 @@ mod tests {
         assert!(def(trust).unwrap_err().contains("match.trust takes"));
         let big = json!({"name": "x", "on": [{"event": "session.ended"}], "do": [{"emit": "e", "data": {"x": "y".repeat(MAX_EMIT_DATA)}}]});
         assert!(def(big).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn deliver_names_surfaces_and_acts_only_on_notification_events() {
+        let on = |event: &str, action: Value| {
+            def(json!({"name": "d", "on": [{"event": event}], "do": [action]}))
+        };
+        let ok = on(
+            "notification.opened",
+            json!({"deliver": ["present", "mac"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.actions,
+            vec![Action::Deliver {
+                surfaces: vec!["present".into(), "mac".into()]
+            }]
+        );
+        assert_eq!(Definition::parse(&ok.to_json()).unwrap(), ok);
+        assert!(!ok.runs() && !ok.acts_as_person());
+        assert!(on("notification.*", json!({"deliver": ["mac"]})).is_ok());
+        for bad in [
+            json!({"deliver": []}),
+            json!({"deliver": ["pager"]}),
+            json!({"deliver": ["mac", "mac"]}),
+            json!({"deliver": "mac"}),
+            json!({"deliver": ["mac"], "title": "x"}),
+        ] {
+            assert!(on("notification.opened", bad.clone()).is_err(), "{bad}");
+        }
+        let err = on("session.ended", json!({"deliver": ["mac"]})).unwrap_err();
+        assert!(err.contains("notification events"), "{err}");
     }
 }

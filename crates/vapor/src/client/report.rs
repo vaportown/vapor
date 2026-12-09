@@ -137,6 +137,9 @@ pub(crate) struct Reports {
     next: AtomicU64,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
+    /// The session token issued with the wrapper token, and its session, for the
+    /// clients this wrapper starts. Read without waiting, from the PTY thread.
+    session_token: std::sync::Mutex<Option<(String, String)>>,
     connect_timeout: Duration,
     io_timeout: Duration,
     /// Where reasons are written: standard error, or a buffer in tests.
@@ -199,6 +202,7 @@ impl Reports {
             prefix: format!("w{:x}-{nanos:x}", std::process::id()),
             next: AtomicU64::new(1),
             retries,
+            session_token: std::sync::Mutex::new(None),
             connect_timeout: CONNECT_TIMEOUT,
             io_timeout: IO_TIMEOUT,
             out: std::sync::Mutex::new(Box::new(std::io::stderr())),
@@ -228,6 +232,16 @@ impl Reports {
     #[cfg(test)]
     pub(crate) async fn holds_wrapper_token(&self) -> bool {
         self.state.lock().await.wrapper.is_some()
+    }
+
+    /// The session token the daemon issued for `session`, once a report brought it.
+    pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {
+        self.session_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(_, s)| s == session)
+            .map(|(token, _)| token.clone())
     }
 
     /// The token for one report: `VAPOR_AUTH_TOKEN` when set (`--auth-token` daemons
@@ -359,12 +373,17 @@ impl Reports {
             .await;
             match answer {
                 Ok(answer) if answer.status == 200 => {
-                    if kind == Kind::Person
-                        && let Some(wrapper) = serde_json::from_slice::<Value>(&answer.body)
-                            .ok()
-                            .and_then(|v| v["wrapper_token"].as_str().map(str::to_owned))
+                    let issued = (kind == Kind::Person)
+                        .then(|| serde_json::from_slice::<Value>(&answer.body).ok())
+                        .flatten();
+                    if let Some(issued) = issued
+                        && let Some(wrapper) = issued["wrapper_token"].as_str()
                     {
-                        state.wrapper = Some((wrapper, session.to_owned()));
+                        state.wrapper = Some((wrapper.to_owned(), session.to_owned()));
+                        if let Some(token) = issued["session_token"].as_str() {
+                            *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((token.to_owned(), session.to_owned()));
+                        }
                     }
                     return Sent::Done;
                 }
@@ -587,6 +606,8 @@ mod tests {
         );
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
         assert!(reports.holds_wrapper_token().await);
+        assert_eq!(reports.session_token_for("s1").as_deref(), Some("s-1"));
+        assert_eq!(reports.session_token_for("s2"), None);
         assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::Done);
         assert_eq!(
             lines(&seen),

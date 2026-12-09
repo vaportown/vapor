@@ -4197,6 +4197,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-notify"
+version = "0.7.8"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "vapor-events",
+]
+
+[[package]]
 name = "vapor-proto"
 version = "0.7.8"
 dependencies = [
@@ -4269,6 +4279,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "vapor-events",
+ "vapor-notify",
  "vapor-proto",
 ]
 
@@ -4355,6 +4366,7 @@ dependencies = [
  "landlock",
  "libc",
  "nix",
+ "proptest",
  "rusqlite",
  "rustls",
  "seccompiler",
@@ -4369,6 +4381,7 @@ dependencies = [
  "vapor-app-core",
  "vapor-core",
  "vapor-events",
+ "vapor-notify",
  "vapor-proto",
  "vapor-providers",
  "vapor-search",

@@ -75,4 +75,30 @@ echo "==> Running TLC on MissionPass.tla..."
         -config MissionPass.cfg MissionPass.tla
 )
 
+echo "==> Running TLC on NotificationRecord.tla..."
+(
+    cd "$SCRIPT_DIR"
+    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+        -deadlock -workers auto -metadir "$TMP_META/notification" \
+        -config NotificationRecord.cfg NotificationRecord.tla
+)
+
+echo "==> Running TLC on NotificationRecord.tla with the writer check removed (must fail)..."
+MUTANT_OUT="$TMP_META/notification-mutant.log"
+if (
+    cd "$SCRIPT_DIR"
+    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+        -deadlock -workers auto -metadir "$TMP_META/notification-mutant" \
+        -config NotificationRecordMutant.cfg NotificationRecord.tla
+) >"$MUTANT_OUT" 2>&1; then
+    echo "The mutant model passed: RequestIdIsOneWriters cannot fail." >&2
+    exit 1
+fi
+if ! grep -q "Invariant RequestIdIsOneWriters is violated" "$MUTANT_OUT"; then
+    cat "$MUTANT_OUT" >&2
+    echo "The mutant model failed for another reason." >&2
+    exit 1
+fi
+echo "==> The mutant model fails RequestIdIsOneWriters, as it must."
+
 echo "==> All TLA+ checks and trace validations passed."

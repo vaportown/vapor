@@ -505,6 +505,8 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
+                    crate::notifications_v2::prune_text(&db, at, &stop)
+                        .map_err(|e| format!("notification retention failed: {e}")),
                 ]
             })
             .await;
@@ -664,6 +666,8 @@ async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -
         }
         Ok(writer) => {
             let mut req = req;
+            // Routes that act only for requests made on this host read the rule.
+            req.extensions_mut().insert(guard.rule);
             // A write passed the token check. Routes take the writer from here,
             // never from the body.
             if let Some(writer) = writer {
@@ -690,6 +694,8 @@ pub(crate) fn routes(
         // The trigger routes sit behind the same guard as the log.
         // spec[impl trigger.write.page-guard]
         .merge(crate::triggers_v2::routes())
+        // So do the notification routes.
+        .merge(crate::notifications_v2::routes())
         .fallback(not_found);
     guarded(routes, state, rule, auth_token)
 }
@@ -765,6 +771,7 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     for name in [
         vapor_triggers::TRIGGERS_FEATURE,
         vapor_events::REPORTS_FEATURE,
+        vapor_notify::NOTIFICATIONS_FEATURE,
     ] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
