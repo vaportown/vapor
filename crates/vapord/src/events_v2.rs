@@ -460,7 +460,7 @@ pub(crate) fn record_reset_claimed_by_person(
             state,
             vec![draft],
             Origin::INTERNAL,
-            Some(APPEND_BUSY),
+            Some(&state.event_log().deadline()),
             None,
         );
     }
