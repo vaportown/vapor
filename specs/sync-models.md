@@ -16,7 +16,7 @@ bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux 
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs the TLA+ models in thirteen jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `removal-liar-owned`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). `main` runs whenever `specs/` or the code it traces changes. The heavy sets run only when `GroupChain`, `GroupRecovery`, or `Removal` (a model or a configuration), `specs/check.sh`, or the workflow changes, and weekly on `main`; for any other change they are skipped, and `Required` does not wait on them. Each heavy configuration has a job of its own, or shares one with configurations that together fit (the three `RemovalKeep0` counterexamples, which take minutes, run in `removal-kept`), with a limit of 60 minutes per job; the slowest is listed below. The bounds below are the ones that show each property, not ones shrunk to fit a job.
+CI runs the TLA+ models in thirteen jobs (`main` and one per heavy set: `group`, `group-ar`, `group-puppets`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-liar`, `removal-liar-owned`, `recovery`, `recovery-liar`) and the Tamarin checks in four (`join`, `group`, `mutants`, `recovery`). `main` runs whenever `specs/` or the code it traces changes. The heavy sets run only when `GroupChain`, `GroupRecovery`, or `Removal` (a model or a configuration), `specs/check.sh`, or the workflow changes, and weekly on `main`; for any other change they are skipped, and `Required` does not wait on them. Each heavy configuration has a job of its own, or shares one with configurations that together fit (the three `RemovalKeep0` counterexamples, which take minutes, run in `removal-kept`), with a limit of 60 minutes per job; the slowest, `group-ar`, takes 36. On one CI run the formal jobs together took about 250 runner minutes (the heavy TLA+ sets 209, `main` 10, Tamarin 30, Lean and Kani 2), and the run about 36 minutes from start to end, since the jobs run side by side. The bounds below are the ones that show each property, not ones shrunk to fit a job.
 
 ## What a failing configuration means
 
@@ -120,20 +120,20 @@ States are distinct states; times are CI wall times.
 
 | Configuration | Set | Bound | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `GroupChain` | `group` | Scenario `R`, rule-following relay, up to 5 versions, start included | 23,218,078 | 17 min |
+| `GroupChain` | `group` | Scenario `R`, rule-following relay, up to 5 versions, start included | 23,218,078 | 29 min |
 | `GroupChainAR` | `group-ar` | Scenario `AR`, up to 4 versions | 20,577,848 | 36 min |
 | `GroupChainPuppets` | `group-puppets` | Scenario `R`, puppets X and Y (a two-level cascade below R), up to 4 versions | 4,800,086 | 4 min |
-| `GroupChainLiar` | `liar` | Lying relay, scenario `R`, up to 4 versions | 18,969,312 | 18 min |
-| `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | 10,702,780 | 11 min |
-| `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | 52,024,540 | 32 min |
+| `GroupChainLiar` | `liar` | Lying relay, scenario `R`, up to 4 versions | 18,969,312 | 14 min |
+| `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | 10,702,780 | 12 min |
+| `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | 52,024,540 | 31 min |
 | `GroupChainLiarRefound` | `main` | Lying relay, scenario `R`, up to 3 versions (the stale re-founding needs 3), `RemovalBindsSeen`, `RemovedGetsNoLaterKey`, `HeldSealsNothing`, `Resealed` | 190,582 | seconds |
 | `GroupChainBadBox` | `main` | Rule-following relay, `BadBox`, up to 4 versions | 805,408 | seconds |
 | `GroupChainLiarBadBox` | `main` | Lying relay, `BadBox`, `Compare`, puppet X, up to 3 versions | 870,104 | seconds |
-| `GroupRecovery` | `recovery` | Rule-following relay, puppet X, `Jumps`, wait `W` 1 tick, final limit `F` 3 ticks (`F` at least `2W + 1`, so a second change fits inside one hold), time up to 5, up to 5 versions, clock offsets within 2; the thief may remove P after proposing and signs with every key it made current | pending | pending |
-| `GroupRecoveryLiar` | `recovery-liar` | Lying relay (recorded times 0 or 5, reported times 0, 5, or 6), versions stating other recovery fields, no puppet, `W` 1, `F` 3, time up to 5, up to 5 versions (a second proposal and confirmation fit inside one hold) | 20,788,560 | pending |
-| `GroupRecoveryLiarPuppet` | `recovery-liar` | As `GroupRecoveryLiar` with puppet X, time up to 3 (recorded times 0 or 3, so a confirmation can be served `F` after its proposal and a final `F` after its confirmation), up to 4 versions (the puppet's addition, a proposal, its confirmation by the puppet) | 994,128 | pending, with `GroupRecoveryLiar` and `GroupRecoveryLiarSecondPending` |
-| `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | 15,042,521 | 8 min |
-| `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | 11,897,120 | 27 min, with RemovalRejudge and the three RemovalKeep0 counterexamples |
+| `GroupRecovery` | `recovery` | Rule-following relay, puppet X, `Jumps`, wait `W` 1 tick, final limit `F` 3 ticks (`F` at least `2W + 1`, so a second change fits inside one hold), time up to 5, up to 5 versions, clock offsets within 2; the thief may remove P after proposing and signs with every key it made current | 39,367,015 | 18 min |
+| `GroupRecoveryLiar` | `recovery-liar` | Lying relay (recorded times 0 or 5, reported times 0, 5, or 6), versions stating other recovery fields, no puppet, `W` 1, `F` 3, time up to 5, up to 5 versions (a second proposal and confirmation fit inside one hold) | 20,788,560 | 18 min, with `GroupRecoveryLiarPuppet` and `GroupRecoveryLiarSecondPending` |
+| `GroupRecoveryLiarPuppet` | `recovery-liar` | As `GroupRecoveryLiar` with puppet X, time up to 3 (recorded times 0 or 3, so a confirmation can be served `F` after its proposal and a final `F` after its confirmation), up to 4 versions (the puppet's addition, a proposal, its confirmation by the puppet) | 994,128 | in recovery-liar |
+| `Removal` | `removal` | Writers A, B, and R; fields `x` and the owned row `o`; 3 items; 2 ticks; fences 0 and 1; the thief before and after the removal; relay and member link checks; the store of received items | 15,042,521 | 9 min |
+| `RemovalKept` | `removal-kept` | As `Removal` with field `x` only, the kept store (`KeepRule = "all"`, `Keep` 1 tick) and re-judging over it | 11,897,120 | 28 min, with RemovalRejudge and the three RemovalKeep0 counterexamples |
 | `RemovalRejudge` | `removal-kept` | Field `x`, no thief, kept store | 2,261,296 | in removal-kept |
 | `RemovalLiarSafe` | `removal-liar` | As `Removal` with the lying relay and its link check off, field `x` | 9,474,601 | 8 min |
 | `RemovalLiarSafeOwned` | `removal-liar-owned` | As `RemovalLiarSafe` with the owned row `o` instead of `x` | 3,357,709 | 3 min |
