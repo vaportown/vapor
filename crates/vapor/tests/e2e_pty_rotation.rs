@@ -7,7 +7,8 @@
 //! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
 //! than that starves the mocks: at four PTY tests per CPU, mock commands started late
 //! enough to miss the session's settle windows. It takes libtest's usual arguments (name
-//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`),
+//! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`, and
+//! `--report-time`, which prints each test's time as libtest does),
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
@@ -89,6 +90,7 @@ mod harness {
         terse: bool,
         help: bool,
         ignored_only: bool,
+        report_time: bool,
         threads: Option<usize>,
     }
 
@@ -131,6 +133,7 @@ mod harness {
                 "--exact" => args.exact = true,
                 "--list" => args.list = true,
                 "--ignored" => args.ignored_only = true,
+                "--report-time" => args.report_time = true,
                 "-h" | "--help" => args.help = true,
                 "--include-ignored" | "-q" | "--quiet" | "--nocapture" | "--no-capture"
                 | "--show-output" | "--bench" | "--test" => {}
@@ -183,7 +186,7 @@ mod harness {
         if args.help {
             println!(
                 "Usage: e2e_pty_rotation [FILTERS...] [--exact] [--skip FILTER] [--list] \
-                 [--format pretty|terse] [--test-threads N]\n\n\
+                 [--format pretty|terse] [--test-threads N] [--report-time]\n\n\
                  Runs up to {TESTS_PER_CPU} real-PTY tests per CPU at once."
             );
             return 0;
@@ -247,8 +250,14 @@ mod harness {
         let (tx, rx) = mpsc::channel();
         let mut failed = Vec::new();
         let mut passed = 0;
-        let mut report = |(name, ok): (&'static str, bool)| {
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        let report_time = args.report_time;
+        let mut report = |(name, ok, took): (&'static str, bool, std::time::Duration)| {
+            let time = if report_time {
+                format!(" <{:.3}s>", took.as_secs_f64())
+            } else {
+                String::new()
+            };
+            println!("test {name} ... {}{time}", if ok { "ok" } else { "FAILED" });
             if ok {
                 passed += 1;
             } else {
@@ -269,11 +278,13 @@ mod harness {
             std::thread::Builder::new()
                 .name(name.to_string())
                 .spawn(move || {
+                    let began = Instant::now();
                     let ok = panic::catch_unwind(test).is_ok();
+                    let took = began.elapsed();
                     let (free, wake) = &*slots;
                     *free.lock().unwrap() += 1;
                     wake.notify_one();
-                    let _ = tx.send((name, ok));
+                    let _ = tx.send((name, ok, took));
                 })
                 .expect("spawn test thread");
         }
@@ -2733,6 +2744,8 @@ mod unix_e2e {
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         let read_key =
             |n: usize| format!("$(dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -d ' \\n')");
+        let found = dir.join("copy-found");
+        let found_at = found.clone();
         let script_b = dir.join("mock_claude_b.sh");
         write_executable_script(
             &script_b,
@@ -2751,9 +2764,10 @@ mod unix_e2e {
                  IFS= read -r line\n\
                  printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
                  cat '{working}'\n\
-                 sleep 1\n\
+                 n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
                  cat '{limit}'\n\
                  sleep 30\n",
+                found = found.display(),
                 f0 = frames[0],
                 f1 = frames[1],
                 f2 = frames[2],
@@ -2816,6 +2830,10 @@ mod unix_e2e {
                 spec
             })
             .with_spawn_callback(move |_, _, account, native| {
+                // The session found the copy: the mock on B reaches its limit only then.
+                if native == Some(copy) {
+                    fs::write(&found_at, "").unwrap();
+                }
                 seen.lock()
                     .unwrap()
                     .push((account.0.clone(), native.map(str::to_owned)));
@@ -2823,6 +2841,12 @@ mod unix_e2e {
             .run_with_writer(host_out.clone(), None)
             .expect("the session should copy the conversation and switch twice");
         let captured = host_out.as_string();
+        // The mock on B waits at most 5 s for the session to report the copy it found.
+        assert!(
+            !captured.contains("COPY_NEVER_FOUND"),
+            "the session never reported the copied conversation (no spawn callback with \
+             it within 5 s); captured:\n{captured}"
+        );
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(2), "captured:\n{captured}");
