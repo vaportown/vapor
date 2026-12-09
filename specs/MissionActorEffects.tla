@@ -8,9 +8,12 @@
  * `<claim>:<step>.<index>`, modelled as <<claim, step, index>> with the claim
  * fixed at 1. The executor starts an effect in one transaction that writes the
  * row `started` and the request to the target, and that first checks:
- * X is M's child, M is active, and no row of the same command on X is
- * `unknown`. A refused effect is `failed` and nothing reaches the target. The
- * same check runs when a step plans the effect.
+ * X is M's child; for `continue`, which starts something, M is active; and
+ * no row on X that blocks the command is `unknown`: a row of the same
+ * command, and for `continue` also a `prompt` row. Nothing blocks a stop,
+ * and a mission that is paused or ending may plan and start one (the ending
+ * step stops every child). A refused effect is `failed` and nothing reaches
+ * the target. The same check runs when a step plans the effect.
  *
  * A target claims a request and carries it out; the outcome reaches the daemon
  * or is lost (a crash, a timeout), and a lost outcome makes the row `unknown`
@@ -75,7 +78,9 @@ Init ==
     /\ bad = {}
 
 \* The commands whose unknown row on X blocks command c.
-BlockedBy(c) == IF c = "continue" THEN {"continue", "prompt"} ELSE {c}
+BlockedBy(c) == CASE c = "continue" -> {"continue", "prompt"}
+                  [] c = "prompt"   -> {"prompt"}
+                  [] c = "stop"     -> {}
 KernelBlockedBy(c) == IF Flaw = "same_command" THEN {c} ELSE BlockedBy(c)
 
 \* A new effect is refused while a blocking row on X is unknown.
@@ -90,7 +95,7 @@ NextKey == <<Claim, steps + 1, 0>>
 
 \* A step of M plans an effect on X (also used for the person's retry).
 PlanEffect(c) ==
-    /\ steps < MaxSteps /\ mstatus = "active" /\ parentX = "M"
+    /\ steps < MaxSteps /\ (mstatus = "active" \/ c = "stop") /\ parentX = "M"
     /\ LET k == NextKey IN
        /\ cmd' = [cmd EXCEPT ![k] = c]
        /\ status' = [status EXCEPT ![k] = IF Blocked(k, c) THEN "failed" ELSE "planned"]
@@ -99,17 +104,19 @@ PlanEffect(c) ==
     /\ UNCHANGED <<asked, req, lostOut, mstatus, parentX, bad>>
 
 ParentOK == Flaw = "no_parent_check" \/ parentX = "M"
-ActiveOK == Flaw = "no_active_check" \/ mstatus = "active"
+\* Only a command that starts something needs an active mission.
+StartsSomething(c) == c = "continue"
+ActiveOK(c) == Flaw = "no_active_check" \/ ~StartsSomething(c) \/ mstatus = "active"
 
 \* The executor's start transaction: the checks, the row, and the request.
 Start(k) ==
     /\ status[k] = "planned"
-    /\ IF ParentOK /\ ActiveOK /\ ~Blocked(k, cmd[k])
+    /\ IF ParentOK /\ ActiveOK(cmd[k]) /\ ~Blocked(k, cmd[k])
        THEN /\ status' = [status EXCEPT ![k] = "started"]
             /\ req' = IF Flaw = "split_start" THEN req ELSE [req EXCEPT ![k] = "queued"]
             /\ bad' = bad \cup
                       (IF ReallyBlocked(k, cmd[k]) THEN {<<"unknown_pending", k>>} ELSE {})
-                      \cup (IF parentX # "M" \/ mstatus # "active"
+                      \cup (IF parentX # "M" \/ (StartsSomething(cmd[k]) /\ mstatus # "active")
                             THEN {<<"recheck", k>>} ELSE {})
             /\ UNCHANGED by
        ELSE /\ status' = [status EXCEPT ![k] = "failed"]
@@ -212,8 +219,8 @@ TypeOK ==
     /\ status \in [Keys -> Statuses]
     /\ mstatus \in {"active", "paused", "ending"}
 
-\* No effect starts while another row of the same command on the same subject
-\* is unknown, whether or not its Decision is open.
+\* No effect starts while a row on the same subject that blocks it is unknown,
+\* whether or not its Decision is open. Nothing blocks a stop.
 UnknownPendingRefused ==
     \A k \in Keys : <<"unknown_pending", k>> \notin bad
 
@@ -222,8 +229,8 @@ UnknownPendingRefused ==
 DidNotByPerson ==
     \A k \in Keys : <<"did_not", k>> \notin bad
 
-\* An effect starts only while its subject is the mission's child and the
-\* mission is active.
+\* An effect starts only while its subject is the mission's child, and an
+\* effect that starts something only while the mission is active.
 StartRechecked ==
     \A k \in Keys : <<"recheck", k>> \notin bad
 

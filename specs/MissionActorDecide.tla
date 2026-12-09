@@ -4,9 +4,11 @@
  * person, and a Decision about a session racing that session's move.
  *
  * Missions A and B are children of the root; C is a child of A. Each mission's
- * pinned version lists the kinds it may decide and who wrote it (the person or
- * the mission's agent). A mission holds the kinds of its pinned version met
- * with its parent's; the root holds every kind.
+ * pinned version lists the kinds it may decide. A mission holds the kinds of
+ * its pinned version met with its parent's; the root holds every kind. For
+ * `approval`, the version also records who wrote the grant and a token for
+ * the rules it covers. (The same rule governs `uncertain_outcome`; one
+ * protected kind stands for both.)
  *
  * Session X is a child of A, B, or C, and the person may move it. A Decision
  * about X is asked in the mission X belongs to at that moment. Its rules stage
@@ -22,8 +24,11 @@
  * write changes nothing.
  *
  * The person writes any version. An agent's self-change may list only kinds
- * its mission holds, and never `approval`, which only a version the person
- * wrote may list.
+ * its mission holds. It may list `approval` only by carrying the person's
+ * grant forward unchanged: the pinned version lists it as the person's, and
+ * the change keeps both its author and its rules. It may drop the grant. An
+ * agent's proposal to add it is refused outright, so the person is never
+ * asked to apply it.
  *
  * `Flaw` selects a liar configuration:
  *   "none"                the design as modelled
@@ -38,7 +43,11 @@
  *   "stored_child"        C's kinds are stored when C's version is saved, not
  *                         met with A's at each use
  *   "self_adds_decide"    a self-change may list kinds its mission does not hold
- *   "self_names_approval" a self-change may keep `approval` when it is held
+ *   "self_adds_approval"  an agent's proposal to add `approval` reaches the
+ *                         person, who applies it
+ *   "self_alters_rules"   a self-change keeps the grant but changes its rules
+ *   "self_reauthors"      a self-change keeps the grant but writes it as the
+ *                         agent's
  *)
 
 EXTENDS Integers, FiniteSets
@@ -51,7 +60,13 @@ CONSTANTS
 Kinds == {"question", "approval"}
 Missions == {"A", "B", "C"}
 ParentOf == [m \in Missions |-> IF m = "C" THEN "A" ELSE "root"]
-Versions == [decide : SUBSET Kinds, by : {"person", "agent"}]
+Rules == {"r1", "r2"}
+\* `apprBy` and `rules` describe the `approval` grant; without it they are
+\* "none" and "r1".
+Versions == [decide : SUBSET Kinds, apprBy : {"person", "agent", "none"}, rules : Rules]
+Version(d, by, r) ==
+    IF "approval" \in d THEN [decide |-> d, apprBy |-> by, rules |-> r]
+    ELSE [decide |-> d, apprBy |-> "none", rules |-> "r1"]
 
 VARIABLES
     pin,       \* [Missions -> Versions]
@@ -65,10 +80,12 @@ VARIABLES
     inStale,   \* the Decision the program read was since replaced by another
     inMission, \* the mission whose program read it
     asks, acts,
+    personAppr, \* ghost: [Missions -> Rules \cup {"none"}], the rules of the
+                \* person's approval grant while it has stayed listed
     bad        \* ghost: broken rules, as <<kind, mission>>
 
 vars == <<pin, storedC, parentX, dstate, dkind, dmission, dstage, inflight, inStale,
-          inMission, asks, acts, bad>>
+          inMission, asks, acts, personAppr, bad>>
 
 \* What the mission truly holds.
 Held(p, m) == IF m = "C" THEN p["C"].decide \cap p["A"].decide ELSE p[m].decide
@@ -76,7 +93,9 @@ Held(p, m) == IF m = "C" THEN p["C"].decide \cap p["A"].decide ELSE p[m].decide
 KHeld(p, st, m) == IF Flaw = "stored_child" /\ m = "C" THEN st ELSE Held(p, m)
 
 Init ==
-    /\ pin \in [Missions -> [decide : SUBSET Kinds, by : {"person"}]]
+    /\ pin \in [Missions -> {Version(d, "person", r) : d \in SUBSET Kinds, r \in Rules}]
+    /\ personAppr = [m \in Missions |->
+                       IF "approval" \in pin[m].decide THEN pin[m].rules ELSE "none"]
     /\ storedC = Held(pin, "C")
     /\ parentX = "A"
     /\ dstate = "none" /\ dkind = "question" /\ dmission = "A" /\ dstage = "rules"
@@ -109,12 +128,12 @@ Ask(k, rulesAnswer) ==
     /\ dkind' = k /\ dmission' = parentX
     /\ inStale' = inflight
     /\ Open(k, parentX, rulesAnswer, bad)
-    /\ UNCHANGED <<pin, storedC, parentX, inflight, inMission, acts>>
+    /\ UNCHANGED <<pin, storedC, personAppr, parentX, inflight, inMission, acts>>
 
 ProgramReads ==
     /\ dstate = "open" /\ dstage = "program" /\ ~inflight
     /\ inflight' = TRUE /\ inStale' = FALSE /\ inMission' = dmission
-    /\ UNCHANGED <<pin, storedC, parentX, dstate, dkind, dmission, dstage, asks, acts, bad>>
+    /\ UNCHANGED <<pin, storedC, personAppr, parentX, dstate, dkind, dmission, dstage, asks, acts, bad>>
 
 \* The program's answer arrives: the conditional write on the Decision it read
 \* being open and at the program stage, and its mission holding the grant.
@@ -131,19 +150,19 @@ ProgramAnswers ==
             ELSE /\ dstage' = "person"
                  /\ UNCHANGED <<dstate, bad>>
        ELSE UNCHANGED <<dstate, dstage, bad>>
-    /\ UNCHANGED <<pin, storedC, parentX, dkind, dmission, inStale, inMission, asks, acts>>
+    /\ UNCHANGED <<pin, storedC, personAppr, parentX, dkind, dmission, inStale, inMission, asks, acts>>
 
 \* The program passes or times out.
 ProgramPasses ==
     /\ dstate = "open" /\ dstage = "program"
     /\ dstage' = "person"
-    /\ UNCHANGED <<pin, storedC, parentX, dstate, dkind, dmission, inflight, inStale,
+    /\ UNCHANGED <<pin, storedC, personAppr, parentX, dstate, dkind, dmission, inflight, inStale,
                    inMission, asks, acts, bad>>
 
 PersonAnswers ==
     /\ dstate = "open" /\ dstage = "person"
     /\ dstate' = "answered"
-    /\ UNCHANGED <<pin, storedC, parentX, dkind, dmission, dstage, inflight, inStale,
+    /\ UNCHANGED <<pin, storedC, personAppr, parentX, dkind, dmission, dstage, inflight, inStale,
                    inMission, asks, acts, bad>>
 
 \* The person moves X to another mission. An open Decision about X in the
@@ -161,23 +180,32 @@ Move(to, rulesAnswer) ==
                  /\ Open(dkind, to, rulesAnswer, bad)
        ELSE /\ rulesAnswer
             /\ UNCHANGED <<dstate, dmission, dstage, bad, inStale>>
-    /\ UNCHANGED <<pin, storedC, dkind, inflight, inMission, asks, acts>>
+    /\ UNCHANGED <<pin, storedC, personAppr, dkind, inflight, inMission, asks, acts>>
 
 \* The person writes a version for mission m.
-PersonWrite(m, d) ==
+PersonWrite(m, d, r) ==
     /\ acts < MaxActs
-    /\ pin' = [pin EXCEPT ![m] = [decide |-> d, by |-> "person"]]
+    /\ "approval" \notin d => r = "r1"
+    /\ pin' = [pin EXCEPT ![m] = Version(d, "person", r)]
+    /\ personAppr' = [personAppr EXCEPT ![m] = IF "approval" \in d THEN r ELSE "none"]
     /\ storedC' = IF m = "C" THEN d \cap Held(pin, "A") ELSE storedC
     /\ acts' = acts + 1
     /\ UNCHANGED <<parentX, dstate, dkind, dmission, dstage, inflight, inStale, inMission,
                    asks, bad>>
 
-\* An agent of mission m changes its own version.
-SelfChange(m, d) ==
+\* An agent of mission m changes its own version; `by` is the author the
+\* change writes for the approval grant, and `r` its rules.
+SelfChange(m, d, by, r) ==
     /\ acts < MaxActs
     /\ Flaw = "self_adds_decide" \/ d \subseteq KHeld(pin, storedC, m)
-    /\ "approval" \notin d \/ (Flaw = "self_names_approval" /\ "approval" \in Held(pin, m))
-    /\ pin' = [pin EXCEPT ![m] = [decide |-> d, by |-> "agent"]]
+    /\ IF "approval" \in d
+       THEN /\ "approval" \in pin[m].decide /\ pin[m].apprBy = "person"
+            /\ r = pin[m].rules \/ Flaw = "self_alters_rules"
+            /\ by = "person" \/ Flaw = "self_reauthors"
+       ELSE by = "agent" /\ r = "r1"
+    /\ pin' = [pin EXCEPT ![m] = Version(d, by, r)]
+    /\ personAppr' = IF "approval" \in d THEN personAppr
+                     ELSE [personAppr EXCEPT ![m] = "none"]
     /\ storedC' = IF m = "C" THEN d \cap Held(pin, "A") ELSE storedC
     /\ bad' = bad \cup {<<"widen", y>> : y \in {z \in Missions :
                           ~(Held(pin', z) \subseteq Held(pin, z))}}
@@ -185,11 +213,26 @@ SelfChange(m, d) ==
     /\ UNCHANGED <<parentX, dstate, dkind, dmission, dstage, inflight, inStale, inMission,
                    asks>>
 
+\* Liar only: an agent's proposal to add `approval` reaches the person, who
+\* applies it.
+ProposalApplied(m, d, r) ==
+    /\ Flaw = "self_adds_approval"
+    /\ acts < MaxActs
+    /\ "approval" \in d /\ "approval" \notin pin[m].decide
+    /\ pin' = [pin EXCEPT ![m] = Version(d, "person", r)]
+    /\ storedC' = IF m = "C" THEN d \cap Held(pin, "A") ELSE storedC
+    /\ acts' = acts + 1
+    /\ UNCHANGED <<parentX, dstate, dkind, dmission, dstage, inflight, inStale, inMission,
+                   asks, personAppr, bad>>
+
 Next ==
     \/ \E k \in Kinds, r \in BOOLEAN : Ask(k, r)
     \/ ProgramReads \/ ProgramAnswers \/ ProgramPasses \/ PersonAnswers
     \/ \E to \in Missions, r \in BOOLEAN : Move(to, r)
-    \/ \E m \in Missions, d \in SUBSET Kinds : PersonWrite(m, d) \/ SelfChange(m, d)
+    \/ \E m \in Missions, d \in SUBSET Kinds, r \in Rules :
+          \/ PersonWrite(m, d, r)
+          \/ ProposalApplied(m, d, r)
+          \/ \E by \in {"person", "agent"} : SelfChange(m, d, by, r)
 
 Spec == Init /\ [][Next]_vars
 
@@ -230,7 +273,10 @@ DecideWithinParent ==
 SelfNeverAddsDecide ==
     \A m \in Missions : <<"widen", m>> \notin bad
 
-\* `approval` is listed only in a version the person wrote.
-ApprovalOnlyFromPerson ==
-    \A m \in Missions : "approval" \in pin[m].decide => pin[m].by = "person"
+\* `approval` is listed only as the person's grant, with the rules the person
+\* wrote, kept unchanged since the person last wrote it.
+ApprovalCarriedUnchanged ==
+    \A m \in Missions : "approval" \in pin[m].decide =>
+        /\ pin[m].apprBy = "person"
+        /\ pin[m].rules = personAppr[m]
 =============================================================================
