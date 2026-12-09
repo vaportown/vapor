@@ -33,7 +33,7 @@ use vapord::http::{
 };
 use vapord::plugins::PluginRegistry;
 use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
-use vapord::state::DaemonState;
+use vapord::state::{DaemonState, FocusError};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1307,6 +1307,233 @@ impl RexClient for RefusingRex {
 /// A daemon state for a test that never launches a session.
 fn refusing_state() -> DaemonState {
     DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(Arc::new(RefusingRex))
+}
+
+/// A Rex client whose `focus_block` says which pane it was asked for and then waits to
+/// be let go, so a test can hold one request in Rex while others arrive.
+struct HeldFocusRex {
+    started: Mutex<std::sync::mpsc::Sender<String>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl RexClient for HeldFocusRex {
+    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+        Ok(Vec::new())
+    }
+    fn create_session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn create_window(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn split_block(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: SplitDirection,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        Err("this test opens no pane".into())
+    }
+    fn focus_block(
+        &self,
+        session: &str,
+        window: Option<&str>,
+        block: Option<&str>,
+    ) -> Result<FocusTaskResponse, String> {
+        let block = block.unwrap_or_default().to_string();
+        let _ = self.started.lock().unwrap().send(block.clone());
+        // A request the test never lets go fails here, so a wrong turn order ends the
+        // test and does not hang it.
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|_| "the test did not let this focus go".to_string())?;
+        Ok(FocusTaskResponse {
+            focused_block: true,
+            needs_app_activate: false,
+            rex_session: session.to_string(),
+            rex_window: window.map(ToString::to_string),
+            rex_block: Some(block),
+            rex_session_label: None,
+        })
+    }
+}
+
+/// A daemon whose Rex holds each focus until the test lets it go, with one session per
+/// pane in `blocks`. Returns the session ids in the same order.
+async fn held_focus_state(
+    blocks: &[&str],
+) -> (
+    DaemonState,
+    Vec<String>,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(Arc::new(
+        HeldFocusRex {
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+        },
+    ));
+    let mut ids = Vec::new();
+    for block in blocks {
+        let record = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(format!("wrap-{block}")),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: Some("rex-sess-1".into()),
+                rex_block: Some((*block).into()),
+            })
+            .await
+            .unwrap();
+        ids.push(record.id);
+    }
+    (state, ids, started, release)
+}
+
+/// Lets every spawned task run as far as it can on this single-threaded runtime.
+async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn focus_in_background(
+    state: &DaemonState,
+    id: &str,
+) -> tokio::task::JoinHandle<Result<Option<FocusTaskResponse>, FocusError>> {
+    let (state, id) = (state.clone(), id.to_string());
+    tokio::spawn(async move { state.focus_task(&id).await })
+}
+
+/// Someone opens a session in Rex, Rex is slow, and they open two more. All three
+/// requests used to run at once and Rex ended on whichever finished last. They take
+/// turns, and one that is not the latest when its turn comes is skipped, so Rex ends on
+/// the session asked for last.
+#[tokio::test]
+async fn overlapping_focus_requests_end_on_the_latest_session() {
+    let (state, ids, started, release) = held_focus_state(&["blk-a", "blk-b", "blk-c"]).await;
+    let wait = Duration::from_secs(10);
+
+    let first = focus_in_background(&state, &ids[0]);
+    settle().await;
+    assert_eq!(started.recv_timeout(wait).unwrap(), "blk-a");
+    let second = focus_in_background(&state, &ids[1]);
+    settle().await;
+    let third = focus_in_background(&state, &ids[2]);
+    settle().await;
+    // While Rex is busy with the first, it is asked for nothing else.
+    assert!(started.try_recv().is_err());
+
+    release.send(()).unwrap();
+    let shown = first.await.unwrap().unwrap().expect("the first session");
+    assert_eq!(shown.rex_block.as_deref(), Some("blk-a"));
+    assert_eq!(second.await.unwrap(), Err(FocusError::Superseded));
+    settle().await;
+    assert_eq!(started.recv_timeout(wait).unwrap(), "blk-c");
+    release.send(()).unwrap();
+    let shown = third.await.unwrap().unwrap().expect("the latest session");
+    assert_eq!(shown.rex_block.as_deref(), Some("blk-c"));
+    assert!(started.try_recv().is_err(), "Rex was never asked for blk-b");
+}
+
+/// A second click on the same session while Rex still shows it for the first is the
+/// same request: it gets that answer, and Rex is asked once. A click after Rex answered
+/// asks again.
+#[tokio::test]
+async fn a_repeated_focus_request_shares_the_answer_in_flight() {
+    let (state, ids, started, release) = held_focus_state(&["blk-a", "blk-b"]).await;
+    let wait = Duration::from_secs(10);
+
+    let first = focus_in_background(&state, &ids[0]);
+    settle().await;
+    assert_eq!(started.recv_timeout(wait).unwrap(), "blk-a");
+    // Another session is asked for in between, and then the first one again.
+    let other = focus_in_background(&state, &ids[1]);
+    settle().await;
+    let again = focus_in_background(&state, &ids[0]);
+    settle().await;
+
+    release.send(()).unwrap();
+    let shown = first.await.unwrap().unwrap().expect("the session");
+    assert_eq!(other.await.unwrap(), Err(FocusError::Superseded));
+    assert_eq!(again.await.unwrap().unwrap(), Some(shown));
+    assert!(started.try_recv().is_err(), "Rex was asked once");
+
+    let later = focus_in_background(&state, &ids[0]);
+    settle().await;
+    assert_eq!(started.recv_timeout(wait).unwrap(), "blk-a");
+    release.send(()).unwrap();
+    assert!(later.await.unwrap().unwrap().is_some());
+}
+
+/// The apps tell a replaced request (409) from one Rex failed (502).
+#[tokio::test]
+async fn a_replaced_focus_request_answers_conflict() {
+    use tower::ServiceExt;
+    let (state, ids, started, release) = held_focus_state(&["blk-a", "blk-b", "blk-c"]).await;
+    let app = vapord::http::router(state);
+    let post = |id: &str| {
+        let request = axum::http::Request::post(format!("/v1/tasks/{id}/focus"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = app.clone();
+        tokio::spawn(async move { app.oneshot(request).await.unwrap() })
+    };
+
+    let first = post(&ids[0]);
+    settle().await;
+    assert_eq!(
+        started.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "blk-a"
+    );
+    let second = post(&ids[1]);
+    settle().await;
+    let third = post(&ids[2]);
+    settle().await;
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+
+    assert_eq!(first.await.unwrap().status(), 200);
+    let replaced = second.await.unwrap();
+    assert_eq!(replaced.status(), 409);
+    let body = axum::body::to_bytes(replaced.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("replaced this one"),
+        "{body:?}"
+    );
+    assert_eq!(third.await.unwrap().status(), 200);
 }
 
 struct MockRexClient {

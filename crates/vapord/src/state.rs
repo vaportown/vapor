@@ -243,6 +243,28 @@ impl std::fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
+/// Why [`DaemonState::focus_task`] did not show a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusError {
+    /// A later request, for another session, arrived before this one's turn. Rex shows
+    /// that session, and showing this one after it would undo the later choice.
+    Superseded,
+    Failed(String),
+}
+
+impl std::fmt::Display for FocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => {
+                f.write_str("A later request to open another session in Rex replaced this one.")
+            }
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for FocusError {}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -361,6 +383,17 @@ struct RuntimeNotes {
     rex_sessions: Mutex<Option<RecentRexSessions>>,
     /// Counts the panes vapord opened. A listing taken before the latest one is old.
     rex_launches: AtomicU64,
+    /// Held while one session is shown in Rex, with the last one shown.
+    focus_turn: Mutex<Option<RecentFocus>>,
+    /// Counts the requests to show a session in Rex.
+    focus_requests: AtomicU64,
+}
+
+/// The session Rex was last asked to show, and what it answered.
+struct RecentFocus {
+    task: String,
+    at: tokio::time::Instant,
+    response: FocusTaskResponse,
 }
 
 struct RecentRexSessions {
@@ -402,6 +435,8 @@ impl Default for RuntimeNotes {
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
             rex_launches: AtomicU64::new(0),
+            focus_turn: Mutex::default(),
+            focus_requests: AtomicU64::new(0),
         }
     }
 }
@@ -2534,16 +2569,61 @@ impl DaemonState {
         Ok(task)
     }
 
-    /// Focuses the Rex session/window/block associated with `id`.
-    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, String> {
+    /// Shows the session `id` in Rex: its tab becomes the active one and its pane takes
+    /// the focus.
+    ///
+    /// Requests take turns, in the order they arrived. A person who clicks a second
+    /// session while Rex is slow to show the first has two requests running, and
+    /// whichever finished last used to win. So a request that is not the latest when its
+    /// turn comes is skipped ([`FocusError::Superseded`]), and Rex ends on the session
+    /// asked for last. A repeat for the session shown while it waited gets that answer
+    /// without asking Rex again.
+    ///
+    /// The turn belongs to the daemon, not to the request: a client that stops waiting
+    /// does not let the next request start while `rex` still runs for this one.
+    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, FocusError> {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
         if task.host_id.as_ref().is_some_and(|id| id != self.host_id()) {
-            return Err("focus this session on its owning host".into());
+            return Err(FocusError::Failed(
+                "focus this session on its owning host".into(),
+            ));
+        }
+        let request = self
+            .inner
+            .runtime
+            .focus_requests
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let arrived = tokio::time::Instant::now();
+        let state = self.clone();
+        tokio::spawn(async move { state.focus_in_turn(task, request, arrived).await })
+            .await
+            .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+            .map(Some)
+    }
+
+    async fn focus_in_turn(
+        &self,
+        task: TaskRecord,
+        request: u64,
+        arrived: tokio::time::Instant,
+    ) -> Result<FocusTaskResponse, FocusError> {
+        let notes = &self.inner.runtime;
+        let mut recent = notes.focus_turn.lock().await;
+        if let Some(shown) = recent.as_ref()
+            && shown.task == task.id
+            && shown.at > arrived
+        {
+            return Ok(shown.response.clone());
+        }
+        if notes.focus_requests.load(Ordering::SeqCst) != request {
+            return Err(FocusError::Superseded);
         }
         let rex = Arc::clone(&self.inner.rex_client);
-        let resp = crate::blocking::run(move || {
+        let shown = task.id.clone();
+        let response = crate::blocking::run(move || {
             rex.focus_block(
                 &task.rex_session,
                 task.rex_window.as_deref(),
@@ -2551,9 +2631,14 @@ impl DaemonState {
             )
         })
         .await
-        .map_err(|e| format!("focus task panicked: {e}"))??;
-
-        Ok(Some(resp))
+        .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+        .map_err(FocusError::Failed)?;
+        *recent = Some(RecentFocus {
+            task: shown,
+            at: tokio::time::Instant::now(),
+            response: response.clone(),
+        });
+        Ok(response)
     }
 
     /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost

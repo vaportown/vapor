@@ -47,7 +47,7 @@
     "crates/vapord/src/plugin_host.rs": 1,
     "crates/vapord/src/plugins.rs": 25,
     "crates/vapord/src/probe.rs": 6,
-    "crates/vapord/src/rex_client.rs": 7,
+    "crates/vapord/src/rex_client.rs": 13,
     "crates/vapord/src/state.rs": 4,
     "crates/vapord/src/tasks.rs": 1,
     "crates/vapord/src/trigger_runs.rs": 6,
