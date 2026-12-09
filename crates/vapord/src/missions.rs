@@ -1,6 +1,7 @@
 //! The installation that owns a Mission admits and reconciles its passes.
 use crate::DaemonState;
 mod capacity;
+pub(crate) mod forum_wake;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -601,6 +602,12 @@ impl DaemonState {
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
         tokio::spawn(async move {
+            // Answers the log lacks are recorded before the first tick reads it.
+            match state.reconcile_forum_wakes(DaemonState::now_secs().saturating_mul(1000)) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("vapord: recorded {n} Forum answers the event log lacked"),
+                Err(error) => eprintln!("vapord: cannot reconcile Forum answers: {error}"),
+            }
             loop {
                 let now = DaemonState::now_secs();
                 let delay = match state.mission_tick(now).await {
@@ -619,6 +626,10 @@ impl DaemonState {
         use futures_util::{StreamExt, stream};
         let db = self.vapor_store().map_err(|e| e.to_string())?;
         let host = &self.host_id().0;
+        // With forum.wake_by_event on, answers in the log set their Missions due first.
+        if let Err(error) = self.forum_wakes(&db, now.saturating_mul(1000)) {
+            eprintln!("vapord: cannot read Forum answers from the event log: {error}");
+        }
         for _ in 0..8 {
             if db.mission_admit(host, now)?.is_none() {
                 break;

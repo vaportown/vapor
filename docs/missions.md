@@ -46,6 +46,8 @@ In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and 
 
 The agent can choose a new return condition at each checkpoint. When the guide needs an artistic decision, the pass can ask in Forum and finish. Answer the linked question in the project's Forum. The next eligible pass receives your answer alongside the project's kept decisions and active task claims.
 
+By default the answer's own database write marks the waiting Mission due. Start `vapord` with `VAPOR_FORUM_WAKE_BY_EVENT=1` and the wake also comes from the event log: the answer records `forum.post.changed` (see [events](events.md#todays-events)) in the same transaction, and the Mission supervisor reads those events with its own cursor before it starts due Missions. Each event wakes its Mission at most once, across restarts. At start, a Mission waiting on an answer the log has no event for, such as one written by an older `vapord`, gets that event recorded once. Both paths set the same due time, so a Mission answered either way runs one pass.
+
 With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` show **waiting for fuel** when the answer has arrived or the scheduled time has passed and the Mission cannot cover its next estimate. The host keeps the wake until refill or a grant covers the estimate. If the daily allowance is zero, a grant can fund the next pass.
 
 ## Set the pace with fuel

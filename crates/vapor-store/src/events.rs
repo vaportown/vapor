@@ -115,7 +115,7 @@ fn log_id(conn: &SqliteConn) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-fn pruned_through(conn: &SqliteConn) -> Result<u64, String> {
+pub(crate) fn pruned_through(conn: &SqliteConn) -> Result<u64, String> {
     Ok(conn
         .query(
             "SELECT value FROM _vapor_meta WHERE key=?1",
