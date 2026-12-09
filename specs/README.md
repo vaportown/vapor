@@ -35,7 +35,7 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 Reports open or update notification records by key while surfaces answer, acknowledge, and resolve them in any order. TLC checks that a key names at most one unresolved record, that a record takes at most one answer, that an answer naming a version applies only to that version, and that a resolved record never changes. The `vapor-notify` property tests drive the same rules through the state machine, and the `vapor-store` tests through the table's unique index.
 
-### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`)
+### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`, `MissionActorDefinition.tla`, `MissionActorMove.tla`)
 
 A mission is a supervised actor: it takes one event from its mailbox at a time, commits a new state and the effects it asks for in one transaction, and the daemon carries out each effect and records its result. These models check the rules of that actor while its design is written, before the code exists. Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpose; `specs/check.sh` fails unless TLC reports the named invariant violated, so every invariant is shown to catch something.
 
@@ -57,6 +57,18 @@ A mission is a supervised actor: it takes one event from its mailbox at a time, 
 
 - `AnsweredOnce`, `StageOrder`, `PersonOnlyChoices`, `WithdrawnNeverApplies`, and `AskerToldOnce`.
 - Liars: an answer written without checking that the Decision is open, a late answer from a stage it left, an ended asker whose Decision stays open, and a rule that chooses a choice only the person may make.
+
+`MissionActorDefinition.tla`: a mission pinned to one version of its definition, with a child mission and the global definition. A definition is modelled by the parts that carry authority: its grants (a set) and its evolve setting. The person writes versions for any owner and answers Decisions; a mission's agent changes its own definition, applied at the next step boundary under `self` when it passes the checks, and a Decision for the person under `ask` or when a check fails. An `apply` answer is checked again against the mission's pinned version. Two grants, three changes.
+
+- `SelfChangeNarrows`: the grants a mission holds never grow and its evolve setting never changes by an agent's act, no agent changes another mission or the global definition, and no answer applies grants its Decision did not list.
+- `ChildWithinParent`: a child mission's grants are always contained in its parent's.
+- `StepUnderPin`: every step commits under the version it started with.
+- Liars: a grant check against the head instead of the pinned version, an `apply` that is not checked again, an agent's revert that skips the checks, no owner check, a child's grants stored instead of met with its parent's, and a pin that moves during a step.
+
+`MissionActorMove.tla`: a session moved from its ephemeral mission to another mission, and moves racing. The router follows the event log behind its cursor and routes each event about the session by the stay that covered it; the old mission hears that the session left when the router reaches the move's own event; a move fails the old parent's planned effects on the session and moves its fuel reservation. Three events, two moves, two fuel units.
+
+- `OneParent`, `EventsToOneMailbox` (every event about the session reaches exactly one mailbox, and none is dropped by an old mission that ended), `ActsOnlyAsParent`, and `FuelOnce`.
+- Liars: the move writing "left" to the old mailbox ahead of earlier events, a move without the parent check, the old parent's planned effects surviving the move, and the old reservation surviving the move.
 
 ## Running locally
 
