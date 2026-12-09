@@ -3030,11 +3030,18 @@ fn wait_for_replacement_admission(
     timeout: Duration,
     mut answerer: FolderAnswerer,
 ) -> AdmissionResult {
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
     let mut view = ScreenView::default();
+    let mut last = Instant::now();
 
     loop {
         let now = Instant::now();
+        // The time spent looking up the login the copy question may be answered for is
+        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
+        if rep.copier.awaits_login() {
+            deadline += now.saturating_duration_since(last);
+        }
+        last = now;
         if now >= deadline {
             return AdmissionResult::TimedOut;
         }
@@ -3643,7 +3650,7 @@ struct LoginKey {
 type LoginCache = Mutex<std::collections::HashMap<LoginKey, (Instant, StatusLogin)>>;
 
 /// The login the client reported for each harness lately. Only an answer that names a
-/// login or says no one is signed in is kept: a lookup that failed is tried again.
+/// login is kept: a sign-out or a lookup that failed is asked again.
 fn login_cache() -> &'static LoginCache {
     static CACHE: std::sync::OnceLock<LoginCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -3687,7 +3694,8 @@ impl LoginLookup {
         std::thread::spawn(move || {
             let status = vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
             let login = vapor_providers::claude_auth::status_login(status.as_ref());
-            if login != StatusLogin::Unknown
+            // A sign-out is not kept: a person may sign in again any moment.
+            if matches!(login, StatusLogin::SignedIn(_))
                 && let Ok(mut cache) = login_cache().lock()
             {
                 cache.insert(key, (Instant::now(), login.clone()));

@@ -2760,11 +2760,8 @@ mod unix_e2e {
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
             fs::create_dir_all(cfg).unwrap();
         }
-        fs::write(
-            cfg_b.join(".claude.json"),
-            r#"{"oauthAccount":{"emailAddress":"User@Example.com"}}"#,
-        )
-        .unwrap();
+        // B's profile keeps no record of its login: the client names it, a second after
+        // it is asked, while the replacement waits to be admitted.
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
@@ -2802,6 +2799,7 @@ mod unix_e2e {
             &script_b,
             &format!(
                 "#!/bin/sh\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
