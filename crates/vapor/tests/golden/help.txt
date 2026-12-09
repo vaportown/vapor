@@ -9,20 +9,23 @@ USAGE:
       this Mac; Escape pauses and keeps the words, and only Enter sends. More:
       https://github.com/vaportown/vapor/blob/main/docs/voice.md
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      Each client also gets the primer, a short note on working in a Vapor session that
+      points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor guide                             Print the reference for agents in a Vapor session
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order

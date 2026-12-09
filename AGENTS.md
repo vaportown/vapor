@@ -87,6 +87,20 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
 
 ---
 
+## The primer and `vapor guide`
+
+Every session Vapor starts gives its agent the primer (`crates/vapor-providers/src/primer.md`), and the primer points at `vapor guide` (`crates/vapor/src/guide.md`). [`docs/agents.md`](docs/agents.md) describes both for people. Keep these rules when you change either text:
+
+- **Generic for every person who runs Vapor.** Describe Vapor's own behaviour and commands, and tools a Vapor user may have installed (Vapor Browser, Vapor Trail). Never add rules for one project, one repository, one machine, or one person's workflow, including this repository's own rules. Project rules belong in that project's `AGENTS.md`.
+- **Works with or without vapor-spec.** The guide may say what a `.spec/` folder means. It must not assume a project has one, or tell an agent to run a check it cannot find.
+- **Only behaviour that ships.** Describe what the code in this commit does. A planned command or variable stays out until it exists.
+- **Safe defaults.** Tell agents the choice that commits the person to nothing: `vapor land --no-merge` unless the person wants a merge, and ask before acting with the person's authority.
+- **Short primer.** The primer goes into every session on every turn, so it stays near a hundred words (a test caps it at 110). Put detail in the guide.
+- **The same text in every launch.** Fuel metering sets the primer's arguments aside by matching them exactly, so the primer must not vary per session. Per-session values belong in environment variables.
+- **Writing rules.** Both texts follow `STYLE.md`, `WRITING.md`, and the vapor-spec glossary, and use command names exactly as the CLI spells them.
+- **Update the guide with the feature.** A change that adds, renames, or removes an agent-facing command, environment variable, or text Vapor types into a session updates `guide.md` in the same pull request.
+- **Never write into projects or client settings.** The primer reaches each client through its own channel at launch: `--append-system-prompt` for Claude Code, `developer_instructions` for Codex, and an `--add-dir` folder under `~/.local/state/vapor/primer/` for Antigravity. When an owner sets their own value, keep it.
+
 ## Landing pull requests
 
 After pushing a pull request from a Vapor session, run `vapor land` and end your turn instead of watching the checks. Vapor messages this session if a check fails, with the path of a file holding the end of the failed log, and when the pull request merges. Fix a reported failure and push to the same branch; do not run `vapor land` again or merge the pull request yourself. If `vapor land` fails, fall back to `gh pr checks --watch`.

@@ -18,6 +18,7 @@ pub mod mission_routing;
 pub mod native_codex_display;
 mod native_output;
 pub mod onboarding;
+pub mod primer;
 pub mod stage;
 pub mod trail;
 

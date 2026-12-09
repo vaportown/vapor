@@ -653,13 +653,15 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     {
         return false;
     }
-    // A queued prompt follows "--". It can contain arbitrary prose.
-    let mut args = spec.argv.iter().take_while(|s| *s != "--");
-    if vapor_providers::mission_routing::metered_options(kind, args.clone().map(String::as_str)) {
+    // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
+    // same in every launch, so it does not change what the launch is billed as.
+    let options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    let mut args = options.iter().copied();
+    if vapor_providers::mission_routing::metered_options(kind, args.clone()) {
         return true;
     }
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg {
             "--model" | "-m" if args.next().is_some() => {}
             _ => return false,
         }

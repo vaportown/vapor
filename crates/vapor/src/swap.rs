@@ -354,6 +354,8 @@ pub struct RunnerConfig {
     pub auto_approve_folder: bool,
     /// Retype a turn that ended in a transient failure (an overloaded or unreachable API).
     pub auto_continue: bool,
+    /// Give each client the primer, the short note on working in a Vapor session.
+    pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
     /// How long a failed turn waits before it is retried, and how often.
@@ -396,6 +398,7 @@ impl RunnerConfig {
             answer_status_query: false,
             auto_approve_folder: true,
             auto_continue: true,
+            primer: true,
             approvals: ApprovalSettings::default(),
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
@@ -478,11 +481,9 @@ impl LivePty {
             .then(|| vapor_providers::claude::named_conversation(&spec.argv))
             .flatten();
         let explicit_id = if provider == ProviderKind::Claude && named.is_none() {
-            let options: Vec<_> = spec
-                .argv
-                .iter()
-                .take_while(|s| *s != "--")
-                .cloned()
+            let options: Vec<_> = vapor_providers::primer::launch_options(provider, &spec.argv)
+                .into_iter()
+                .map(str::to_owned)
                 .collect();
             vapor_providers::trail::new_claude_id(&options)
         } else {
@@ -2457,6 +2458,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(r) = route.as_ref() {
             r.bind_spawn(&mut spec)?;
         }
+        // Every client of the session gets it, the first and each one after a switch.
+        if self.config.primer
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            vapor_providers::primer::apply(account.provider, &mut spec, Path::new(&home));
+        }
         Ok(match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
@@ -3213,6 +3220,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// spec[verify session.primer.given]
+    #[test]
+    fn a_wrapped_client_gets_the_primer_unless_it_is_switched_off() {
+        let dir = unique_temp_dir("claude-primer");
+        let account = || claude_account("claude:a", &dir.join("a"), AccountReadiness::Ready);
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(account()).unwrap();
+        let config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        let (printed, told) = run_printing_claude(&dir, store, config);
+        assert!(
+            printed.contains("--append-system-prompt Vapor started this session."),
+            "the client is given the primer: {printed}"
+        );
+        // The primer leaves the launch's shape alone: it still gets its conversation id.
+        let id = told.expect("the wrapper knows the conversation it started");
+        assert!(printed.contains(&format!("--session-id {id}")), "{printed}");
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(account()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.primer = false;
+        let (printed, _) = run_printing_claude(&dir, store, config);
+        assert!(!printed.contains("--append-system-prompt"), "{printed}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resuming_copies_the_conversation_to_the_leased_account_and_resumes_it() {
         let dir = unique_temp_dir("claude-resume");
@@ -3654,15 +3687,20 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
+        // Both clients get the primer, the replacement after the switch included.
+        let primer = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
         assert_eq!(
             argvs[0].1,
-            vec!["--".to_string(), "--flag-like prompt text".to_string()],
-            "initial spawn must receive [--, initial_prompt]"
+            [
+                primer.clone(),
+                vec!["--".to_string(), "--flag-like prompt text".to_string()]
+            ]
+            .concat(),
+            "initial spawn must receive [primer, --, initial_prompt]"
         );
-        assert!(
-            argvs[1].1.is_empty(),
-            "replacement spawn must NEVER receive initial_prompt: {:?}",
-            argvs[1].1
+        assert_eq!(
+            argvs[1].1, primer,
+            "replacement spawn gets the primer and must NEVER receive initial_prompt"
         );
 
         let recorded = events.lock().unwrap();

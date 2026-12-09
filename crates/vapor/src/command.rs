@@ -38,6 +38,8 @@ enum Command {
     Ask(Vec<String>),
     Report(Vec<String>),
     Land(Vec<String>),
+    /// `vapor guide`: the reference for an agent working in a Vapor session.
+    Guide,
     Mission(Vec<String>),
     Routing(Vec<String>),
     Search {
@@ -163,6 +165,11 @@ where
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
+        "guide" => match iter.next().as_deref() {
+            None => Ok(Command::Guide),
+            Some("-h" | "--help") => Ok(Command::Help),
+            Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
+        },
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "claude" => Ok(Command::RunProvider {
@@ -844,6 +851,8 @@ struct Autopilot {
     approve_folder: bool,
     /// Retype a turn that ended in a transient API failure.
     continue_turns: bool,
+    /// Give the client the primer, the short note on working in a Vapor session.
+    primer: bool,
     /// `--approvals <auto|review|off>`, when given.
     approvals: Option<crate::approvals::ApprovalMode>,
 }
@@ -870,6 +879,7 @@ fn extract_autopilot_flags(
     let mut autopilot = Autopilot {
         approve_folder: on("VAPOR_AUTO_APPROVE"),
         continue_turns: on("VAPOR_AUTO_CONTINUE"),
+        primer: on("VAPOR_PRIMER"),
         approvals: None,
     };
     let mut kept = Vec::with_capacity(args.len());
@@ -903,6 +913,7 @@ fn extract_autopilot_flags(
             }
             "--no-auto-approve" if !passthrough => autopilot.approve_folder = false,
             "--no-auto-continue" if !passthrough => autopilot.continue_turns = false,
+            "--no-primer" if !passthrough => autopilot.primer = false,
             _ => kept.push(arg),
         }
     }
@@ -937,6 +948,9 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
     }
 }
 
+/// The reference `vapor guide` prints. The primer points every session at it.
+const GUIDE: &str = include_str!("guide.md");
+
 fn print_help() {
     println!("{}", help_text());
 }
@@ -961,20 +975,23 @@ USAGE:
       this Mac; Escape pauses and keeps the words, and only Enter sends. More:
       https://github.com/vaportown/vapor/blob/main/docs/voice.md
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--approvals <auto|review|off>] [args...]
+        [--no-primer] [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      Each client also gets the primer, a short note on working in a Vapor session that
+      points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor guide                             Print the reference for agents in a Vapor session
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -1073,6 +1090,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
+        Command::Guide => {
+            print!("{GUIDE}");
+            Ok(0)
+        }
         Command::Routing(args) => crate::mission::routing(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
@@ -1897,6 +1918,7 @@ async fn run_provider(
     config.answer_status_query = !rex_env.is_inside_rex();
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
+    config.primer = autopilot.primer;
     let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
     for problem in problems {
         eprintln!("vapor: {problem}");
@@ -3321,6 +3343,7 @@ mod tests {
             Autopilot {
                 approve_folder: true,
                 continue_turns: true,
+                primer: true,
                 approvals: None
             }
         );
@@ -3332,6 +3355,7 @@ mod tests {
             Autopilot {
                 approve_folder: false,
                 continue_turns: false,
+                primer: true,
                 approvals: Some(crate::approvals::ApprovalMode::Off)
             }
         );
@@ -3346,6 +3370,7 @@ mod tests {
                 Autopilot {
                     approve_folder: false,
                     continue_turns: true,
+                    primer: true,
                     approvals: Some(crate::approvals::ApprovalMode::Off)
                 },
                 "{off}"
@@ -3358,6 +3383,7 @@ mod tests {
                 Autopilot {
                     approve_folder: true,
                     continue_turns: true,
+                    primer: true,
                     approvals: None
                 },
                 "{on:?}"
@@ -3403,6 +3429,7 @@ mod tests {
             Autopilot {
                 approve_folder: true,
                 continue_turns: true,
+                primer: true,
                 approvals: None
             }
         );
@@ -3419,9 +3446,41 @@ mod tests {
             Autopilot {
                 approve_folder: false,
                 continue_turns: true,
+                primer: true,
                 approvals: Some(crate::approvals::ApprovalMode::Off)
             }
         );
+    }
+
+    #[test]
+    fn the_primer_is_on_by_default_and_switched_off_by_flag_or_environment() {
+        let none = |_: &str| None;
+        assert!(
+            extract_autopilot_flags(&mut Vec::new(), none)
+                .unwrap()
+                .primer
+        );
+        let mut args = vec_s(&["--no-primer", "--resume", "--", "--no-primer"]);
+        let autopilot = extract_autopilot_flags(&mut args, none).unwrap();
+        assert!(!autopilot.primer);
+        assert!(autopilot.approve_folder && autopilot.continue_turns);
+        assert_eq!(args, vec_s(&["--resume", "--", "--no-primer"]));
+        for off in ["0", "off", "no"] {
+            let env = |name: &str| (name == "VAPOR_PRIMER").then(|| off.to_string());
+            let autopilot = extract_autopilot_flags(&mut Vec::new(), env).unwrap();
+            assert!(!autopilot.primer, "{off}");
+            assert!(autopilot.approve_folder, "{off}");
+        }
+    }
+
+    #[test]
+    fn guide_prints_the_session_reference() {
+        assert!(matches!(parse_args(vec_s(&["guide"])), Ok(Command::Guide)));
+        assert!(parse_args(vec_s(&["guide", "extra"])).is_err());
+        assert!(GUIDE.starts_with("# Working in a Vapor session"));
+        assert!(GUIDE.contains("vapor land --no-merge"));
+        assert!(GUIDE.contains("--no-primer"));
+        assert!(!GUIDE.contains('\u{2014}'), "no em dashes");
     }
 
     #[test]
