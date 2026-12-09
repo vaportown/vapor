@@ -3166,7 +3166,7 @@ mod tests {
     fn output_after_exit_stops_waiting_when_the_reader_never_ends() {
         let (tx, rx) = mpsc::channel();
         tx.send(PtyEvent::Output(b"before".to_vec())).unwrap();
-        let (chunks, ended) = output_after_exit(&rx, Duration::from_millis(50));
+        let (chunks, ended) = output_after_exit(&rx, Duration::from_millis(1));
         assert_eq!(chunks, [b"before".to_vec()]);
         assert!(!ended);
         drop(tx);
@@ -3337,7 +3337,7 @@ mod tests {
 
     #[test]
     fn a_session_ends_at_the_bound_when_the_rest_of_the_output_never_arrives() {
-        EXIT_WAIT.with(|wait| wait.set(Some(Duration::from_millis(50))));
+        EXIT_WAIT.with(|wait| wait.set(Some(Duration::from_millis(2))));
         let (outcome, shown, _) = run_with_held_reader(
             "exit-output-bound",
             "#!/bin/sh\nprintf 'last line\\r\\n'\nexit 3\n",
@@ -3347,7 +3347,7 @@ mod tests {
         assert_eq!(outcome.exit_code, 3);
         assert!(!shown.contains("last line"), "{shown}");
         assert_eq!(
-            shown.matches("[vapor] The client exited, but its last output did not arrive within 50 ms and may be missing.").count(),
+            shown.matches("[vapor] The client exited, but its last output did not arrive within 2 ms and may be missing.").count(),
             1,
             "{shown}"
         );
