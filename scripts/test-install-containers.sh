@@ -33,7 +33,9 @@ done
 [ -n "$url" ] && [ -n "$out" ] && [ -f "/release/${url##*/}" ] || exit 22
 cp "/release/${url##*/}" "$out"
 CURL
-chmod 755 "$tools/curl" "$tools/install.sh"
+# The containers run as root without capabilities, so root cannot pass a private folder's mode.
+chmod 755 "$release" "$tools" "$tools/curl" "$tools/install.sh"
+chmod 644 "$release"/*
 
 # Ubuntu 22.04 (glibc 2.35) is the oldest Ubuntu LTS in standard support and Debian 12 has
 # glibc 2.36; both are older than the 2.39 the glibc build needs. Alpine uses musl.
