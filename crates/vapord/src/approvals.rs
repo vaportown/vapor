@@ -59,9 +59,10 @@ impl ApprovalHistory {
         }
     }
 
-    /// Hands `record` to the session's trail after every change handed over before it, so
-    /// the trail lists a request's changes in the order they happened. Must be called
-    /// inside a Tokio runtime.
+    /// Hands `record` to Trail after every change handed over before it, from any session,
+    /// so the trail lists a request's changes in the order they happened. Each write gives
+    /// up after its own timeout, so a stuck `trail` delays later changes but never stops
+    /// them. Must be called inside a Tokio runtime.
     pub(crate) fn send_to_trail(&self, record: ApprovalRecord) {
         let Ok(mut queue) = self.queue.lock() else {
             return;
@@ -322,6 +323,43 @@ mod tests {
                 ApprovalState::Escalated,
                 ApprovalState::Answered
             ]
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_runtime_ended_is_started_again() {
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let history = ApprovalHistory::with_trail({
+            let stored = Arc::clone(&stored);
+            move |record: ApprovalRecord| {
+                let stored = Arc::clone(&stored);
+                Box::pin(async move { stored.lock().unwrap().push(record.state) })
+            }
+        });
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+        };
+        let send_and_wait = |state, count| {
+            runtime().block_on(async {
+                history.send_to_trail(record("s", 1, state));
+                for _ in 0..100 {
+                    if stored.lock().unwrap().len() == count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        };
+        // Each call runs on a runtime of its own, dropped when it returns.
+        send_and_wait(ApprovalState::Reviewing, 1);
+        send_and_wait(ApprovalState::Approved, 2);
+        assert_eq!(
+            *stored.lock().unwrap(),
+            [ApprovalState::Reviewing, ApprovalState::Approved]
         );
     }
 
