@@ -252,9 +252,15 @@ pub enum NativeSessionCopyOutcome {
     /// The switch passed over the harness, and Vapor removed the copy it had made there,
     /// which nothing had used.
     Removed,
-    /// The switch passed over the harness, and the copy stays there: Vapor could not show
-    /// that it made it and that nothing used it.
+    /// The copy stays where it was made, and the session does not continue on it: the
+    /// switch passed over the harness and Vapor could not show that it made the copy and
+    /// that nothing used it, or the launch forked the session under another id.
     Kept,
+    /// The session Vapor placed on a harness for a launch to resume stays there, with the
+    /// older copy it moved aside, if any: the switch passed over the harness, or the
+    /// launch failed to start, and Vapor could not show that the placement was unchanged
+    /// and still copied elsewhere. `from_id` names it.
+    PlacementKept,
     /// An outcome a newer wrapper reports.
     #[serde(other)]
     Unknown,
@@ -1902,6 +1908,16 @@ mod tests {
         assert_eq!(older.outcome, NativeSessionCopyOutcome::Continued);
         let newer: NativeSessionCopyOutcome = serde_json::from_str("\"archived\"").unwrap();
         assert_eq!(newer, NativeSessionCopyOutcome::Unknown);
+        for (outcome, name) in [
+            (NativeSessionCopyOutcome::Removed, "\"removed\""),
+            (NativeSessionCopyOutcome::Kept, "\"kept\""),
+            (
+                NativeSessionCopyOutcome::PlacementKept,
+                "\"placement_kept\"",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), name);
+        }
     }
 
     use super::*;
