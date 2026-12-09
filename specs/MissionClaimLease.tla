@@ -90,7 +90,10 @@
  *                         on a host that is not suspend-safe (A2b dropped;
  *                         documents the assumption and its overlap bound)
  *   "late_land"           as "clock_stops_capped", and an effect lands one
- *                         tick past Delta (A5 dropped)
+ *                         tick past Delta (A5 dropped). It fails OverlapBound
+ *                         through a run with no stop at all (with no resume,
+ *                         any overlap is past the bound), so it shows that A5
+ *                         is needed, not that the bound is tight
  *   "two_clock_corrected" as "clock_stops_capped", but the calendar clock is
  *                         corrected after the resume, before A's next act; the
  *                         two-clock lease predicate voids the lease
@@ -158,8 +161,8 @@ VARIABLES
     prep,        \* liar check_at_compute: "none", "ok", "no"
     aNow,        \* A acted in this tick (one act per tick, to bound the search)
     bOn,         \* B has acted
-    wake,        \* ghost: [at, rem] the real time of A's resume and the lease it
-                 \* had left then, on its continuous clock
+    wake,        \* ghost: [at, rem, clk] the real time of A's resume, the lease
+                 \* it had left then, and its continuous clock then
     bad
 
 vars == <<t, lag, awake, stateA, lease, validAt, epoch, voidPending, reqs, answers,
@@ -174,7 +177,7 @@ Init ==
     /\ leaseEnd = None /\ grantMax = None /\ confEpoch = 0 /\ parked = FALSE
     /\ head = "A" /\ delay = None /\ bReady = None
     /\ prep = "none" /\ aNow = FALSE /\ bOn = FALSE
-    /\ wake = [at |-> None, rem |-> 0]
+    /\ wake = [at |-> None, rem |-> 0, clk |-> 0]
     /\ bad = {}
 
 Max(a, b) == IF a > b THEN a ELSE b
@@ -192,9 +195,14 @@ CalOKFor(lg) == ~(Corrected /\ lg.s /\ ~lg.f)
 CalOK == CalOKFor(lag)
 LeaseValid == stateA = "held" /\ ValidAt(lease, ClockA, CalA) /\ CalOK
 \* An act of A after B started: an overlap, and, if it comes later than the
-\* lease A had left at its resume plus Delta, an overlap past the bound.
+\* lease A had left at its resume plus Delta, an overlap past the bound. The
+\* lease left counts the larger of the one held at the resume and the one
+\* held now, read on the clock at the resume: an answer to a request sent
+\* before the stop may arrive after the resume.
 TwoIfA == IF ~StartNow /\ bOn
-          THEN {"two"} \cup (IF wake.at = None \/ t > wake.at + wake.rem + Delta
+          THEN {"two"} \cup (IF \/ wake.at = None
+                                \/ t > wake.at + Max(wake.rem, lease.sc + lease.w - wake.clk)
+                                       + Delta
                              THEN {"overlap_long"} ELSE {})
           ELSE {}
 
@@ -305,7 +313,8 @@ Wake ==
     \* (recorded only where the clocks may stop, to keep the search small)
     /\ wake' = IF ClockStops
               THEN [at |-> t, rem |-> IF stateA = "held" THEN Max(0, lease.sc + lease.w - ClockA)
-                                      ELSE 0]
+                                      ELSE 0,
+                    clk |-> ClockA]
               ELSE wake
     /\ UNCHANGED <<t, lag, stateA, lease, epoch, voidPending, reqs, answers,
                    sent, leaseEnd, grantMax, confEpoch, parked, head, delay, bReady, prep,

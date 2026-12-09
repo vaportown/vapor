@@ -21,10 +21,11 @@
  * A move request is signed by a member holding the app keys, and names a
  * target and `base_n`, the chain length the person saw. The holder uses it
  * only if its signer is an active member with the app keys, its base is
- * the head, it has not expired, no cancel exists, and no release names it. A
- * cancel only stops a move, so any device may cancel. The relay accepts an
- * owned row only from the head's holder, at the head, while it is an active
- * member. A move caused by a requirement a session wrote is never made.
+ * the head, it has not expired, no cancel exists, and no release names it.
+ * Any device may cancel here: looser than the design's rule (a device that
+ * held the app keys when it signed), and safe, since a cancel only stops a
+ * move. The relay accepts an owned row only from the head's holder, at the
+ * head, while it is an active member. A move caused by a requirement a session wrote is never made.
  *
  * Assumptions, stated and not proved:
  *   A1  The relay follows its rules, with the group state current (except in

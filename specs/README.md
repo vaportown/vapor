@@ -140,13 +140,14 @@ These models check that a kept mission runs unattended on one host at a time. Ea
 | `DelayCoversEveryLease` | A force's delay covers every lease the relay granted, plus the act bound | the relay keeps the last lease end, not the largest |
 | `ConfirmAfterVoid` | No answer to a request sent before the latest void makes the claim held again | an old answer accepted |
 | `NoStaleStep` | No unattended step commits while the lease is not valid | the lease checked when the step is computed |
-| `OverlapBound` | When every clock of A stops with no notice, A acts after B's start only until the lease it had left at its resume plus the act bound | an effect landing past the act bound |
+| `OverlapBound` | When every clock of A stops with no notice, A acts after B's start only until the lease it had left at its resume plus the act bound | an effect landing past the act bound (it fails through a run with no stop, so it shows the act bound is needed) |
 
 Further configurations:
 
 - `MissionClaimLeaseDeltaTwo.cfg` and `MissionClaimLeaseEpsTwo.cfg` set the act bound, and the servers' disagreement, at two ticks. Each must pass, and its liar shows the term is needed.
 - `MissionClaimLeaseTwoClockCorrected.cfg` stops both of A's clocks during a suspend with no notice, with the lease capped at the act bound. The calendar clock is corrected after the resume, before A acts. The two-clock check then voids the lease, so `OneHolder` holds.
-- `MissionClaimLeaseAssumesA2b.cfg` is the same trace with no correction. It must fail `OneHolder`: no lease protects against every clock stopping without a notice, so that is an assumption (A2b). Its companion, `MissionClaimLeaseAssumesA2bBound.cfg`, must pass `OverlapBound`. The overlap is the lease remaining after the resume plus the act bound, up to twice the act bound on a host that is not suspend-safe.
+- `MissionClaimLeaseAssumesA2b.cfg` is the same trace with no correction. It must fail `OneHolder`: no lease protects against every clock stopping without a notice, so that is an assumption (A2b). Its companions must pass `OverlapBound`: `MissionClaimLeaseAssumesA2bBound.cfg` with the lease capped, and `MissionClaimLeaseAssumesA2bBoundUncapped.cfg` with leases of one and three ticks, as on a host marked suspend-safe. The overlap is the lease remaining after the resume plus the act bound. That counts the larger of the lease held at the resume and one from an answer that arrives after it, so it is up to twice the act bound on a host that is not suspend-safe.
+- `MissionClaimLeaseCalendarJumps.cfg` sets the calendar clock forward or back by up to two ticks, once, and `MissionClaimLeaseMarginsAtTwo.cfg` sets the act bound, the drift, and the servers' disagreement all at two ticks. Both must pass.
 
 The tolerance between the two clocks decides no run of this model. Either clock inside the lease, running within its rate bound, already bounds the lease in real time, so a loosened tolerance would pass. It detects a clock that breaks its rate bound, which A2b excludes.
 
@@ -210,8 +211,8 @@ The same holds for these configurations, each run the same way with its module:
 | Configuration | Module | What it adds |
 | --- | --- | --- |
 | `MissionActorStepTwoCrashes.cfg` | `MissionActorStep.tla` | two crashes instead of one |
-| `MissionClaimLeaseCalendarJumps.cfg` | `MissionClaimLease.tla` | the calendar clock set forward or back by up to two ticks, once |
-| `MissionClaimLeaseMarginsAtTwo.cfg` | `MissionClaimLease.tla` | the act bound, the drift, and the servers' disagreement all at two ticks |
+| `MissionClaimLeaseSixTicks.cfg` | `MissionClaimLease.tla` | the base at six ticks with two requests (about 3 minutes on a runner) |
+| `MissionClaimLeaseTwoClockCorrectedTwoRequests.cfg` | `MissionClaimLease.tla` | the corrected calendar with two requests (about 8 minutes on a runner) |
 | `MissionClaimChainFourVersions.cfg` | `MissionClaimChain.tla` | four versions instead of three |
 
 To run TLC locally, install a Java runtime and place `tla2tools.jar` in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
