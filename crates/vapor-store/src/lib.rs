@@ -10,6 +10,7 @@
 pub mod events;
 pub mod facets;
 mod forum_claims;
+pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
 pub mod hlc;
@@ -114,6 +115,9 @@ struct StoreInner {
     conn: SqliteConn,
     clock: HlcClock,
     fts5_enabled: bool,
+    /// The host a Forum question's `forum.post.changed` event names, when this store
+    /// records them (the daemon's, with `forum.wake_by_event` on); `None` records none.
+    forum_events: Option<String>,
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
@@ -646,6 +650,7 @@ impl VaporStore {
                 conn,
                 clock: HlcClock::new(device_id),
                 fts5_enabled,
+                forum_events: None,
             })),
         }
     }
@@ -681,6 +686,7 @@ impl VaporStore {
             conn,
             clock,
             fts5_enabled,
+            ..
         } = &mut *guard;
         conn.with_tx(|conn| {
             if !conn
@@ -1035,7 +1041,16 @@ impl VaporStore {
                 for ch in changes {
                     if ch.server_seq<=report.head_watermark_seq {continue;}
                     report.head_watermark_seq=ch.server_seq;
+                    let question = match &guard.forum_events {
+                        Some(host) if ch.namespace == "plugin:forum" && ch.table == "questions" => {
+                            Some((host, forum_events::Before::read(conn, &ch.pk)?))
+                        }
+                        _ => None,
+                    };
                     apply_change(conn,fts5_enabled,ch,&mut report)?;
+                    if let Some((host, before)) = question {
+                        before.record_if_answered(conn, host, &ch.pk, now_ms)?;
+                    }
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO _vapor_meta (key, value) VALUES ('sync_watermark_seq', ?1)",
@@ -1541,6 +1556,16 @@ impl VaporStore {
                 &format!("{question_text}\n{clean_ans}"),
                 false,
             )?;
+            if let Some(host) = &guard.forum_events {
+                forum_events::record_change(
+                    &guard.conn,
+                    host,
+                    &updated,
+                    Some("open"),
+                    false,
+                    now_ms,
+                )?;
+            }
 
             Ok((updated, promoted))
         })
