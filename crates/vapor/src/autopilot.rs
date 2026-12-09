@@ -424,6 +424,8 @@ pub struct AccountCopier {
     other: LaunchAnswerer<AccountCopyQuestion>,
     confirm: LaunchAnswerer<AccountCopyQuestion>,
     copied_at: Option<SystemTime>,
+    /// The signed-in login is still being looked up: no key, and no person needed yet.
+    login_pending: bool,
 }
 
 impl AccountCopier {
@@ -435,7 +437,38 @@ impl AccountCopier {
             other: LaunchAnswerer::new(enabled, allowed.clone(), started, pace),
             confirm: LaunchAnswerer::new(enabled, allowed, started, pace),
             copied_at: None,
+            login_pending: false,
         }
+    }
+
+    /// Holds the copier while the signed-in login is looked up. Until
+    /// [`Self::learn_login`] it sends no key and counts as answering, so the session waits
+    /// for the lookup rather than asking for the person. Only before the copier has acted
+    /// or left a question, and only when it is switched on.
+    pub fn await_login(&mut self) {
+        self.login_pending = self.other.enabled
+            && self.other.first_seen.is_none()
+            && self.other.left.is_none()
+            && self.confirm.left.is_none();
+    }
+
+    /// The login the lookup found, or `None` when it found none it can trust. It replaces
+    /// the login the copier was made with. Only the first answer after
+    /// [`Self::await_login`] counts.
+    pub fn learn_login(&mut self, login: Option<String>) {
+        if !self.login_pending {
+            return;
+        }
+        self.login_pending = false;
+        let allowed: Vec<String> = login.into_iter().collect();
+        self.other.allowed_folders.clone_from(&allowed);
+        self.confirm.allowed_folders = allowed;
+    }
+
+    /// Whether the login is still being looked up.
+    #[must_use]
+    pub fn awaits_login(&self) -> bool {
+        self.login_pending
     }
 
     /// The key to send now, if any. Call whenever the screen was read and on every idle
@@ -448,6 +481,9 @@ impl AccountCopier {
         person_typed: bool,
         modes: &TermModes,
     ) -> Option<&'static [u8]> {
+        if self.login_pending {
+            return None;
+        }
         let at = |stage| question.filter(|q| q.stage == stage);
         let other = at(AccountCopyStage::OtherAccount);
         if let Some(key) = self
@@ -473,7 +509,7 @@ impl AccountCopier {
     /// client has not redrawn yet. While it is, the session does not need a person.
     #[must_use]
     pub fn answering(&self, now: Instant) -> bool {
-        self.other.answering(now) || self.confirm.answering(now)
+        self.login_pending || self.other.answering(now) || self.confirm.answering(now)
     }
 
     /// Why a question was left for the person, if one was.
@@ -1457,6 +1493,55 @@ mod tests {
         let confirm = copy_question(ConfirmCopy, 0);
         assert_eq!(next_key(&mut fresh, &mut now, Some(&confirm)), None);
         assert_eq!(fresh.copied_at(), None);
+    }
+
+    #[test]
+    fn a_copier_waits_for_its_login_and_then_answers_only_for_it() {
+        use AccountCopyStage::OtherAccount;
+        let start = Instant::now();
+        let first = copy_question(OtherAccount, 0);
+        let mut now = start;
+        let mut copier = AccountCopier::new(true, None, start, Pace::default());
+        assert!(!copier.awaits_login());
+        copier.await_login();
+        assert!(copier.awaits_login());
+        // No key and no person needed while the lookup runs.
+        assert_eq!(next_key(&mut copier, &mut now, Some(&first)), None);
+        assert!(copier.answering(now));
+        assert_eq!(copier.left_to_person(), None);
+        copier.learn_login(Some("user@example.com".into()));
+        assert!(!copier.awaits_login());
+        // A later answer does not change the first.
+        copier.learn_login(None);
+        assert_eq!(
+            next_key(&mut copier, &mut now, Some(&first)),
+            Some(b"\x1b[B".as_slice())
+        );
+
+        // A lookup that found nothing to trust leaves the question to the person.
+        let mut now = start;
+        let mut unknown = AccountCopier::new(
+            true,
+            Some("user@example.com".into()),
+            start,
+            Pace::default(),
+        );
+        unknown.await_login();
+        unknown.learn_login(None);
+        assert_eq!(next_key(&mut unknown, &mut now, Some(&first)), None);
+        assert_eq!(unknown.left_to_person(), Some(LeftToPerson::OtherFolder));
+
+        // Switched off, it waits for nothing.
+        let mut off = AccountCopier::new(false, None, start, Pace::default());
+        off.await_login();
+        assert!(!off.awaits_login());
+        assert!(!off.answering(start));
+        // Nor once it has left a question to the person.
+        let mut now = start;
+        let mut left = AccountCopier::new(true, None, start, Pace::default());
+        assert_eq!(next_key(&mut left, &mut now, Some(&first)), None);
+        left.await_login();
+        assert!(!left.awaits_login());
     }
 
     #[test]
