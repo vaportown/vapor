@@ -171,7 +171,10 @@ pub struct Network {
     queue: BTreeMap<(Instant, u64), Packet>,
     counter: u64,
     tcp_tail: HashMap<(SocketAddr, SocketAddr), Instant>,
+    /// Packets refused by a NAT or the firewall, or lost by the link.
     pub dropped: u64,
+    /// Packets the link lost, a subset of `dropped`.
+    pub lost: u64,
 }
 
 impl Network {
@@ -186,6 +189,7 @@ impl Network {
             counter: 0,
             tcp_tail: HashMap::new(),
             dropped: 0,
+            lost: 0,
         }
     }
 
@@ -284,6 +288,7 @@ impl Network {
             Wire::Udp => {
                 if self.rng.random_bool(link.loss) {
                     self.dropped += 1;
+                    self.lost += 1;
                     return;
                 }
                 let jitter = if link.jitter.is_zero() {

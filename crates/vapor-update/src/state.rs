@@ -25,6 +25,10 @@ pub struct UpdateState {
     /// The last check's outcome, for `vapor update --check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_result: Option<String>,
+    /// The release the daemon last logged as available but not installed, so it says so
+    /// once per release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted: Option<String>,
 }
 
 impl UpdateState {
