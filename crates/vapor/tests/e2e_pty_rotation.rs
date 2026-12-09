@@ -522,7 +522,7 @@ mod unix_e2e {
                     told_events.lock().unwrap().push("handoff".to_string());
                 }
             })
-            .with_spawn_callback(move |pid, _, account| {
+            .with_spawn_callback(move |pid, _, account, _| {
                 assert_eq!(pid, std::process::id(), "the wrapper reports its own pid");
                 told_spawns
                     .lock()

@@ -534,6 +534,47 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+impl TaskRecord {
+    /// The Claude conversation this session ran when it was lost, if it can be resumed:
+    /// its wrapper vanished (a crash, a reboot, a killed process), or a resume of it never
+    /// started, rather than it exiting or being closed; and its conversation id is known.
+    pub fn resumable_conversation(&self) -> Option<&str> {
+        if self.state != TaskState::Failed || self.provider != ProviderKind::Claude {
+            return None;
+        }
+        if !self.facets.contains_key(LOST_FACET) {
+            return None;
+        }
+        self.facets
+            .get(NATIVE_SESSION_FACET)?
+            .get("id")?
+            .as_str()
+            .filter(|id| is_conversation_id(id))
+    }
+
+    /// The account the resumable conversation was last written under: the one recorded
+    /// with it, which a switch still waiting for its replacement has not changed yet.
+    pub fn conversation_account(&self) -> Option<AccountId> {
+        self.facets
+            .get(NATIVE_SESSION_FACET)
+            .and_then(|f| f.get("account_id"))
+            .and_then(|a| a.as_str())
+            .map(|a| AccountId(a.to_owned()))
+            .or_else(|| self.account_id.clone())
+    }
+}
+
+/// Whether `id` has the shape of a Claude conversation id: a UUID, 8-4-4-4-12 hex digits.
+/// Nothing else is taken for one, so no stray word or flag can name a file to resume.
+pub fn is_conversation_id(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The facet a session record carries while `vapord` lands its pull request.
 pub const LANDING_FACET: &str = "vapor.landing";
 
@@ -703,6 +744,26 @@ pub struct DispatchRequest {
     pub host_id: Option<HostId>,
 }
 
+/// The facet holding a session's native conversation: `{"provider", "id", "account_id"}`.
+/// The wrapper reports it at each launch; it names the conversation to resume.
+pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
+
+/// The facet of a session whose wrapper vanished without reporting an exit, or whose
+/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed.
+pub const LOST_FACET: &str = "vapor.lost";
+
+/// The facet of a session record launched to resume another: `{"from", "id",
+/// "account_id"}`. Its wrapper resumes conversation `id`, last run on `account_id`,
+/// instead of typing a prompt.
+pub const RESUME_FACET: &str = "vapor.resume";
+
+/// Response payload for `POST /v1/tasks/{id}/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeTaskResponse {
+    /// The new session record that resumes the conversation.
+    pub task: TaskRecord,
+}
+
 /// Response payload for `POST /v1/dispatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchResponse {
@@ -727,6 +788,10 @@ pub struct AdoptSessionRequest {
     pub rex_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex_block: Option<String>,
+    /// The client's own conversation id (Claude's `--session-id`), when the wrapper knows
+    /// it. With it, a session lost to a crash or reboot can be resumed where it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/tasks/{id}/attach`.
@@ -741,6 +806,10 @@ pub struct AttachTaskRequest {
     pub account_id: AccountId,
     #[serde(default)]
     pub rex_block: Option<String>,
+    /// The client's own conversation id (Claude's `--session-id`), when the wrapper knows
+    /// it. With it, a session lost to a crash or reboot can be resumed where it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 /// Response payload for `POST /v1/tasks/{id}/focus`.

@@ -243,6 +243,7 @@ impl World {
     async fn session(&self, wrapper: &str) -> String {
         self.state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: Some(self.state.host_id().clone()),
                 session_id: SessionId(wrapper.into()),
