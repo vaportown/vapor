@@ -3768,6 +3768,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some("This account's reset is managed by Diocles".into()),
+                reason_code: None,
                 claim_url: None,
                 source: "diocles".into(),
             });
@@ -3841,6 +3842,7 @@ impl DaemonState {
                     provider: account.provider,
                     status: claim.status,
                     reason: claim.reason,
+                    reason_code: claim.reason_code,
                     claim_url: None,
                     source: "native:codex".to_string(),
                 })
@@ -3850,6 +3852,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some(err),
+                reason_code: None,
                 claim_url: None,
                 source: "native:codex".to_string(),
             }),
@@ -3884,6 +3887,7 @@ impl DaemonState {
                 provider: inferred_provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some(format!("account '{}' not found", account_id.0)),
+                reason_code: None,
                 claim_url: None,
                 source: "none".to_string(),
             });
@@ -3939,6 +3943,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: resp.status,
                         reason: resp.reason,
+                        reason_code: None,
                         claim_url: resp.claim_url,
                         source: format!("plugin:{resolved_name}"),
                     });
@@ -3949,6 +3954,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: ClaimResetStatus::NotClaimed,
                         reason: Some(err),
+                        reason_code: None,
                         claim_url: None,
                         source: format!("plugin:{plugin_name}"),
                     });
@@ -4000,6 +4006,7 @@ impl DaemonState {
                     reason: Some(
                         "Verify this profile's Claude sign-in before claiming its reset.".into(),
                     ),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:claude-browser".into(),
                 });
@@ -4052,6 +4059,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: outcome.status,
                 reason: outcome.reason,
+                reason_code: None,
                 claim_url: outcome.claim_url,
                 source: "native:claude-browser".to_string(),
             });
@@ -4065,6 +4073,7 @@ impl DaemonState {
                 "no claim_reset handler configured for provider '{}'",
                 account.provider.as_str()
             )),
+            reason_code: None,
             claim_url: None,
             source: "none".to_string(),
         })

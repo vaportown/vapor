@@ -1221,12 +1221,16 @@ impl VaporClient {
     }
 
     /// Requests an earned-reset claim that a person asked for, with
-    /// `vapor harness claim-reset`.
+    /// `vapor harness claim-reset`. Inside a session (`VAPOR_SESSION_ID` set) the claim
+    /// names the session instead and counts as unattended: this marks a person's request
+    /// so a repeated automatic claim is refused; it does not authenticate the person.
     pub async fn claim_reset_by_person(
         &self,
         account_id: &AccountId,
     ) -> Result<ClaimResetResponse, String> {
-        self.claim_reset_as(account_id, "?by=person").await
+        let session = std::env::var(crate::swap::SESSION_ID_ENV).ok();
+        self.claim_reset_as(account_id, &person_claim_query(session.as_deref()))
+            .await
     }
 
     async fn claim_reset_as(
@@ -2097,6 +2101,7 @@ impl VaporClient {
             provider,
             status: ClaimResetStatus::Unavailable,
             reason: Some("vapord daemon not reachable".to_string()),
+            reason_code: None,
             claim_url: None,
             source: "local".to_string(),
         }
@@ -2441,6 +2446,15 @@ async fn exchange_https(
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+}
+
+/// The query of a claim a person asked for: `by=person`, unless it is asked from inside
+/// the session `session`, which it names instead.
+fn person_claim_query(session: Option<&str>) -> String {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(session) => format!("?session={}", encode_path_segment(session)),
+        None => "?by=person".to_string(),
+    }
 }
 
 fn build_http_request(
@@ -2788,6 +2802,13 @@ mod tests {
     use vapor_proto::{
         AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
     };
+
+    #[test]
+    fn a_claim_asked_from_inside_a_session_names_it_and_carries_no_person_mark() {
+        assert_eq!(person_claim_query(None), "?by=person");
+        assert_eq!(person_claim_query(Some(" ")), "?by=person");
+        assert_eq!(person_claim_query(Some("s-1")), "?session=s-1");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3387,6 +3408,7 @@ exit 1
                         provider: ProviderKind::Codex,
                         status: ClaimResetStatus::Restored,
                         reason: None,
+                        reason_code: None,
                         claim_url: None,
                         source: "person".into(),
                     };
@@ -3397,6 +3419,7 @@ exit 1
                         provider: ProviderKind::Codex,
                         status: ClaimResetStatus::Restored,
                         reason: Some("redeemed earned reset".into()),
+                        reason_code: None,
                         claim_url: None,
                         source: "native:codex".into(),
                     };

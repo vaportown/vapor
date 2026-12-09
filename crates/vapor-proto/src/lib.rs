@@ -887,6 +887,18 @@ pub enum ClaimResetStatus {
     Unavailable,
 }
 
+/// Why a claim for an earned reset redeemed nothing, for a client to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimResetReason {
+    /// An unattended claim: a credit was redeemed for this account's limit window already,
+    /// and the window has not reset.
+    SpentOnThisWindow,
+    /// A reason this version does not know.
+    #[serde(other)]
+    Other,
+}
+
 /// Response returned by `POST /v1/accounts/{id}/claim-reset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimResetResponse {
@@ -894,6 +906,10 @@ pub struct ClaimResetResponse {
     pub provider: ProviderKind,
     pub status: ClaimResetStatus,
     pub reason: Option<String>,
+    /// Why nothing was claimed, when a client is meant to act on it. Absent from older
+    /// daemons and for any other reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<ClaimResetReason>,
     pub claim_url: Option<String>,
     /// Name of the handler that served the request (e.g., `"native:codex"` or `"plugin:claude-reset"`).
     pub source: String,
@@ -1907,6 +1923,7 @@ mod tests {
             provider: ProviderKind::Codex,
             status: ClaimResetStatus::Restored,
             reason: Some("redeemed earned reset credit".to_string()),
+            reason_code: None,
             claim_url: None,
             source: "native:codex".to_string(),
         };
