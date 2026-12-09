@@ -6,9 +6,10 @@
 //! running unconfined.
 //!
 //! Every profile reads only the helper's own folder and the system's libraries and writes
-//! only the one writable folder it is given (if any). No profile lets the helper fork: it
-//! cannot start a second process. It may replace itself by `exec` with a program it can
-//! read, and that program runs under the same confinement.
+//! only the one writable folder it is given (if any). No profile lets the helper fork, so
+//! it cannot run a second process beside itself. It can replace itself by `exec`
+//! with any program it can read (on Linux that includes a file it wrote in its writable
+//! folder); the new program keeps the same confinement and cannot widen it.
 //! [`Profile::NoNetwork`] opens no socket. [`Profile::NetworkClient`] may connect out over
 //! TCP and UDP but may not bind or listen; it is refused until CI has qualified it
 //! ([`NETWORK_CLIENT_QUALIFIED`]).
@@ -23,8 +24,20 @@ use std::path::{Path, PathBuf};
 
 /// Whether [`Profile::NetworkClient`] may be used. It stays off until a CI qualification
 /// shows, on each platform, that a helper under it cannot bind, listen, write outside its
-/// folder, or start a process; until then [`Confinement::new`] refuses it.
+/// folder, or start a second process; until then [`Confinement::new`] and
+/// [`exec_confined`] both refuse it.
 pub const NETWORK_CLIENT_QUALIFIED: bool = false;
+
+/// The error for a profile that is not qualified yet.
+const NOT_QUALIFIED: &str = "the network_client sandbox profile is not qualified yet";
+
+/// Refuses a profile whose switch is off.
+fn qualified(profile: Profile) -> Result<(), String> {
+    if profile == Profile::NetworkClient && !NETWORK_CLIENT_QUALIFIED {
+        return Err(NOT_QUALIFIED.into());
+    }
+    Ok(())
+}
 
 /// What a confined helper may do beyond reading its folder and writing its writable one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +58,7 @@ impl Profile {
     }
 }
 
-/// Where a confined helper may read and write, checked when it is made.
+/// Where a confined helper may read and write, verified when it is made.
 #[derive(Clone, Debug)]
 pub struct Confinement {
     profile: Profile,
@@ -56,14 +69,12 @@ pub struct Confinement {
 impl Confinement {
     /// A confinement under `profile` that reads `root` and writes only `writable`.
     ///
-    /// `root` must be an absolute path to an existing folder other than `/`; it is
+    /// `root` must be an absolute path to a folder, other than `/`, that exists; it is
     /// resolved, so `/usr/..` is refused as `/`. `writable`, when given, must be an
-    /// existing folder strictly inside the resolved root. A profile that is not
-    /// qualified on this platform is refused.
+    /// absolute path to a folder that exists strictly inside the resolved root. A profile
+    /// that is not qualified yet is refused.
     pub fn new(profile: Profile, root: &Path, writable: Option<&Path>) -> Result<Self, String> {
-        if profile == Profile::NetworkClient && !NETWORK_CLIENT_QUALIFIED {
-            return Err("the network_client sandbox profile is not qualified yet".into());
-        }
+        qualified(profile)?;
         if !root.is_absolute() {
             return Err("sandbox needs an absolute folder".into());
         }
@@ -74,6 +85,9 @@ impl Confinement {
         let writable = match writable {
             None => None,
             Some(dir) => {
+                if !dir.is_absolute() {
+                    return Err("the sandbox's writable folder must be an absolute path".into());
+                }
                 let dir = std::fs::canonicalize(dir)
                     .map_err(|e| format!("sandbox writable folder: {e}"))?;
                 if !dir.is_dir() || dir == root || !dir.starts_with(&root) {
@@ -111,6 +125,8 @@ pub fn exec_confined(
     program: &str,
     args: &[String],
 ) -> Result<Infallible, String> {
+    // Refused when the confinement was made, and again here before anything is changed.
+    qualified(confinement.profile)?;
     platform::exec(confinement, program, args)
 }
 
@@ -591,6 +607,8 @@ mod tests {
             root.join("missing"),
             root.join("file"),
             PathBuf::from("/"),
+            // Relative: it would be read against whatever the current folder is.
+            PathBuf::from("data"),
         ];
         for writable in &refused {
             let made = Confinement::new(Profile::NoNetwork, &root, Some(writable));
@@ -618,13 +636,51 @@ mod tests {
         if NETWORK_CLIENT_QUALIFIED {
             assert!(made.is_ok());
         } else {
-            assert_eq!(
-                made.unwrap_err(),
-                "the network_client sandbox profile is not qualified yet"
-            );
+            assert_eq!(made.unwrap_err(), NOT_QUALIFIED);
         }
         assert_eq!(Profile::NoNetwork.as_str(), "no_network");
         assert_eq!(Profile::NetworkClient.as_str(), "network_client");
+    }
+
+    /// Runs `exec_confined` in a child copy of this test binary, never in the test process:
+    /// if the guard ever let the program start, only the child would be replaced, and its
+    /// exit status would fail this test.
+    #[test]
+    fn exec_confined_refuses_an_unqualified_profile_in_a_child_before_anything_runs() {
+        const CHILD: &str = "VAPOR_OS_EXEC_CONFINED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Built directly, past the constructor's own refusal.
+            let confinement = Confinement {
+                profile: Profile::NetworkClient,
+                root: std::env::temp_dir(),
+                writable: None,
+            };
+            let args = ["-c".to_string(), "exit 7".to_string()];
+            let refused = exec_confined(&confinement, "/bin/sh", &args);
+            std::process::exit(match refused {
+                Err(e) if e == NOT_QUALIFIED => 0,
+                _ => 1,
+            });
+        }
+        if NETWORK_CLIENT_QUALIFIED {
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::exec_confined_refuses_an_unqualified_profile_in_a_child_before_anything_runs",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[cfg(all(

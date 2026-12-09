@@ -4,8 +4,12 @@
 A platform conditional is a `cfg(...)`, `cfg!(...)`, or `cfg_attr(...)` under crates/
 whose parenthesised body, however many lines it spans, names `unix`, `windows`,
 `target_os`, `target_family`, `target_env`, or `target_vendor`, or names a cfg alias a
-build script of the same crate sets with `rustc-cfg=`. Each such `rustc-cfg=` line counts
-too. Files in crates/vapor-os and in any `tests/` folder are not counted.
+build script of the same crate sets with `rustc-cfg=`. Each `rustc-cfg` a build script
+prints counts too, and so does each `CARGO_CFG_` variable naming the platform that it
+reads. A body ends at its balancing parenthesis or, when a parenthesis inside a string
+leaves it open, at the first `;`, brace, or bracket, so one stray `cfg(` cannot hide the
+conditionals after it. Files in crates/vapor-os and in a crate's own `tests/` folder
+(its integration tests) are not counted.
 scripts/platform-ledger.json holds the count for every other file that has one.
 
 The check fails when a file's count rises, when a file the ledger does not name gains one,
@@ -25,6 +29,10 @@ import sys
 PLATFORM = r"unix|windows|target_os|target_family|target_env|target_vendor"
 OPEN = re.compile(r"\bcfg(?:_attr)?\s*(?:!\s*)?\(")
 ALIAS = re.compile(r"rustc-cfg=([A-Za-z_][A-Za-z0-9_]*)")
+SETS_CFG = re.compile(r"rustc-cfg")
+READS_CFG = re.compile(r"\bCARGO_CFG_(?:UNIX|WINDOWS|TARGET_(?:OS|FAMILY|ENV|VENDOR))\b")
+# A cfg predicate never holds these; reaching one means the body was never closed.
+OUTSIDE = set(";{}[]")
 LEDGER = "scripts/platform-ledger.json"
 DESCRIPTION = (
     "Platform conditionals per file outside crates/vapor-os and tests/ folders. "
@@ -35,17 +43,17 @@ DESCRIPTION = (
 
 def counted(name):
     parts = name.split("/")
-    return parts[0] == "crates" and parts[1:2] != ["vapor-os"] and "tests" not in parts[:-1]
+    return parts[0] == "crates" and parts[1:2] != ["vapor-os"] and parts[2:3] != ["tests"]
 
 
 def bodies(text):
-    """Each cfg's parenthesised body, across lines; a cfg inside a counted one is skipped."""
+    """Each cfg's parenthesised body, across lines; a cfg inside a closed one is skipped."""
     end = 0
     for match in OPEN.finditer(text):
         if match.start() < end:
             continue
         depth, i = 0, match.end() - 1
-        while i < len(text):
+        while i < len(text) and text[i] not in OUTSIDE:
             if text[i] == "(":
                 depth += 1
             elif text[i] == ")":
@@ -53,14 +61,17 @@ def bodies(text):
                 if depth == 0:
                     break
             i += 1
-        end = i + 1
+        # Only a closed body hides the cfgs inside it.
+        if i < len(text) and text[i] == ")":
+            end = i + 1
         yield text[match.end() : i]
 
 
 def conditionals(text, aliases):
     words = PLATFORM + "".join("|" + re.escape(a) for a in sorted(aliases))
     platform = re.compile(rf"\b(?:{words})\b")
-    return sum(1 for body in bodies(text) if platform.search(body)) + len(ALIAS.findall(text))
+    found = sum(1 for body in bodies(text) if platform.search(body))
+    return found + len(SETS_CFG.findall(text)) + len(READS_CFG.findall(text))
 
 
 def counts(root):

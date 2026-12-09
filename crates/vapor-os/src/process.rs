@@ -569,6 +569,17 @@ mod tests {
         };
         assert_eq!(waited, 0, "{}", io::Error::last_os_error());
         assert_eq!(is_alive(pid), Some(true), "a zombie still answers kill(0)");
+        #[cfg(target_os = "linux")]
+        {
+            // The shape that once read as unmeasured: state Z and no resident set line.
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            assert!(
+                status.lines().any(|l| l.starts_with("State:\tZ")),
+                "{status}"
+            );
+            assert_eq!(footprint_bytes(pid), None);
+            assert_eq!(sample(pid), Sample::Ended);
+        }
         let limits = Limits {
             memory_bytes: 1,
             wall: Duration::from_secs(3600),

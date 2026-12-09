@@ -47,10 +47,10 @@ FILES = {
     "crates/a/src/lib.rs": '#[cfg(unix)]\nfn a() {}\n#[cfg(not(target_os = "macos"))]\nfn b() {}\n#[cfg(test)]\nmod t {}\n',
     "crates/a/Cargo.toml": "[target.'cfg(target_os = \"linux\")'.dependencies]\n",
     "crates/b/src/main.rs": 'let mac = cfg!(target_os = "macos");\n#[cfg_attr(windows, allow(x))]\n',
-    # Not counted: the platform crate, integration tests, and text outside crates/.
+    # Not counted: the platform crate, a crate's integration tests, and text outside crates/.
     "crates/vapor-os/src/lib.rs": "#[cfg(unix)]\n#[cfg(windows)]\n",
     "crates/a/tests/it.rs": "#[cfg(unix)]\n",
-    "crates/a/src/tests/inner.rs": "#[cfg(unix)]\n",
+    "crates/a/tests/deep/it.rs": "#[cfg(unix)]\n",
     "docs/x.md": "#[cfg(unix)]\n",
 }
 EXACT = {"crates/a/src/lib.rs": 2, "crates/a/Cargo.toml": 1, "crates/b/src/main.rs": 2}
@@ -84,6 +84,27 @@ done, written = run({**FILES, **ESCAPES}, None, "--update")
 assert written == {**EXACT, "crates/d/src/split.rs": 1, "crates/d/src/vendor.rs": 1, "crates/d/src/macro.rs": 1,
                    "crates/d/build.rs": 1, "crates/d/src/alias.rs": 2}, written
 print("catches: a cfg split over lines, target_vendor, cfg! over two lines, and a build-script alias")
+
+# Every other shape the count must see, each as a new file the ledger does not name.
+SHAPES = {
+    "crates/e/src/env.rs": ('#[cfg(target_env = "musl")]\nfn a() {}\n', 1),
+    "crates/e/src/not.rs": ("#[cfg(not(windows))]\nfn a() {}\n", 1),
+    "crates/e/src/attr.rs": ('#[cfg_attr(\n    target_os = "linux",\n    path = "linux.rs"\n)]\nmod imp;\n', 1),
+    "crates/e/src/family.rs": ('#[cfg(any(target_family = "wasm", test))]\nfn a() {}\n', 1),
+    "crates/e/src/spaced.rs": ("let u = cfg ! ( unix );\n", 1),
+    # A cfg( left open inside a string must not hide the conditionals after it.
+    "crates/e/src/open.rs": ('let s = "cfg(";\n#[cfg(unix)]\nfn a() {}\n#[cfg(windows)]\nfn b() {}\n', 2),
+    # A module folder named tests/ inside src/ is part of the crate's own code.
+    "crates/e/src/tests/inner.rs": ("#[cfg(unix)]\nfn a() {}\n", 1),
+    # A build script that sets a cfg it builds the name of, or reads the target.
+    "crates/e/build.rs": ('fn main() {\n    let name = "mac";\n    println!("cargo::rustc-cfg={name}");\n'
+                          '    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {}\n}\n', 2),
+}
+for name, (body, n) in SHAPES.items():
+    done, _ = run({**FILES, name: body}, EXACT)
+    assert done.returncode == 1 and f"{name}: {n} platform conditionals, the ledger allows 0" in done.stderr, (name, done.stderr)
+print("catches: target_env, not(windows), a multi-line cfg_attr, target_family, cfg ! ( ), a cfg( left open in a string, "
+      "src/tests/, and a build script's computed rustc-cfg and CARGO_CFG_TARGET_OS")
 
 done, _ = run(FILES, {**EXACT, "crates/a/src/lib.rs": 3, "crates/gone.rs": 1})
 assert done.returncode == 1 and "crates/a/src/lib.rs: the ledger says 3, the code has 2" in done.stderr, done.stderr
