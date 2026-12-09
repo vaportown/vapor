@@ -33,7 +33,7 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 ### 4. Sync and devices
 
-`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, and `GroupMerge.tla` model the sync merge, clock skew, a host's own record, removal, and the group fork merge. `tamarin/join.spthy` and `tamarin/group.spthy` prove the device join and the group chain against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
+`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, and `GroupChain.tla` model the sync merge, clock skew and its repair, a host's own record, the removal freeze and re-judging, and the device group as a chain with its re-founding. `tamarin/join.spthy` and `tamarin/group.spthy` prove the device join and the group chain against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
 
 ## Running locally
 
@@ -63,4 +63,4 @@ bash specs/check.sh
 
 ## Running in CI
 
-When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in two jobs: `TLA_SET=main` for every configuration but one, and `TLA_SET=group` for the group fork rule at four versions. The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, and `mutants`.
+When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in four jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job each for the heavy sets `group` (the chain with a relay that follows its rules), `liar` (the chain with a lying relay), and `removal` (the removal freeze and re-judging). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, and `mutants`.

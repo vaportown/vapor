@@ -23,6 +23,16 @@
  * relay turns the flag off before it accepts anything from a released client
  * that signs in; new builds then stop bounding and apply what they held.
  *
+ * A new build learns the flag from the relay's deltas (`view`). With
+ * `FlagFirst` (the rule) the relay puts a flag change at the head of every
+ * new build's next delta, so the device applies it before anything after
+ * it; the mutant lets a delta arrive before the flag change.
+ *
+ * On `clock_ahead` a new build lowers its persisted clock to the larger of
+ * the relay's time and the highest stamp it holds that the relay accepted,
+ * so its next write is stamped one past that (`Lower`, the rule; the mutant
+ * keeps the clock, which only rises).
+ *
  * Abstracted away: the counter and device parts of a stamp (a stamp is one
  * integer; equal stamps break by device number), more than one field, and the
  * repair stamp (ClockRepair.tla). A wrong wall clock is a jump of a persisted
@@ -42,6 +52,8 @@ CONSTANTS
     MaxWrites,         \* Writes in one behaviour
     Absent,            \* Released devices signed out at the start
     FlagOffOnSignIn,   \* A released sign-in turns the flag off
+    FlagFirst,         \* A flag change heads the next delta
+    Lower,             \* clock_ahead lowers the persisted clock
     Tie                \* Equal stamps: "device" number breaks the tie (the
                        \* rule), or the "incoming" write wins (a mutant)
 
@@ -59,9 +71,13 @@ VARIABLES
     answers,  \* Relay answers to pushes: <<device, answer>>
     nextId,
     present,  \* Devices signed in
-    offs      \* TRUE once a sign-in has turned the flag off
+    offs,     \* TRUE once a sign-in has turned the flag off
+    view,     \* [NewBuilds -> BOOLEAN] the flag as each new build applied it
+    ahead,    \* [Devices -> Nat] clock_ahead answers since the last accepted write
+    early     \* a new build took a released device's write before the flag's removal
 
-vars == <<now, pc, flag, items, recv, held, win, jumped, answers, nextId, present, offs>>
+vars == <<now, pc, flag, items, recv, held, win, jumped, answers, nextId, present, offs,
+          view, ahead, early>>
 
 Max(a, b) == IF a >= b THEN a ELSE b
 Min(a, b) == IF a <= b THEN a ELSE b
@@ -69,7 +85,7 @@ Item(i) == CHOOSE it \in items : it.id = i
 Ids == {it.id : it \in items}
 
 \* Does this device hold and bound adoption at this point?
-Bounded(d) == d \in NewBuilds /\ (Mode = "always" \/ flag)
+Bounded(d) == d \in NewBuilds /\ (Mode = "always" \/ view[d])
 
 Beats(a, b) == \/ b = 0
                \/ Item(a).h > Item(b).h
@@ -92,11 +108,15 @@ Init ==
     /\ nextId = 1
     /\ present = Devices \ Absent
     /\ offs = FALSE
+    /\ view = [d \in NewBuilds |-> FALSE]
+    /\ ahead = [d \in Devices |-> 0]
+    /\ early = FALSE
 
 Tick ==
     /\ now < MaxNow
     /\ now' = now + 1
-    /\ UNCHANGED <<pc, flag, items, recv, held, win, jumped, answers, nextId, present, offs>>
+    /\ UNCHANGED <<pc, flag, items, recv, held, win, jumped, answers, nextId, present, offs,
+                   view, ahead, early>>
 
 \* A device writes the field. The relay refuses a new build's stamp past the
 \* bound only with the flag on, and tells the device; a released push is
@@ -107,14 +127,21 @@ WriteIn(d) ==
         it == [id |-> nextId, w |-> d, h |-> h, rt |-> now, seen |-> SeenMax(d)]
     IN /\ nextId <= MaxWrites
        /\ nextId' = nextId + 1
-       /\ pc' = [pc EXCEPT ![d] = h]
+       \* Refused: the clock goes back to the larger of the relay's time and
+       \* the highest accepted stamp the device holds.
+       /\ pc' = [pc EXCEPT ![d] =
+                    IF refused /\ Lower THEN Max(now, SeenMax(d)) ELSE h]
+       \* A refusal at the edge excluded from ClockRecovers is not counted.
+       /\ ahead' = [ahead EXCEPT ![d] =
+                       IF ~refused THEN 0
+                       ELSE IF SeenMax(d) >= now + Bound THEN @ ELSE @ + 1]
        /\ answers' = answers \cup {<<d, IF refused THEN "clock_ahead" ELSE "ok">>}
        /\ IF refused
           THEN UNCHANGED <<items, recv, win>>
           ELSE /\ items' = items \cup {it}
                /\ recv' = [recv EXCEPT ![d] = @ \cup {it.id}]
                /\ win' = [win EXCEPT ![d] = it.id]
-       /\ UNCHANGED <<now, flag, held, jumped, present, offs>>
+       /\ UNCHANGED <<now, flag, held, jumped, present, offs, view, early>>
 
 Write(d) ==
     /\ d \in present
@@ -125,15 +152,35 @@ Apply(d, i) ==
     /\ pc' = [pc EXCEPT ![d] =
                  Max(@, IF Bounded(d) THEN Min(Item(i).h, now + Bound) ELSE Item(i).h)]
 
+\* With FlagFirst a new build applies the flag as the relay has it before
+\* the item; otherwise it keeps the view it last applied.
+ViewAt(d) == IF FlagFirst THEN flag ELSE view[d]
+BoundedAt(d) == d \in NewBuilds /\ (Mode = "always" \/ ViewAt(d))
+
+ApplyAt(d, i) ==
+    /\ win' = [win EXCEPT ![d] = IF Beats(i, win[d]) THEN i ELSE win[d]]
+    /\ pc' = [pc EXCEPT ![d] =
+                 Max(@, IF BoundedAt(d) THEN Min(Item(i).h, now + Bound) ELSE Item(i).h)]
+
 Deliver(d, i) ==
     /\ d \in present /\ i \in Ids /\ i \notin recv[d]
     /\ recv' = [recv EXCEPT ![d] = @ \cup {i}]
-    /\ IF Bounded(d) /\ Item(i).h > Item(i).rt + Bound
+    /\ view' = IF d \in NewBuilds THEN [view EXCEPT ![d] = ViewAt(d)] ELSE view
+    /\ early' = (early \/ (d \in NewBuilds /\ Item(i).w \in Released
+                          /\ ViewAt(d) /\ ~flag))
+    /\ IF BoundedAt(d) /\ Item(i).h > Item(i).rt + Bound
        THEN /\ held' = [held EXCEPT ![d] = @ \cup {i}]
             /\ UNCHANGED <<win, pc>>
-       ELSE /\ Apply(d, i)
+       ELSE /\ ApplyAt(d, i)
             /\ UNCHANGED held
-    /\ UNCHANGED <<now, flag, items, jumped, answers, nextId, present, offs>>
+    /\ UNCHANGED <<now, flag, items, jumped, answers, nextId, present, offs, ahead>>
+
+\* A new build applies the flag change from its next delta.
+Learn(d) ==
+    /\ d \in NewBuilds /\ view[d] # flag
+    /\ view' = [view EXCEPT ![d] = flag]
+    /\ UNCHANGED <<now, pc, flag, items, recv, held, win, jumped, answers, nextId,
+                   present, offs, ahead, early>>
 
 \* A held change is applied once the relay's clock reaches its stamp less the
 \* bound, or as soon as the device stops bounding (flag off).
@@ -142,7 +189,8 @@ Unhold(d, i) ==
     /\ (Item(i).h <= now + Bound \/ ~Bounded(d))
     /\ held' = [held EXCEPT ![d] = @ \ {i}]
     /\ Apply(d, i)
-    /\ UNCHANGED <<now, flag, items, recv, jumped, answers, nextId, present, offs>>
+    /\ UNCHANGED <<now, flag, items, recv, jumped, answers, nextId, present, offs,
+                   view, ahead, early>>
 
 EnableFlag ==
     /\ Mode = "flag" /\ ~flag
@@ -151,7 +199,8 @@ EnableFlag ==
     /\ \A it \in items : it.h <= it.rt + Bound
     /\ FlagNeedsAllNew => Released \cap present = {}
     /\ flag' = TRUE
-    /\ UNCHANGED <<now, pc, items, recv, held, win, jumped, answers, nextId, present, offs>>
+    /\ UNCHANGED <<now, pc, items, recv, held, win, jumped, answers, nextId, present, offs,
+                   view, ahead, early>>
 
 \* A released client signs in. The relay sees its build before it accepts
 \* anything from it.
@@ -161,17 +210,20 @@ SignIn(d) ==
     /\ IF FlagOffOnSignIn /\ flag
        THEN flag' = FALSE /\ offs' = TRUE
        ELSE UNCHANGED <<flag, offs>>
-    /\ UNCHANGED <<now, pc, items, recv, held, win, jumped, answers, nextId>>
+    /\ UNCHANGED <<now, pc, items, recv, held, win, jumped, answers, nextId,
+                   view, ahead, early>>
 
 Jump(d) ==
     /\ d \notin jumped /\ pc[d] < Far
     /\ jumped' = jumped \cup {d}
     /\ pc' = [pc EXCEPT ![d] = Far]
-    /\ UNCHANGED <<now, flag, items, recv, held, win, answers, nextId, present, offs>>
+    /\ ahead' = [ahead EXCEPT ![d] = 0]
+    /\ UNCHANGED <<now, flag, items, recv, held, win, answers, nextId, present, offs,
+                   view, early>>
 
 Next ==
     \/ Tick \/ EnableFlag
-    \/ \E d \in Devices : Write(d) \/ Jump(d) \/ SignIn(d)
+    \/ \E d \in Devices : Write(d) \/ Jump(d) \/ SignIn(d) \/ Learn(d)
     \/ \E d \in Devices, i \in 1..MaxWrites : Deliver(d, i) \/ Unhold(d, i)
 
 Spec == Init /\ [][Next]_vars
@@ -191,11 +243,16 @@ Converge ==
 LaterEditWins ==
     \A it \in items : it.h > it.seen
 
-\* Under the flag nothing is ever held: the relay refuses a new build's stamp
-\* past the bound, and the dry run excludes stored stamps past it, so the
-\* hold is a second line that never fires. A positive check in the flag
-\* configurations; ClockSkewAlways reaches a hold.
-NeverHeld == \A d \in Devices : held[d] = {}
+\* When a released device returns, no new build takes a write it pushes
+\* before applying the flag's removal.
+FlagOffFirst == ~early
+
+\* A new build whose clock jumped has its next write accepted after one
+\* clock_ahead answer. Excluded: the highest accepted stamp it holds sits at
+\* the bound itself. A stamp here is one integer with no counter part, so
+\* "one past" that stamp leaves the bound; a real stamp's counter carries
+\* within the millisecond (2.1), which this model does not represent.
+ClockRecovers == \A d \in NewBuilds \cap jumped : ahead[d] <= 1
 
 \* Witnesses, expected to fail in the passing configurations.
 NeverFlagOn == ~flag

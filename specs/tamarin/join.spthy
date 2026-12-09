@@ -11,8 +11,8 @@ begin
  *    N -> A : C = h(<'commit', pkN, rN>)
  *    A -> N : pkA, rA, head
  *    N -> A : pkN, rN                      A checks C
- *    both show the short code short(code(pkN, pkA, rN, rA, head)); a person
- *    confirms on both screens when the short codes match
+ *    A shows the short code short(code(pkN, pkA, rN, rA, head)); the person
+ *    types it on N, which goes on only if it equals the code N computed
  *    A -> N : sign(<'add', pkN, head>, A), seal(k, pkN)
  *
  *  QR mode: A shows pkA, rA, head in a QR code that N scans (a channel the
@@ -36,6 +36,13 @@ begin
  * the order of the messages leaves the relay no input to search over: delete
  * the commitment check, or the MAC check in QR mode, and a lemma fails
  * (check.sh runs both mutants and requires the failure).
+ *
+ * The duties that the 2^-20 bound per attempt rests on, where they are
+ * symbolic: each device runs one join session at a time, a new one ending
+ * the old (restrictions One_session_A and One_session_N); a session that
+ * shows a code and is not confirmed aborts and never shows a second code for
+ * the same nonces (each session's check runs once, then ends). The
+ * transcript hash, nonce length, and rate limits are not symbolic.
  */
 
 builtins: hashing, signing, asymmetric-encryption
@@ -90,8 +97,8 @@ rule A_check:
   --[ Eq(C, h(<'commit', pkN, rN>)), AShows($A, sid, s), Got(<pkN, rN>) ]->
     [ AShow($A, sid, ltkA, head, epk, pkN, s) ]
 
-/* The person looks at both screens and confirms on each only if the short
-   codes match. */
+/* The person reads the code on A and types it on N; N goes on only if it
+   equals its own, and the person then confirms on A. */
 rule Person_confirms_code:
     [ AShow($A, sA, ltkA, head, epk, pkN, s), NShow($N, sN, ltkN, pkA, headN, s) ]
   --[ ConfirmA($A, sA, pkN), ConfirmN($N, sN, pkA) ]->
@@ -100,7 +107,7 @@ rule Person_confirms_code:
 rule A_add:
     let v = <'add', pkN, head> in
     [ AConfirmed($A, m, sA, ltkA, head, epk, pkN), Fr(~ek) ]
-  --[ Added($A, sA, pkN, head), Sealed(~ek, pkN), AddedIn(m),
+  --[ Added($A, sA, pkN, head), Sealed(~ek, pkN), AddedIn(m), AEnd($A, sA),
       Msg(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]->
     [ Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]
 
@@ -108,6 +115,7 @@ rule N_accept:
     let v = <'add', pk(ltkN), head> in
     [ NConfirmed($N, m, sN, ltkN, pkA, head), In(<v, sig, aenc(epk, pk(ltkN))>) ]
   --[ Eq(verify(sig, v, pkA), true), Joined($N, sN, pk(ltkN), pkA, head), JoinedIn(m),
+      NEnd($N, sN),
       GotKey($N, epk), Got(<v, sig, aenc(epk, pk(ltkN))>) ]->
     [ ]
 
@@ -138,6 +146,29 @@ rule Person_confirms_qr:
     [ AQrShow($A, sA, ltkA, head, epk, pkN, rA), NQrShow($N, sN, ltkN, pkA, headN, rA) ]
   --[ ConfirmA($A, sA, pkN), ConfirmN($N, sN, pkA) ]->
     [ AConfirmed($A, 'qr', sA, ltkA, head, epk, pkN), NConfirmed($N, 'qr', sN, ltkN, pkA, headN) ]
+
+/* A mismatch, or no confirmation: the session ends with no second code. */
+rule A_abort_code:
+    [ AShow($A, sA, ltkA, head, epk, pkN, s) ] --[ AEnd($A, sA) ]-> [ ]
+
+rule N_abort_code:
+    [ NShow($N, sN, ltkN, pkA, head, s) ] --[ NEnd($N, sN) ]-> [ ]
+
+rule A_abort_qr:
+    [ AQrShow($A, sA, ltkA, head, epk, pkN, rA) ] --[ AEnd($A, sA) ]-> [ ]
+
+rule N_abort_qr:
+    [ NQrShow($N, sN, ltkN, pkA, head, rA) ] --[ NEnd($N, sN) ]-> [ ]
+
+/* One join session per device at a time: a device starts a session only
+   after its earlier one ended. */
+restriction One_session_A:
+  "All A s1 s2 #i #j. AStart(A, s1) @ i & AStart(A, s2) @ j & i < j
+     ==> (Ex #e. AEnd(A, s1) @ e & e < j)"
+
+restriction One_session_N:
+  "All N s1 s2 #i #j. NStart(N, s1) @ i & NStart(N, s2) @ j & i < j
+     ==> (Ex #e. NEnd(N, s1) @ e & e < j)"
 
 restriction One_key_per_device:
   "All D k1 k2 #i #j. DeviceKey(D, k1) @ i & DeviceKey(D, k2) @ j ==> #i = #j"

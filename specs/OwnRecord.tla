@@ -100,7 +100,14 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 \* The host's own value is never overwritten by anything from the relay.
+\* Under the store rule this holds because the rule takes nothing for an own
+\* record: the check is that the mechanism is present, and the host_id
+\* mutant shows what it prevents.
 OwnRecordKept == local.v = "p" /\ local.hid = "H"
+
+\* A record whose host is this host never takes the prompt, folder, or
+\* session name from the relay (the same check, by the name the design uses).
+OwnRecordHostId == OwnRecordKept
 
 \* Once the relay has blanked its copy, it stays blank.
 ScrubHolds == scrubbed # 0 => stored.v = ""

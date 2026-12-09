@@ -1,0 +1,604 @@
+----------------------------- MODULE GroupChain -----------------------------
+(*
+ * The device group as a chain of signed versions.
+ *
+ * Each version names one parent. A relay that follows its rules appends a
+ * version only as the child of its current head (a conditional write), so a
+ * version signed on an older head loses the race and is never appended. A
+ * device keeps the head it last verified and accepts only a version that
+ * extends it, signed by a member entitled at the parent, whose state is the
+ * parent's state with the change applied. The one exception is a `refound`,
+ * signed by the recovery key, which a device accepts at any head when its
+ * count is higher than any it has accepted.
+ *
+ * Devices.
+ *   R      a member whose keys a thief holds from the start (stolen, or
+ *          removed but still holding its keys). In Scenario "R" it is the
+ *          only genesis member; in Scenario "AR" the honest A is genesis and
+ *          added R.
+ *   P      an honest phone, added by R after genesis in both scenarios.
+ *   A      an honest genesis device (Scenario "AR" only).
+ *   N      an honest device in the person's hand that was never a member: it
+ *          can be added by a join, or named by a `refound` (via recovery).
+ *   Puppets  devices the thief may add with R's keys and then holds.
+ * The person holds the recovery key K0, and K1 if two honest members set it
+ * with `recovery_set`. The thief never holds a recovery key the person set.
+ *
+ * Kinds modelled: add, remove (cascade and keep, new epoch), recovery_set
+ * (two members, new epoch), refound (new epoch). rotate, caps, replace,
+ * legacy_off, and clock_repair are signed by `approves` like add and change
+ * nothing these properties read, so they are left out.
+ *
+ * `Liar` = FALSE: the relay follows its rules. It appends at the head, serves
+ * its chain in order, refuses a device without a bearer, and appends a
+ * `refound` after any head when its count is higher than every count on the
+ * chain. `Liar` = TRUE: the relay keeps every version anyone signed and may
+ * deliver any of them to any device at any time, in any order, any number of
+ * times (withhold, reorder, replay, and show different chains to different
+ * devices). It cannot sign.
+ *
+ * `Mutant` changes one part of one rule (see sync-models.md):
+ *   "replay"          a device accepts a refound whatever its count
+ *   "replay_equal"    a device accepts a refound whose count equals one it has
+ *                     accepted (">=" for ">")
+ *   "sole_rset"       recovery_set needs one member's signature, not two
+ *   "bearer"          the relay accepts a refound only from a device that
+ *                     holds a bearer
+ *   "race"            the relay appends a refound only when it was made at
+ *                     the head, like any other version
+ *   "stale_refound"   a refound is made from the device's own head, without
+ *                     fetching to the relay's head and showing what was
+ *                     removed since
+ *   "no_approves"     a device accepts a version from any active member, not
+ *                     only one with approves
+ *   "no_state_check"  a device accepts the members a version states without
+ *                     recomputing them from the parent and the change
+ *   "no_caps_check"   a device accepts granted caps the signer lacks
+ *   "no_boxes_check"  a device accepts epoch boxes without comparing them
+ *                     with the members
+ *   "no_post"         named devices do not post the older epoch keys they
+ *                     hold when they accept a refound
+ *   "seal_on_sign"    a device seals under a new epoch when it signs the
+ *                     version, before the relay appended it
+ *   "gh_v_only"       a device compares a received head by number only, not
+ *                     by hash
+ *   "relay_any_parent"  the relay's conditional write is keyed on the parent
+ *                     existing on its chain instead of on the head
+ *)
+EXTENDS Integers, FiniteSets, Sequences
+
+CONSTANTS Scenario, Liar, Puppets, Mutant, MaxV
+
+None == "none"
+HonestDevs == IF Scenario = "R" THEN {"P", "N"} ELSE {"A", "P", "N"}
+ThiefDevs == {"R"} \cup Puppets
+Devs == {"A", "P", "N"} \cup ThiefDevs
+Caps == {"ap", "app"}
+PersonKeys == {"K0", "K1"}
+
+StartMem == IF Scenario = "R" THEN {"R", "P"} ELSE {"A", "R", "P"}
+StartBy == [d \in Devs |->
+              CASE d = "A" /\ Scenario = "AR" -> "g"
+                [] d = "R" -> IF Scenario = "R" THEN "g" ELSE "A"
+                [] d = "P" -> "R"
+                [] OTHER -> None]
+\* R is a command-line Mac: it lacks the app-keys cap, and so does P,
+\* which R added. Only A holds it.
+StartCaps == [d \in Devs |->
+              IF d = "A" /\ Scenario = "AR" THEN Caps
+              ELSE IF d \in StartMem THEN {"ap"} ELSE {}]
+StartSt == [mem |-> StartMem, ever |-> StartMem, by |-> StartBy,
+            caps |-> StartCaps, rk |-> "K0", eid |-> 1]
+
+StartV == [v |-> 1, par |-> 0, cnt |-> 0, kind |-> "start", sg |-> None,
+           co |-> None, tgt |-> None, keep |-> {}, gc |-> {}, st |-> StartSt,
+           eid |-> 1, boxes |-> StartMem \cup {"rec"}, path |-> {1},
+           stale |-> FALSE, known |-> {}, carry |-> {}, seen |-> 0]
+
+VARIABLES
+    pool,      \* every version anyone signed, by id (index)
+    rhead,     \* the rule-following relay's head (Liar = FALSE)
+    app,       \* ids the rule-following relay appended
+    head,      \* each honest device's verified head
+    acc,       \* the highest refound count each honest device accepted
+    keys,      \* epoch keys each honest device holds
+    stopped,   \* honest devices showing "different device lists"
+    sealedE,   \* epochs some honest device sealed an item under
+    pend,      \* the person's refound, fetched but not yet posted
+    posted,    \* <<refound, epoch>>: older keys named devices posted
+    ghostPre,  \* <<refound, epoch>>: keys named devices held when accepting
+    hremv,     \* honest removal versions each honest device accepted
+    refused,   \* a refound refused by a rule-following relay, not as stale
+    rolled,    \* a device's head moved back
+    replayed,  \* a refound at or below an accepted count changed a state
+    missed     \* an exchange between split devices left one applying
+
+vars == <<pool, rhead, app, head, acc, keys, stopped, sealedE, pend, posted,
+          ghostPre, hremv, refused, rolled, replayed, missed>>
+
+Ids == 1..Len(pool)
+V(i) == pool[i]
+St(i) == pool[i].st
+Path(i) == pool[i].path
+
+Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A n \in S : n <= m
+MaxCnt(i) == Max({pool[j].cnt : j \in Path(i)})
+
+\* d's added_by chain reaches t without passing through the signer s.
+RECURSIVE Leads(_, _, _, _, _)
+Leads(st, d, t, s, n) ==
+    LET a == st.by[d] IN
+    /\ n > 0
+    /\ a \in Devs
+    /\ a # s
+    /\ (a = t \/ Leads(st, a, t, s, n - 1))
+
+Cascade(st, t, s) ==
+    {d \in st.mem \ {t, s} : Leads(st, d, t, s, Cardinality(Devs))}
+
+Approves(st, d) == d \in st.mem /\ "ap" \in st.caps[d]
+
+\* The state a change produces from its parent's state.
+Apply(st, k, s, t, keep, gc, id) ==
+    CASE k = "add" ->
+           [st EXCEPT !.mem = @ \cup {t}, !.ever = @ \cup {t},
+                      !.by[t] = s, !.caps[t] = gc]
+      [] k = "remove" ->
+           [st EXCEPT !.mem = @ \ ({t} \cup (Cascade(st, t, s) \ keep)),
+                      !.eid = id]
+      [] k = "rset" -> [st EXCEPT !.rk = t, !.eid = id]
+      [] OTHER -> st
+
+NewEpoch(k) == k \in {"remove", "rset", "refound"}
+
+\* ------------------------------------------------------------------------
+\* What a device checks of a version, given the state it extends.
+
+SignerOK(x, pst) ==
+    CASE x.kind = "refound" -> x.sg = pst.rk
+      [] x.kind = "rset" ->
+           /\ Approves(pst, x.sg)
+           /\ Approves(pst, x.co)
+           /\ (Mutant = "sole_rset" \/ x.co # x.sg)
+      [] OTHER ->
+           IF Mutant = "no_approves" THEN x.sg \in pst.mem
+           ELSE Approves(pst, x.sg)
+
+StateOK(x, pst, id) ==
+    IF x.kind = "refound" \/ Mutant = "no_state_check" THEN TRUE
+    ELSE x.st = Apply(pst, x.kind, x.sg, x.tgt, x.keep, x.gc, id)
+
+CapsOK(x, pst) ==
+    IF x.kind = "add" /\ Mutant # "no_caps_check"
+    THEN x.gc \subseteq pst.caps[x.sg]
+    ELSE TRUE
+
+BoxesOK(x) ==
+    ~NewEpoch(x.kind) \/ Mutant = "no_boxes_check"
+    \/ x.boxes = x.st.mem \cup {"rec"}
+
+\* Every check but extension, against the parent's state.
+ValidAt(i, pst) ==
+    /\ SignerOK(V(i), pst)
+    /\ StateOK(V(i), pst, i)
+    /\ CapsOK(V(i), pst)
+    /\ BoxesOK(V(i))
+
+CountOK(c, a) ==
+    CASE Mutant = "replay" -> TRUE
+      [] Mutant = "replay_equal" -> c >= a
+      [] OTHER -> c > a
+
+\* Device d, at head h, accepts version i.
+Accepts(d, i) ==
+    LET h == head[d] IN
+    IF V(i).kind = "refound"
+    THEN /\ CountOK(V(i).cnt, acc[d])
+         /\ ValidAt(i, St(h))
+    ELSE /\ ~stopped[d]
+         /\ V(i).par = h
+         /\ V(i).v = V(h).v + 1
+         /\ ValidAt(i, St(h))
+
+ValidChain(i) == \A j \in Path(i) \ {1} : ValidAt(j, St(V(j).par))
+
+\* ------------------------------------------------------------------------
+\* Applying an accepted version on an honest device.
+
+\* A head moves forward: to a higher refound count, or further on one count.
+Forward(old, new) ==
+    new.cnt > old.cnt \/ (new.cnt = old.cnt /\ new.v > old.v)
+
+Known == UNION {hremv[e] : e \in HonestDevs}
+
+Accept(d, i) ==
+    LET x == V(i)
+        isRef == x.kind = "refound"
+        named == isRef /\ d \in x.st.mem
+        got == (IF NewEpoch(x.kind) /\ d \in x.boxes THEN {i} ELSE {})
+               \cup (IF x.kind = "add" /\ x.tgt = d THEN {St(x.par).eid} ELSE {})
+               \cup (IF named THEN x.carry \cup {e \in 1..MaxV : <<i, e>> \in posted}
+                     ELSE {})
+    IN
+    /\ head' = [head EXCEPT ![d] = i]
+    /\ acc' = [acc EXCEPT ![d] = IF isRef THEN Max({@, x.cnt}) ELSE @]
+    /\ keys' = [keys EXCEPT ![d] = @ \cup got]
+    /\ stopped' = [stopped EXCEPT ![d] = IF isRef THEN FALSE ELSE @]
+    /\ posted' = IF named /\ Mutant # "no_post"
+                 THEN posted \cup {<<i, e>> : e \in keys[d]}
+                 ELSE posted
+    /\ ghostPre' = IF named THEN ghostPre \cup {<<i, e>> : e \in keys[d]}
+                   ELSE ghostPre
+    /\ hremv' = [hremv EXCEPT ![d] =
+                   IF x.kind = "remove" /\ x.sg \in HonestDevs THEN @ \cup {i}
+                   ELSE @]
+    /\ rolled' = (rolled \/ ~Forward(V(head[d]), x))
+    /\ replayed' = (replayed \/ (isRef /\ x.cnt <= acc[d] /\ x.st.mem # St(head[d]).mem))
+
+\* ------------------------------------------------------------------------
+\* The relay.
+
+Bearer(d) == d \in St(rhead).mem
+
+\* Rule-following relay: the conditional write, with the signature checked
+\* against the signer's key at the head.
+Appends(x) ==
+    /\ ~Liar
+    /\ IF Mutant = "relay_any_parent" THEN x.par \in app ELSE x.par = rhead
+    /\ x.sg \in St(rhead).mem
+
+\* Add a signed version to the pool; the rule-following relay appends it if
+\* its conditional write holds.
+Post(x) ==
+    LET i == Len(pool) + 1 IN
+    /\ pool' = Append(pool, x)
+    /\ IF Appends(x)
+       THEN /\ app' = app \cup {i}
+            /\ rhead' = i
+       ELSE UNCHANGED <<app, rhead>>
+
+Mk(p, k, s, co, t, keep, gc, st, boxes) ==
+    LET i == Len(pool) + 1 IN
+    [v |-> V(p).v + 1, par |-> p, cnt |-> V(p).cnt, kind |-> k, sg |-> s,
+     co |-> co, tgt |-> t, keep |-> keep, gc |-> gc, st |-> st,
+     eid |-> IF NewEpoch(k) THEN i ELSE 0, boxes |-> boxes,
+     path |-> Path(p) \cup {i}, stale |-> (Liar \/ p # rhead),
+     known |-> {}, carry |-> {}, seen |-> 0]
+
+Honest(st, k, s, co, t, keep, gc, p) ==
+    LET i == Len(pool) + 1
+        nst == Apply(st, k, s, t, keep, gc, i)
+    IN Mk(p, k, s, co, t, keep, gc, nst, nst.mem \cup {"rec"})
+
+Room == Len(pool) < MaxV
+
+Untouched == UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv,
+                         rolled, replayed>>
+
+\* ------------------------------------------------------------------------
+\* Honest devices.
+
+\* A member with approves signs on its verified head. The person removes
+\* only devices the thief holds, keeps only honest devices in the cascade,
+\* and adds only N (after the join).
+HonestSign(d) ==
+    LET h == head[d]
+        st == St(h)
+        i == Len(pool) + 1
+    IN
+    /\ Room
+    /\ ~stopped[d]
+    /\ Approves(st, d)
+    /\ \/ \E t \in st.mem \cap ThiefDevs :
+            LET x == Honest(st, "remove", d, None, t,
+                            Cascade(st, t, d) \cap HonestDevs, {}, h)
+            IN /\ Post(x)
+               /\ sealedE' = IF Mutant = "seal_on_sign" THEN sealedE \cup {i}
+                             ELSE sealedE
+       \/ /\ "N" \notin st.ever
+          /\ Post(Honest(st, "add", d, None, "N", {}, st.caps[d], h))
+          /\ UNCHANGED sealedE
+       \/ \E e \in HonestDevs \ {d} :
+            /\ Approves(st, e)
+            /\ st.rk # "K1"
+            /\ Post(Honest(st, "rset", d, e, "K1", {}, {}, h))
+            /\ sealedE' = IF Mutant = "seal_on_sign" THEN sealedE \cup {i}
+                          ELSE sealedE
+    /\ Untouched
+    /\ UNCHANGED <<pend, refused, missed>>
+
+\* An honest device seals an item under the epoch of its verified head.
+Seal(d) ==
+    /\ ~stopped[d]
+    /\ d \in St(head[d]).mem
+    /\ sealedE' = sealedE \cup {St(head[d]).eid}
+    /\ UNCHANGED <<pool, rhead, app, pend, refused, missed>>
+    /\ Untouched
+
+\* Fetching from the rule-following relay: the next version on its chain
+\* after the device's head.
+FetchHonest(d) ==
+    /\ ~Liar
+    /\ Bearer(d)
+    /\ \E i \in app :
+         /\ V(i).par = head[d]
+         /\ IF Accepts(d, i)
+            THEN Accept(d, i) /\ UNCHANGED refused
+            ELSE /\ refused' = (refused \/ V(i).kind = "refound")
+                 /\ Untouched
+    /\ UNCHANGED <<pool, rhead, app, sealedE, pend, missed>>
+
+\* Fetching from a lying relay: any version anyone signed.
+FetchLiar(d) ==
+    /\ Liar
+    /\ \E i \in Ids :
+         /\ Accepts(d, i)
+         /\ Accept(d, i)
+    /\ UNCHANGED <<pool, rhead, app, sealedE, pend, refused, missed>>
+
+\* Two honest devices exchange signed messages carrying their verified heads
+\* and compare them both ways.
+Detects(mine, theirs) ==
+    \/ V(theirs).v > V(mine).v
+    \/ (Mutant # "gh_v_only" /\ V(theirs).v <= V(mine).v)
+
+Exchange(d, e) ==
+    LET hd == head[d]
+        he == head[e]
+        oneChain == hd \in Path(he) \/ he \in Path(hd)
+        sd == ~oneChain /\ Detects(hd, he)
+        se == ~oneChain /\ Detects(he, hd)
+    IN
+    /\ d # e
+    /\ stopped' = [stopped EXCEPT ![d] = @ \/ sd, ![e] = @ \/ se]
+    /\ missed' = (missed \/ (~oneChain /\ ~(stopped'[d] /\ stopped'[e])))
+    /\ UNCHANGED <<pool, rhead, app, head, acc, keys, sealedE, pend, posted,
+                   ghostPre, hremv, refused, rolled, replayed>>
+
+\* ------------------------------------------------------------------------
+\* The person's refound: fetched and prepared on device d, then posted.
+
+PersonKey(st) == IF st.rk \in PersonKeys THEN st.rk ELSE None
+
+\* The thief's devices the person would name: those not shown removed.
+\* Fixed rule: the device fetches to the relay's head and shows every
+\* device a version after its own head removed.
+Shown(d, base) ==
+    {V(j).tgt : j \in {j \in Path(base) \ Path(head[d]) : V(j).kind = "remove"}}
+    \cup (St(head[d]).ever \ St(head[d]).mem)
+
+Prepare(d) ==
+    /\ Room
+    /\ pend = {}
+    /\ \E base \in Ids :
+         /\ IF Liar THEN head[d] \in Path(base) /\ ValidChain(base)
+            ELSE IF Mutant = "stale_refound" THEN base = head[d]
+            ELSE base = rhead
+         /\ PersonKey(St(base)) # None
+         /\ LET st == St(base)
+                hon == (st.ever \cap HonestDevs) \cup {d}
+                thief == (st.ever \cap ThiefDevs) \ Shown(d, base)
+            IN \E named \in {hon, hon \cup thief} :
+                 /\ Cardinality(named \ st.ever) <= 1
+                 /\ pend' = {[d |-> d, base |-> base, named |-> named,
+                             key |-> st.rk, cnt |-> MaxCnt(base) + 1,
+                             known |-> Known,
+                             carry |-> keys[d] \cup {St(j).eid : j \in Path(base)}]}
+    /\ UNCHANGED <<pool, rhead, app, sealedE, refused, missed>>
+    /\ Untouched
+
+RefoundV(p, r) ==
+    LET i == Len(pool) + 1
+        bst == St(r.base)
+        nst == [bst EXCEPT !.mem = r.named, !.ever = @ \cup r.named,
+                           !.by = [x \in Devs |->
+                                     IF x \in r.named \ bst.ever THEN "rec"
+                                     ELSE bst.by[x]],
+                           !.rk = r.key, !.eid = i]
+    IN [v |-> V(p).v + 1, par |-> p, cnt |-> r.cnt, kind |-> "refound",
+        sg |-> r.key, co |-> None, tgt |-> None, keep |-> {}, gc |-> {},
+        st |-> nst, eid |-> i, boxes |-> r.named \cup {"rec"},
+        path |-> Path(p) \cup {i}, stale |-> FALSE, known |-> r.known,
+        carry |-> r.carry, seen |-> r.base]
+
+PostRefound ==
+    \E r \in pend :
+        /\ pend' = {}
+        /\ IF Liar
+           THEN /\ pool' = Append(pool, RefoundV(r.base, r))
+                /\ UNCHANGED <<rhead, app, refused>>
+           ELSE LET ok == /\ r.key = St(rhead).rk
+                          /\ (Mutant # "bearer" \/ Bearer(r.d))
+                          /\ (Mutant # "race" \/ r.base = rhead)
+                    stale == r.cnt <= MaxCnt(rhead)
+                IN IF ok /\ ~stale
+                   THEN /\ pool' = Append(pool, RefoundV(rhead, r))
+                        /\ app' = app \cup {Len(pool) + 1}
+                        /\ rhead' = Len(pool) + 1
+                        /\ UNCHANGED refused
+                   \* Refused because the person's own recovery_set moved the key
+                   \* on: the person signs again with the new key.
+                   ELSE /\ refused' = (refused \/ (~stale /\ ~(r.key # St(rhead).rk
+                                                   /\ St(rhead).rk \in PersonKeys)))
+                        /\ UNCHANGED <<pool, rhead, app>>
+        /\ UNCHANGED <<sealedE, missed>>
+        /\ Untouched
+
+\* ------------------------------------------------------------------------
+\* The thief: signs with any key it holds, on any version, anything a member
+\* could sign there, and some versions no member may sign.
+
+ThiefSign ==
+    /\ Room
+    \* A rule-following relay appends only at its head, so the thief's
+    \* versions on unappended parents change nothing; a lying relay can
+    \* deliver those.
+    /\ \E p \in (IF Liar THEN Ids ELSE app), s \in ThiefDevs :
+         LET st == St(p) IN
+         \* Any key of a member signs; whether the member was entitled is
+         \* for the devices to check.
+         /\ s \in st.mem
+         /\ \/ \E t \in st.mem \ {s}, lie \in {"none", "state", "boxes"} :
+                 \E keep \in {{}, Cascade(st, t, s) \cap ThiefDevs} :
+                   LET x == Honest(st, "remove", s, None, t, keep, {}, p)
+                       y == CASE lie = "state" ->
+                                   [x EXCEPT !.st.mem = @ \ HonestDevs,
+                                             !.boxes = (@ \ HonestDevs)]
+                              [] lie = "boxes" -> [x EXCEPT !.boxes = @ \cup {t}]
+                              [] OTHER -> x
+                   IN Post(y)
+            \/ \E t \in Puppets \ st.ever, gc \in {{}, {"ap"}, Caps} :
+                 Post(Honest(st, "add", s, None, t, {}, gc, p))
+            \/ \E co \in ThiefDevs :
+                 /\ co \in st.mem
+                 /\ (co # s \/ Mutant = "sole_rset")
+                 /\ st.rk # "KT"
+                 /\ Post(Honest(st, "rset", s, co, "KT", {}, {}, p))
+    /\ UNCHANGED <<sealedE, pend, refused, missed>>
+    /\ Untouched
+
+\* ------------------------------------------------------------------------
+
+Init ==
+    /\ pool = <<StartV>>
+    /\ rhead = 1
+    /\ app = {1}
+    /\ head = [d \in HonestDevs |-> 1]
+    /\ acc = [d \in HonestDevs |-> 0]
+    /\ keys = [d \in HonestDevs |-> IF d \in StartMem THEN {1} ELSE {}]
+    /\ stopped = [d \in HonestDevs |-> FALSE]
+    /\ sealedE = {}
+    /\ pend = {}
+    /\ posted = {}
+    /\ ghostPre = {}
+    /\ hremv = [d \in HonestDevs |-> {}]
+    /\ refused = FALSE
+    /\ rolled = FALSE
+    /\ replayed = FALSE
+    /\ missed = FALSE
+
+Next ==
+    \/ \E d \in HonestDevs :
+         \/ HonestSign(d)
+         \/ Seal(d)
+         \/ FetchHonest(d)
+         \/ FetchLiar(d)
+         \/ Prepare(d)
+    \/ \E d, e \in HonestDevs : Exchange(d, e)
+    \/ PostRefound
+    \/ ThiefSign
+
+Spec == Init /\ [][Next]_vars
+
+\* ------------------------------------------------------------------------
+\* Properties (one sentence each in sync-models.md).
+
+Chain(d) == Path(head[d])
+
+\* No two devices hold different versions with the same number unless both
+\* show the split.
+OneChain ==
+    \A d, e \in HonestDevs : \A x \in Chain(d), y \in Chain(e) :
+        (x # y /\ V(x).v = V(y).v) => (stopped[d] /\ stopped[e])
+
+\* A head moves only forward.
+NoRollback == ~rolled
+
+\* Every accepted version is signed by a member entitled at its parent, two
+\* for recovery_set, or by the current recovery key for a refound.
+SignerEntitled ==
+    \A d \in HonestDevs : \A i \in Chain(d) \ {1} :
+        LET x == V(i)
+            pst == St(x.par)
+        IN CASE x.kind = "refound" -> x.sg = pst.rk
+             [] x.kind = "rset" -> Approves(pst, x.sg) /\ Approves(pst, x.co)
+                                   /\ x.sg # x.co
+             [] OTHER -> Approves(pst, x.sg)
+
+\* Nothing signed on a parent older than the relay's head is on any chain.
+StaleSignerVoid ==
+    ~Liar => \A d \in HonestDevs : \A i \in Chain(d) : ~(i > 1 /\ V(i).stale)
+
+\* A removal by an honest device keeps its target out of every later state,
+\* unless a refound the person prepared before any honest device had applied
+\* that removal, and appended after it, names the target.
+AddedRemoverHolds ==
+    \A d \in HonestDevs : \A r \in hremv[d] :
+        V(r).tgt \in St(head[d]).mem =>
+            \E f \in Chain(d) :
+                /\ V(f).kind = "refound"
+                /\ V(r).tgt \in V(f).st.mem
+                /\ r \in Path(f)
+                /\ r \notin V(f).known
+
+\* After a removal, the cascade minus keep leaves and no other member changes.
+CascadeApplied ==
+    \A d \in HonestDevs : \A i \in Chain(d) :
+        V(i).kind = "remove" =>
+            LET pst == St(V(i).par) IN
+            V(i).st.mem = pst.mem \ ({V(i).tgt} \cup
+                                     (Cascade(pst, V(i).tgt, V(i).sg) \ V(i).keep))
+
+\* No member holds a cap its granter lacked.
+CapsBounded ==
+    \A d \in HonestDevs : \A i \in Chain(d) :
+        V(i).kind = "add" => V(i).gc \subseteq St(V(i).par).caps[V(i).sg]
+
+\* Every epoch is sealed to exactly the members after its version and the
+\* recovery key.
+EpochToMembersOnly ==
+    \A d \in HonestDevs : \A i \in Chain(d) :
+        NewEpoch(V(i).kind) => V(i).boxes = V(i).st.mem \cup {"rec"}
+
+\* After a refound, every key a named device held when it accepted is
+\* carried by the refound or posted for the others.
+Resealed ==
+    \A g \in ghostPre :
+        g[2] \in V(g[1]).carry \/ g \in posted
+
+\* With a rule-following relay, no item is sealed under an epoch whose
+\* version the relay did not append.
+NoSealUnderRefused == ~Liar => sealedE \subseteq app
+
+\* Devices on different chains that exchange a message both stop.
+SplitShown == ~missed
+
+\* Of several versions on one head, the relay appends one.
+RaceOneWins ==
+    \A i, j \in app : (i # j) => V(i).par # V(j).par
+
+\* With a rule-following relay, the person's recovery key stays current and
+\* the person's refound is appended unless a higher count is on the chain,
+\* and accepted by every device that fetches it.
+AlwaysRecoverable ==
+    ~Liar => (PersonKey(St(rhead)) # None /\ ~refused)
+
+\* The recovery key changes only by a refound signed with the current key or
+\* a recovery_set signed by two distinct members.
+RecoveryKeyKept ==
+    \A d \in HonestDevs : \A i \in Chain(d) \ {1} :
+        V(i).st.rk # St(V(i).par).rk =>
+            \/ V(i).kind = "refound" /\ V(i).sg = St(V(i).par).rk
+            \/ V(i).kind = "rset" /\ V(i).sg # V(i).co
+               /\ Approves(St(V(i).par), V(i).sg) /\ Approves(St(V(i).par), V(i).co)
+
+\* A refound at or below an accepted count never changes a device's state.
+RefoundNotReplayed == ~replayed
+
+Safety ==
+    /\ NoRollback /\ SignerEntitled /\ StaleSignerVoid /\ AddedRemoverHolds
+    /\ CascadeApplied /\ CapsBounded /\ EpochToMembersOnly /\ Resealed
+    /\ NoSealUnderRefused /\ SplitShown /\ RaceOneWins /\ RecoveryKeyKept
+    /\ RefoundNotReplayed
+
+\* Witnesses: states the passing configurations must reach.
+NeverRefounded == \A d \in HonestDevs : \A i \in Chain(d) : V(i).kind # "refound"
+NeverThiefFirst ==
+    \A d \in HonestDevs : ~(\E i \in Chain(d) : V(i).kind = "remove"
+                              /\ V(i).sg \in ThiefDevs /\ V(i).tgt \in HonestDevs)
+NeverCascadeKept ==
+    \A d \in HonestDevs : \A i \in Chain(d) :
+        ~(V(i).kind = "remove" /\ V(i).keep # {})
+NeverSplitShown == \A d \in HonestDevs : ~stopped[d]
+NeverAddedN == \A d \in HonestDevs : "N" \notin St(head[d]).mem
+=============================================================================

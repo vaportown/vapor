@@ -202,23 +202,37 @@ if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
     mutate "$G" "$WORK/group-seal-puppet.spthy" \
         "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
 
-restriction Only_A_or_B_remove" \
+/* The person keeps" \
         "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)), Out(aenc(~e2, x)) ]
 
-restriction Only_A_or_B_remove"
+/* The person keeps"
     unreuse "$WORK/group-seal-puppet.spthy"
     falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
     mutate "$G" "$WORK/group-no-verify.spthy" \
         "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
     unreuse "$WORK/group-no-verify.spthy"
     falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
-    mutate "$G" "$WORK/group-rotate-member.spthy" \
-        "[ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
-  --[ NIn(D, x, by), Eq(verify(sig, v, rpk), true), AcceptRotate" \
-        "[ View(D, hd, sR, x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
-  --[ NIn(D, x, by), Eq(verify(sig, v, spk), true), AcceptRotate"
-    unreuse "$WORK/group-rotate-member.spthy"
-    falsify "group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
+    mutate "$G" "$WORK/group-refound-member.spthy" \
+        "[ View(D, hd0, sR, x, by, rpk, 'c0'), In(<v, sig>) ]
+  --[ NIn(D, 'gone', 'rec'), Eq(verify(sig, v, rpk), true), AcceptRefound(D, h(v)),
+      AcceptRotate" \
+        "[ View(D, hd0, sR, x, by, rpk, 'c0'), In(<v, sig>), !Pk(S, spk) ]
+  --[ NIn(D, 'gone', 'rec'), Eq(verify(sig, v, spk), true), AcceptRefound(D, h(v)),
+      AcceptRotate"
+    unreuse "$WORK/group-refound-member.spthy"
+    falsify "group re-founding on a member's signature" "$WORK/group-refound-member.spthy" recovery_key_not_swapped
+    mutate "$G" "$WORK/group-sole-rset.spthy" "Distinct(S1, S2), " ""
+    unreuse "$WORK/group-sole-rset.spthy"
+    falsify "group recovery_set by one member" "$WORK/group-sole-rset.spthy" recovery_key_not_swapped
+    mutate "$G" "$WORK/group-no-count.spthy" \
+        "[ View(D, hd0, sR, x, by, rpk, 'c0'), In(<v, sig>) ]
+  --[ NIn(D, 'gone', 'rec'), Eq(verify(sig, v, rpk), true), AcceptRefound(D, h(v)),
+      RemovedR" \
+        "[ View(D, hd0, sR, x, by, rpk, c), In(<v, sig>) ]
+  --[ NIn(D, 'gone', 'rec'), Eq(verify(sig, v, rpk), true), AcceptRefound(D, h(v)),
+      RemovedR"
+    unreuse "$WORK/group-no-count.spthy"
+    falsify "group accepting a re-founding at any count" "$WORK/group-no-count.spthy" refound_not_replayed
 fi
 
 exit "$status"

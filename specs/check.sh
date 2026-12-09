@@ -14,18 +14,18 @@ sha256_of() {
 }
 
 # TLA_SET picks what to run: "main" (every configuration but the heavy
-# ones, with the trace validator), "group" (the heavy ones, which CI runs
-# in a job of their own), or "all" (the default).
+# ones, with the trace validator), one heavy set ("group", "liar", or
+# "removal", each a CI job of its own), or "all" (the default).
 TLA_SET="${TLA_SET:-all}"
 case "$TLA_SET" in
-    main | group | all) ;;
+    main | group | liar | removal | all) ;;
     *)
-        echo "TLA_SET must be main, group, or all, not $TLA_SET." >&2
+        echo "TLA_SET must be main, group, liar, removal, or all, not $TLA_SET." >&2
         exit 1
         ;;
 esac
 
-if [[ "$TLA_SET" != "group" ]]; then
+if [[ "$TLA_SET" == main || "$TLA_SET" == all ]]; then
     echo "==> Running trace validator self-test..."
     python3 "$SCRIPT_DIR/validate_trace.py" --self-test
 fi
@@ -104,84 +104,106 @@ PASS=(
     "ClockRepair.tla ClockRepair.cfg"
     "OwnRecord.tla OwnRecord.cfg"
     "OwnRecord.tla OwnRecordNewBuild.cfg"
-    "Removal.tla Removal.cfg"
-    "Removal.tla RemovalLate.cfg"
-    "GroupMerge.tla GroupMergeTwoAdded.cfg"
 )
 
-# The fork rule at four versions with merges of merge versions: the one
-# configuration that takes minutes.
+# The configurations that take minutes, by the set that runs them: the group
+# chain with a relay that follows its rules, the group chain with a lying
+# relay, and the removal freeze and re-judging.
 HEAVY=(
-    "GroupMerge.tla GroupMerge.cfg"
+    "group GroupChain.tla GroupChain.cfg"
+    "group GroupChain.tla GroupChainAR.cfg"
+    "group GroupChain.tla GroupChainPuppets.cfg"
+    "liar GroupChain.tla GroupChainLiar.cfg"
+    "liar GroupChain.tla GroupChainLiarAR.cfg"
+    "removal Removal.tla Removal.cfg"
+    "removal Removal.tla RemovalLiarSafe.cfg"
+    "removal Removal.tla RemovalRejudge.cfg"
 )
 
 # Configurations that must fail, one per line: module|config|property|trace.
 # Three kinds, all listed in sync-models.md:
-#   counterexamples to a rule the design had (kept so a change that hides
-#   the failure is noticed);
+#   counterexamples to a rule the design has or had (kept so a change that
+#   hides the failure is noticed);
 #   mutants: the rule with one part changed, which must break the named
 #   property (so the property is not true whatever the rule says);
 #   witnesses: an invariant that says an interesting state is never reached,
 #   which must fail (so the passing configurations do reach it).
-# The run must fail by violating the named property, and when a trace
-# pattern is given, the counterexample must match it (an extended regular
-# expression over TLC's output, whitespace folded), so that a different, shorter failure cannot
+# The run must fail by violating the named property, and its counterexample
+# must match the trace pattern (an extended regular expression over TLC's
+# output, whitespace folded), so that a different, shorter failure cannot
 # stand in for the one the entry is about.
 FAIL=(
     # Counterexamples.
-    "SyncMerge.tla|SyncMergeLegacyFence.cfg|Converge|"
-    "ClockSkew.tla|ClockSkewAlways.cfg|LaterEditWins|"
-    "ClockSkew.tla|ClockSkewFlagWithReleased.cfg|LaterEditWins|"
-    "ClockRepair.tla|ClockRepairAsWritten.cfg|RepairConverges|"
-    "OwnRecord.tla|OwnRecordScrubTie.cfg|ScrubHolds|"
-    "Removal.tla|RemovalAtStamp.cfg|NoPostRemovalData|"
-    "Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|"
-    "Removal.tla|RemovalNoRejudge.cfg|Converge|"
-    "Removal.tla|RemovalAckThenDrop.cfg|NoSilentEpochDrop|"
-    "Removal.tla|RemovalDigest.cfg|HonestRowsKept|<Remove"
-    "GroupMerge.tla|GroupMergeTwoHeads.cfg|StolenStaysOut|"
-    "GroupMerge.tla|GroupMergeTwoHeadsRevive.cfg|NoRevival|"
-    "GroupMerge.tla|GroupMergeProcedure.cfg|OnlyTrustedRemove|"
-    "GroupMerge.tla|GroupMergeProcedureSeenAdd.cfg|SeenAddStands|"
-    "GroupMerge.tla|GroupMergeConcurrent4.cfg|OnlyTrustedRemove|kind \\|-> \"remove\", st \\|-> \\[[^]]*\\] \\], signer \\|-> \"X\""
-    "GroupMerge.tla|GroupMergeEpochNumber.cfg|NoSilentEpochDrop|"
+    "SyncMerge.tla|SyncMergeLegacyFence.cfg|Converge|col \\|-> \"a\", f \\|-> 2.*col \\|-> \"b\", f \\|-> 1"
+    "ClockSkew.tla|ClockSkewAlways.cfg|LaterEditWins|<Write\\(1\\).*<Deliver\\(2,1\\).*<Write\\(2\\)"
+    "ClockSkew.tla|ClockSkewFlagWithReleased.cfg|LaterEditWins|<EnableFlag.*<Write\\(1\\).*<Write\\(2\\)"
+    "ClockRepair.tla|ClockRepairAsWritten.cfg|RepairConverges|<Repair"
+    "ClockRepair.tla|ClockRepairEdge.cfg|RepairKeepsOrder|<Deliver\\(\"[ab]\",3\\)"
+    "OwnRecord.tla|OwnRecordScrubTie.cfg|ScrubHolds|<Scrub"
+    "Removal.tla|RemovalAtStamp.cfg|NoPostRemovalData|late \\|-> TRUE"
+    "Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|late \\|-> TRUE"
+    "Removal.tla|RemovalNoLink.cfg|HonestRowsKept|<Forge.*<Write\\(\"R\""
+    "Removal.tla|RemovalLiar.cfg|HonestRowsKept|<Forge"
+    "Removal.tla|RemovalKeepReplaced.cfg|RejudgeConverges|<Apply"
+    "GroupChain.tla|GroupChainPuppetRecovery.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"X\""
+    "GroupChain.tla|GroupChainLiarSplit.cfg|OneChain|<FetchLiar"
+    "GroupChain.tla|GroupChainLiarRefound.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound"
     # Mutants.
-    "SyncMerge.tla|SyncMergeTieIncoming.cfg|Converge|"
-    "SyncMerge.tla|SyncMergeTieIncomingLost.cfg|NoLostUpdate|"
+    "SyncMerge.tla|SyncMergeTieIncoming.cfg|Converge|h \\|-> 3, v \\|-> 1\\].*h \\|-> 3, v \\|-> 2\\]"
+    "SyncMerge.tla|SyncMergeTieIncomingLost.cfg|NoLostUpdate|h \\|-> 3, v \\|-> 2\\].*h \\|-> 3, v \\|-> 1\\]"
     "ClockSkew.tla|ClockSkewFlagStaysOn.cfg|LaterEditWins|<SignIn"
-    "ClockSkew.tla|ClockSkewTieIncoming.cfg|Converge|"
-    "ClockRepair.tla|ClockRepairAsWrittenOrder.cfg|RepairKeepsOrder|"
+    "ClockSkew.tla|ClockSkewTieIncoming.cfg|Converge|<Deliver"
+    "ClockSkew.tla|ClockSkewFlagLate.cfg|FlagOffFirst|<SignIn.*<Deliver"
+    "ClockSkew.tla|ClockSkewNoLower.cfg|ClockRecovers|<Jump.*<Write.*<Write"
+    "ClockRepair.tla|ClockRepairAsWrittenOrder.cfg|RepairKeepsOrder|<Repair"
     "ClockRepair.tla|ClockRepairNone.cfg|PostRepairWriteWins|<Write"
-    "ClockRepair.tla|ClockRepairRecompute.cfg|PostRepairWriteWins|<Write"
-    "ClockRepair.tla|ClockRepairLyingR.cfg|PostRepairWriteWins|<Write"
-    "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordKept|hid \\|-> \"O\""
-    "Removal.tla|RemovalCounter.cfg|NoPostRemovalData|after \\|-> TRUE"
-    "Removal.tla|RemovalChainWithheld.cfg|HonestRowsKept|<Remove"
-    "GroupMerge.tla|GroupMergeNoCascade.cfg|PuppetGone|kind \\|-> \"remove\""
-    "GroupMerge.tla|GroupMergeBaseOnly.cfg|MergeNeutral|"
-    "GroupMerge.tla|GroupMergeUnseen.cfg|NoAddByRemoved|"
-    "GroupMerge.tla|GroupMergeTwoHeadsStick.cfg|RemovalsStick|"
+    "ClockRepair.tla|ClockRepairKeepParts.cfg|PostRepairWriteWins|<Write"
+    "ClockRepair.tla|ClockRepairStampOnly.cfg|NewNotFar|<Write"
+    "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordHostId|hid \\|-> \"O\""
+    "Removal.tla|RemovalCounter.cfg|NoPostRemovalData|forged \\|-> TRUE"
+    "Removal.tla|RemovalNoAsk.cfg|HonestRowsKept|<Remove"
+    "Removal.tla|RemovalNoDescend.cfg|HonestRowsKept|<Remove"
+    "Removal.tla|RemovalWait.cfg|RemovalNeverWaits|violated by the initial state"
+    "Removal.tla|RemovalNoForkCheck.cfg|EquivocationShown|<Forge"
+    "Removal.tla|RemovalAckThenDrop.cfg|OldEpochToFace|<Write\\(\"[AB]\""
+    "GroupChain.tla|GroupChainReplay.cfg|RefoundNotReplayed|<PostRefound.*<HonestSign\\(\"P\"\\).*<FetchLiar.*<FetchLiar"
+    "GroupChain.tla|GroupChainReplayEqual.cfg|NoRollback|kind \\|-> \"refound\""
+    "GroupChain.tla|GroupChainSoleRset.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"R\""
+    "GroupChain.tla|GroupChainSoleRsetKey.cfg|RecoveryKeyKept|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"R\""
+    "GroupChain.tla|GroupChainBearer.cfg|AlwaysRecoverable|<Prepare.*<PostRefound"
+    "GroupChain.tla|GroupChainRace.cfg|AlwaysRecoverable|<Prepare.*<(HonestSign|ThiefSign).*<PostRefound"
+    "GroupChain.tla|GroupChainStaleRefound.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<Prepare.*<PostRefound"
+    "GroupChain.tla|GroupChainNoApproves.cfg|SignerEntitled|sg \\|-> \"X\""
+    "GroupChain.tla|GroupChainNoStateCheck.cfg|CascadeApplied|kind \\|-> \"remove\", sg \\|-> \"R\""
+    "GroupChain.tla|GroupChainNoCapsCheck.cfg|CapsBounded|\"app\""
+    "GroupChain.tla|GroupChainNoBoxesCheck.cfg|EpochToMembersOnly|kind \\|-> \"remove\", sg \\|-> \"R\""
+    "GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
+    "GroupChain.tla|GroupChainSealOnSign.cfg|NoSealUnderRefused|<HonestSign"
+    "GroupChain.tla|GroupChainGhVOnly.cfg|SplitShown|<Exchange"
+    "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
+    "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
     # Witnesses.
-    "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|"
+    "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
     "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"
-    "ClockSkew.tla|ClockSkewReachHold.cfg|NeverHeld|"
-    "ClockRepair.tla|ClockRepairReach.cfg|NeverRewrote|"
-    "Removal.tla|RemovalReach.cfg|NeverForgedDelivered|after \\|-> TRUE"
-    "GroupMerge.tla|GroupMergeReachHeads.cfg|NeverThreeHeads|"
-    "GroupMerge.tla|GroupMergeReachMerge.cfg|NeverMergeVersion|"
-    "GroupMerge.tla|GroupMergeReachCrissCross.cfg|NeverCrissCross|"
+    "ClockRepair.tla|ClockRepairReach.cfg|NeverRepairedFar|<Repair"
+    "Removal.tla|RemovalReach.cfg|NeverForgedDelivered|forged \\|-> TRUE"
+    "GroupChain.tla|GroupChainReachRefound.cfg|NeverRefounded|<PostRefound"
+    "GroupChain.tla|GroupChainReachThiefFirst.cfg|NeverThiefFirst|<ThiefSign"
+    "GroupChain.tla|GroupChainReachKept.cfg|NeverCascadeKept|keep \\|-> \\{\"P\"\\}"
+    "GroupChain.tla|GroupChainReachSplit.cfg|NeverSplitShown|<Exchange"
+    "GroupChain.tla|GroupChainReachAddedN.cfg|NeverAddedN|tgt \\|-> \"N\""
 )
 
-if [[ "$TLA_SET" != "main" ]]; then
-    for entry in "${HEAVY[@]}"; do
-        read -r module config <<<"$entry"
+for entry in "${HEAVY[@]}"; do
+    read -r set module config <<<"$entry"
+    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
         echo "==> Running TLC on $module with $config..."
         tlc "$module" "$config"
-    done
-fi
+    fi
+done
 
-if [[ "$TLA_SET" == "group" ]]; then
-    echo "==> The heavy TLA+ checks passed."
+if [[ "$TLA_SET" != main && "$TLA_SET" != all ]]; then
+    echo "==> The $TLA_SET TLA+ checks passed."
     exit 0
 fi
 

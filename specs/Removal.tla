@@ -1,229 +1,352 @@
 ------------------------------ MODULE Removal ------------------------------
 (*
- * What a removed device can write after its removal, judged by the rule for
- * signatures over time.
+ * What a removed device's items are worth after its removal: the freeze of
+ * its item chain, and re-judging over what members keep.
  *
- * Members A and B and a device R sign synced data. R also owns the rows of its
- * host. A removes R by signing a group version stamped `removedAt`. From then
- * on the relay holds R's private keys (the worst case: a stolen device, or a
- * relay that colludes with it), and can deliver any item R ever signed, or
- * sign new ones with any stamp and fence, to any member, in any order, and can
- * hold back the removal version from B for as long as it likes.
+ * Members A and B write; R is the device A removes. R's owner writes
+ * honestly, before and after the removal (offline work delivered late), and
+ * a thief holds R's key from the start, so it can sign items at any position
+ * of R's chain at any time, before the removal as well as after. Each item R
+ * signs carries its counter `n` (one more than the item it follows) and
+ * `prev`, the id of that item, standing for its hash, so R's items form a
+ * chain. The relay keeps R's list of items and, with `ForkCheck`, refuses a
+ * second item at a counter it already holds (equivocation). With
+ * `LinkCheck`, which the design does not state, it also refuses an item
+ * whose `prev` is not the item its list holds at the counter before.
  *
- * Fields, a subset of three: "x" is a shared field (last writer wins by stamp), "o" is an
- * owned row of R's host (higher fence first, then stamp), and "s" is the
- * derived-text setting (generation first; odd means off).
+ * Fields, any subset of three: "x" is a shared field (last writer wins by
+ * stamp), "o" is an owned row of R's host (higher fence first, then stamp),
+ * and "s" is the derived-text setting (generation first).
  *
- * `Rule` selects how a member that holds the removal version judges R's items:
- *   "at_stamp"     valid when stamped before the removal plus the bound;
- *   "freeze_max"   also stamped at or below the highest stamp the remover had
- *                  seen from R, and for the setting only the row in force;
- *   "freeze_set"   only the items of R that the remover held, as committed to
- *                  by a digest in the removal version;
- *   "chain"        proposed: each item R signs carries R's own counter `n` and
- *                  the id of R's previous item `prev` (standing for its hash),
- *                  so R's items form a chain. The removal commits to the head
- *                  of that chain the remover has verified, and an item of R is
- *                  valid when it is on the chain that ends at that head;
- *   "counter"      a mutant of "chain" without the previous-item link: valid
- *                  when its counter is at or below the frozen head's.
- * `Writers` are the devices that write (a bound on the state space).
- * `Rejudge` says whether a member recomputes each field from everything it
- * received when it applies the removal version, or keeps what it accepted.
- * `Window` says what of R's items the remover holds: "all", or "latest" (a
- * phone keeps only recent rows). With `Fetch` the remover first pulls R's
- * items up to the head the relay accepted, and the relay serves them all;
- * without it the relay may withhold any of them from the remover.
+ * The removal. A fetches R's list from the relay, which serves as much of it
+ * as it likes (`served`, not atomic with the signing). With `Ask` it asks B,
+ * if B is online, for the items of R that B verified, and waits a bounded
+ * time. It then freezes the newest head that descends from every item of R it
+ * holds and every item B reported; when no single head does, R's chain has
+ * forked, A shows it, and takes the head whose chain holds the most of those
+ * items, then the lower counter. With `Descend` = FALSE (a mutant) it takes
+ * the newest item it holds instead. With `Wait` (a mutant) it signs only
+ * once the relay has served the whole list and B has answered.
+ *
+ * `Rule` selects how a member holding the removal judges R's items:
+ *   "chain"       an item is valid when it is on the chain ending at the
+ *                 frozen head;
+ *   "counter"     a mutant without the previous-item link: valid when its
+ *                 counter is at or below the frozen head's;
+ *   "at_stamp"    valid when stamped before the removal plus the bound;
+ *   "freeze_max"  also at or below the highest stamp of R the remover held.
+ *
+ * Each member keeps, per field, its winner, and for `Keep` time steps the
+ * items it replaced with another device's item (`KeepRule` = "replaced", as
+ * designed), or every item it replaced or that lost on arrival ("all",
+ * proposed). When it applies the
+ * removal it judges its winners again and recomputes a refused one from what
+ * it keeps, and it re-sends its own latest write of that field to the other
+ * member. With `Liar` the relay may deliver any item anyone signed, forks
+ * included, to any member; without it, it delivers what it accepted, in any
+ * order, or withholds it.
  *)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS Rule, Rejudge, EpochStale, Window, Fetch, Fields, Writers, Bound, MaxT, MaxF, MaxItems
+CONSTANTS Rule, Liar, Ask, Descend, Wait, Stall, Thief, ForkCheck, LinkCheck, EpochStale,
+          Store, Keep, KeepRule,
+          Fields, Writers, Bound, MaxT, MaxF, MaxItems
 
-Members == {"A", "B", "R"}
 Honest == {"A", "B"}
 
 VARIABLES
     now,
-    items,       \* [id, w, fld, h, f, e, after]; e = 1 old epoch, 2 new
-    removedAt,   \* Stamp of the removal version, 0 before it
-    frozenMax,   \* Highest stamp of R that A had seen when it removed R
-    frozenSet,   \* Ids of R's items that A held when it removed R
-    frozenHead,  \* Id of the head of R's chain that A verified, 0 if none
+    items,       \* [id, w, fld, h, f, e, n, prev, forged, late]
+    rl,          \* ids of R's items the relay accepted into R's list
+    removedAt,   \* stamp of the removal version, 0 before it
+    frozenHead,  \* id of the frozen head, 0 if none
+    frozenMax,   \* highest stamp of R that A held (for "freeze_max")
+    reported,    \* R's items A held, and B's if B was online, when A signed
     knows,       \* [Honest -> BOOLEAN] holds the removal version
-    recv,        \* [Honest -> SUBSET ids]
-    acc          \* [Honest -> [Fields -> id or 0]] accepted winner, kept
-vars == <<now, items, removedAt, frozenMax, frozenSet, frozenHead, knows, recv, acc>>
+    recv,        \* [Honest -> SUBSET ids] every item received
+    win,         \* [Honest -> [Fields -> id or 0]] the winner kept
+    sup,         \* [Honest -> SUBSET <<id, time replaced>>] kept replaced items
+    resend,      \* <<member, id>> re-sent items not yet delivered
+    forkShown    \* [Honest -> BOOLEAN] shows "signed two different histories"
+
+vars == <<now, items, rl, removedAt, frozenHead, frozenMax,
+          reported, knows, recv, win, sup, resend, forkShown>>
 
 Ids == {it.id : it \in items}
 Item(i) == CHOOSE it \in items : it.id = i
+RIds == {i \in Ids : Item(i).w = "R"}
 
-\* Fence, then the hybrid clock stamp: its time, then its counter. Item ids rise
-\* with every write and a writer has seen every lower id it received, so the
-\* id stands for the counter (and makes stamps unique, as the device part does).
-Key(it) == <<it.f, it.h, it.id, 0>>
-RECURSIVE GtFrom(_, _, _)
-GtFrom(a, b, n) == IF n > 4 THEN FALSE
-                   ELSE IF a[n] # b[n] THEN a[n] > b[n] ELSE GtFrom(a, b, n + 1)
-Gt(a, b) == GtFrom(a, b, 1)
+\* Fence, then stamp, then the id (standing for the counter and device).
+Key(it) == <<it.f, it.h, it.id>>
+Gt(a, b) == \/ a[1] > b[1]
+            \/ a[1] = b[1] /\ a[2] > b[2]
+            \/ a[1] = b[1] /\ a[2] = b[2] /\ a[3] > b[3]
 Beats(i, j) == j = 0 \/ Gt(Key(Item(i)), Key(Item(j)))
+
+Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
 
 \* An old-epoch item stamped after the removal plus the bound is refused.
 FreshEpoch(it) == ~(it.e = 1 /\ removedAt # 0 /\ it.h > removedAt + Bound)
 
-\* R's items on the chain that ends at item h, following each previous link.
+\* R's items on the chain that ends at item h, following each `prev`.
 RECURSIVE Chain(_)
 Chain(h) == IF h = 0 \/ h \notin Ids THEN {} ELSE {h} \cup Chain(Item(h).prev)
 
-Valid(i, d) ==
+\* Whether item i is valid at a member that holds the removal (k) or not.
+ValidK(i, k) ==
     LET it == Item(i) IN
-    \/ it.w # "R" /\ (knows[d] => FreshEpoch(it))
-    \/ ~knows[d]
-    \/ /\ Rule = "at_stamp"
-       /\ it.h < removedAt + Bound
-    \/ /\ Rule = "freeze_max"
-       /\ it.h < removedAt + Bound
-       /\ it.h <= frozenMax
-       /\ it.fld = "s" => i \in frozenSet
-    \/ /\ Rule = "freeze_set"
-       /\ i \in frozenSet
-    \/ /\ Rule = "chain"
-       /\ i \in Chain(frozenHead)
-    \/ /\ Rule = "counter"
-       /\ frozenHead # 0 /\ it.n <= Item(frozenHead).n
+    IF it.w # "R" THEN k => FreshEpoch(it)
+    ELSE \/ ~k
+         \/ Rule = "chain" /\ i \in Chain(frozenHead)
+         \/ Rule = "counter" /\ frozenHead # 0 /\ it.n <= Item(frozenHead).n
+         \/ Rule = "at_stamp" /\ it.h < removedAt + Bound
+         \/ Rule = "freeze_max" /\ it.h < removedAt + Bound /\ it.h <= frozenMax
 
-\* The best valid item a member received for a field.
-Best(d, fld) ==
-    LET S == {i \in recv[d] : Item(i).fld = fld /\ Valid(i, d)}
-    IN IF S = {} THEN 0 ELSE CHOOSE i \in S : \A j \in S : i = j \/ Beats(i, j)
+Valid(i, d) == ValidK(i, knows[d])
 
-Shown(d) == IF Rejudge THEN [fld \in Fields |-> Best(d, fld)] ELSE acc[d]
+\* The best item among S for a field, valid at a member holding the removal.
+Best(S, fld) ==
+    LET T == {i \in S : Item(i).fld = fld /\ ValidK(i, TRUE)}
+    IN IF T = {} THEN 0 ELSE CHOOSE i \in T : \A j \in T : i = j \/ Beats(i, j)
 
-MaxStamp(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
+\* What a member re-judges from: with Store = "kept", its winners and what
+\* it kept; with "received" (a bound on the state space for the freeze
+\* configurations), everything it received.
+Kept(d) == IF Store = "kept" THEN {p[1] : p \in sup[d]} ELSE recv[d]
+
+\* Receiving an item: it replaces the winner when it is valid and beats it;
+\* the replaced item is kept when the new one is another device's.
+Take(d, i) ==
+    LET fld == Item(i).fld
+        old == win[d][fld]
+        takes == Valid(i, d) /\ Beats(i, old)
+    IN /\ win' = [win EXCEPT ![d][fld] = IF takes THEN i ELSE @]
+       /\ sup' = IF Store # "kept" THEN sup ELSE [sup EXCEPT ![d] =
+                    CASE takes /\ old # 0
+                           /\ (KeepRule = "all" \/ Item(old).w # Item(i).w)
+                           -> @ \cup {<<old, now>>}
+                      [] ~takes /\ KeepRule = "all" -> @ \cup {<<i, now>>}
+                      [] OTHER -> @]
+
+\* A second item of R at a counter it already holds.
+Forks(S) == \E i, j \in S \cap RIds : i # j /\ Item(i).n = Item(j).n
+
+Receive(d, i) ==
+    /\ recv' = [recv EXCEPT ![d] = @ \cup {i}]
+    /\ forkShown' = [forkShown EXCEPT ![d] = @ \/ Forks(recv'[d])]
+    /\ Take(d, i)
+
+\* Applying the removal: refused winners are recomputed from what the member
+\* keeps, and its own latest write of each such field is re-sent.
+Rejudge(d) ==
+    LET refusedF == {fld \in Fields : win[d][fld] # 0 /\ ~ValidK(win[d][fld], TRUE)}
+        mine(fld) == {i \in recv[d] : Item(i).w = d /\ Item(i).fld = fld}
+        latest(fld) == CHOOSE i \in mine(fld) : \A j \in mine(fld) : j <= i
+    IN /\ win' = [win EXCEPT ![d] = [fld \in Fields |->
+                     IF fld \in refusedF THEN Best(Kept(d), fld)
+                     ELSE @[fld]]]
+       /\ resend' = resend \cup {<<e, latest(fld)>> :
+                        e \in Honest \ {d},
+                        fld \in {g \in refusedF : mine(g) # {}}}
 
 Init ==
-    /\ now = 1 /\ items = {} /\ removedAt = 0 /\ frozenMax = 0
-    /\ frozenSet = {} /\ frozenHead = 0
+    /\ now = 1 /\ items = {} /\ rl = {}
+    /\ removedAt = 0 /\ frozenHead = 0 /\ frozenMax = 0 /\ reported = {}
     /\ knows = [d \in Honest |-> FALSE]
     /\ recv = [d \in Honest |-> {}]
-    /\ acc = [d \in Honest |-> [fld \in Fields |-> 0]]
+    /\ win = [d \in Honest |-> [fld \in Fields |-> 0]]
+    /\ sup = [d \in Honest |-> {}]
+    /\ resend = {}
+    /\ forkShown = [d \in Honest |-> FALSE]
 
-Tick == /\ now < MaxT /\ now' = now + 1
-        /\ UNCHANGED <<items, removedAt, frozenMax, frozenSet, frozenHead, knows, recv, acc>>
+\* Time passes; replaced items older than `Keep` are dropped.
+Tick ==
+    /\ now < MaxT
+    /\ now' = now + 1
+    /\ sup' = [d \in Honest |-> {p \in sup[d] : p[2] + Keep >= now'}]
+    /\ UNCHANGED <<items, rl, removedAt, frozenHead, frozenMax,
+                   reported, knows, recv, win, resend, forkShown>>
 
-Accept(d, i) ==
-    /\ recv' = [recv EXCEPT ![d] = @ \cup {i}]
-    /\ acc' = [acc EXCEPT ![d][Item(i).fld] =
-                  IF Valid(i, d) /\ Beats(i, @) THEN i ELSE @]
+Fence(fld) == IF fld = "x" THEN 0
+              ELSE Max({it.f : it \in {x \in items : x.fld = fld}}) + 1
 
-\* A member writes honestly at the present stamp. The setting and the owned
-\* row take the next fence their writer knows; the shared field has none.
+\* The relay accepts R's item into R's list unless it holds that counter
+\* (`ForkCheck`, as designed) or, with `LinkCheck` (not in the design), the
+\* item's `prev` is not the item the list holds at the counter before.
+Linked(it) == IF it.prev = 0 THEN it.n = 1 ELSE it.prev \in rl
+ToList(it) ==
+    IF /\ it.w = "R"
+       /\ ~(ForkCheck /\ \E j \in rl : Item(j).n = it.n)
+       /\ (LinkCheck => Linked(it))
+    THEN rl' = rl \cup {it.id} ELSE UNCHANGED rl
+
+\* A device writes honestly at its clock, which never falls behind a stamp
+\* it received. R's owner extends R's own chain.
 Write(w, fld) ==
     LET id == Cardinality(items) + 1
-        f == IF fld = "x" THEN 0
-             ELSE IF fld = "o" THEN MaxStamp({it.f : it \in {x \in items : x.fld = "o"}}) + 1
-             ELSE MaxStamp({it.f : it \in {x \in items : x.fld = "s"}}) + 1
-        \* A hybrid clock never falls behind a stamp its device has received;
-        \* within one time step the counter (the id) orders the writes.
+        f == Fence(fld)
+        \* Bounded adoption (2.1): a clock takes a received stamp only
+        \* within the skew bound of its own time.
         seen == {Item(i).h : i \in IF w \in Honest THEN recv[w] ELSE {}}
-        h == IF seen = {} THEN now ELSE IF MaxStamp(seen) > now THEN MaxStamp(seen) ELSE now
-        e == IF w \in Honest /\ knows[w] THEN 2 ELSE 1
-        mine == {x \in items : x.w = "R"}
-        n == IF w = "R" THEN Cardinality(mine) + 1 ELSE 0
-        prev == IF w = "R" /\ mine # {} THEN (CHOOSE x \in mine : x.n = Cardinality(mine)).id ELSE 0
-        it == [id |-> id, w |-> w, fld |-> fld, h |-> h, f |-> f, e |-> e, after |-> FALSE,
-               n |-> n, prev |-> prev]
-        \* The relay, which stores the group, answers epoch_stale to the writer.
-        stale == EpochStale /\ w \in Honest /\ ~FreshEpoch(it)
+        h == Max({t \in seen : t <= now + Bound} \cup {now})
+        own == {x \in items : x.w = "R" /\ ~x.forged}
+        last == IF own = {} THEN 0
+                ELSE (CHOOSE x \in own : \A y \in own : y.n <= x.n).id
+        n == IF w = "R" THEN (IF last = 0 THEN 1 ELSE Item(last).n + 1) ELSE 0
+        mk(e) == [id |-> id, w |-> w, fld |-> fld, h |-> h, f |-> f, e |-> e,
+                  n |-> n, prev |-> IF w = "R" THEN last ELSE 0,
+                  forged |-> FALSE, late |-> removedAt # 0]
+        it == mk(IF w \in Honest /\ knows[w] THEN 2 ELSE 1)
     IN /\ Cardinality(items) < MaxItems
-       /\ removedAt = 0 \/ w # "R"
+       \* The relay, which holds the group, answers epoch_stale to the
+       \* writer: nothing is stored, and the writer applies the removal
+       \* (Apply) and seals the write again under the new epoch.
+       /\ ~(EpochStale /\ w \in Honest /\ ~FreshEpoch(it))
        /\ fld = "o" => w = "R"
        /\ f <= MaxF
-       /\ IF stale
-          THEN \* Refused to its face: it pulls the group and seals again.
-               /\ knows' = [knows EXCEPT ![w] = TRUE]
-               /\ UNCHANGED <<items, recv, acc>>
-          ELSE /\ items' = items \cup {it}
-               /\ UNCHANGED knows
-               /\ IF w \in Honest
-                  THEN /\ recv' = [recv EXCEPT ![w] = @ \cup {id}]
-                       /\ acc' = [acc EXCEPT ![w][fld] = id]
-                  ELSE UNCHANGED <<recv, acc>>
-       /\ UNCHANGED <<now, removedAt, frozenMax, frozenSet, frozenHead>>
+       /\ items' = items \cup {it}
+       /\ ToList(it)
+       \* The writer stores its own write when the relay confirms it
+       \* (Deliver), like any other item.
+       /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
+                      reported, resend, knows, recv, win, sup, forkShown>>
 
-\* After the removal, the holder of R's keys signs anything it likes.
-\* It may sign at any position of R's chain: any counter, after any of R's
-\* items, including a different item where one R wrote as a member stands.
-Forge(fld, h, f, n, prev) ==
-    LET id == Cardinality(items) + 1 IN
-    /\ removedAt # 0 /\ Cardinality(items) < MaxItems
-    /\ (fld = "x") = (f = 0)
-    /\ prev = 0 \/ (prev \in Ids /\ Item(prev).w = "R")
-    /\ items' = items \cup {[id |-> id, w |-> "R", fld |-> fld, h |-> h, f |-> f,
-                             e |-> 1, after |-> TRUE, n |-> n, prev |-> prev]}
-    /\ UNCHANGED <<now, removedAt, frozenMax, frozenSet, frozenHead, knows, recv, acc>>
+\* The thief signs with R's key at any position of R's chain, at any time.
+Forge(fld, h, f, prev) ==
+    LET id == Cardinality(items) + 1
+        it == [id |-> id, w |-> "R", fld |-> fld, h |-> h, f |-> f, e |-> 1,
+               n |-> IF prev = 0 THEN 1 ELSE Item(prev).n + 1, prev |-> prev,
+               forged |-> TRUE, late |-> removedAt # 0]
+    IN /\ Thief
+       /\ Cardinality(items) < MaxItems
+       /\ (fld = "x") = (f = 0)
+       /\ prev = 0 \/ prev \in RIds
+       /\ items' = items \cup {it}
+       /\ ToList(it)
+       /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
+                      reported, knows, recv, win, sup, resend, forkShown>>
 
-\* The removal version takes A's hybrid clock, past every stamp A has seen.
+\* The freeze and the removal, signed by A.
+\* The relay serves A any prefix of R's list (any chain when it lies), and B
+\* answers or not; with `Stall` the relay serves nothing and B never answers.
+\* The fetch is not atomic with the signing: R's later items can reach
+\* members before or after.
 Remove ==
-    LET held == recv["A"] \cup (IF Fetch THEN {it.id : it \in {x \in items : x.w = "R"}} ELSE {})
-        seen == {Item(i).h : i \in held}
-        m == MaxStamp(seen)
-        mineHeld == {i \in held : Item(i).w = "R"}
-        top == IF mineHeld = {} THEN 0
-               ELSE CHOOSE i \in mineHeld : \A j \in mineHeld : Item(j).n <= Item(i).n
-        kept == IF Window = "all" THEN mineHeld ELSE {i \in mineHeld : i = top}
+    \E c \in IF Liar THEN RIds \cup {0} ELSE {0},
+      served \in IF Stall THEN {0} ELSE 0..MaxItems,
+      online \in IF Stall THEN {FALSE} ELSE BOOLEAN :
+    LET fetched == IF Liar THEN Chain(c)
+                   ELSE {i \in rl : Item(i).n <= served}
+        held == (recv["A"] \cap RIds) \cup fetched
+        reports == IF Ask /\ online THEN recv["B"] \cap RIds ELSE {}
+        need == held \cup reports
+        heads == {h \in need : need \subseteq Chain(h)}
+        tips == {h \in need : ~\E j \in need : j # h /\ h \in Chain(j)}
+        score(h) == Cardinality(Chain(h) \cap need)
+        forkHead == CHOOSE h \in tips :
+                      \A j \in tips : \/ score(j) < score(h)
+                                      \/ score(j) = score(h) /\ Item(h).n <= Item(j).n
+        newest(S) == CHOOSE h \in S : \A j \in S : Item(j).n <= Item(h).n
+        top == IF need = {} THEN 0
+               ELSE IF ~Descend THEN newest(IF held # {} THEN held ELSE need)
+               ELSE IF heads # {} THEN newest(heads)
+               ELSE forkHead
+        stamp == Max({t \in {Item(i).h : i \in recv["A"]} : t <= now + Bound}
+                     \cup {now})
     IN
     /\ removedAt = 0
-    /\ removedAt' = IF m > now THEN m ELSE now
-    /\ frozenMax' = MaxStamp({Item(i).h : i \in kept})
-    /\ frozenSet' = kept
+    /\ Wait => (/\ \A i \in rl : Item(i).n <= served
+                /\ online)
+    /\ removedAt' = stamp
     /\ frozenHead' = top
-    /\ knows' = [knows EXCEPT !["A"] = TRUE]
-    /\ recv' = [recv EXCEPT !["A"] = held]
-    /\ UNCHANGED <<now, items, acc>>
+    /\ frozenMax' = Max({Item(i).h : i \in held})
+    \* What members had verified when A signed: A's own, and B's if B was
+    \* online, whether or not A asked.
+    /\ reported' = held \cup (IF online THEN recv["B"] \cap RIds ELSE {})
+    /\ forkShown' = [forkShown EXCEPT !["A"] = @ \/ (need # {} /\ heads = {})]
+    \* A applies the version once the relay appended it (Apply below).
+    /\ UNCHANGED <<now, items, rl, knows, recv, win, sup,
+                   resend>>
 
-Learn(d) ==
-    /\ removedAt # 0 /\ ~knows[d]
+\* After the removal: a member applies it and re-judges.
+Apply(d) ==
+    /\ removedAt # 0
+    /\ ~knows[d]
     /\ knows' = [knows EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<now, items, removedAt, frozenMax, frozenSet, frozenHead, recv, acc>>
+    /\ Rejudge(d)
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+                   frozenMax, reported, recv, sup, forkShown>>
 
+\* The relay delivers an item: what it accepted, or anything if it lies.
 Deliver(d, i) ==
     /\ i \in Ids /\ i \notin recv[d]
-    /\ Accept(d, i)
-    /\ UNCHANGED <<now, items, removedAt, frozenMax, frozenSet, frozenHead, knows>>
+    /\ Liar \/ i \in rl \/ Item(i).w # "R"
+    /\ Receive(d, i)
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+                   frozenMax, reported, knows, resend>>
+
+\* A re-sent write arrives.
+Resent(p) ==
+    /\ p \in resend
+    /\ resend' = resend \ {p}
+    /\ Receive(p[1], p[2])
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
+                   frozenMax, reported, knows>>
 
 Next ==
     \/ Tick \/ Remove
-    \/ \E d \in Honest : Learn(d)
+    \/ \E d \in Honest : Apply(d)
     \/ \E w \in Writers, fld \in Fields : Write(w, fld)
     \/ \E fld \in Fields, h \in 1..MaxT, f \in 0..MaxF, prev \in 0..MaxItems :
-           \E n \in 1..(Cardinality({x \in items : x.w = "R"}) + 1) : Forge(fld, h, f, n, prev)
+           Forge(fld, h, f, prev)
     \/ \E d \in Honest, i \in 1..MaxItems : Deliver(d, i)
+    \/ \E p \in resend : Resent(p)
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* A member that holds the removal version shows nothing R signed after it.
+\* A member holding the removal shows no item the thief signed with R's key
+\* unless it is on the chain of an item that A held or B reported when A
+\* signed (members had verified it), and none signed after the removal.
 NoPostRemovalData ==
-    \A d \in Honest : knows[d] =>
-        \A fld \in Fields : Shown(d)[fld] # 0 => ~Item(Shown(d)[fld]).after
+    \A d \in Honest : knows[d] => \A fld \in Fields :
+        LET i == win[d][fld] IN
+        i # 0 => ~(/\ Item(i).w = "R" /\ Item(i).forged
+                   /\ (Item(i).late \/ ~\E j \in reported : i \in Chain(j)))
 
-\* What R wrote while it was a member stays valid afterwards, at every member
-\* that holds it, whether or not the remover held it.
+\* Every item of R that R's owner wrote and that A held, or B held while
+\* online, when A signed (so B could answer within the wait), stays valid
+\* at every member.
 HonestRowsKept ==
-    \A d \in Honest : \A i \in recv[d] : (Item(i).w = "R" /\ ~Item(i).after) => Valid(i, d)
+    \A d \in Honest : \A i \in reported : ~Item(i).forged => Valid(i, d)
 
-\* Witness, expected to fail: a member that holds the removal version
-\* receives an item R signed after its removal.
-NeverForgedDelivered ==
-    ~\E d \in Honest : knows[d] /\ \E i \in recv[d] : Item(i).after
+\* The remover can always sign: nothing the relay or R does holds it up.
+RemovalNeverWaits == removedAt = 0 => ENABLED Remove
 
-\* A member's write that the relay stored is accepted by every member
-\* that holds the removal version: never acknowledged and then dropped.
-NoSilentEpochDrop ==
-    \A it \in items, d \in Honest : (it.w \in Honest /\ knows[d]) => FreshEpoch(it)
+\* The relay's list never holds two items of R at one counter, and a member
+\* holding two shows the fork.
+EquivocationShown ==
+    /\ ~\E i, j \in rl : i # j /\ Item(i).n = Item(j).n
+    /\ \A d \in Honest : Forks(recv[d]) => forkShown[d]
 
-\* Members that received the same items and the same group show the same.
-Converge ==
+\* Members that applied the removal, received the same items, and have no
+\* re-sent write on the way show the same fields.
+RejudgeConverges ==
     \A d, e \in Honest :
-        (recv[d] = recv[e] /\ knows[d] = knows[e]) => Shown(d) = Shown(e)
+        (/\ knows[d] /\ knows[e] /\ recv[d] = recv[e]
+         /\ ~\E p \in resend : p[1] \in {d, e})
+        => win[d] = win[e]
+
+\* A member's write is never stored and later refused: an old-epoch write
+\* past the bound is refused to the writer's face and sealed again.
+OldEpochToFace ==
+    \A i \in Ids, d \in Honest :
+        (Item(i).w \in Honest /\ knows[d]) => Valid(i, d)
+
+\* Witnesses, expected to fail.
+NeverForgedDelivered ==
+    ~\E d \in Honest : knows[d] /\ \E i \in recv[d] : Item(i).forged
+NeverRejudged ==
+    ~\E d \in Honest : knows[d] /\ \E p \in sup[d] : TRUE
+NeverForkShown == \A d \in Honest : ~forkShown[d]
 =============================================================================

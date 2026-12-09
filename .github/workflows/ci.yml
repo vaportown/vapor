@@ -117,11 +117,15 @@ jobs:
           fi
 
   formal-tla-group:
-    name: Formal (TLA+ group fork rule at four versions)
+    name: Formal (TLA+ ${{ matrix.set }})
     needs: changes
     if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [group, liar, removal]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -131,8 +135,10 @@ jobs:
         with:
           path: ~/.local/share/tla2tools.jar
           key: tla2tools-v1.8.0
-      - name: Check the group fork rule
-        run: TLA_SET=group bash specs/check.sh
+      - name: Check the heavy TLA+ configurations
+        env:
+          TLA_SET: ${{ matrix.set }}
+        run: bash specs/check.sh
 
   formal-tamarin:
     name: Formal (Tamarin ${{ matrix.set }})
