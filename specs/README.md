@@ -37,7 +37,7 @@ Reports open or update notification records by key while surfaces answer, acknow
 
 ### 5. Sync and devices
 
-`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, and `GroupChain.tla` model the sync merge, clock skew and its repair, a host's own record, the removal freeze and re-judging, and the device group as a chain with its re-founding. `tamarin/join.spthy` and `tamarin/group.spthy` prove the device join and the group chain against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
+`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, `GroupChain.tla`, and `GroupRecovery.tla` model the sync merge, clock skew and its repair, a host's own record, the removal freeze and re-judging, the device group as a chain with its re-founding, and the change of a lost recovery key that waits. `tamarin/join.spthy`, `tamarin/group.spthy`, and `tamarin/recovery.spthy` prove the device join, the group's removal and epoch, and the recovery key's change and proof session against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
 
 ## Running locally
 
@@ -67,4 +67,4 @@ bash specs/check.sh
 
 ## Running in CI
 
-When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in five jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job each for the heavy sets `group` and `group-ar` (the chain with a relay that follows its rules, the second for scenario AR), `liar` (the chain with a lying relay), and `removal` (the removal freeze and re-judging). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, and `mutants`.
+When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists. CI splits it in jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job for each heavy set that `check.sh` lists (the chain with a relay that follows its rules, with puppets, and with a lying relay; the removal freeze, its kept store, and its lying relay; the recovery key's change with each relay). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, `mutants`, and `recovery`.

@@ -13,9 +13,14 @@
  * A stamp is <<millisecond, counter>>, and a key is a tuple compared in order.
  * An ordinary item sorts by <<ms, counter, device, ms, counter, device,
  * value>>. `Rule` selects the repaired key of a far item:
- *   "min"         <<R + Bound, 0, 0, ms, counter, device, value>>: below
- *                 every stamp in the millisecond after the repair, the
- *                 original stamp kept as the next key (the rule);
+ *   "max"         <<R + Bound, CMax, WMax, ms, counter, device, value>>: the
+ *                 top of millisecond R + Bound, above every ordinary write in
+ *                 it, the original stamp kept as the next key; repaired
+ *                 clocks start at R + Bound + 1 (the rule);
+ *   "max_same_ms" a mutant: the same key, with repaired clocks left in
+ *                 millisecond R + Bound;
+ *   "min"         the earlier rule: <<R + Bound, 0, 0, ms, counter, device,
+ *                 value>>, the bottom of millisecond R + Bound;
  *   "keep_parts"  a mutant: <<R + Bound, counter, device, ...>>, the
  *                 original counter and device parts kept in place of 0;
  *   "as_written"  the first rule: <<R, 0, 0, value, device, 0, 0>>, so two
@@ -27,9 +32,10 @@
  * Items 1 and 2 are far: item 2 is the later one but holds the smaller value
  * and comes from the device that sorts lower. Item 3 is an ordinary write in
  * millisecond R + Bound - Edge: with Edge = 0 it falls in the repair's own
- * millisecond, where the minimal repaired key sorts below it. After the repair, device 3 writes item 4 in the repair's own
- * millisecond (its repaired clock), and device 1 writes item 5 once wall time
- * has passed R + Bound.
+ * millisecond, where the minimal repaired key sorts below it. After the
+ * repair, device 3 writes item 4 on its repaired clock (millisecond
+ * R + Bound + 1 under "max", R + Bound under the other rules), and device 1
+ * writes item 5 once wall time has passed R + Bound.
  *)
 EXTENDS Integers, FiniteSets
 
@@ -37,11 +43,17 @@ CONSTANTS Replicas, Rule, Marking, R, Bound, Edge
 
 Mark == [w \in 1..3 |-> 1]
 
+\* Above every counter and device in Items.
+CMax == 9
+WMax == 9
+
+Clock4 == IF Rule = "max" THEN R + Bound + 1 ELSE R + Bound
+
 Items ==
     { [id |-> 1, w |-> 2, n |-> 1, ms |-> R + Bound + 5, c |-> 5, v |-> 2],
       [id |-> 2, w |-> 1, n |-> 1, ms |-> R + Bound + 6, c |-> 5, v |-> 1],
       [id |-> 3, w |-> 3, n |-> 1, ms |-> R + Bound - Edge, c |-> 0, v |-> 3],
-      [id |-> 4, w |-> 3, n |-> 2, ms |-> R + Bound, c |-> 1, v |-> 4],
+      [id |-> 4, w |-> 3, n |-> 2, ms |-> Clock4, c |-> 1, v |-> 4],
       [id |-> 5, w |-> 1, n |-> 2, ms |-> R + Bound + 2, c |-> 0, v |-> 5] }
 
 PostRepair == {4, 5}
@@ -57,7 +69,9 @@ Plain(it) == <<it.ms, it.c, it.w, it.ms, it.c, it.w, it.v>>
 \* The comparison key of an item at a replica, before or after its repair.
 Key(it, repaired) ==
     IF Rule # "none" /\ repaired /\ Far(it)
-    THEN CASE Rule = "min" -> <<R + Bound, 0, 0, it.ms, it.c, it.w, it.v>>
+    THEN CASE Rule \in {"max", "max_same_ms"} ->
+                <<R + Bound, CMax, WMax, it.ms, it.c, it.w, it.v>>
+           [] Rule = "min" -> <<R + Bound, 0, 0, it.ms, it.c, it.w, it.v>>
            [] Rule = "keep_parts" -> <<R + Bound, it.c, it.w, it.ms, it.c, it.w, it.v>>
            [] Rule = "as_written" -> <<R, 0, 0, it.v, it.w, 0, 0>>
     ELSE IF Rule = "as_written" THEN <<it.ms, it.c, 0, it.v, it.w, 0, 0>>

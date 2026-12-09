@@ -1,0 +1,247 @@
+theory Recovery
+begin
+
+/*
+ * Replacing a lost recovery key with the members-only change that waits,
+ * and the relay's recovery proof, with the relay as the network attacker
+ * and the member device R stolen from the start (its private key is out).
+ *
+ * The group's members are A (in the person's hand) and R; R may add devices
+ * of the attacker's (N), before or after a proposal. A device accepts:
+ *
+ *   <'propose', p, nk>   a members-only recovery_set, signed by a member. The
+ *                        device records the members it holds at that moment
+ *                        (!MemberBefore): A, R, and each N added before it,
+ *                        and makes one Pending token, which whatever ends
+ *                        the proposal consumes
+ *   <'confirm', p>       signed by a member recorded at the proposal; applied
+ *                        only after the device's own wait ended (WaitEnded:
+ *                        this theory keeps the order only; TLC checks the
+ *                        counts, the clocks, and the relay's times in
+ *                        GroupRecovery.tla)
+ *   <'cancel', p>        signed by any member or by the recovery key
+ *   <'remove', pr>       signed by a member: ends a change that pr proposed
+ *   <'refound', r>       signed by the recovery key: ends what is pending
+ *
+ * Left to GroupRecovery.tla: one pending change at a time, the held previous
+ * key and the re-founding with it, the final version, and the recovery key
+ * changing (here the person's key is the one made at genesis). A device's
+ * state is kept as a token per proposal, without a looping view, so that
+ * every lemma and every mutant ends.
+ *
+ * The recovery proof. A client with no bearer asks the relay for a nonce,
+ * signs it with the recovery key, and gets a session that can read the
+ * chain any number of times and post one refound, signed by the key the
+ * relay holds as the group's recovery key.
+ */
+
+builtins: signing
+
+rule Genesis:
+    [ Fr(~ka), Fr(~kr), Fr(~rk) ]
+  --[ Genesis() ]->
+    [ !Dev('A'), !Ltk('A', ~ka), !Pk('A', pk(~ka)), !Pk('R', pk(~kr)), !RecLtk(~rk),
+      !RecPk(pk(~rk)), !RelayRk(pk(~rk)),
+      Out(~kr), Out(<pk(~ka), pk(~kr), pk(~rk)>) ]
+
+restriction One_genesis:
+  "All #i #j. Genesis() @ i & Genesis() @ j ==> #i = #j"
+
+rule Reveal_recovery:
+    [ !RecLtk(rk) ] --[ RevealRec() ]-> [ Out(rk) ]
+
+/* ------------------------------ signers ------------------------------ */
+
+/* The person, on A, proposes a new recovery key (the old one is lost). */
+rule A_propose:
+    let v = <'propose', ~p, pk(~nk)> in
+    [ !Ltk('A', ka), Fr(~p), Fr(~nk) ]
+  --[ PersonProposes(~p, pk(~nk)) ]->
+    [ Out(<v, sign(v, ka)>) ]
+
+/* The person, on A, confirms or cancels a proposal it shows. */
+rule A_confirm:
+    let v = <'confirm', p> in
+    [ !Ltk('A', ka), In(p) ] --[ PersonConfirms(p) ]-> [ Out(<v, sign(v, ka)>) ]
+
+rule A_cancel:
+    let v = <'cancel', p> in
+    [ !Ltk('A', ka), In(p) ] --[ PersonCancels(p) ]-> [ Out(<v, sign(v, ka)>) ]
+
+rule Person_refound:
+    let v = <'refound', ~r> in
+    [ !RecLtk(rk), Fr(~r) ] --[ PersonRefounds(~r) ]-> [ Out(<v, sign(v, rk)>) ]
+
+/* ---------------------------- verification --------------------------- */
+
+/* A member adds a device of the attacker's (any key the attacker sends). */
+rule Accept_addN:
+    let v = <'add', k> in
+    [ !Dev(D), In(<v, sig>), !Pk(S, spk), !Pk('A', pkA), !Pk('R', pkR) ]
+  --[ Eq(verify(sig, v, spk), true), Neq(k, pkA), Neq(k, pkR), AddedN(D, k) ]->
+    [ !NIs(D, k) ]
+
+restriction Added_once:
+  "All D k #i #j. AddedN(D, k) @ i & AddedN(D, k) @ j ==> #i = #j"
+
+rule Accept_propose:
+    let v = <'propose', p, nk> in
+    [ !Dev(D), In(<v, sig>), !Pk(S, spk), !Pk('A', pkA), !Pk('R', pkR) ]
+  --[ Eq(verify(sig, v, spk), true), AcceptPropose(D, p, nk),
+      MemberAt(D, p, pkA), MemberAt(D, p, pkR) ]->
+    [ Pending(D, p, nk, spk), Waiting(D, p, nk), !Proposed(D, p),
+      !MemberBefore(D, p, pkA), !MemberBefore(D, p, pkR) ]
+
+rule Accept_propose_byN:
+    let v = <'propose', p, nk> in
+    [ !Dev(D), In(<v, sig>), !NIs(D, k), !Pk('A', pkA), !Pk('R', pkR) ]
+  --[ Eq(verify(sig, v, k), true), AcceptPropose(D, p, nk),
+      MemberAt(D, p, pkA), MemberAt(D, p, pkR) ]->
+    [ Pending(D, p, nk, k), Waiting(D, p, nk), !Proposed(D, p),
+      !MemberBefore(D, p, pkA), !MemberBefore(D, p, pkR) ]
+
+/* A device added before the proposal is a member at it. */
+rule Record_member:
+    [ !Proposed(D, p), !NIs(D, k) ]
+  --[ RecordN(D, p, k), MemberAt(D, p, k) ]->
+    [ !MemberBefore(D, p, k) ]
+
+restriction Recorded_if_added_before:
+  "All D p k #i. RecordN(D, p, k) @ i
+     ==> Ex nk #a #b. AddedN(D, k) @ a & AcceptPropose(D, p, nk) @ b & a < b"
+
+/* A version is accepted once: on the chain a proposal has one place. */
+restriction Propose_once:
+  "All D p a b #i #j. AcceptPropose(D, p, a) @ i & AcceptPropose(D, p, b) @ j ==> #i = #j"
+
+/* The device's own count of the wait ends. */
+rule Wait_ends:
+    [ Waiting(D, p, nk) ] --[ WaitEnded(D, p) ]-> [ !WaitOver(D, p, nk) ]
+
+rule Accept_confirm:
+    let v = <'confirm', p> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]
+  --[ Eq(verify(sig, v, spk), true), Confirmed(D, p, spk), Applied(D, p, nk) ]->
+    [ ]
+
+rule Accept_cancel_member:
+    let v = <'cancel', p> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !Pk(S, spk) ]
+  --[ Eq(verify(sig, v, spk), true), Ended(D, p) ]->
+    [ ]
+
+rule Accept_cancel_byN:
+    let v = <'cancel', p> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !NIs(D, k) ]
+  --[ Eq(verify(sig, v, k), true), Ended(D, p) ]->
+    [ ]
+
+rule Accept_cancel_recovery:
+    let v = <'cancel', p> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !RecPk(rpk) ]
+  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
+    [ ]
+
+rule Accept_remove_proposer:
+    let v = <'remove', pr> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !Pk(S, spk) ]
+  --[ Eq(verify(sig, v, spk), true), Ended(D, p) ]->
+    [ ]
+
+rule Accept_refound:
+    let v = <'refound', r> in
+    [ Pending(D, p, nk, pr), In(<v, sig>), !RecPk(rpk) ]
+  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
+    [ ]
+
+restriction Eq:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction Neq:
+  "All x y #i. Neq(x, y) @ i ==> not (x = y)"
+
+/* ------------------------ the recovery proof ------------------------- */
+
+rule Relay_nonce:
+    [ Fr(~n) ] --[ NonceIssued(~n) ]-> [ Nonce(~n), Out(~n) ]
+
+rule Person_proves:
+    [ !RecLtk(rk), In(n) ] --[ Proves(n) ]-> [ Out(sign(<'proof', n>, rk)) ]
+
+rule Relay_session:
+    [ Nonce(n), !RelayRk(rpk), In(sig), Fr(~s) ]
+  --[ Eq(verify(sig, <'proof', n>, rpk), true), SessionStart(~s, n, rpk) ]->
+    [ !SessionOpen(~s, rpk), SessionWrite(~s, rpk) ]
+
+/* A sync read in the session: the chain. It leaves the one write. */
+rule Session_read:
+    [ !SessionOpen(s, rpk) ] --[ SessionRead(s) ]-> [ Out(<'chain', s>) ]
+
+/* The one write the session allows: a refound with the group's recovery
+   key. */
+rule Session_refound:
+    let v = <'refound', r> in
+    [ SessionWrite(s, rpk), In(<v, sig>) ]
+  --[ Eq(verify(sig, v, rpk), true), SessionRefound(s, r) ]->
+    [ Out(<v, sig>) ]
+
+/* ------------------------------- lemmas ------------------------------ */
+
+/* The person's change can complete, and so can the thief's. */
+lemma person_change_possible:
+  exists-trace
+  "Ex p nk #i #j. PersonProposes(p, nk) @ j & Applied('A', p, nk) @ i
+     & not (Ex #x. RevealRec() @ x)"
+
+lemma thief_change_possible:
+  exists-trace
+  "Ex p nk s #i. Confirmed('A', p, s) @ i & Applied('A', p, nk) @ i
+     & not (Ex q #x. PersonProposes(q, nk) @ x) & not (Ex q #x. PersonConfirms(q) @ x)"
+
+/* A change applies only after the device's own wait, counted from its own
+   acceptance of that proposal. */
+lemma confirm_after_own_wait:
+  "All D p nk #i. Applied(D, p, nk) @ i
+     ==> Ex #j #l. AcceptPropose(D, p, nk) @ l & WaitEnded(D, p) @ j & l < j & j < i"
+
+/* Every key that confirms a proposal on a device was a member's key there
+   when the device accepted the proposal. */
+lemma confirm_by_member_before:
+  "All D p s #i. Confirmed(D, p, s) @ i ==> Ex #l. MemberAt(D, p, s) @ l & l < i"
+
+/* A device added after the proposal never helps confirm it. */
+lemma post_proposal_device_never_confirms:
+  "All D p nk s #i #j #l. Confirmed(D, p, s) @ i & AcceptPropose(D, p, nk) @ l
+     & AddedN(D, s) @ j & l < j ==> F"
+
+/* Nothing that ended a proposal on a device (a cancel, the proposer's
+   removal, a refound) is ever followed or preceded there by its
+   confirmation. */
+lemma ended_never_confirmed:
+  "All D p s #i #j. Confirmed(D, p, s) @ i & Ended(D, p) @ j ==> F"
+
+/* The relay starts a proof session only for the holder of the recovery key
+   it holds. */
+lemma proof_needs_recovery_key:
+  "All s n rpk #i. SessionStart(s, n, rpk) @ i
+     ==> (Ex #j. Proves(n) @ j & j < i) | (Ex #j. RevealRec() @ j & j < i)"
+
+/* A proof opens one session: a nonce is used once. */
+lemma proof_not_replayed:
+  "All s1 s2 n r1 r2 #i #j. SessionStart(s1, n, r1) @ i & SessionStart(s2, n, r2) @ j
+     ==> #i = #j"
+
+/* A session posts at most one refound, and only one the recovery key
+   signed. */
+lemma proof_only_refound:
+  "All s r #i. SessionRefound(s, r) @ i
+     ==> ((Ex #j. PersonRefounds(r) @ j & j < i) | (Ex #j. RevealRec() @ j & j < i))
+       & not (Ex r2 #k. SessionRefound(s, r2) @ k & not (#k = #i))"
+
+/* A session can read the chain and then post its refound. */
+lemma proof_read_then_refound:
+  exists-trace
+  "Ex s r #i #j. SessionRead(s) @ i & SessionRefound(s, r) @ j & i < j
+     & not (Ex #x. RevealRec() @ x)"
+
+end

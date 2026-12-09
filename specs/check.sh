@@ -13,17 +13,37 @@ sha256_of() {
     fi
 }
 
+# The configurations that take minutes, each with the set that runs it. CI
+# runs every set as a job of its own, so that each stays within its time
+# limit at the bounds in sync-models.md.
+HEAVY=(
+    "group GroupChain.tla GroupChain.cfg"
+    "group-ar GroupChain.tla GroupChainAR.cfg"
+    "group-puppets GroupChain.tla GroupChainPuppets.cfg"
+    "group-puppets GroupChain.tla GroupChainPuppetRecoveryWait.cfg"
+    "liar GroupChain.tla GroupChainLiar.cfg"
+    "liar-ar GroupChain.tla GroupChainLiarAR.cfg"
+    "liar-split GroupChain.tla GroupChainLiarSplit.cfg"
+    "removal Removal.tla Removal.cfg"
+    "removal Removal.tla RemovalNoLink.cfg"
+    "removal-kept Removal.tla RemovalKept.cfg"
+    "removal-kept Removal.tla RemovalRejudge.cfg"
+    "removal-liar Removal.tla RemovalLiarSafe.cfg"
+    "recovery GroupRecovery.tla GroupRecovery.cfg"
+    "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
+)
+
 # TLA_SET picks what to run: "main" (every configuration but the heavy
-# ones, with the trace validator), one heavy set ("group", "group-ar",
-# "liar", or "removal", each a CI job of its own), or "all" (the default).
+# ones, with the trace validator), one heavy set, or "all" (the default).
 TLA_SET="${TLA_SET:-all}"
-case "$TLA_SET" in
-    main | group | group-ar | liar | removal | all) ;;
-    *)
-        echo "TLA_SET must be main, group, group-ar, liar, removal, or all, not $TLA_SET." >&2
-        exit 1
-        ;;
-esac
+SETS="main all"
+for entry in "${HEAVY[@]}"; do
+    SETS="$SETS ${entry%% *}"
+done
+if [[ " $SETS " != *" $TLA_SET "* ]]; then
+    echo "TLA_SET must be one of:$(tr ' ' '\n' <<<"$SETS" | sort -u | tr '\n' ' '), not $TLA_SET." >&2
+    exit 1
+fi
 
 if [[ "$TLA_SET" == main || "$TLA_SET" == all ]]; then
     echo "==> Running trace validator self-test..."
@@ -103,22 +123,12 @@ PASS=(
     "ClockSkew.tla ClockSkew.cfg"
     "ClockSkew.tla ClockSkewAllNew.cfg"
     "ClockRepair.tla ClockRepair.cfg"
+    "ClockRepair.tla ClockRepairEdge1.cfg"
+    "GroupChain.tla GroupChainLiarRefound.cfg"
+    "GroupChain.tla GroupChainBadBox.cfg"
+    "GroupChain.tla GroupChainLiarBadBox.cfg"
     "OwnRecord.tla OwnRecord.cfg"
     "OwnRecord.tla OwnRecordNewBuild.cfg"
-)
-
-# The configurations that take minutes, by the set that runs them: the group
-# chain with a relay that follows its rules (the AR scenario on its own), the
-# group chain with a lying relay, and the removal freeze and re-judging.
-HEAVY=(
-    "group GroupChain.tla GroupChain.cfg"
-    "group-ar GroupChain.tla GroupChainAR.cfg"
-    "group GroupChain.tla GroupChainPuppets.cfg"
-    "liar GroupChain.tla GroupChainLiar.cfg"
-    "liar GroupChain.tla GroupChainLiarAR.cfg"
-    "removal Removal.tla Removal.cfg"
-    "removal Removal.tla RemovalLiarSafe.cfg"
-    "removal Removal.tla RemovalRejudge.cfg"
 )
 
 # Configurations that must fail, one per line: module|config|property|trace.
@@ -143,12 +153,11 @@ FAIL=(
     "OwnRecord.tla|OwnRecordScrubTie.cfg|ScrubHolds|<Scrub"
     "Removal.tla|RemovalAtStamp.cfg|NoPostRemovalData|late \\|-> TRUE"
     "Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|late \\|-> TRUE"
-    "Removal.tla|RemovalNoLink.cfg|HonestRowsKept|<Forge.*<Write\\(\"R\""
     "Removal.tla|RemovalLiar.cfg|HonestRowsKept|<Forge"
     "Removal.tla|RemovalKeepReplaced.cfg|RejudgeConverges|<Apply"
-    "GroupChain.tla|GroupChainPuppetRecovery.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"X\""
-    "GroupChain.tla|GroupChainLiarSplit.cfg|OneChain|<FetchLiar"
-    "GroupChain.tla|GroupChainLiarRefound.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound"
+    "Removal.tla|RemovalKeep0.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "GroupChain.tla|GroupChainLiarSplitAsWorded.cfg|OneChainAsWorded|<FetchLiar"
+    "GroupChain.tla|GroupChainLiarRefoundAddedRemover.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound"
     # Mutants.
     "SyncMerge.tla|SyncMergeTieIncoming.cfg|Converge|h \\|-> 3, v \\|-> 1\\].*h \\|-> 3, v \\|-> 2\\]"
     "SyncMerge.tla|SyncMergeTieIncomingLost.cfg|NoLostUpdate|h \\|-> 3, v \\|-> 2\\].*h \\|-> 3, v \\|-> 1\\]"
@@ -160,13 +169,28 @@ FAIL=(
     "ClockRepair.tla|ClockRepairNone.cfg|PostRepairWriteWins|<Write"
     "ClockRepair.tla|ClockRepairKeepParts.cfg|PostRepairWriteWins|<Write"
     "ClockRepair.tla|ClockRepairStampOnly.cfg|NewNotFar|<Write"
+    "ClockRepair.tla|ClockRepairMaxSameMs.cfg|PostRepairWriteWins|<Repair.*<Write"
+    "ClockSkew.tla|ClockSkewEdge.cfg|ClockRecovers|<Jump.*<Write.*<Write"
+    "GroupRecovery.tla|GroupRecoveryConfirmAny.cfg|PuppetNeverConfirms|kind \\|-> \"confirm\", sg \\|-> \"X\""
+    "GroupRecovery.tla|GroupRecoveryNoWait.cfg|PendingWaits|kind \\|-> \"confirm\""
+    "GroupRecovery.tla|GroupRecoveryNoCancelOnRefound.cfg|RecoveryCancels|<PersonRefound.*<ThiefSign"
+    "GroupRecovery.tla|GroupRecoveryRelayTimeOnly.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Report"
+    "GroupRecovery.tla|GroupRecoveryDnowOnly.cfg|PreviousKeyHonoured|<ClockJump.*<Report"
+    "GroupRecovery.tla|GroupRecoveryRelayDropsPrev.cfg|FinalOnlyAfterReports|kind \\|-> \"confirm\".*<PersonRefound"
+    "GroupRecovery.tla|GroupRecoveryRelayDropsPrevLocked.cfg|NeverLockedOut|<PersonRefound.*<ThiefSign"
+    "GroupRecovery.tla|GroupRecoveryFinalEarly.cfg|FinalOnlyAfterReports|kind \\|-> \"final\".*<PersonRefound"
     "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordHostId|hid \\|-> \"O\""
     "Removal.tla|RemovalCounter.cfg|NoPostRemovalData|forged \\|-> TRUE"
+    "Removal.tla|RemovalNoDeviceLink.cfg|DeviceLinkCheck|<Forge.*<Deliver"
     "Removal.tla|RemovalNoAsk.cfg|HonestRowsKept|<Remove"
     "Removal.tla|RemovalNoDescend.cfg|HonestRowsKept|<Remove"
     "Removal.tla|RemovalWait.cfg|RemovalNeverWaits|violated by the initial state"
     "Removal.tla|RemovalNoForkCheck.cfg|EquivocationShown|<Forge"
     "Removal.tla|RemovalAckThenDrop.cfg|OldEpochToFace|<Write\\(\"[AB]\""
+    "GroupChain.tla|GroupChainPuppetRecovery.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"X\""
+    "GroupChain.tla|GroupChainNoHold.cfg|RemovalBindsSeen|<PostRefound"
+    "GroupChain.tla|GroupChainRelayNoChecks.cfg|RelayRefusesInvalid|<ThiefSign"
+    "GroupChain.tla|GroupChainApplyBadBox.cfg|InvalidNeverHead|bad \\|-> \"P\""
     "GroupChain.tla|GroupChainReplay.cfg|RefoundNotReplayed|<PostRefound.*<HonestSign\\(\"P\"\\).*<FetchLiar.*<FetchLiar"
     "GroupChain.tla|GroupChainReplayEqual.cfg|NoRollback|kind \\|-> \"refound\""
     "GroupChain.tla|GroupChainSoleRset.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"R\""
@@ -181,6 +205,7 @@ FAIL=(
     "GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
     "GroupChain.tla|GroupChainSealOnSign.cfg|NoSealUnderRefused|<HonestSign"
     "GroupChain.tla|GroupChainGhVOnly.cfg|SplitShown|<Exchange"
+    "GroupChain.tla|GroupChainGhVOnlyOneChain.cfg|OneChain|<FetchLiar.*<Exchange"
     "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
     "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
     "NotificationRecord.tla|NotificationRecordMutant.cfg|RequestIdIsOneWriters|<(Report|Resend)\\(.*<(Report|Resend)\\("
@@ -189,11 +214,18 @@ FAIL=(
     "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"
     "ClockRepair.tla|ClockRepairReach.cfg|NeverRepairedFar|<Repair"
     "Removal.tla|RemovalReach.cfg|NeverForgedDelivered|forged \\|-> TRUE"
+    "GroupRecovery.tla|GroupRecoveryReachConfirmed.cfg|NeverConfirmed|kind \\|-> \"confirm\""
+    "GroupRecovery.tla|GroupRecoveryReachFinal.cfg|NeverFinal|kind \\|-> \"final\""
+    "GroupRecovery.tla|GroupRecoveryReachPrevRefound.cfg|NeverPrevRefound|<PersonRefound.*<Fetch"
     "GroupChain.tla|GroupChainReachRefound.cfg|NeverRefounded|<PostRefound"
     "GroupChain.tla|GroupChainReachThiefFirst.cfg|NeverThiefFirst|<ThiefSign"
     "GroupChain.tla|GroupChainReachKept.cfg|NeverCascadeKept|keep \\|-> \\{\"P\"\\}"
-    "GroupChain.tla|GroupChainReachSplit.cfg|NeverSplitShown|<Exchange"
+    "GroupChain.tla|GroupChainReachSplit.cfg|NeverSplitShown|<FetchLiar"
     "GroupChain.tla|GroupChainReachAddedN.cfg|NeverAddedN|tgt \\|-> \"N\""
+    "GroupChain.tla|GroupChainReachHeld.cfg|NeverHeld|<PostRefound"
+    "GroupChain.tla|GroupChainReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
+    "GroupChain.tla|GroupChainLiarReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
+    "GroupChain.tla|GroupChainReachRset.cfg|NeverRsetByPerson|kind \\|-> \"rset\", sg \\|-> \"P\", co \\|-> \"K0\""
 )
 
 for entry in "${HEAVY[@]}"; do

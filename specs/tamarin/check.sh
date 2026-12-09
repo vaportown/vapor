@@ -132,13 +132,14 @@ prove() {
     fi
 }
 
-# falsify label theory lemma: the lemma must be falsified.
+# falsify label theory lemma: the lemma must be falsified (for an
+# exists-trace lemma: no run is found).
 falsify() {
     echo "==> Expecting $1 to falsify $3..."
     local out="$WORK/out"
     "$TAMARIN" "--prove=$3" "$2" >"$out" 2>&1 || true
     grep -E "^ *$3 \(" "$out" || true
-    if ! grep -Eq "^ *$3 \(all-traces\): falsified" "$out"; then
+    if ! grep -Eq "^ *$3 \((all-traces|exists-trace)\): falsified" "$out"; then
         echo "==> $1: $3 was not falsified." >&2
         tail -40 "$out" >&2
         status=1
@@ -147,14 +148,15 @@ falsify() {
 
 J="$SCRIPT_DIR/join.spthy"
 G="$SCRIPT_DIR/group.spthy"
+RC="$SCRIPT_DIR/recovery.spthy"
 
-# TAMARIN_SET picks what to run: "join", "group", "mutants", or "all" (the
-# default). CI runs the first three as parallel jobs.
+# TAMARIN_SET picks what to run: "join", "group", "mutants", "recovery", or
+# "all" (the default). CI runs the first four as parallel jobs.
 TAMARIN_SET="${TAMARIN_SET:-all}"
 case "$TAMARIN_SET" in
-    join | group | mutants | all) ;;
+    join | group | mutants | recovery | all) ;;
     *)
-        echo "TAMARIN_SET must be join, group, mutants, or all, not $TAMARIN_SET." >&2
+        echo "TAMARIN_SET must be join, group, mutants, recovery, or all, not $TAMARIN_SET." >&2
         exit 1
         ;;
 esac
@@ -178,6 +180,46 @@ fi
 
 if [[ "$TAMARIN_SET" == group || "$TAMARIN_SET" == all ]]; then
     prove "group.spthy" "$G"
+fi
+
+if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
+    # Replacing the recovery key, and the recovery proof session.
+    prove "recovery.spthy" "$RC"
+
+    # Each mutant must falsify the lemma it is kept for (see sync-models.md).
+    mutate "$RC" "$WORK/rec-no-member.spthy" \
+        "!MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]" "In(spk), !WaitOver(D, p, nk) ]"
+    falsify "recovery confirmed without the proposal-time member check" \
+        "$WORK/rec-no-member.spthy" confirm_by_member_before
+    mutate "$RC" "$WORK/rec-late-member.spthy" "AddedN(D, k) @ a & AcceptPropose(D, p, nk) @ b & a < b" \
+        "AddedN(D, k) @ a & AcceptPropose(D, p, nk) @ b"
+    falsify "recovery counting a device added after the proposal as a member" \
+        "$WORK/rec-late-member.spthy" post_proposal_device_never_confirms
+    mutate "$RC" "$WORK/rec-no-wait.spthy" \
+        "!MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]" "!MemberBefore(D, p, spk) ]"
+    falsify "recovery confirmed without the device's own wait" \
+        "$WORK/rec-no-wait.spthy" confirm_after_own_wait
+    mutate "$RC" "$WORK/rec-refound-keeps.spthy" \
+        "!RecPk(rpk) ]
+  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
+    [ ]
+
+restriction Eq" \
+        "!RecPk(rpk) ]
+  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
+    [ Pending(D, p, nk, pr) ]
+
+restriction Eq"
+    falsify "a refound that leaves the pending change" \
+        "$WORK/rec-refound-keeps.spthy" ended_never_confirmed
+    mutate "$RC" "$WORK/rec-read-consumes.spthy" \
+        "[ !SessionOpen(s, rpk) ] --[ SessionRead(s) ]->" \
+        "[ !SessionOpen(s, rpk), SessionWrite(s, rpk) ] --[ SessionRead(s) ]->"
+    falsify "proof session consumed by a sync read" \
+        "$WORK/rec-read-consumes.spthy" proof_read_then_refound
+    mutate "$RC" "$WORK/rec-nonce-1.spthy" "[ Nonce(n), !RelayRk(rpk)" "[ !Nonce(n), !RelayRk(rpk)"
+    mutate "$WORK/rec-nonce-1.spthy" "$WORK/rec-nonce.spthy" "[ Nonce(~n), Out(~n) ]" "[ !Nonce(~n), Out(~n) ]"
+    falsify "proof nonce not consumed" "$WORK/rec-nonce.spthy" proof_not_replayed
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then

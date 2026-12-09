@@ -33,8 +33,13 @@
  * so its next write is stamped one past that (`Lower`, the rule; the mutant
  * keeps the clock, which only rises).
  *
- * Abstracted away: the counter and device parts of a stamp (a stamp is one
- * integer; equal stamps break by device number), more than one field, and the
+ * A stamp is one integer counting `Steps` stamps per millisecond: its
+ * millisecond is h \div Steps and the rest is the counter, which carries
+ * into the next millisecond at its maximum. Times (the relay's clock, the
+ * bound) are milliseconds.
+ *
+ * Abstracted away: the device part of a stamp (equal stamps break by device
+ * number), more than one field, and the
  * repair stamp (ClockRepair.tla). A wrong wall clock is a jump of a persisted
  * clock to `Far`, which is what the persisted clock keeps afterwards.
  *)
@@ -54,6 +59,7 @@ CONSTANTS
     FlagOffOnSignIn,   \* A released sign-in turns the flag off
     FlagFirst,         \* A flag change heads the next delta
     Lower,             \* clock_ahead lowers the persisted clock
+    Steps,             \* Stamps per millisecond (counter values)
     Tie                \* Equal stamps: "device" number breaks the tie (the
                        \* rule), or the "incoming" write wins (a mutant)
 
@@ -80,6 +86,9 @@ vars == <<now, pc, flag, items, recv, held, win, jumped, answers, nextId, presen
           view, ahead, early>>
 
 Max(a, b) == IF a >= b THEN a ELSE b
+U(ms) == ms * Steps                 \* the first stamp of a millisecond
+Top(ms) == ms * Steps + Steps - 1   \* the last stamp of a millisecond
+MsOf(h) == h \div Steps
 Min(a, b) == IF a <= b THEN a ELSE b
 Item(i) == CHOOSE it \in items : it.id = i
 Ids == {it.id : it \in items}
@@ -97,7 +106,7 @@ SeenMax(d) == LET S == {Item(i).h : i \in recv[d]}
 
 Init ==
     /\ now = 0
-    /\ pc = [d \in Devices |-> IF d \in AheadAtStart THEN Far ELSE 0]
+    /\ pc = [d \in Devices |-> IF d \in AheadAtStart THEN U(Far) ELSE 0]
     /\ flag = FALSE
     /\ items = {}
     /\ recv = [d \in Devices |-> {}]
@@ -122,19 +131,16 @@ Tick ==
 \* bound only with the flag on, and tells the device; a released push is
 \* accepted, as the legacy shape specifies.
 WriteIn(d) ==
-    LET h == Max(now, pc[d]) + 1
-        refused == d \in NewBuilds /\ flag /\ h > now + Bound
+    LET h == Max(U(now), pc[d]) + 1
+        refused == d \in NewBuilds /\ flag /\ MsOf(h) > now + Bound
         it == [id |-> nextId, w |-> d, h |-> h, rt |-> now, seen |-> SeenMax(d)]
     IN /\ nextId <= MaxWrites
        /\ nextId' = nextId + 1
        \* Refused: the clock goes back to the larger of the relay's time and
        \* the highest accepted stamp the device holds.
        /\ pc' = [pc EXCEPT ![d] =
-                    IF refused /\ Lower THEN Max(now, SeenMax(d)) ELSE h]
-       \* A refusal at the edge excluded from ClockRecovers is not counted.
-       /\ ahead' = [ahead EXCEPT ![d] =
-                       IF ~refused THEN 0
-                       ELSE IF SeenMax(d) >= now + Bound THEN @ ELSE @ + 1]
+                    IF refused /\ Lower THEN Max(U(now), SeenMax(d)) ELSE h]
+       /\ ahead' = [ahead EXCEPT ![d] = IF refused THEN @ + 1 ELSE 0]
        /\ answers' = answers \cup {<<d, IF refused THEN "clock_ahead" ELSE "ok">>}
        /\ IF refused
           THEN UNCHANGED <<items, recv, win>>
@@ -150,7 +156,7 @@ Write(d) ==
 Apply(d, i) ==
     /\ win' = [win EXCEPT ![d] = IF Beats(i, win[d]) THEN i ELSE win[d]]
     /\ pc' = [pc EXCEPT ![d] =
-                 Max(@, IF Bounded(d) THEN Min(Item(i).h, now + Bound) ELSE Item(i).h)]
+                 Max(@, IF Bounded(d) THEN Min(Item(i).h, Top(now + Bound)) ELSE Item(i).h)]
 
 \* With FlagFirst a new build applies the flag as the relay has it before
 \* the item; otherwise it keeps the view it last applied.
@@ -160,7 +166,7 @@ BoundedAt(d) == d \in NewBuilds /\ (Mode = "always" \/ ViewAt(d))
 ApplyAt(d, i) ==
     /\ win' = [win EXCEPT ![d] = IF Beats(i, win[d]) THEN i ELSE win[d]]
     /\ pc' = [pc EXCEPT ![d] =
-                 Max(@, IF BoundedAt(d) THEN Min(Item(i).h, now + Bound) ELSE Item(i).h)]
+                 Max(@, IF BoundedAt(d) THEN Min(Item(i).h, Top(now + Bound)) ELSE Item(i).h)]
 
 Deliver(d, i) ==
     /\ d \in present /\ i \in Ids /\ i \notin recv[d]
@@ -168,7 +174,7 @@ Deliver(d, i) ==
     /\ view' = IF d \in NewBuilds THEN [view EXCEPT ![d] = ViewAt(d)] ELSE view
     /\ early' = (early \/ (d \in NewBuilds /\ Item(i).w \in Released
                           /\ ViewAt(d) /\ ~flag))
-    /\ IF BoundedAt(d) /\ Item(i).h > Item(i).rt + Bound
+    /\ IF BoundedAt(d) /\ MsOf(Item(i).h) > Item(i).rt + Bound
        THEN /\ held' = [held EXCEPT ![d] = @ \cup {i}]
             /\ UNCHANGED <<win, pc>>
        ELSE /\ ApplyAt(d, i)
@@ -186,7 +192,7 @@ Learn(d) ==
 \* bound, or as soon as the device stops bounding (flag off).
 Unhold(d, i) ==
     /\ i \in held[d]
-    /\ (Item(i).h <= now + Bound \/ ~Bounded(d))
+    /\ (MsOf(Item(i).h) <= now + Bound \/ ~Bounded(d))
     /\ held' = [held EXCEPT ![d] = @ \ {i}]
     /\ Apply(d, i)
     /\ UNCHANGED <<now, flag, items, recv, jumped, answers, nextId, present, offs,
@@ -195,8 +201,8 @@ Unhold(d, i) ==
 EnableFlag ==
     /\ Mode = "flag" /\ ~flag
     \* The dry run reaches only the clocks of devices that are signed in.
-    /\ \A d \in present : pc[d] <= now + Bound
-    /\ \A it \in items : it.h <= it.rt + Bound
+    /\ \A d \in present : pc[d] <= Top(now + Bound)
+    /\ \A it \in items : MsOf(it.h) <= it.rt + Bound
     /\ FlagNeedsAllNew => Released \cap present = {}
     /\ flag' = TRUE
     /\ UNCHANGED <<now, pc, items, recv, held, win, jumped, answers, nextId, present, offs,
@@ -214,9 +220,9 @@ SignIn(d) ==
                    view, ahead, early>>
 
 Jump(d) ==
-    /\ d \notin jumped /\ pc[d] < Far
+    /\ d \notin jumped /\ pc[d] < U(Far)
     /\ jumped' = jumped \cup {d}
-    /\ pc' = [pc EXCEPT ![d] = Far]
+    /\ pc' = [pc EXCEPT ![d] = U(Far)]
     /\ ahead' = [ahead EXCEPT ![d] = 0]
     /\ UNCHANGED <<now, flag, items, recv, held, win, answers, nextId, present, offs,
                    view, early>>
@@ -248,10 +254,8 @@ LaterEditWins ==
 FlagOffFirst == ~early
 
 \* A new build whose clock jumped has its next write accepted after one
-\* clock_ahead answer. Excluded: the highest accepted stamp it holds sits at
-\* the bound itself. A stamp here is one integer with no counter part, so
-\* "one past" that stamp leaves the bound; a real stamp's counter carries
-\* within the millisecond (2.1), which this model does not represent.
+\* clock_ahead answer. With one stamp per millisecond (Steps = 1, every
+\* counter at its maximum) it fails at the bound's edge: see ClockSkewEdge.
 ClockRecovers == \A d \in NewBuilds \cap jumped : ahead[d] <= 1
 
 \* Witnesses, expected to fail in the passing configurations.

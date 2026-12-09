@@ -11,8 +11,12 @@
  * `prev`, the id of that item, standing for its hash, so R's items form a
  * chain. The relay keeps R's list of items and, with `ForkCheck`, refuses a
  * second item at a counter it already holds (equivocation). With
- * `LinkCheck`, which the design does not state, it also refuses an item
- * whose `prev` is not the item its list holds at the counter before.
+ * `LinkCheck` it also refuses an item whose `prev` is not the item its list
+ * holds at the counter before. With `DeviceLink` every member makes the same
+ * check against the items of R it has accepted: an item whose `prev` is not
+ * the accepted item at the counter before, or that is not the `prev` of the
+ * accepted item at the counter after, is not accepted, and the member shows
+ * the fork.
  *
  * Fields, any subset of three: "x" is a shared field (last writer wins by
  * stamp), "o" is an owned row of R's host (higher fence first, then stamp),
@@ -36,19 +40,20 @@
  *   "at_stamp"    valid when stamped before the removal plus the bound;
  *   "freeze_max"  also at or below the highest stamp of R the remover held.
  *
- * Each member keeps, per field, its winner, and for `Keep` time steps the
- * items it replaced with another device's item (`KeepRule` = "replaced", as
- * designed), or every item it replaced or that lost on arrival ("all",
- * proposed). When it applies the
- * removal it judges its winners again and recomputes a refused one from what
- * it keeps, and it re-sends its own latest write of that field to the other
- * member. With `Liar` the relay may deliver any item anyone signed, forks
+ * Each member keeps, per field, its winner, and for `Keep` time steps every
+ * item it replaced or that lost or was refused on arrival (`KeepRule` =
+ * "all", the rule), or only the items another device's item replaced
+ * ("replaced", the first rule). A member that holds the removal version but
+ * has not yet re-judged drops nothing. When it applies the removal it judges
+ * its winners again and recomputes a refused one from what it keeps, and it
+ * re-sends its own latest write of that field to the other member. With `Liar` the relay may deliver any item anyone signed, forks
  * included, to any member; without it, it delivers what it accepted, in any
  * order, or withholds it.
  *)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS Rule, Liar, Ask, Descend, Wait, Stall, Thief, ForkCheck, LinkCheck, EpochStale,
+CONSTANTS Rule, Liar, Ask, Descend, Wait, Stall, Thief, ForkCheck, LinkCheck, DeviceLink,
+          EpochStale,
           Store, Keep, KeepRule,
           Fields, Writers, Bound, MaxT, MaxF, MaxItems
 
@@ -62,7 +67,9 @@ VARIABLES
     frozenHead,  \* id of the frozen head, 0 if none
     frozenMax,   \* highest stamp of R that A held (for "freeze_max")
     reported,    \* R's items A held, and B's if B was online, when A signed
-    knows,       \* [Honest -> BOOLEAN] holds the removal version
+    got,         \* [Honest -> BOOLEAN] holds the removal version
+    knows,       \* [Honest -> BOOLEAN] applied it and re-judged
+    rok,         \* [Honest -> SUBSET ids] items of R the member accepted
     recv,        \* [Honest -> SUBSET ids] every item received
     win,         \* [Honest -> [Fields -> id or 0]] the winner kept
     sup,         \* [Honest -> SUBSET <<id, time replaced>>] kept replaced items
@@ -70,7 +77,7 @@ VARIABLES
     forkShown    \* [Honest -> BOOLEAN] shows "signed two different histories"
 
 vars == <<now, items, rl, removedAt, frozenHead, frozenMax,
-          reported, knows, recv, win, sup, resend, forkShown>>
+          reported, got, knows, rok, recv, win, sup, resend, forkShown>>
 
 Ids == {it.id : it \in items}
 Item(i) == CHOOSE it \in items : it.id = i
@@ -104,9 +111,10 @@ ValidK(i, k) ==
 
 Valid(i, d) == ValidK(i, knows[d])
 
-\* The best item among S for a field, valid at a member holding the removal.
-Best(S, fld) ==
-    LET T == {i \in S : Item(i).fld = fld /\ ValidK(i, TRUE)}
+\* The best item among S for a field, valid at member d holding the removal.
+Best(d, S, fld) ==
+    LET T == {i \in S : Item(i).fld = fld /\ ValidK(i, TRUE)
+                        /\ (Item(i).w = "R" => i \in rok[d])}
     IN IF T = {} THEN 0 ELSE CHOOSE i \in T : \A j \in T : i = j \/ Beats(i, j)
 
 \* What a member re-judges from: with Store = "kept", its winners and what
@@ -116,10 +124,10 @@ Kept(d) == IF Store = "kept" THEN {p[1] : p \in sup[d]} ELSE recv[d]
 
 \* Receiving an item: it replaces the winner when it is valid and beats it;
 \* the replaced item is kept when the new one is another device's.
-Take(d, i) ==
+Take(d, i, ok) ==
     LET fld == Item(i).fld
         old == win[d][fld]
-        takes == Valid(i, d) /\ Beats(i, old)
+        takes == ok /\ Valid(i, d) /\ Beats(i, old)
     IN /\ win' = [win EXCEPT ![d][fld] = IF takes THEN i ELSE @]
        /\ sup' = IF Store # "kept" THEN sup ELSE [sup EXCEPT ![d] =
                     CASE takes /\ old # 0
@@ -131,10 +139,21 @@ Take(d, i) ==
 \* A second item of R at a counter it already holds.
 Forks(S) == \E i, j \in S \cap RIds : i # j /\ Item(i).n = Item(j).n
 
+\* The member's link check: i conflicts with an accepted item of R at the
+\* counter before or after it.
+Unlinked(d, i) ==
+    \E j \in rok[d] :
+        \/ Item(j).n = Item(i).n - 1 /\ Item(i).prev # j
+        \/ Item(j).n = Item(i).n + 1 /\ Item(j).prev # i
+
 Receive(d, i) ==
+    LET isR == Item(i).w = "R"
+        bad == isR /\ DeviceLink /\ Unlinked(d, i)
+    IN
     /\ recv' = [recv EXCEPT ![d] = @ \cup {i}]
-    /\ forkShown' = [forkShown EXCEPT ![d] = @ \/ Forks(recv'[d])]
-    /\ Take(d, i)
+    /\ rok' = [rok EXCEPT ![d] = IF isR /\ ~bad THEN @ \cup {i} ELSE @]
+    /\ forkShown' = [forkShown EXCEPT ![d] = @ \/ Forks(recv'[d]) \/ bad]
+    /\ Take(d, i, ~bad)
 
 \* Applying the removal: refused winners are recomputed from what the member
 \* keeps, and its own latest write of each such field is re-sent.
@@ -143,7 +162,7 @@ Rejudge(d) ==
         mine(fld) == {i \in recv[d] : Item(i).w = d /\ Item(i).fld = fld}
         latest(fld) == CHOOSE i \in mine(fld) : \A j \in mine(fld) : j <= i
     IN /\ win' = [win EXCEPT ![d] = [fld \in Fields |->
-                     IF fld \in refusedF THEN Best(Kept(d), fld)
+                     IF fld \in refusedF THEN Best(d, Kept(d), fld)
                      ELSE @[fld]]]
        /\ resend' = resend \cup {<<e, latest(fld)>> :
                         e \in Honest \ {d},
@@ -152,27 +171,32 @@ Rejudge(d) ==
 Init ==
     /\ now = 1 /\ items = {} /\ rl = {}
     /\ removedAt = 0 /\ frozenHead = 0 /\ frozenMax = 0 /\ reported = {}
+    /\ got = [d \in Honest |-> FALSE]
     /\ knows = [d \in Honest |-> FALSE]
+    /\ rok = [d \in Honest |-> {}]
     /\ recv = [d \in Honest |-> {}]
     /\ win = [d \in Honest |-> [fld \in Fields |-> 0]]
     /\ sup = [d \in Honest |-> {}]
     /\ resend = {}
     /\ forkShown = [d \in Honest |-> FALSE]
 
-\* Time passes; replaced items older than `Keep` are dropped.
+\* Time passes; kept items older than `Keep` are dropped, except at a member
+\* that holds the removal version and has not yet re-judged.
 Tick ==
     /\ now < MaxT
     /\ now' = now + 1
-    /\ sup' = [d \in Honest |-> {p \in sup[d] : p[2] + Keep >= now'}]
+    /\ sup' = [d \in Honest |->
+                IF got[d] /\ ~knows[d] THEN sup[d]
+                ELSE {p \in sup[d] : p[2] + Keep >= now'}]
     /\ UNCHANGED <<items, rl, removedAt, frozenHead, frozenMax,
-                   reported, knows, recv, win, resend, forkShown>>
+                   reported, got, knows, rok, recv, win, resend, forkShown>>
 
 Fence(fld) == IF fld = "x" THEN 0
               ELSE Max({it.f : it \in {x \in items : x.fld = fld}}) + 1
 
 \* The relay accepts R's item into R's list unless it holds that counter
-\* (`ForkCheck`, as designed) or, with `LinkCheck` (not in the design), the
-\* item's `prev` is not the item the list holds at the counter before.
+\* (`ForkCheck`) or, with `LinkCheck`, the item's `prev` is not the item the
+\* list holds at the counter before.
 Linked(it) == IF it.prev = 0 THEN it.n = 1 ELSE it.prev \in rl
 ToList(it) ==
     IF /\ it.w = "R"
@@ -209,7 +233,7 @@ Write(w, fld) ==
        \* The writer stores its own write when the relay confirms it
        \* (Deliver), like any other item.
        /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
-                      reported, resend, knows, recv, win, sup, forkShown>>
+                      reported, resend, got, knows, rok, recv, win, sup, forkShown>>
 
 \* The thief signs with R's key at any position of R's chain, at any time.
 Forge(fld, h, f, prev) ==
@@ -224,7 +248,7 @@ Forge(fld, h, f, prev) ==
        /\ items' = items \cup {it}
        /\ ToList(it)
        /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
-                      reported, knows, recv, win, sup, resend, forkShown>>
+                      reported, got, knows, rok, recv, win, sup, resend, forkShown>>
 
 \* The freeze and the removal, signed by A.
 \* The relay serves A any prefix of R's list (any chain when it lies), and B
@@ -265,17 +289,25 @@ Remove ==
     /\ reported' = held \cup (IF online THEN recv["B"] \cap RIds ELSE {})
     /\ forkShown' = [forkShown EXCEPT !["A"] = @ \/ (need # {} /\ heads = {})]
     \* A applies the version once the relay appended it (Apply below).
-    /\ UNCHANGED <<now, items, rl, knows, recv, win, sup,
+    /\ UNCHANGED <<now, items, rl, got, knows, rok, recv, win, sup,
                    resend>>
 
-\* After the removal: a member applies it and re-judges.
-Apply(d) ==
+\* After the removal: a member receives the version, then applies it and
+\* re-judges.
+GetRemoval(d) ==
     /\ removedAt # 0
+    /\ ~got[d]
+    /\ got' = [got EXCEPT ![d] = TRUE]
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
+                   knows, rok, recv, win, sup, resend, forkShown>>
+
+Apply(d) ==
+    /\ got[d]
     /\ ~knows[d]
     /\ knows' = [knows EXCEPT ![d] = TRUE]
     /\ Rejudge(d)
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
-                   frozenMax, reported, recv, sup, forkShown>>
+                   frozenMax, reported, got, rok, recv, sup, forkShown>>
 
 \* The relay delivers an item: what it accepted, or anything if it lies.
 Deliver(d, i) ==
@@ -283,7 +315,7 @@ Deliver(d, i) ==
     /\ Liar \/ i \in rl \/ Item(i).w # "R"
     /\ Receive(d, i)
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
-                   frozenMax, reported, knows, resend>>
+                   frozenMax, reported, got, knows, resend>>
 
 \* A re-sent write arrives.
 Resent(p) ==
@@ -291,11 +323,11 @@ Resent(p) ==
     /\ resend' = resend \ {p}
     /\ Receive(p[1], p[2])
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
-                   frozenMax, reported, knows>>
+                   frozenMax, reported, got, knows>>
 
 Next ==
     \/ Tick \/ Remove
-    \/ \E d \in Honest : Apply(d)
+    \/ \E d \in Honest : GetRemoval(d) \/ Apply(d)
     \/ \E w \in Writers, fld \in Fields : Write(w, fld)
     \/ \E fld \in Fields, h \in 1..MaxT, f \in 0..MaxF, prev \in 0..MaxItems :
            Forge(fld, h, f, prev)
@@ -342,6 +374,18 @@ RejudgeConverges ==
 OldEpochToFace ==
     \A i \in Ids, d \in Honest :
         (Item(i).w \in Honest /\ knows[d]) => Valid(i, d)
+
+\* No member holds as winner an item of R whose `prev` is not the item of R
+\* it accepted at the counter before, and a member that received two items
+\* of R that do not link shows the fork.
+DeviceLinkCheck ==
+    \A d \in Honest :
+        /\ \A fld \in Fields :
+             LET i == win[d][fld] IN
+             (i # 0 /\ Item(i).w = "R") =>
+                 ~\E j \in rok[d] : Item(j).n = Item(i).n - 1 /\ Item(i).prev # j
+        /\ (\E i, j \in recv[d] \cap RIds :
+               Item(j).n = Item(i).n - 1 /\ Item(i).prev # j) => forkShown[d]
 
 \* Witnesses, expected to fail.
 NeverForgedDelivered ==
