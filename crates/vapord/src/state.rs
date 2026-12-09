@@ -1028,10 +1028,17 @@ impl DaemonState {
             self.observe_terminal_title(session_id, title);
         }
         if let PoolEvent::ApprovalUpdated(approval) = &event {
-            self.inner.runtime.approvals.record(approval);
+            // A report that would reopen a settled request is not kept, sent to Trail,
+            // logged, or broadcast.
+            if !self.inner.runtime.approvals.record(approval) {
+                return (None, None);
+            }
             if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
+        }
+        if let PoolEvent::SessionEnded { session_id, .. } = &event {
+            self.settle_open_approvals(&session_id.0);
         }
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
@@ -4290,6 +4297,17 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// Marks the open requests of a session that ended, or whose process is gone, as
+    /// withdrawn, and hands each change to Trail: no one can answer them there.
+    fn settle_open_approvals(&self, session_id: &str) {
+        let approvals = &self.inner.runtime.approvals;
+        for record in approvals.settle_open(session_id, Self::now_secs()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                approvals.send_to_trail(record);
+            }
+        }
+    }
+
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
@@ -4391,6 +4409,7 @@ impl DaemonState {
                 .flatten()
                 .map(|age| now.saturating_sub(age))
         };
+        let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
@@ -4419,6 +4438,9 @@ impl DaemonState {
                     } else {
                         store.session_lost(current.session_id.as_ref()?, now)?
                     };
+                    if let Some(session) = &current.session_id {
+                        ended_sessions.push(session.0.clone());
+                    }
                     Some(if store.get(&task.id).is_none() {
                         PoolEvent::TaskRemoved { task_id: task.id }
                     } else {
@@ -4427,6 +4449,9 @@ impl DaemonState {
                 })
                 .collect()
         };
+        for session in &ended_sessions {
+            self.settle_open_approvals(session);
+        }
         if settled.is_empty() {
             return Ok(0);
         }
