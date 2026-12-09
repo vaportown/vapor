@@ -585,13 +585,40 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A clock that moves only when a wait pauses on it, by the pause's step.
+#[derive(Default)]
+struct Stepping {
+    moved: std::sync::Mutex<Duration>,
+}
+
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+impl Stepping {
+    fn moved(&self) -> Duration {
+        *self.moved.lock().unwrap()
+    }
+}
+
+impl vapor_store::WaitClock for Stepping {
+    fn now(&self) -> Instant {
+        *START.get_or_init(Instant::now) + self.moved()
+    }
+
+    fn pause(&self, step: Duration) {
+        *self.moved.lock().unwrap() += step;
+        std::thread::yield_now();
+    }
+}
+
 // Another process holds `vapor.db`'s write lock, and the daemon's own store write
 // waits on it holding the store's lock. Each broadcast still goes out while that write
-// is waiting: the emit gives up on the log at its own deadline instead of waiting for
-// the store. Nothing here reads a clock: the other process keeps its lock until every
-// emit has returned, so an emit that waited for the store would return only after the
-// store's write gave up, and `is_finished` shows it. `/v2/meta` counts the events the
-// log could not record.
+// is waiting: the emit gives up on the log at its own 50 ms deadline, on a clock that
+// moves only while the emit waits, instead of waiting for the store. Nothing here
+// reads the wall clock: the store answers a lookup that has no time to wait only while
+// its lock is free, so every emit starts with the lock held; and the other process
+// keeps its lock until every emit has returned, so an emit that waited for the store
+// would return only after the store's write gave up, and `is_finished` shows it.
+// `/v2/meta` counts the events the log could not record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() {
     let dir = temp_dir("locked");
@@ -599,22 +626,35 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
+    let clock = std::sync::Arc::new(Stepping::default());
+    state.set_event_clock(clock.clone());
     let head = state.vapor_store().unwrap().event_head().unwrap();
     let mut rx = state.subscribe();
     let other = vapor_store::sqlite_ffi::open_raw_for_tests(find_db(&dir)).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let db = state.vapor_store().unwrap();
     let writer = {
-        let db = state.vapor_store().unwrap();
+        let db = db.clone();
         let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
         let task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
         std::thread::spawn(move || db.upsert_task(&task))
     };
+    let spent = vapor_store::Deadline::system(Duration::ZERO);
+    while db.get_task_until("probe", &spent).is_ok() {
+        std::thread::yield_now();
+    }
 
     for n in 0..3 {
+        let before = clock.moved();
         state.emit_event(PoolEvent::LeaseReleased {
             token: vapor_proto::LeaseToken(n),
             session_id: SessionId(format!("locked-{n}")),
         });
+        assert_eq!(
+            clock.moved() - before,
+            Duration::from_millis(50),
+            "emit {n} gave up on the log at its deadline"
+        );
         assert!(
             !writer.is_finished(),
             "emit {n} returned only after the store's write gave up waiting"
@@ -625,7 +665,7 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
     drop(other);
     writer.join().unwrap().unwrap();
 
-    assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
+    assert_eq!(db.event_head().unwrap(), head);
     let (addr, server) = serve(state).await;
     let (_, body) = get(addr, "/v2/meta").await;
     let meta: Meta = serde_json::from_str(&body).unwrap();

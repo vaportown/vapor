@@ -4,7 +4,7 @@
 use super::VaporStore;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use std::collections::BTreeMap;
-use std::sync::{MutexGuard, TryLockError};
+use std::sync::{Arc, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use vapor_events::{
     Append, Event, EventType, Page, Recorded, Refs, Retention, Subject, Timestamp, Trust, gap_after,
@@ -27,6 +27,59 @@ const KEPT_STATE: &str =
     "('harness.updated', 'harness.removed', 'session.updated', 'session.removed')";
 const COLUMNS: &str = "seq, id, source, type, time, received, host, subject, session, mission, \
     harness, project, cause, depth, trust, verified, data";
+
+/// The time a bounded wait reads, and how it pauses between tries. The daemon
+/// uses [`SystemClock`]; a test gives its own, so a deadline is checked without
+/// reading the wall clock.
+pub trait WaitClock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn pause(&self, step: Duration);
+}
+
+/// The wall clock: [`Instant::now`] and a thread sleep.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl WaitClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&self, step: Duration) {
+        std::thread::sleep(step);
+    }
+}
+
+/// The moment a wait gives up, on a clock. One deadline can bound several waits
+/// in a row: each gets what the ones before it left.
+#[derive(Clone)]
+pub struct Deadline {
+    at: Instant,
+    clock: Arc<dyn WaitClock>,
+}
+
+impl std::fmt::Debug for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Deadline").field("at", &self.at).finish()
+    }
+}
+
+impl Deadline {
+    /// `wait` from now on `clock`.
+    pub fn after(clock: Arc<dyn WaitClock>, wait: Duration) -> Self {
+        let at = clock.now() + wait;
+        Self { at, clock }
+    }
+
+    /// `wait` from now on the wall clock.
+    pub fn system(wait: Duration) -> Self {
+        Self::after(Arc::new(SystemClock), wait)
+    }
+
+    /// What is left before the deadline; zero once it has passed.
+    pub fn left(&self) -> Duration {
+        self.at.saturating_duration_since(self.clock.now())
+    }
+}
 
 /// Which events a page holds. Empty fields match everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -181,26 +234,33 @@ impl VaporStore {
     /// lock, which other work holds while it waits up to five seconds on another
     /// process, and then for the database's write lock. Past it the append fails and
     /// records nothing.
-    // spec[impl event.log.order]
     pub fn append_events(
         &self,
         appends: &[Append],
         busy_timeout: Option<Duration>,
+    ) -> Result<Vec<Option<Event>>, String> {
+        self.append_events_until(appends, busy_timeout.map(Deadline::system).as_ref())
+    }
+
+    /// [`Self::append_events`], giving up at `deadline` when there is one.
+    // spec[impl event.log.order]
+    pub fn append_events_until(
+        &self,
+        appends: &[Append],
+        deadline: Option<&Deadline>,
     ) -> Result<Vec<Option<Event>>, String> {
         let mut rows = Vec::with_capacity(appends.len());
         for append in appends {
             append.check()?;
             rows.push(serde_json::to_string(&append.data).map_err(|e| e.to_string())?);
         }
-        let guard = match busy_timeout {
+        let guard = match deadline {
             None => self.inner.lock().unwrap_or_else(|e| e.into_inner()),
-            Some(timeout) => {
-                let deadline = Instant::now() + timeout;
+            Some(deadline) => {
                 let guard = lock_until(&self.inner, deadline)?;
-                let left = deadline.saturating_duration_since(Instant::now());
                 guard
                     .conn
-                    .set_busy_timeout(left.max(Duration::from_millis(1)))?;
+                    .set_busy_timeout(deadline.left().max(Duration::from_millis(1)))?;
                 guard
             }
         };
@@ -211,7 +271,7 @@ impl VaporStore {
                 .map(|(append, data)| insert(conn, append, data))
                 .collect()
         });
-        if busy_timeout.is_some() {
+        if deadline.is_some() {
             guard.conn.set_busy_timeout(DEFAULT_BUSY)?;
         }
         result
@@ -551,16 +611,16 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
 }
 
 /// Takes the store's lock, giving up at `deadline`.
-pub(crate) fn lock_until<T>(
-    lock: &std::sync::Mutex<T>,
-    deadline: Instant,
-) -> Result<MutexGuard<'_, T>, String> {
+pub(crate) fn lock_until<'a, T>(
+    lock: &'a std::sync::Mutex<T>,
+    deadline: &Deadline,
+) -> Result<MutexGuard<'a, T>, String> {
     loop {
         match lock.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_micros(200));
+            Err(TryLockError::WouldBlock) if !deadline.left().is_zero() => {
+                deadline.clock.pause(Duration::from_micros(200));
             }
             Err(TryLockError::WouldBlock) => {
                 return Err("the store is busy with other work".into());

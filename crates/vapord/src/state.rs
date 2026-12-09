@@ -1074,11 +1074,22 @@ impl DaemonState {
             });
         // The origin the event is recorded with, which the change it causes follows:
         // a started session's events lead back to the firing that started it.
-        let origin = crate::events_v2::effective_origin(self, &event, origin, record.as_deref());
+        // One deadline for the lookup and the append together.
+        let deadline = self.event_log().deadline();
+        let origin =
+            crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
         let seq = if event.is_host_local() {
-            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, false)
+            crate::events_v2::record_with(
+                self,
+                &event,
+                origin,
+                record.as_deref(),
+                id,
+                false,
+                &deadline,
+            )
         } else {
-            self.publish_resolved(event, origin, record.as_deref(), id)
+            self.publish_resolved(event, origin, record.as_deref(), id, &deadline)
         };
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
@@ -1150,20 +1161,22 @@ impl DaemonState {
     }
 
     /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
-    /// gave already, so the log does not look it up a second time.
+    /// gave already, so the log does not look it up a second time. The append gets
+    /// what the lookup left of `deadline`.
     fn publish_resolved(
         &self,
         event: PoolEvent,
         origin: vapor_events::Origin,
         session: Option<&str>,
         id: Option<&str>,
+        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
         let _order = matches!(
             event,
             PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
         )
         .then(|| self.publish_order());
-        self.broadcast_with(event, origin, session, id, false)
+        self.broadcast_with(event, origin, session, id, false, deadline)
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1187,7 +1200,8 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
     ) -> Option<u64> {
-        self.broadcast_with(event, origin, session, id, true)
+        let deadline = self.event_log().deadline();
+        self.broadcast_with(event, origin, session, id, true, &deadline)
     }
 
     fn broadcast_with(
@@ -1197,8 +1211,10 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
         resolve: bool,
+        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record_with(self, &event, origin, session, id, resolve);
+        let seq =
+            crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
