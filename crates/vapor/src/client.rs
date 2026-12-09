@@ -1820,6 +1820,29 @@ impl VaporClient {
             .map_err(|e| format!("invalid session JSON from vapord: {e}"))
     }
 
+    /// Opens a new session that resumes the conversation a lost session was running
+    /// (`POST /v1/tasks/{id}/resume`).
+    pub async fn resume_task(&self, id: &str) -> Result<TaskRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let path = format!("/v1/tasks/{}/resume", encode_path_segment(id));
+        let resp = self.req_async(ep, "POST", &path, None).await?;
+        if !(200..300).contains(&resp.status) {
+            let detail = String::from_utf8_lossy(&resp.body);
+            let detail = detail.trim();
+            return Err(if detail.is_empty() {
+                format!("vapord {path} returned HTTP {}", resp.status)
+            } else {
+                format!("cannot resume `{id}`: {detail}")
+            });
+        }
+        serde_json::from_slice::<vapor_proto::ResumeTaskResponse>(&resp.body)
+            .map(|r| r.task)
+            .map_err(|e| format!("invalid resume response from vapord: {e}"))
+    }
+
     /// Pins `title` as a task's name, or with `None` returns it to its automatic name
     /// (`POST /v1/tasks/{id}/rename`).
     pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {

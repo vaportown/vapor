@@ -754,6 +754,7 @@ async fn wrapper_reports_and_record_updates_share_the_session_subject() {
         .unwrap();
     let record = state
         .adopt_session(AdoptSessionRequest {
+            native_session_id: None,
             pid: std::process::id(),
             host_id: Some(state.host_id().clone()),
             session_id: SessionId("wrap-1".into()),

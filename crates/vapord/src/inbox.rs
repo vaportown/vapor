@@ -226,6 +226,7 @@ mod tests {
             .unwrap();
         let record = state
             .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId(wrapper.into()),

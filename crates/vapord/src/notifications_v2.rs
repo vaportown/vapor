@@ -937,6 +937,7 @@ mod tests {
                 cwd: "/w".into(),
                 rex_session: None,
                 rex_block: None,
+                native_session_id: None,
             })
             .await
             .unwrap();

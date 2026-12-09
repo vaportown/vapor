@@ -133,6 +133,7 @@ fn ended(session: &str) -> PoolEvent {
 async fn adopt(state: &DaemonState, session: &str) {
     state
         .adopt_session(AdoptSessionRequest {
+            native_session_id: None,
             pid: std::process::id(),
             host_id: None,
             session_id: SessionId(session.into()),
