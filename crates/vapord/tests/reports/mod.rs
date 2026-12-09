@@ -402,9 +402,9 @@ async fn a_reported_native_session_copy_is_recorded_and_broadcast() {
         account_id: AccountId("claude:work".into()),
         provider: ProviderKind::Claude,
         from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
-        to_id: Some("0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab".into()),
+        to_id: None,
         copied_at_secs: 1_765_000_100,
-        outcome: vapor_proto::NativeSessionCopyOutcome::Kept,
+        outcome: vapor_proto::NativeSessionCopyOutcome::Continued,
     });
     let (status, body) = report(addr, TOKEN, "c1", &copied).await;
     assert_eq!(status, 200, "{body}");
@@ -419,11 +419,17 @@ async fn a_reported_native_session_copy_is_recorded_and_broadcast() {
             "provider": "claude",
             "harness": "claude:work",
             "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
-            "to_id": "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
-            "outcome": "kept",
+            "to_id": null,
+            "outcome": "continued",
             "wrapper_session": "s1",
         })
     );
+    // An id no client makes is refused.
+    let mut odd = copied.clone();
+    if let PoolEvent::NativeSessionCopied(copy) = &mut odd {
+        copy.from_id = "a b".into();
+    }
+    assert_eq!(report(addr, TOKEN, "c2", &odd).await.0, 400);
 }
 
 // The daemon restarts in the middle of a session. The wrapper's token is gone with

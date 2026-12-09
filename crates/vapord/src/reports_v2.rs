@@ -36,6 +36,8 @@ const MAX_BODY: usize = 64 * 1024;
 /// The longest report id and wrapper session id a report may name.
 const MAX_REPORT_ID: usize = 64;
 const MAX_SESSION_ID: usize = 128;
+/// The longest native session id a report may name.
+const MAX_NATIVE_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
 pub(crate) const REPORTED: [&str; 9] = [
@@ -142,6 +144,16 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
     );
+    // Native session ids go into the log as they are: hold them to what an id can be.
+    if let PoolEvent::NativeSessionCopied(copy) = &event
+        && !std::iter::once(&copy.from_id)
+            .chain(copy.to_id.as_ref())
+            .all(|id| visible(id, MAX_NATIVE_ID))
+    {
+        return Err(bad(format!(
+            "a native session id is 1 to {MAX_NATIVE_ID} visible characters"
+        )));
+    }
     let mapped = vapor_events::map::from_pool_event(&event, None)
         .first()
         .map(|draft| draft.event_type);

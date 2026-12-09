@@ -803,14 +803,35 @@ impl LivePty {
 
     /// Once the client copied a conversation to this account, looks for the copy's id.
     /// Returns the copied conversation's id and the copy's when the copy is found: from
-    /// then on the copy is the conversation this client continues.
-    fn find_copy(&mut self, now: Instant, cwd: &str, every: Duration) -> Option<(String, String)> {
+    /// then on the copy is the conversation this client continues. Returns the copied
+    /// conversation's id alone, once, when the copy cannot be looked for or was not found
+    /// in time.
+    fn find_copy(
+        &mut self,
+        now: Instant,
+        cwd: &str,
+        every: Duration,
+    ) -> Option<(String, Option<String>)> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
             && let Some(original) = self.native_id.clone()
-            && let Some(profile) = provider_config_dir(&self.account, ProviderKind::Claude)
-            && let Some(known) = self.known_conversations.take()
         {
+            let (Some(profile), Some(known)) = (
+                provider_config_dir(&self.account, ProviderKind::Claude),
+                self.known_conversations.take(),
+            ) else {
+                // Nothing to look in: the copy is recorded without its id.
+                self.copy_watch = Some(CopyWatch {
+                    profile: PathBuf::new(),
+                    original: original.clone(),
+                    known: Default::default(),
+                    since: at,
+                    until: now,
+                    next: now,
+                    found: true,
+                });
+                return Some((original, None));
+            };
             self.copy_watch = Some(CopyWatch {
                 profile,
                 original,
@@ -823,8 +844,12 @@ impl LivePty {
             });
         }
         let watch = self.copy_watch.as_mut()?;
-        if watch.found || now < watch.next || now > watch.until {
+        if watch.found || now < watch.next {
             return None;
+        }
+        if now > watch.until {
+            watch.found = true;
+            return Some((watch.original.clone(), None));
         }
         watch.next = now + every;
         let copy = claude::find_copied_conversation(
@@ -836,7 +861,7 @@ impl LivePty {
         )?;
         watch.found = true;
         self.native_id = Some(copy.clone());
-        Some((watch.original.clone(), copy))
+        Some((watch.original.clone(), Some(copy)))
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -1924,23 +1949,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
+            let mut found_copy = None;
             if let Some((original, copy)) =
                 active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
             {
-                // The copy is the conversation from here on: a later switch resumes it,
-                // and the daemon is told, so `vapor sessions resume` does too.
-                self.copied.replace(Some(ResumeConversation {
-                    id: copy.clone(),
-                    account: active.account.id.clone(),
-                }));
+                found_copy.clone_from(&copy);
                 self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
                     session_id: self.config.session_id.clone(),
                     account_id: active.account.id.clone(),
                     provider: active.provider,
                     from_id: original,
-                    to_id: Some(copy.clone()),
+                    to_id: copy.clone(),
                     copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
                     outcome: NativeSessionCopyOutcome::Continued,
+                }));
+            }
+            if let Some(copy) = found_copy {
+                // The copy is the conversation from here on: a later switch resumes it,
+                // and the daemon is told, so `vapor sessions resume` does too.
+                self.copied.replace(Some(ResumeConversation {
+                    id: copy.clone(),
+                    account: active.account.id.clone(),
                 }));
                 if let Some(cb) = &self.on_spawn {
                     cb(

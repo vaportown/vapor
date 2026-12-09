@@ -250,10 +250,10 @@ pub enum NativeSessionCopyOutcome {
     #[default]
     Continued,
     /// The switch passed over the harness, and Vapor removed the copy it had made there,
-    /// which nothing had used.
+    /// which nothing had used. Reserved for wrappers that clean up such copies.
     Removed,
     /// The switch passed over the harness, and the copy stays there: Vapor could not show
-    /// that it made it and that nothing used it.
+    /// that it made it and that nothing used it. Reserved like [`Self::Removed`].
     Kept,
     /// An outcome a newer wrapper reports.
     #[serde(other)]

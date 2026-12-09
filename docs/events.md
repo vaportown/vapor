@@ -50,7 +50,7 @@ Every event has the same envelope:
 | `session.updated`, `session.removed` | A session record changes or is removed |
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a new window title (the title itself is not recorded) |
 | `session.switch.committed` | A session switched harness at a usage limit |
-| `session.native.copied` | Vapor had Claude Code copy a session's native session, started under another login, to the login of the harness it moved to. `outcome` is `continued` for the copy the session runs on, and `removed` or `kept` for a copy on a harness the switch passed over. Holds the native session ids and the harness, never the login |
+| `session.native.copied` | Vapor had Claude Code copy a session's native session, started under another login, to the login of the harness it moved to. `outcome` is `continued` for the copy the session runs on; `to_id` is missing when the wrapper could not find the copy's id within 10 minutes. Holds the native session ids and the harness, never the login |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, is removed, or reports usage |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
