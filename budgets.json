@@ -2,7 +2,7 @@
   "description": "Code-enforced test-time & hot-path performance budgets for vaportown/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
   "ratchetHeadroomRatio": 0.2,
   "trailExecutableMiB": 6.0,
-  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.2.0: 5,149,264 bytes on x86_64 GNU Linux, 4,410,936 on ARM64 musl, 4,135,984 on Apple silicon.",
+  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.0: 5,204,496 bytes on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon (v0.2.0: 5,149,264, 4,410,936, and 4,135,984).",
   "budgets": {
     "workspace_test_ms": {
       "max": 10000,
