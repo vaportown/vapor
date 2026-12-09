@@ -1793,6 +1793,95 @@ mod unix_e2e {
         assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
     }
 
+    fn real_pty_leaves_an_account_question_it_did_not_cause_and_reports_it_needs_you() {
+        let dir = unique_temp_dir("account-left");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        // Vapor launched no copy, so the question about another account's conversation is
+        // the person's to answer. The mock keeps it up until Vapor reports that.
+        let script = dir.join("mock_claude.sh");
+        let question = frame_file(&dir, "question", samples::CLAUDE_ACCOUNT_QUESTION);
+        let fifo = dir.join("needs-you.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty -icanon -echo\n\
+                 cat '{question}'\n\
+                 IFS= read -r ack < '{fifo}' || exit 2\n\
+                 stty min 0 time 1\n\
+                 keys=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
+                 exit 0\n",
+                fifo = fifo.display(),
+            ),
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-account-left-1".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    }
+                ) {
+                    (&ack).write_all(b"needs you\n").unwrap();
+                }
+                sink(event);
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains("DONE keys=[]"),
+            "no key may be sent into a copy Vapor did not start:\n{captured}"
+        );
+        // Left to the person, so the terminal is told the session is blocked.
+        assert!(
+            captured.contains("\x1b]7501;state=blocked:app=vapor"),
+            "captured:\n{captured}"
+        );
+        assert_eq!(
+            needs_you_kinds(&events.lock().unwrap()),
+            vec![AttentionKind::Permission],
+            "the unanswered question is reported once"
+        );
+    }
+
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
         let dir = unique_temp_dir("window-title");
         let cfg = dir.join("cfg");
@@ -2637,6 +2726,7 @@ mod unix_e2e {
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_copies_a_conversation_another_account_started_through_both_questions,
+        real_pty_leaves_an_account_question_it_did_not_cause_and_reports_it_needs_you,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,

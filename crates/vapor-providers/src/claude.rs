@@ -136,6 +136,46 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join(format!("{id}.jsonl"))
 }
 
+/// The profile directory Claude Code uses for an account whose recorded directory is
+/// `config_dir`: that one, or else `$CLAUDE_CONFIG_DIR`, or else `~/.claude`.
+pub fn profile_dir(config_dir: Option<&str>) -> Option<PathBuf> {
+    config_dir
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+}
+
+/// The organization a Claude profile is signed in to, from its `.claude.json`. The default
+/// profile `~/.claude` keeps that file beside it, as `~/.claude.json`.
+pub fn profile_organization(profile: &Path) -> Option<String> {
+    let mut files = vec![profile.join(".claude.json")];
+    if profile.file_name().is_some_and(|n| n == ".claude")
+        && let Some(home) = profile.parent()
+    {
+        files.push(home.join(".claude.json"));
+    }
+    files.iter().find_map(|file| {
+        let text = fs::read_to_string(file).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let org = value.pointer("/oauthAccount/organizationUuid")?.as_str()?;
+        is_conversation_id(org).then(|| org.to_owned())
+    })
+}
+
+/// The organization that wrote conversation file `path` last, as Claude Code stamps it on
+/// each entry. Claude Code asks before it continues a conversation another organization
+/// wrote, and then continues it only as a copy.
+pub fn conversation_organization(path: &Path) -> Option<String> {
+    const KEY: &str = "\"organizationUuid\":\"";
+    let text = fs::read_to_string(path).ok()?;
+    text.rmatch_indices(KEY).find_map(|(at, _)| {
+        let rest = &text[at + KEY.len()..];
+        let value = &rest[..rest.find('"')?];
+        is_conversation_id(value).then(|| value.to_owned())
+    })
+}
+
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
@@ -268,12 +308,7 @@ fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &s
     let settings = options
         .iter()
         .rposition(|a| a == "--settings" || a.starts_with("--settings="));
-    let profile = account
-        .config_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+    let profile = profile_dir(account.config_dir.as_deref());
     let mut sources = Vec::new();
     if let Some(dir) = profile {
         sources.push(dir.join("settings.json"));
@@ -541,6 +576,50 @@ mod tests {
         ] {
             assert_eq!(named_conversation(&args(line)), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn organizations_are_read_from_the_profile_and_the_conversations_last_entry() {
+        let dir = std::env::temp_dir().join(format!("vapor-orgs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (old, new) = (
+            "c0824c67-ee15-4e85-befd-1c6355e32ad2",
+            "0f9f6922-2d71-4b96-b2ee-8ac4857028ae",
+        );
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        assert_eq!(profile_organization(&profile), None);
+        fs::write(
+            profile.join(".claude.json"),
+            format!("{{\"oauthAccount\":{{\"organizationUuid\":\"{new}\"}}}}"),
+        )
+        .unwrap();
+        assert_eq!(profile_organization(&profile), Some(new.into()));
+        // The default profile keeps the file beside it.
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            format!("{{\"oauthAccount\":{{\"organizationUuid\":\"{old}\"}}}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            profile_organization(&home.join(".claude")),
+            Some(old.into())
+        );
+
+        let file = dir.join("c.jsonl");
+        assert_eq!(conversation_organization(&file), None);
+        fs::write(
+            &file,
+            format!(
+                "{{\"organizationUuid\":\"{old}\"}}\n{{\"organizationUuid\":\"{new}\"}}\n\
+                 {{\"organizationUuid\":\"not-an-id\"}}\n{{\"type\":\"user\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(conversation_organization(&file), Some(new.into()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn write_at(path: &Path, body: &str, secs: u64) {

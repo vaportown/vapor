@@ -1662,25 +1662,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // A folder question nobody is going to answer waits on the person, whatever
             // else the client reports.
-            let folder_waits =
-                active.blocked_handoff.is_none() && view.folder_question.is_some() && !answering;
+            // So does the question about continuing another account's conversation.
+            let question_waits = (active.blocked_handoff.is_none() && !answering)
+                .then(|| {
+                    if view.folder_question.is_some() {
+                        Some("Asking whether to work in this folder")
+                    } else if view.account_question.is_some() {
+                        Some("Asking whether to copy this conversation to this account")
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+            let folder_waits = question_waits.is_some();
             let approval_waits = approver.waiting_on_person();
-            if folder_waits
+            if let Some(question) = question_waits
                 && !active.native_status
                 && last_osc_status != Some(ProgramStatus::Blocked)
             {
                 emit_osc(
                     &mut host_out,
                     ProgramStatus::Blocked,
-                    "Asking whether to work in this folder",
+                    question,
                     &mut last_osc_status,
                 )?;
             }
             match tracker.hold_kind() {
-                None if folder_waits => tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Permission,
-                    "Asking whether to work in this folder",
-                ))),
+                None if let Some(question) = question_waits => {
+                    tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
+                }
                 None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Permission,
                     approval_waits.clone().unwrap_or_default(),
@@ -2401,24 +2411,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .ok_or_else(|| format!("harness `{}` not found in the pool", id.0))
     }
 
-    /// Puts the conversation to resume where the leased account's Claude looks for it. It
-    /// was last written under the account it ran on, which may not be the one leased now.
+    /// Puts the conversation to resume where the leased account's Claude looks for it, and
+    /// says whether Claude Code there continues it only as a copy. It was last written under
+    /// the account it ran on, which may not be the one leased now.
     fn place_resumed_conversation(
         &self,
         resume: &ResumeConversation,
         leased: &AccountRecord,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if leased.provider != ProviderKind::Claude {
             return Err("A Claude conversation resumes only on a Claude harness".into());
         }
         let profile = |account: &AccountRecord| {
-            account
-                .config_dir
-                .as_deref()
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+            vapor_providers::claude::profile_dir(account.config_dir.as_deref())
                 .ok_or_else(|| format!("Cannot locate the profile of `{}`", account.id.0))
         };
         let target = profile(leased)?;
@@ -2427,14 +2432,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Ok(account) => profile(&account)?,
             Err(_) => target.clone(),
         };
-        vapor_providers::claude::place_conversation(
+        let placed = vapor_providers::claude::place_conversation(
             &source,
             &target,
             &self.config.cwd,
             &resume.id,
             now_secs(),
+        )?;
+        // Claude Code goes by the organization that wrote the conversation last. A
+        // harness that cannot tell is judged by whether it is the one that ran it.
+        Ok(
+            match (
+                vapor_providers::claude::conversation_organization(&placed),
+                vapor_providers::claude::profile_organization(&target),
+            ) {
+                (Some(wrote), Some(leased_org)) => wrote != leased_org,
+                _ => leased.id != resume.account,
+            },
         )
-        .map(|_| ())
     }
 
     fn build_spawn_spec(
@@ -2463,9 +2478,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.push(prompt.to_string());
         }
         if include_initial_prompt && let Some(resume) = &self.config.resume {
-            self.place_resumed_conversation(resume, account)?;
+            let copied = self.place_resumed_conversation(resume, account)?;
             let mut options = vec!["--resume".to_string(), resume.id.clone()];
-            if account.id != resume.account {
+            if copied {
                 // Claude Code continues a conversation another account started only as a
                 // copy with a new id. Naming that id lets the session report it, so the
                 // next resume opens the copy that goes on rather than the original.
@@ -3297,6 +3312,51 @@ mod tests {
         let placed = vapor_providers::claude::conversation_path(&cfg_b, &cwd, id);
         assert_eq!(fs::read_to_string(placed).unwrap(), "{\"type\":\"user\"}\n");
         assert!(source.exists(), "the original stays where it was");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resuming_on_another_harness_of_the_same_organization_goes_on_with_its_id() {
+        let dir = unique_temp_dir("claude-resume-org");
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let org = "0f9f6922-2d71-4b96-b2ee-8ac4857028ae";
+        let source = vapor_providers::claude::conversation_path(&cfg_a, &cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, format!("{{\"organizationUuid\":\"{org}\"}}\n")).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::write(
+            cfg_b.join(".claude.json"),
+            format!("{{\"oauthAccount\":{{\"organizationUuid\":\"{org}\"}}}}"),
+        )
+        .unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:a",
+                &cfg_a,
+                AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: "weekly".into(),
+                },
+            ))
+            .unwrap();
+        store
+            .upsert_account(claude_account("claude:b", &cfg_b, AccountReadiness::Ready))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_str());
+        config.allow_cross_provider = false;
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: AccountId("claude:a".into()),
+        });
+        let (printed, told) = run_printing_claude(&dir, store, config);
+        // Claude Code goes by the organization: one that wrote the conversation continues
+        // it as it is, on any of its harnesses.
+        assert!(printed.contains(&format!("--resume {id}")), "{printed}");
+        assert!(!printed.contains("--fork-session"), "{printed}");
+        assert_eq!(told.as_deref(), Some(id));
         let _ = fs::remove_dir_all(&dir);
     }
 

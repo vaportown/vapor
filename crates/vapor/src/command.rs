@@ -2095,25 +2095,29 @@ fn resumed_by_hand(args: &[String]) -> Option<String> {
     vapor_providers::claude::resumed_conversation(args)
 }
 
-/// The Claude harness whose profile holds conversation `id` of a session in `cwd`: the one
-/// that wrote it last, when several hold a copy.
+/// The Claude harness whose profile holds conversation `id` of a session in `cwd`. Of
+/// several copies, the one in the profile of the organization that wrote it last wins, as
+/// that is the one Claude Code continues without a copy; then the newest.
 fn conversation_holder(
     accounts: &[vapor_proto::AccountRecord],
     cwd: &str,
     id: &str,
 ) -> Option<crate::swap::ResumeConversation> {
+    use vapor_providers::claude;
     accounts
         .iter()
         .filter(|a| a.provider == ProviderKind::Claude)
         .filter_map(|account| {
-            let dir = account.config_dir.as_deref().filter(|d| !d.is_empty())?;
-            let path = vapor_providers::claude::conversation_path(Path::new(dir), cwd, id);
-            let meta = std::fs::metadata(path)
+            let profile = claude::profile_dir(account.config_dir.as_deref())?;
+            let path = claude::conversation_path(&profile, cwd, id);
+            let meta = std::fs::metadata(&path)
                 .ok()
                 .filter(std::fs::Metadata::is_file)?;
-            Some((meta.modified().ok(), account))
+            let owns = claude::conversation_organization(&path)
+                .is_some_and(|wrote| claude::profile_organization(&profile) == Some(wrote));
+            Some(((owns, meta.modified().ok()), account))
         })
-        .max_by_key(|(modified, _)| *modified)
+        .max_by_key(|(rank, _)| *rank)
         .map(|(_, account)| crate::swap::ResumeConversation {
             id: id.to_owned(),
             account: account.id.clone(),
@@ -3045,6 +3049,24 @@ mod tests {
         let found = conversation_holder(&accounts, cwd, id).expect("a holder");
         assert_eq!(found.id, id);
         assert_eq!(found.account.0, "claude:new");
+        // A copy placed for a resume elsewhere is newer, but the organization that wrote
+        // the conversation last holds the one Claude Code continues as it is.
+        let org = "c0824c67-ee15-4e85-befd-1c6355e32ad2";
+        let old = vapor_providers::claude::conversation_path(&dir.join("claude:old"), cwd, id);
+        std::fs::write(&old, format!("{{\"organizationUuid\":\"{org}\"}}\n")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+        std::fs::write(
+            dir.join("claude:old").join(".claude.json"),
+            format!("{{\"oauthAccount\":{{\"organizationUuid\":\"{org}\"}}}}"),
+        )
+        .unwrap();
+        let found = conversation_holder(&accounts, cwd, id).expect("a holder");
+        assert_eq!(found.account.0, "claude:old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
