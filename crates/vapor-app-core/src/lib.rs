@@ -20,6 +20,11 @@ mod presentation_limits;
 pub mod presenter;
 pub mod ts_runtime;
 pub mod ts_strip;
+/// The remote view transport for the Mac and iPhone viewers. Off by default: the
+/// framework links it only when built with the `view` feature, and no FFI export
+/// uses it yet.
+#[cfg(feature = "view")]
+pub use vapor_view as view;
 pub mod wasm_compute;
 
 use std::path::Path;
