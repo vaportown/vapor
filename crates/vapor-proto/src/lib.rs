@@ -223,6 +223,43 @@ pub struct HandoffReceipt {
     pub reason: Option<String>,
 }
 
+/// A native session that another login started, copied by the client to the login of the
+/// harness a session runs on, after Vapor answered the client's question about it.
+/// Reported by the wrapper; `to_id` is the copy's own id once the wrapper found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionCopy {
+    pub session_id: SessionId,
+    /// The harness whose login received the copy.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// The native session that was copied.
+    pub from_id: String,
+    /// The copy's id, when the wrapper found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_id: Option<String>,
+    pub copied_at_secs: u64,
+    #[serde(default)]
+    pub outcome: NativeSessionCopyOutcome,
+}
+
+/// What became of a copy Vapor asked the client to make.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeSessionCopyOutcome {
+    /// The session continues on the copy.
+    #[default]
+    Continued,
+    /// The switch passed over the harness, and Vapor removed the copy it had made there,
+    /// which nothing had used.
+    Removed,
+    /// The switch passed over the harness, and the copy stays there: Vapor could not show
+    /// that it made it and that nothing used it.
+    Kept,
+    /// An outcome a newer wrapper reports.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Pool snapshot returned by `vapord` over HTTP/UDS or pushed over WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PoolSnapshot {
@@ -301,6 +338,9 @@ pub enum PoolEvent {
     /// A client's request to run a command, edit a file, or use a tool, and what Vapor or
     /// a person did about it. Sent each time the record changes; the newest copy wins.
     ApprovalUpdated(ApprovalRecord),
+    /// Vapor had a client copy a native session from another login. Older daemons and
+    /// apps do not know this event and pass over it.
+    NativeSessionCopied(NativeSessionCopy),
 }
 
 impl PoolEvent {
@@ -330,6 +370,7 @@ impl PoolEvent {
             Self::SessionStatus { .. } => "session_status",
             Self::SessionTitle { .. } => "session_title",
             Self::ApprovalUpdated(_) => "approval_updated",
+            Self::NativeSessionCopied(_) => "native_session_copied",
         }
     }
 }
@@ -1812,6 +1853,55 @@ mod tests {
         assert!(!event.is_host_local());
         assert!(ApprovalState::Approved.is_final());
         assert!(!ApprovalState::Escalated.is_final());
+    }
+
+    #[test]
+    fn native_session_copied_has_a_stable_wire_shape() {
+        let event = PoolEvent::NativeSessionCopied(NativeSessionCopy {
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
+            to_id: Some("0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab".into()),
+            copied_at_secs: 100,
+            outcome: NativeSessionCopyOutcome::Continued,
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "native_session_copied",
+                "session_id": "wrap-1",
+                "account_id": "claude:b",
+                "provider": "claude",
+                "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+                "to_id": "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
+                "copied_at_secs": 100,
+                "outcome": "continued"
+            })
+        );
+        assert_eq!(serde_json::from_value::<PoolEvent>(value).unwrap(), event);
+        assert_eq!(event.event_name(), "native_session_copied");
+        assert!(!event.is_host_local());
+
+        // A copy whose id was never found, from a wrapper that predates `outcome`, and an
+        // outcome from a newer wrapper all read.
+        let older: PoolEvent = serde_json::from_value(serde_json::json!({
+            "type": "native_session_copied",
+            "session_id": "wrap-1",
+            "account_id": "claude:b",
+            "provider": "claude",
+            "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "copied_at_secs": 100
+        }))
+        .unwrap();
+        let PoolEvent::NativeSessionCopied(older) = older else {
+            panic!("{older:?}");
+        };
+        assert_eq!(older.to_id, None);
+        assert_eq!(older.outcome, NativeSessionCopyOutcome::Continued);
+        let newer: NativeSessionCopyOutcome = serde_json::from_str("\"archived\"").unwrap();
+        assert_eq!(newer, NativeSessionCopyOutcome::Unknown);
     }
 
     use super::*;

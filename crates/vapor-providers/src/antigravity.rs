@@ -1082,6 +1082,13 @@ impl ProviderAdapter for AntigravityAdapter {
         false
     }
 
+    /// `agy` refuses a bare prompt argument, with or without `--`: an interactive
+    /// session takes its first prompt from `--prompt-interactive`. One `name=value`
+    /// argument keeps a prompt that begins with a dash from reading as an option.
+    fn first_prompt_args(&self, prompt: &str) -> Vec<String> {
+        vec![format!("--prompt-interactive={prompt}")]
+    }
+
     fn build_spawn_spec(
         &self,
         account: &AccountRecord,
@@ -1634,6 +1641,11 @@ mod tests {
         assert_eq!(spec.program, "/usr/local/bin/agy");
         assert_eq!(spec.cwd, "/tmp/work");
         assert!(spec.initial_prompt_via_queue);
+        assert_eq!(
+            adapter.first_prompt_args("--flag-like\nsecond line"),
+            ["--prompt-interactive=--flag-like\nsecond line"],
+            "agy refuses a bare prompt argument"
+        );
         assert_eq!(&spec.argv[0..2], &["--model", "gemini-2.5-pro"]);
         assert_eq!(spec.argv[2], "--settings");
         let settings_val: Value = serde_json::from_str(&spec.argv[3]).unwrap();
