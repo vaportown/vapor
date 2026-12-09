@@ -142,13 +142,19 @@ fn is_secret_key(key: &str) -> bool {
 }
 
 /// A whole word that names a secret (`token`, `api_key`), not a word that only ends
-/// like one (`me@host.pwd`).
+/// like one (`me@host.pwd`). A word holding an AWS access key id is never a key name,
+/// whatever it ends with (`AKIA...PWD`): the id is always redacted.
 fn is_key_name(word: &str) -> bool {
     word.len() >= 3
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && is_secret_key(word)
+        && !has_aws_key(word)
+}
+
+fn has_aws_key(word: &str) -> bool {
+    aws_keys(word) != word
 }
 
 fn is_auth_scheme(word: &str) -> bool {
@@ -245,7 +251,8 @@ fn key_values(word: &str) -> String {
             break;
         };
         let key = &rest[..rel];
-        out.push_str(key);
+        // A key that is itself an AWS access key id is still redacted.
+        out.push_str(&aws_keys(key));
         out.push_str(&rest[rel..rel + 1]);
         i += rel + 1;
         // `scheme://` is not a key.
@@ -457,6 +464,9 @@ mod tests {
             ),
             ("{\"token\":\"abc\"}", "{\"token\":\"<redacted>\"}"),
             ("id AKIAIOSFODNN7EXAMPLE x", "id <aws-key> x"),
+            ("id AKIA000AA0A00AAA0PWD x", "id <aws-key> x"),
+            ("ASIA000AA0A00AAA0PWD: x", "<aws-key>: x"),
+            ("AKIA000AA0A00AAA0PWD=v", "<aws-key>=<redacted>"),
             ("https://user:pw@example.com/path", "[url]"),
             (
                 "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end",
