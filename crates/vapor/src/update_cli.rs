@@ -4,6 +4,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
+use vapor_telemetry::{UpdateCheckResult, UpdateMethod};
 
 use vapor_update::check::{self, Decision};
 use vapor_update::fetch::Curl;
@@ -84,6 +85,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     if opts.rollback {
         let blocked = blocked_releases(&ctx, channel).await;
         let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
+        record_switch(&from, &to, UpdateMethod::Manual);
         println!("Rolled back from Vapor {from} to {to}.");
         report_daemon(&to).await;
         return Ok(0);
@@ -113,10 +115,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             u.install(&manifest, &blocked)
         })
         .await?;
+        record_switch(&installed, &done, UpdateMethod::Manual);
         return finish(&ctx, &done).await;
     }
 
-    let checked = blocking(ctx.clone(), move |u| u.check(channel)).await?;
+    let checked = blocking(ctx.clone(), move |u| record_check(u.check(channel))).await?;
     if !checked.from_endpoint {
         eprintln!("vapor.town did not answer; read the latest release from GitHub instead.");
     }
@@ -145,6 +148,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             let blocked = checked.blocked.clone();
             let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
+            record_switch(&from, &to, UpdateMethod::Rollback);
             println!("Rolled back from Vapor {from} to {to}.");
             report_daemon(&to).await;
             Ok(0)
@@ -171,6 +175,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 u.install(&manifest, &blocked)
             })
             .await?;
+            record_switch(&installed, &done, UpdateMethod::Manual);
             finish(&ctx, &done).await
         }
     }
@@ -180,13 +185,35 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 /// is empty and the command says so; every release is still checked against its signed
 /// manifest.
 async fn blocked_releases(ctx: &Context, channel: vapor_update::settings::Channel) -> Vec<Version> {
-    match blocking(ctx.clone(), move |u| u.check(channel)).await {
+    match blocking(ctx.clone(), move |u| record_check(u.check(channel))).await {
         Ok(checked) if checked.from_endpoint => checked.blocked,
         _ => {
             eprintln!("vapor.town did not answer, so its list of withdrawn releases was not read.");
             Vec::new()
         }
     }
+}
+
+/// Records a check's outcome in usage telemetry and passes it on.
+fn record_check(
+    result: Result<vapor_update::Checked, vapor_update::UpdateError>,
+) -> Result<vapor_update::Checked, vapor_update::UpdateError> {
+    vapor_telemetry::update_checked(telemetry_check(vapor_update::CheckOutcome::of(&result)));
+    result
+}
+
+/// The telemetry name of a check's outcome.
+pub(crate) fn telemetry_check(outcome: vapor_update::CheckOutcome) -> UpdateCheckResult {
+    match outcome {
+        vapor_update::CheckOutcome::Current => UpdateCheckResult::Current,
+        vapor_update::CheckOutcome::Available => UpdateCheckResult::Available,
+        vapor_update::CheckOutcome::Blocked => UpdateCheckResult::Blocked,
+        vapor_update::CheckOutcome::Error => UpdateCheckResult::Error,
+    }
+}
+
+fn record_switch(from: &Version, to: &Version, method: UpdateMethod) {
+    vapor_telemetry::update_applied(&from.to_string(), &to.to_string(), method);
 }
 
 /// Runs `f` with an updater on a blocking thread: downloads and unpacking wait on curl
