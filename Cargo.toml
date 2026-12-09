@@ -4,6 +4,7 @@ members = [
     "crates/vapor-proto",
     "crates/vapor-events",
     "crates/vapor-triggers",
+    "crates/vapor-kernel",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -31,6 +32,7 @@ license = "FSL-1.1-MIT"
 vapor-proto = { version = "0.7.9", path = "crates/vapor-proto" }
 vapor-events = { version = "0.7.9", path = "crates/vapor-events" }
 vapor-triggers = { version = "0.7.9", path = "crates/vapor-triggers" }
+vapor-kernel = { version = "0.7.9", path = "crates/vapor-kernel" }
 vapor-notify = { version = "0.7.9", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.9", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.9", path = "crates/vapor-vt" }
@@ -91,6 +93,11 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-store]
+opt-level = 2
+
+# The mission actor's scenarios and its mutation check step small in-memory tables
+# thousands of times; every assertion and overflow check stays on.
+[profile.dev.package.vapor-kernel]
 opt-level = 2
 
 [profile.dev.package.vapor-sim]

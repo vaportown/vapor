@@ -1,0 +1,169 @@
+//! The mission actor without I/O.
+//!
+//! A mission is a supervised actor: a state record with a revision, one ordered
+//! mailbox, a journal of steps and effects, and children. One step takes one mailbox
+//! entry and commits, in one transaction, the new state, the consumed entry, one step
+//! row, and its effect rows. An effect that reaches outside the store is written
+//! `started` before it touches anything and settles `ok`, `failed`, or `unknown`;
+//! `failed` needs a fence, and only the person says an unknown did not happen.
+//!
+//! This crate holds the rules and the tables as values; nothing links it yet. The
+//! store, the daemon's loop, the vocabulary's serialised catalogue, the rule
+//! interpreter, definitions, and the self-change checks arrive in later slices, at
+//! the seams named in [`step::Handlers`], [`step::LocalSink`], and
+//! [`grants::self_change_within`]. No function here reads a clock, randomness, the
+//! environment, or a file, and none panics on any input.
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo
+)]
+
+pub mod decisions;
+pub mod effects;
+pub mod grants;
+pub mod ids;
+pub mod mailbox;
+pub mod step;
+pub mod tables;
+pub mod txs;
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests;
+
+/// A rule of the kernel that the simulation and the mutation check can turn off, one
+/// at a time, to show that some test fails without it. The daemon always runs with
+/// every rule on ([`Config::default`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rule {
+    /// `child.paused` and `child.resumed` are keyed by the log sequence that caused
+    /// them, so a second pause in one generation is a new entry.
+    RepeatableKeysBySequence,
+    /// The control lane is consumed before the normal lane.
+    ControlFirst,
+    /// An observation writes `failed` only after cancelling the queued request.
+    FenceBeforeFailed,
+    /// `it_did_not` and `retry` on an outcome Decision are the person's for any
+    /// command that is not repeat-safe.
+    PersonSaysItDidNot,
+    /// An `unknown` row refuses new effects of its command on its subjects.
+    UnknownBlocksSameSubject,
+    /// That refusal holds while the row is `unknown`, not only while its Decision is
+    /// open.
+    UnknownHoldsUntilResolved,
+    /// A start's prompt is a subject as well as its child name.
+    PromptIsASubject,
+    /// An unknown prompt blocks a continuation of the same session, and an unknown
+    /// start blocks a prompt of the same text.
+    PromptBlocksContinue,
+    /// A `once` key is claimed only when its effect starts (or a local one is `ok`).
+    OnceClaimedOnStart,
+    /// A reference that names no value fails only its effect.
+    ReferenceFailsOneEffect,
+    /// A child is a row per (mission, name); a continuation keeps its restart count.
+    LogicalChild,
+    /// A lost child is restarted only when its process is observed gone.
+    LostNeedsObservation,
+    /// A lost child stays `lost`, never `exited`, until observed gone.
+    LostStaysLost,
+    /// At the end timeout, children not observed gone are handed to root.
+    HandToRootAtTimeout,
+    /// No start or restart while the mission is not `active`.
+    NoStartWhileEnding,
+    /// Automatic restarts stay within `max_restarts`.
+    RestartLimit,
+    /// A child whose start is `unknown` is never restarted automatically.
+    NoRestartOnUnknown,
+    /// A non-kept mission ends when its last child exits.
+    EphemeralEnds,
+    /// A report from a generation below the row's is refused.
+    ReportFence,
+    /// Ending a mission withdraws its open Decisions in the same transaction.
+    WithdrawOnEnd,
+    /// An answer applies only while the Decision is open and at the answering stage.
+    ConditionalAnswer,
+    /// A non-person stage answers only with a `decide` grant for the kind.
+    DecideGrant,
+    /// `child.left` and `child.joined` come from the router, after every earlier event.
+    LeftByRouter,
+    /// A move fails the old parent's planned effects on the child.
+    MoveFailsPlanned,
+    /// Starting an effect re-checks that its child is still this mission's.
+    StartChecksParent,
+    /// A move settles the old parent's fuel reservation for the child.
+    SettleReservationOnMove,
+    /// A self-change's grants are compared with what the mission holds.
+    HeldGrants,
+    /// Applying a waiting self-change checks it again against the pin.
+    RecheckOnApply,
+}
+
+impl Rule {
+    /// Every rule, for the mutation check.
+    pub const ALL: [Rule; 28] = [
+        Rule::RepeatableKeysBySequence,
+        Rule::ControlFirst,
+        Rule::FenceBeforeFailed,
+        Rule::PersonSaysItDidNot,
+        Rule::UnknownBlocksSameSubject,
+        Rule::UnknownHoldsUntilResolved,
+        Rule::PromptIsASubject,
+        Rule::PromptBlocksContinue,
+        Rule::OnceClaimedOnStart,
+        Rule::ReferenceFailsOneEffect,
+        Rule::LogicalChild,
+        Rule::LostNeedsObservation,
+        Rule::LostStaysLost,
+        Rule::HandToRootAtTimeout,
+        Rule::NoStartWhileEnding,
+        Rule::RestartLimit,
+        Rule::NoRestartOnUnknown,
+        Rule::EphemeralEnds,
+        Rule::ReportFence,
+        Rule::WithdrawOnEnd,
+        Rule::ConditionalAnswer,
+        Rule::DecideGrant,
+        Rule::LeftByRouter,
+        Rule::MoveFailsPlanned,
+        Rule::StartChecksParent,
+        Rule::SettleReservationOnMove,
+        Rule::HeldGrants,
+        Rule::RecheckOnApply,
+    ];
+}
+
+/// Which rules are on. The default has every rule on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Config {
+    off: Option<Rule>,
+}
+
+impl Config {
+    /// Every rule on except `rule`: a liar configuration for tests and the simulation.
+    #[must_use]
+    pub fn without(rule: Rule) -> Self {
+        Self { off: Some(rule) }
+    }
+
+    #[must_use]
+    pub fn on(&self, rule: Rule) -> bool {
+        self.off != Some(rule)
+    }
+
+    /// The rule this configuration turns off, if any.
+    #[must_use]
+    pub fn off(&self) -> Option<Rule> {
+        self.off
+    }
+}

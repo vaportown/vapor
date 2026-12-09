@@ -4215,6 +4215,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-kernel"
+version = "0.7.9"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "vapor-notify"
 version = "0.7.9"
 dependencies = [
