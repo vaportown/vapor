@@ -716,6 +716,10 @@ impl LivePty {
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(all(test, unix))]
+        if tests::EXITED.with(std::cell::Cell::get) {
+            tests::WRITTEN_AFTER_EXIT.with(|n| n.set(n.get() + bytes.len()));
+        }
         let mut writer = self
             .writer
             .lock()
@@ -1562,6 +1566,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 Ok(PtyEvent::Eof) => {
+                    #[cfg(all(test, unix))]
+                    tests::EXITED.with(|exited| exited.set(true));
                     let code = active
                         .child
                         .wait()
@@ -1572,6 +1578,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Check if the child exited without closing yet.
                     if let Ok(Some(status)) = active.child.try_wait() {
+                        #[cfg(all(test, unix))]
+                        tests::EXITED.with(|exited| exited.set(true));
                         // The reader may not have read the client's last output yet, so
                         // wait for it to reach the end of the terminal's output. What it
                         // delivers goes where the live output goes, in the same order.
@@ -1596,6 +1604,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    #[cfg(all(test, unix))]
+                    tests::EXITED.with(|exited| exited.set(true));
                     let code = active
                         .child
                         .wait()
@@ -1838,6 +1848,36 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         };
+        // The client has exited: no key is written from here on. Its last screen is read
+        // as the loop reads one, so a request it shows gone settles as it would have
+        // mid-session; a request it still shows is settled by how far Vapor got with it.
+        let last = ScreenView::read(&active);
+        if last.approval.is_none()
+            && last.folder_question.is_none()
+            && active.blocked_handoff.is_none()
+            && active.screen.frame_complete()
+            && active.screen.drawn_since_resize()
+        {
+            let now = Instant::now();
+            let step = approver.observe(
+                now,
+                now_secs(),
+                None,
+                now.duration_since(active.last_change),
+                router.since_last_typed(),
+                active.provider,
+                &active.account.id,
+                &facts,
+                &active.screen.tail_text(40),
+                &active.modes,
+            );
+            for record in step.records {
+                let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
+            }
+        }
+        if let Some(record) = approver.client_exited(now_secs()) {
+            let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
+        }
         // A title the client set shortly before it exited is its last name.
         if let Some(title) = titles.take_last() {
             self.emit_event(PoolEvent::SessionTitle {
@@ -3091,6 +3131,11 @@ mod tests {
         /// until the gate lets it through.
         pub(super) static READER_GATE: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Set once a session on this thread has seen its client exit.
+        pub(super) static EXITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Bytes written to a client after its session saw it exit.
+        pub(super) static WRITTEN_AFTER_EXIT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
         /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
         pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
@@ -3198,6 +3243,96 @@ mod tests {
         assert!(shown.contains("last line"), "{shown}");
         assert!(!shown.contains("may be missing"), "{shown}");
         assert_eq!(titles, ["Last topic"]);
+    }
+
+    /// Runs a session in automatic approval mode whose client is `body` (which can `cat`
+    /// `$QUESTION`, a command approval), with `judge` deciding. Returns the approval states
+    /// the session reported, in order.
+    fn run_approval_session<F>(label: &str, body: &str, judge: F) -> Vec<ApprovalState>
+    where
+        F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
+    {
+        let dir = unique_temp_dir(label);
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:a",
+                &dir.join("a"),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let question = frame_file(&dir, "question", vapor_vt::samples::CLAUDE_COMMAND_APPROVAL);
+        let script = dir.join("client.sh");
+        write_script(&script, &body.replace("$QUESTION", &question));
+        let program = script.to_string_lossy().into_owned();
+        let states: Arc<Mutex<Vec<ApprovalState>>> = Arc::default();
+        let seen = Arc::clone(&states);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.cols = 200;
+        config.pace = Pace::default().faster(10);
+        config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec.argv.clear();
+                spec.env.clear();
+                spec
+            })
+            .with_judge(judge)
+            .with_event_callback(move |event| {
+                if let PoolEvent::ApprovalUpdated(record) = event {
+                    seen.lock().unwrap().push(record.state);
+                }
+            })
+            .run_with_writer(BufWriter::default(), None)
+            .expect("session runs");
+        assert_eq!(outcome.exit_code, 0);
+        let _ = fs::remove_dir_all(&dir);
+        states.lock().unwrap().clone()
+    }
+
+    fn approves(_: &str) -> JudgeResult {
+        Ok((
+            vapor_core::approval::Verdict::Approve {
+                rationale: "Writes a marker file.".into(),
+            },
+            vapor_proto::ApprovalJudge {
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+                account_id: AccountId("claude:judge".into()),
+            },
+        ))
+    }
+
+    #[test]
+    fn a_request_answered_just_before_the_client_exits_is_reported_approved() {
+        // The client takes Vapor's Enter and exits with the request on its last screen.
+        let states = run_approval_session(
+            "approved-at-exit",
+            "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
+             dd bs=1 count=1 >/dev/null 2>&1\nexit 0\n",
+            approves,
+        );
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
+        assert_eq!(WRITTEN_AFTER_EXIT.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn a_request_still_with_the_judge_at_the_exit_is_withdrawn_and_gets_no_key() {
+        // The judge answers only after the session has ended.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        let states = run_approval_session(
+            "withdrawn-at-exit",
+            "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\nsleep 0.2\nexit 0\n",
+            move |prompt| {
+                let _ = done_rx.lock().unwrap().recv();
+                approves(prompt)
+            },
+        );
+        drop(done_tx);
+        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+        assert_eq!(WRITTEN_AFTER_EXIT.with(std::cell::Cell::get), 0);
     }
 
     #[test]

@@ -326,6 +326,19 @@ impl Approver {
         })
     }
 
+    /// Settles the request on screen when the client exits, as its leaving the screen
+    /// would: approved only if Vapor's key was written before the exit, withdrawn if Vapor
+    /// was still deciding. It writes no key.
+    pub fn client_exited(&mut self, now_secs: u64) -> Option<ApprovalRecord> {
+        let done = self.current.take()?;
+        Some(settled(
+            done.record,
+            settled_state(done.phase),
+            None,
+            now_secs,
+        ))
+    }
+
     /// The record of the request currently on screen, if any.
     #[must_use]
     pub fn current_record(&self) -> Option<&ApprovalRecord> {
@@ -361,13 +374,12 @@ impl Approver {
             if let Some(done) = self.current.take() {
                 // While the frame is part-way drawn a request can vanish for a moment; the
                 // caller only passes `None` for a complete frame.
-                let state = match done.phase {
-                    Phase::Pressed(_) => ApprovalState::Approved,
-                    Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
-                    Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
-                };
-                step.records
-                    .push(settled(done.record, state, None, now_secs));
+                step.records.push(settled(
+                    done.record,
+                    settled_state(done.phase),
+                    None,
+                    now_secs,
+                ));
             }
             if let Some(request) = reading {
                 self.seq += 1;
@@ -620,6 +632,15 @@ impl Approver {
             },
             judge,
         )
+    }
+}
+
+/// The state of a request that is no longer on screen, from how far Vapor got with it.
+const fn settled_state(phase: Phase) -> ApprovalState {
+    match phase {
+        Phase::Pressed(_) => ApprovalState::Approved,
+        Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
+        Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
     }
 }
 
@@ -904,6 +925,53 @@ mod tests {
             judge(),
         ));
         assert!(rig.approver.judged(&id, late, 1_006).is_none());
+    }
+
+    fn approve(rig: &mut Rig, id: &str) {
+        let verdict = Ok((
+            Verdict::Approve {
+                rationale: "Tests.".into(),
+            },
+            judge(),
+        ));
+        assert!(rig.approver.judged(id, verdict, 1_001).is_none());
+    }
+
+    #[test]
+    fn a_request_pressed_before_the_client_exits_is_settled_approved_at_the_exit() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        approve(&mut rig, &id);
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // The client exits with the request on its last screen.
+        let done = rig.approver.client_exited(1_002).expect("settled");
+        assert_eq!(done.state, ApprovalState::Approved);
+        assert_eq!(done.rationale.as_deref(), Some("Tests."));
+        assert_eq!(done.decided_at_secs, Some(1_002));
+        assert_eq!(rig.approver.client_exited(1_003), None);
+    }
+
+    #[test]
+    fn a_request_whose_key_was_never_written_is_withdrawn_at_the_exit() {
+        // Still with the judge.
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        rig.at(0, Some(&r), None);
+        let done = rig.approver.client_exited(1_001).unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+        // Approved, but the client exited before the screen settled for the key.
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        approve(&mut rig, &id);
+        assert_eq!(rig.at(100, Some(&r), None).keys, None);
+        let done = rig.approver.client_exited(1_001).unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+        // Nothing on screen, nothing to settle.
+        assert_eq!(
+            Rig::new(ApprovalMode::Auto).approver.client_exited(1_001),
+            None
+        );
     }
 
     #[test]
