@@ -171,3 +171,4 @@ Four more fields appear only when they apply: `"merge_queued": true` while a mer
 - A session started outside Vapor cannot be messaged, so `vapor land` refuses to run there. A session whose wrapper started before Vapor 0.7.8 [cannot be messaged](#sessions-that-cannot-be-messaged) either: its landing is registered, and `vapor land` says to watch the checks.
 - Each line is typed once, at an empty prompt. A line that could not be confirmed as sent, because the session ended or the person was typing, is recorded as failed and is not sent again. A session that ended does not receive lines sent after it.
 - A line is at most 500 characters. A log file whose path is longer than 180 characters, or holds `@`, is not named in the line; the line says the file is under `~/.local/state/vapor/landings`.
+<!-- landing probe, do not merge -->
