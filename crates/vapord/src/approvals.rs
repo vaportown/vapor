@@ -5,17 +5,19 @@
 //! session and a bounded number of sessions, and serves them at
 //! `GET /v1/tasks/{id}/approvals`, to local callers only: the cloud relay does not serve the
 //! route. Each change is also handed to the bundled `trail` binary's `record-approvals`,
-//! which keeps one row per request and state. The Trail release Vapor bundles (0.3.0) has
+//! one at a time in the order the changes came, which keeps one row per request and state. The Trail release Vapor bundles (0.3.1) has
 //! that command; Trail 0.2.1 and earlier do not. The daemon asks the binary once whether it
 //! has it, says so once if it does not, and then keeps the history in memory only. A
 //! failure there never holds up a session.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use vapor_proto::ApprovalRecord;
 
 /// Requests kept per session.
@@ -23,9 +25,20 @@ const PER_SESSION: usize = 200;
 /// Sessions kept; the one changed longest ago is dropped first.
 const SESSIONS: usize = 256;
 
-#[derive(Default)]
+/// Stores one change of a request in the session's trail.
+type TrailWriter = Arc<dyn Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send + Sync>;
+
 pub(crate) struct ApprovalHistory {
     inner: Mutex<History>,
+    trail: TrailWriter,
+    /// Changes waiting for the trail, stored one at a time in the order they came.
+    queue: Mutex<Option<mpsc::UnboundedSender<ApprovalRecord>>>,
+}
+
+impl Default for ApprovalHistory {
+    fn default() -> Self {
+        Self::with_trail(|record| Box::pin(append_to_trail(record)))
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +49,43 @@ struct History {
 }
 
 impl ApprovalHistory {
+    fn with_trail(
+        write: impl Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Mutex::default(),
+            trail: Arc::new(write),
+            queue: Mutex::default(),
+        }
+    }
+
+    /// Hands `record` to Trail after every change handed over before it, from any session,
+    /// so the trail lists a request's changes in the order they happened. Each write gives
+    /// up after its own timeout, so a stuck `trail` delays later changes but never stops
+    /// them. Must be called inside a Tokio runtime.
+    pub(crate) fn send_to_trail(&self, record: ApprovalRecord) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        let record = match queue.as_ref() {
+            Some(tx) => match tx.send(record) {
+                Ok(()) => return,
+                // The worker ended with the runtime that started it: start another.
+                Err(mpsc::error::SendError(record)) => record,
+            },
+            None => record,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let write = Arc::clone(&self.trail);
+        crate::spawn_background(async move {
+            while let Some(record) = rx.recv().await {
+                write(record).await;
+            }
+        });
+        let _ = tx.send(record);
+        *queue = Some(tx);
+    }
+
     /// Keeps `record` as the newest copy of its request.
     pub(crate) fn record(&self, record: &ApprovalRecord) {
         let Ok(mut history) = self.inner.lock() else {
@@ -236,6 +286,81 @@ mod tests {
         assert_eq!(settled(Some((Probe::Unknown, then)), later), None);
         assert_eq!(settled(Some((Probe::Lacks, then)), later), Some(false));
         assert_eq!(settled(Some((Probe::Has, then)), later), Some(true));
+    }
+
+    // Regression: each change went to a Trail process of its own, all at once, so a request
+    // reported as asked and then escalated in the same instant could reach the trail
+    // escalated first, and `trail approvals --all` listed it out of order.
+    #[tokio::test(start_paused = true)]
+    async fn the_trail_receives_changes_in_the_order_they_were_reported() {
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let history = ApprovalHistory::with_trail({
+            let stored = Arc::clone(&stored);
+            move |record: ApprovalRecord| {
+                let stored = Arc::clone(&stored);
+                Box::pin(async move {
+                    // The first change takes the longest to store.
+                    if record.state == ApprovalState::Reviewing {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    stored.lock().unwrap().push(record.state);
+                })
+            }
+        });
+        history.send_to_trail(record("s", 1, ApprovalState::Reviewing));
+        history.send_to_trail(record("s", 1, ApprovalState::Escalated));
+        history.send_to_trail(record("s", 1, ApprovalState::Answered));
+        for _ in 0..100 {
+            if stored.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *stored.lock().unwrap(),
+            [
+                ApprovalState::Reviewing,
+                ApprovalState::Escalated,
+                ApprovalState::Answered
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_runtime_ended_is_started_again() {
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let history = ApprovalHistory::with_trail({
+            let stored = Arc::clone(&stored);
+            move |record: ApprovalRecord| {
+                let stored = Arc::clone(&stored);
+                Box::pin(async move { stored.lock().unwrap().push(record.state) })
+            }
+        });
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+        };
+        let send_and_wait = |state, count| {
+            runtime().block_on(async {
+                history.send_to_trail(record("s", 1, state));
+                for _ in 0..100 {
+                    if stored.lock().unwrap().len() == count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        };
+        // Each call runs on a runtime of its own, dropped when it returns.
+        send_and_wait(ApprovalState::Reviewing, 1);
+        send_and_wait(ApprovalState::Approved, 2);
+        assert_eq!(
+            *stored.lock().unwrap(),
+            [ApprovalState::Reviewing, ApprovalState::Approved]
+        );
     }
 
     #[test]

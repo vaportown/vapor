@@ -955,6 +955,11 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch the interactive TUI
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
+      In the prompt, F2 dictates through Vapor for Mac: press it to listen and again to pause,
+      and the words go in at each pause. Type /voice hold to talk while holding Space, or
+      /voice tap to start and pause with Space on an empty prompt. Speech becomes text on
+      this Mac; Escape pauses and keeps the words, and only Enter sends. More:
+      https://github.com/vaportown/vapor/blob/main/docs/voice.md
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--approvals <auto|review|off>] [args...]
   vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]

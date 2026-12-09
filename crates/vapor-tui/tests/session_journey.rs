@@ -1,6 +1,7 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend, style::Color};
+use std::time::{Duration, Instant};
 use vapor_proto::{PoolSnapshot, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
@@ -135,9 +136,22 @@ fn rename_stays_pinned_to_the_host_selected_before_another_snapshot() {
     );
 }
 
+fn key(state: &mut TuiState, code: KeyCode, at: Instant) -> Option<TuiAction> {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use vapor_tui::voice::{VoiceOut, VoiceStep};
+    match state.voice_key(KeyEvent::new(code, KeyModifiers::empty()), at, false) {
+        VoiceStep::Took(outs) => outs.into_iter().find_map(|out| match out {
+            VoiceOut::Action(action) => Some(*action),
+            _ => None,
+        }),
+        VoiceStep::Pass => state.handle_key(code),
+    }
+}
+
 #[test]
 fn dictate_then_review() {
     use vapor_tui::SpeechEvent;
+    let t0 = Instant::now();
     let mut state = TuiState::new(
         Default::default(),
         GraphicsMode::UnicodeTruecolor,
@@ -147,24 +161,169 @@ fn dictate_then_review() {
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Char('n'));
     for c in "Please check".chars() {
-        state.handle_key(KeyCode::Char(c));
+        key(&mut state, KeyCode::Char(c), t0);
     }
-    let before = state.draft.clone();
-    assert!(!SpeechEvent::Recording(String::new()).apply(&mut state, &before));
-    assert!(!SpeechEvent::Preview("the buil".into()).apply(&mut state, &before));
-    assert!(checkpoint(&state, 72, "voice-preview.svg").contains("Please check the buil"));
-    assert!(SpeechEvent::Final("the build".into()).apply(&mut state, &before));
-    assert!(checkpoint(&state, 72, "voice-review.svg").contains("Enter to dispatch"));
+    key(&mut state, KeyCode::F(2), t0);
+    state.voice_event(SpeechEvent::Recording(String::new()), t0);
+    state.voice_event(SpeechEvent::Preview("the buil".into()), t0);
+    let preview = checkpoint(&state, 72, "voice-preview.svg");
+    assert!(preview.contains("Please check the buil") && preview.contains("Listening 0:00"));
+    assert_eq!(
+        state.draft, "Please check",
+        "live words are drawn, not typed"
+    );
+    let t1 = t0 + Duration::from_secs(4);
+    key(&mut state, KeyCode::F(2), t1);
+    assert!(
+        state
+            .voice_event(SpeechEvent::Final("the build".into()), t1)
+            .is_empty()
+    );
+    let review = checkpoint(&state, 72, "voice-review.svg");
+    assert!(review.contains("Resume F2 · Paused 0:04") && review.contains("2 words inserted"));
     let preserved = state.draft.clone();
-    assert!(SpeechEvent::Error("Microphone unavailable".into()).apply(&mut state, &preserved));
+    assert_eq!(preserved, "Please check the build");
+    let t2 = t1 + Duration::from_secs(1);
+    key(&mut state, KeyCode::F(2), t2);
+    state.voice_event(
+        SpeechEvent::Error("Microphone access is required for dictation.".into()),
+        t2,
+    );
     let recovery = checkpoint(&state, 72, "voice-recovery.svg");
     assert!(
-        recovery.contains("Microphone unavailable") && recovery.contains("Please check the build")
+        recovery.contains("Failed: Microphone access is off")
+            && recovery.contains("Please check the build")
     );
     assert_eq!(
-        state.handle_key(KeyCode::Enter),
+        key(&mut state, KeyCode::Enter, t2),
         Some(TuiAction::Dispatch(preserved))
     );
+}
+
+/// Every voice state at a wide, a 60-column, and a 30-column terminal.
+#[test]
+fn voice_states() {
+    use vapor_tui::SpeechEvent;
+    let t0 = Instant::now();
+    let on = || {
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        );
+        state.handle_key(KeyCode::Char('1'));
+        state.handle_key(KeyCode::Char('n'));
+        for c in "/voice".chars() {
+            key(&mut state, KeyCode::Char(c), t0);
+        }
+        assert_eq!(key(&mut state, KeyCode::Enter, t0), None);
+        state
+    };
+    let listening = || {
+        let mut state = on();
+        for c in "Review".chars() {
+            key(&mut state, KeyCode::Char(c), t0);
+        }
+        key(&mut state, KeyCode::F(2), t0);
+        state.voice_event(SpeechEvent::Recording(String::new()), t0);
+        state.voice_event(SpeechEvent::Preview("the failing test".into()), t0);
+        state.voice_tick(t0 + Duration::from_secs(42));
+        state
+    };
+    let warmup = {
+        // A press, the first-repeat delay, and two steady repeats: not yet a hold.
+        let mut state = on();
+        for at in [0, 400, 430, 460] {
+            key(
+                &mut state,
+                KeyCode::Char(' '),
+                t0 + Duration::from_millis(at),
+            );
+        }
+        state
+    };
+    let arming = {
+        let mut state = on();
+        key(&mut state, KeyCode::F(2), t0);
+        state
+    };
+    let finishing = {
+        let mut state = listening();
+        key(&mut state, KeyCode::F(2), t0 + Duration::from_secs(42));
+        state
+    };
+    let paused = {
+        let mut state = finishing.clone();
+        state.voice_event(
+            SpeechEvent::Final("the failing test".into()),
+            t0 + Duration::from_secs(43),
+        );
+        state
+    };
+    let failed = {
+        let mut state = on();
+        key(&mut state, KeyCode::F(2), t0);
+        state.voice_event(
+            SpeechEvent::Error("Microphone access is required for dictation.".into()),
+            t0,
+        );
+        state
+    };
+    let states = [
+        (
+            "idle",
+            on(),
+            [
+                "hold Space to talk · F2 dictate · Enter send",
+                "Space or F2 to talk",
+                "F2 talk",
+            ],
+        ),
+        ("warmup", warmup, ["keep holding…", "keep holding…", "…"]),
+        ("arming", arming, ["Starting…  F2 cancel", "Starting…", "…"]),
+        (
+            "listening",
+            listening(),
+            [
+                "● Listening 0:42  F2 or Esc to pause",
+                "● 0:42  F2 pause",
+                "● 0:42",
+            ],
+        ),
+        ("finishing", finishing, ["Finishing…", "Finishing…", "…"]),
+        (
+            "paused",
+            paused,
+            [
+                "▶ Resume F2 · Paused 0:42 · Enter send",
+                "▶ Resume F2 · 0:42",
+                "▶ F2",
+            ],
+        ),
+        (
+            "failed",
+            failed,
+            [
+                "Failed: Microphone access is off",
+                "Failed: Microphone access is off",
+                "Failed",
+            ],
+        ),
+    ];
+    for (name, state, rows) in states {
+        for (cols, row) in [(80, rows[0]), (60, rows[1]), (30, rows[2])] {
+            let frame = checkpoint(&state, cols, &format!("voice-{name}-{cols}.svg"));
+            let bottom = frame
+                .lines()
+                .find(|line| line.contains('└'))
+                .unwrap_or_default();
+            assert!(
+                bottom.contains(row),
+                "{name} at {cols}: {bottom:?}\n{frame}"
+            );
+        }
+    }
 }
 
 #[test]

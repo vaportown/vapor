@@ -2540,7 +2540,7 @@ mod tests {
             record(&store, &firing(&row, "manual/old", None));
             row.id
         };
-        let earlier = rusqlite::Connection::open(&path).unwrap();
+        let earlier = crate::sqlite_ffi::open_raw_for_tests(&path).unwrap();
         earlier
             .execute_batch("ALTER TABLE trigger_firings DROP COLUMN phase")
             .unwrap();
@@ -2572,7 +2572,7 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(store);
-        let earlier = rusqlite::Connection::open(&path).unwrap();
+        let earlier = crate::sqlite_ffi::open_raw_for_tests(&path).unwrap();
         earlier.execute_batch(include_str!("triggers.sql")).unwrap();
         let mut states: Vec<String> = earlier
             .prepare("SELECT state FROM trigger_firings ORDER BY rowid")

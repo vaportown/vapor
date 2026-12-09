@@ -72,6 +72,7 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
+- A budget in `budgets.json` that names a `"crate"` is for a crate the timed workspace run leaves out (`vapor-view-peers`). `scripts/verify-repo.sh` fails if such a crate is not a workspace member, is named by two budgets, or is not tested by a `cargo test` command in its runner's script, and if `scripts/check-budgets.sh` leaves out any crate that no budget names.
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
 - When touching `proofs/` or ranking and lease math, also run `cd proofs && lake build` (zero `sorry`).
 - When touching `vapor-vt`, also run `cargo kani -p vapor-vt` when `kani` is available.
@@ -96,6 +97,7 @@ bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-
 The headless Rust test exercises the standard key handler and renderer, saving cell-grid SVG checkpoints for regular, compact, empty-search, and recovery states in the walk directory.
 
 - Replay terminal voice review and microphone recovery with the same pinned command and `ra walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
+- Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `ra walk terminal-voice`.
 - Replay custom badge, menu action, and lens-disable recovery with `ra walk session-lens`.
 - Replay approved plugin page discovery and removal with `ra walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `ra walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
 - Workspace palette and font tokens live in `specs/ui/theme.toml`; responsive dimensions, named extension slots, and workspace shortcuts live in `specs/ui/workspace.spec.yaml`. Run `python3 scripts/generate-surface.py` (Python 3.11+) after editing either file. `scripts/verify-repo.sh` checks that generated Rust and Swift files (`VaporSurfaceTokens.swift`) match a fresh run.

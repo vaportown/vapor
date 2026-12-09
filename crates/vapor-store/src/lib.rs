@@ -112,6 +112,61 @@ struct StoreInner {
     fts5_enabled: bool,
 }
 
+/// Brings a database to the current schema and reports whether FTS5 search is available.
+fn migrate(conn: &SqliteConn) -> Result<bool, String> {
+    conn.exec_batch(SCHEMA_SQL)?;
+    conn.exec_batch(include_str!("forum_clocks.sql"))?;
+    conn.exec_batch(include_str!("missions.sql"))?;
+    conn.exec_batch(include_str!("events.sql"))?;
+    conn.exec_batch(include_str!("triggers.sql"))?;
+    conn.exec_batch(include_str!("landings.sql"))?;
+    triggers::migrate(conn)?;
+    conn.exec_batch(include_str!("notifications.sql"))?;
+    facets::restore_older_client_records(conn)?;
+    let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
+    search_source::repair(conn);
+    Ok(fts5_enabled)
+}
+
+/// Test builds migrate one empty database per process and copy it into every new store,
+/// instead of running every migration for every test. The copy is the migrations' own
+/// result, and a database that already exists is still migrated in place.
+#[cfg(any(test, feature = "test-template"))]
+mod template {
+    use super::{SqliteConn, VaporStore, migrate};
+    use std::sync::{Mutex, OnceLock};
+
+    static TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
+
+    pub(super) fn fill(conn: SqliteConn, device_id: &str) -> Result<VaporStore, String> {
+        let template = TEMPLATE
+            .get_or_init(|| {
+                let empty = SqliteConn::open_in_memory()?;
+                let fts5_enabled = migrate(&empty)?;
+                // The event log's identity is made once per database: no copy may
+                // share the template's.
+                empty.execute("DELETE FROM _vapor_meta WHERE key='events_log_id'", &[])?;
+                Ok(Mutex::new((empty, fts5_enabled)))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let template = template
+            .lock()
+            .map_err(|_| "store template lock poisoned")?;
+        let conn = conn.copy_from(&template.0)?;
+        let fts5_enabled = template.1;
+        drop(template);
+        conn.exec_batch(include_str!("events.sql"))?;
+        Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+    }
+
+    /// Migrates an empty database without the template, for the test that compares them.
+    #[cfg(test)]
+    pub(super) fn from_empty(device_id: &str) -> Result<VaporStore, String> {
+        VaporStore::from_conn(SqliteConn::open_in_memory()?, device_id)
+    }
+}
+
 fn reserve_stamp(conn: &SqliteConn, device: &str, floor: u64) -> Result<HlcStamp, String> {
     // SQLite arbitrates between simultaneous writers and survives process restarts and wall-clock rollback.
     let rows = conn.query(
@@ -549,11 +604,18 @@ impl VaporStore {
     /// Opens an in-memory WAL-compatible SQLite store (`:memory:`).
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         let conn = SqliteConn::open_in_memory()?;
+        #[cfg(any(test, feature = "test-template"))]
+        return template::fill(conn, device_id);
+        #[allow(unreachable_code)]
         Self::from_conn(conn, device_id)
     }
 
     /// Opens `~/.local/share/vapor/vapor.db` (or a custom path) and runs schema + FTS5 migrations.
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        if !path.exists() {
+            return template::fill(SqliteConn::open_file(path)?, device_id);
+        }
         let conn = SqliteConn::open_file(path)?;
         Self::from_conn(conn, device_id)
     }
@@ -569,24 +631,18 @@ impl VaporStore {
     }
 
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
-        conn.exec_batch(SCHEMA_SQL)?;
-        conn.exec_batch(include_str!("forum_clocks.sql"))?;
-        conn.exec_batch(include_str!("missions.sql"))?;
-        conn.exec_batch(include_str!("events.sql"))?;
-        conn.exec_batch(include_str!("triggers.sql"))?;
-        conn.exec_batch(include_str!("landings.sql"))?;
-        triggers::migrate(&conn)?;
-        conn.exec_batch(include_str!("notifications.sql"))?;
-        facets::restore_older_client_records(&conn)?;
-        let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
-        search_source::repair(&conn);
-        Ok(Self {
+        let fts5_enabled = migrate(&conn)?;
+        Ok(Self::with_conn(conn, device_id, fts5_enabled))
+    }
+
+    fn with_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
+        Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
                 clock: HlcClock::new(device_id),
                 fts5_enabled,
             })),
-        })
+        }
     }
 
     /// Returns the normalized 16-hex device ID used by this store's [`HlcClock`].
@@ -2777,6 +2833,100 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything a test store holds, but the event log's identity: the header values
+    /// that matter, the schema (temporary objects too), then every row of every table.
+    fn contents(store: &VaporStore) -> Vec<String> {
+        let inner = store.inner.lock().unwrap();
+        let mut out: Vec<String> = [
+            "user_version",
+            "application_id",
+            "page_size",
+            "auto_vacuum",
+            "encoding",
+            "journal_mode",
+            "foreign_keys",
+        ]
+        .iter()
+        .map(|pragma| {
+            let rows = inner.conn.query(&format!("PRAGMA {pragma}"), &[]).unwrap();
+            format!("{pragma} = {:?}", rows[0])
+        })
+        .collect();
+        for schema in ["sqlite_master", "sqlite_temp_master"] {
+            let rows = inner
+                .conn
+                .query(
+                    &format!(
+                        "SELECT '{schema} ' || type || ' ' || name || ' ' || COALESCE(sql, '') FROM {schema} ORDER BY type, name"
+                    ),
+                    &[],
+                )
+                .unwrap();
+            out.extend(rows.iter().map(|row| row.get_string(0)));
+        }
+        let tables = inner
+            .conn
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+                &[],
+            )
+            .unwrap();
+        for table in tables {
+            let name = table.get_string(0);
+            let filter = if name == "_vapor_meta" {
+                " WHERE key != 'events_log_id'"
+            } else {
+                ""
+            };
+            let rows = inner
+                .conn
+                .query(&format!("SELECT * FROM \"{name}\"{filter}"), &[])
+                .unwrap();
+            out.extend(rows.iter().map(|row| format!("{name}: {row:?}")));
+        }
+        out
+    }
+
+    // Test builds copy new stores from one migrated database. A copy must be what the
+    // migrations make from empty, and must have an event log of its own.
+    #[test]
+    fn a_copied_store_is_what_the_migrations_make_from_empty() {
+        let migrated = template::from_empty("h").unwrap();
+        let copied = VaporStore::open_in_memory("h").unwrap();
+        let other = VaporStore::open_in_memory("h").unwrap();
+        assert!(contents(&migrated).len() > 50);
+        assert_eq!(contents(&copied), contents(&migrated));
+        assert_eq!(
+            copied.inner.lock().unwrap().fts5_enabled,
+            migrated.inner.lock().unwrap().fts5_enabled
+        );
+        // On disk too: one real migration of a new WAL file, against a copy into a new
+        // file, as `open` makes it in test builds.
+        let dir = std::env::temp_dir().join(format!("vapor-store-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let migrated_file = VaporStore::from_conn(
+            SqliteConn::open_file(&dir.join("migrated.db")).unwrap(),
+            "h",
+        )
+        .unwrap();
+        let copied_file = VaporStore::open(&dir.join("copied.db"), "h").unwrap();
+        let on_disk = contents(&migrated_file);
+        assert!(
+            on_disk
+                .iter()
+                .any(|line| line.starts_with("journal_mode") && line.contains("wal")),
+            "{on_disk:?}"
+        );
+        assert_eq!(contents(&copied_file), on_disk);
+        let ids = [&migrated, &copied, &other, &migrated_file, &copied_file]
+            .map(|store| store.event_log_id().unwrap());
+        assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
+        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+        drop((migrated_file, copied_file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::time::Duration;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
 

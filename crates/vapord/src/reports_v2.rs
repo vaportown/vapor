@@ -361,7 +361,7 @@ mod tests {
 
     /// The log rows a report id names: type, trust, and subject.
     fn logged(dir: &std::path::Path, id: &str) -> Vec<(String, String, String)> {
-        let db = rusqlite::Connection::open(dir.join("vapor.db")).unwrap();
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
         let mut query = db
             .prepare("SELECT type, trust, subject FROM events WHERE source = 'daemon' AND id = ?1")
             .unwrap();
@@ -467,7 +467,7 @@ mod tests {
             let id = format!("k{n}");
             let report = body(&id, event_type, event);
             let subject = format!("session/{}", state.list_tasks()[0].id);
-            let other = rusqlite::Connection::open(dir.join("vapor.db")).unwrap();
+            let other = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
             // The store refuses every append at once while the table is away, as it
             // refuses one it could not make within its wait.
             other
@@ -536,7 +536,7 @@ mod tests {
             &body("r1", "session.started", &started()),
         );
         let first = broadcasts(&mut rx);
-        rusqlite::Connection::open(dir.join("vapor.db"))
+        vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db"))
             .unwrap()
             .execute_batch("DROP TABLE event_ids;")
             .unwrap();
