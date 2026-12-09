@@ -2,7 +2,20 @@
 use vapor_os::private_file;
 use vapor_os::sandbox::{Confinement, Profile, exec_confined};
 
+/// `args` is `[--protect <folder>]... <policy> <program> [<argument>...]`. The daemon
+/// names, with `--protect`, its home folder and every folder it keeps files in; the
+/// sandbox refuses a root that is or holds one of them, besides the home folder in the
+/// password database. Nothing is read from this process's environment, which carries
+/// the plugin's or job's own variables.
 pub(super) fn run(args: &[String]) -> Result<(), String> {
+    let mut args = args;
+    let mut protected = Vec::new();
+    while let [flag, folder, rest @ ..] = args
+        && flag == "--protect"
+    {
+        protected.push(std::path::PathBuf::from(folder));
+        args = rest;
+    }
     let [policy, program, argv @ ..] = args else {
         return Err("missing native helper policy or executable".into());
     };
@@ -34,6 +47,6 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         None
     };
     // Plugins and trigger commands never reach the network.
-    let confinement = Confinement::new(Profile::NoNetwork, &root, data.as_deref())?;
+    let confinement = Confinement::new(Profile::NoNetwork, &root, data.as_deref(), &protected)?;
     match exec_confined(&confinement, program, argv)? {}
 }

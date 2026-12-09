@@ -361,6 +361,60 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
     ))
 }
 
+static PROTECTED: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Records the folders no sandboxed helper may take as its root or hold: the daemon's
+/// home folder and every folder it keeps files in. Set once, at startup.
+pub fn set_protected_folders(folders: Vec<std::path::PathBuf>) {
+    let _ = PROTECTED.set(folders);
+}
+
+/// The daemon's own folders for `home`, with the state file and plugins folder it was
+/// started with: what `--native-helper` is told to protect.
+pub fn daemon_folders(
+    home: &std::path::Path,
+    state: Option<&std::path::Path>,
+    plugins: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut folders = vec![
+        home.to_path_buf(),
+        home.join(".config/vapor"),
+        home.join(".local/share/vapor"),
+        home.join(".local/state/vapor"),
+        plugins.to_path_buf(),
+    ];
+    folders.extend(
+        state
+            .and_then(|s| s.parent())
+            .map(std::path::Path::to_path_buf),
+    );
+    folders.retain(|f| f.is_absolute());
+    folders.dedup();
+    folders
+}
+
+/// `vapor-plugin-host --native-helper` with the daemon's folders to protect, as
+/// arguments the daemon builds before the policy, which neither a plugin's manifest
+/// nor its environment can reach. A daemon that was not started through `vapord`'s
+/// command line (tests, embedding) protects its home folder's standard folders.
+pub(crate) fn native_helper_command() -> Result<tokio::process::Command, String> {
+    let mut cmd = helper_command()?;
+    cmd.arg("--native-helper");
+    let fallback;
+    let folders = match PROTECTED.get() {
+        Some(folders) => folders,
+        None => {
+            let home = crate::state::default_home_dir();
+            fallback = daemon_folders(&home, None, &crate::plugins::default_plugins_dir(&home));
+            &fallback
+        }
+    };
+    for folder in folders {
+        cmd.arg("--protect").arg(folder);
+    }
+    Ok(cmd)
+}
+
 pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("unknown installation directory")?;
@@ -534,5 +588,32 @@ mod art_tests {
             answer.facets.keys().collect::<Vec<_>>(),
             vec!["session-art"]
         );
+    }
+}
+
+#[cfg(test)]
+mod protected_folder_tests {
+    use super::daemon_folders;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_daemon_protects_its_home_its_folders_and_a_state_file_elsewhere() {
+        let folders = daemon_folders(
+            Path::new("/home/user"),
+            Some(Path::new("/srv/vapor-state/pool.json")),
+            Path::new("/home/user/.config/vapor/plugins"),
+        );
+        let expect = [
+            "/home/user",
+            "/home/user/.config/vapor",
+            "/home/user/.local/share/vapor",
+            "/home/user/.local/state/vapor",
+            "/home/user/.config/vapor/plugins",
+            "/srv/vapor-state",
+        ];
+        assert_eq!(folders, expect.map(PathBuf::from));
+        // A home that is not absolute (no HOME at all) names nothing relative.
+        let folders = daemon_folders(Path::new("."), None, Path::new("./plugins"));
+        assert!(folders.is_empty(), "{folders:?}");
     }
 }

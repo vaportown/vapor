@@ -77,18 +77,27 @@ impl Confinement {
     /// `root` must be an absolute path to a folder that exists; it is resolved, so
     /// `/usr/..` is refused as `/`. The resolved root may not be `/`, the root of a
     /// volume (on macOS, `/System/Volumes/Data` and the other volume-group folders by
-    /// name), or the person's home folder, Vapor's state folder, or a folder above
-    /// either. `writable`, when given, must be an absolute path, not a link, to a folder
-    /// that exists strictly inside the resolved root. A profile that is not qualified yet
-    /// is refused.
+    /// name), or a protected folder or a folder above one. `writable`, when given, must be
+    /// an absolute path, not a link, to a folder that exists strictly inside the resolved
+    /// root. A profile that is not qualified yet is refused.
     ///
-    /// The home folder comes from the account database for this process's user
-    /// ([`paths::account_home`](crate::paths::account_home)), never from the environment,
-    /// which a helper's caller sets; the state folder is derived from it with no XDG
-    /// variable ([`Folders::for_home`](crate::paths::Folders::for_home)). When the home
-    /// folder cannot be learned, every confinement is refused.
-    pub fn new(profile: Profile, root: &Path, writable: Option<&Path>) -> Result<Self, String> {
-        let protected = protected_folders(crate::paths::account_home())?;
+    /// The protected folders are the union of two sources, and nothing is read from
+    /// this process's environment, which a helper's caller sets:
+    /// - `given`: the folders the program that starts the helper names, absolute paths
+    ///   (Vapor's daemon passes its home folder and every folder it keeps files in);
+    /// - the home folder in the password database for this process's real user id
+    ///   ([`paths::account_home`](crate::paths::account_home)), with Vapor's state folder
+    ///   under it ([`Folders::for_home`](crate::paths::Folders::for_home), no XDG
+    ///   variable), when the database has an entry.
+    ///
+    /// When neither source names a folder, every confinement is refused.
+    pub fn new(
+        profile: Profile,
+        root: &Path,
+        writable: Option<&Path>,
+        given: &[PathBuf],
+    ) -> Result<Self, String> {
+        let protected = protected_folders(crate::paths::account_home(), given)?;
         Self::within(profile, root, writable, &protected)
     }
 
@@ -170,14 +179,27 @@ impl Confinement {
 /// the rest. The path is only a name to compare with, on every platform.
 const DATA_VOLUME: &str = "/System/Volumes/Data";
 
-/// The folders a sandbox root may not be or contain: `home` and Vapor's state folder
-/// under it. No home refuses everything: a guard that cannot be held is not skipped.
-fn protected_folders(home: Option<PathBuf>) -> Result<Vec<PathBuf>, String> {
-    let home = home.ok_or("sandbox cannot learn this user's home folder")?;
-    let state =
-        crate::paths::Folders::for_home(crate::paths::Platform::current(), &home, Path::exists)
-            .map(|f| f.state);
-    Ok(std::iter::once(home).chain(state).collect())
+/// The folders a sandbox root may not be or contain: `given`, and `home` with Vapor's
+/// state folder under it. With neither, everything is refused: a guard that cannot be
+/// held is not skipped.
+fn protected_folders(home: Option<PathBuf>, given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if let Some(relative) = given.iter().find(|p| !p.is_absolute()) {
+        return Err(format!(
+            "sandbox protected folder is not absolute: {}",
+            relative.display()
+        ));
+    }
+    if home.is_none() && given.is_empty() {
+        return Err("sandbox cannot learn this user's home folder".into());
+    }
+    let mut protected = given.to_vec();
+    if let Some(home) = home {
+        let state =
+            crate::paths::Folders::for_home(crate::paths::Platform::current(), &home, Path::exists)
+                .map(|f| f.state);
+        protected.extend(std::iter::once(home).chain(state));
+    }
+    Ok(protected)
 }
 
 /// `path` with its nearest existing ancestor resolved and the rest appended, so a
@@ -778,14 +800,47 @@ mod tests {
     #[test]
     fn without_a_home_every_confinement_is_refused() {
         assert_eq!(
-            protected_folders(None).unwrap_err(),
+            protected_folders(None, &[]).unwrap_err(),
             "sandbox cannot learn this user's home folder"
         );
-        let protected = protected_folders(Some(PathBuf::from("/home/user"))).unwrap();
+        let protected = protected_folders(Some(PathBuf::from("/home/user")), &[]).unwrap();
         assert_eq!(protected[0], Path::new("/home/user"));
         if cfg!(unix) {
             assert_eq!(protected[1], Path::new("/home/user/.local/state/vapor"));
         }
+    }
+
+    /// The two sources of protected folders, each alone and together.
+    #[test]
+    fn the_daemons_folders_and_the_password_home_are_both_protected() {
+        let t = temp("sources");
+        let daemon_home = t.0.join("root/daemon-home");
+        let state = t.0.join("root/elsewhere/state");
+        let entry_home = t.0.join("beside/entry-home");
+        for dir in [&daemon_home, &state, &entry_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let holds = "sandbox folder holds the home or Vapor state folder";
+        let roots = |home: Option<PathBuf>, given: &[PathBuf]| {
+            let protected = protected_folders(home, given).unwrap();
+            move |root: &Path| Confinement::within(Profile::NoNetwork, root, None, &protected)
+        };
+        // No password entry, the daemon's list: it runs, and the daemon's home and the
+        // folder it was given with --state elsewhere are refused as roots.
+        let given = [daemon_home.clone(), state.clone()];
+        let check = roots(None, &given);
+        assert_eq!(check(&daemon_home).unwrap_err(), holds);
+        assert_eq!(check(&state).unwrap_err(), holds);
+        assert_eq!(check(&t.0.join("root/elsewhere")).unwrap_err(), holds);
+        assert!(check(&t.0.join("root/data")).is_ok());
+        // A password entry and a different daemon home: both are protected.
+        let check = roots(Some(entry_home.clone()), std::slice::from_ref(&daemon_home));
+        assert_eq!(check(&entry_home).unwrap_err(), holds);
+        assert_eq!(check(&daemon_home).unwrap_err(), holds);
+        assert!(check(&t.0.join("root/data")).is_ok());
+        // Neither: refused before any root is looked at. A relative name is refused too.
+        assert!(protected_folders(None, &[]).is_err());
+        assert!(protected_folders(None, &[PathBuf::from("relative")]).is_err());
     }
 
     #[test]
@@ -830,9 +885,10 @@ mod tests {
             "sandbox::tests::new_protects_the_account_home_whatever_the_environment_says";
         if let Some(accepted) = std::env::var_os(CHILD) {
             let home = crate::paths::account_home().unwrap();
-            let refused = |root: &Path| Confinement::new(Profile::NoNetwork, root, None).is_err();
+            let refused =
+                |root: &Path| Confinement::new(Profile::NoNetwork, root, None, &[]).is_err();
             let mut ok = refused(&home) && home.parent().is_none_or(refused);
-            ok &= Confinement::new(Profile::NoNetwork, Path::new(&accepted), None).is_ok();
+            ok &= Confinement::new(Profile::NoNetwork, Path::new(&accepted), None, &[]).is_ok();
             std::process::exit(if ok { 42 } else { 1 });
         }
         let t = temp("new-child");
