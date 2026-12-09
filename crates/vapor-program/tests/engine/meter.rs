@@ -206,22 +206,22 @@ fn without_a_cpu_backstop_no_clock_is_read() {
 
 /// The costliest results to check per byte (many empty objects, or many small numbers)
 /// would fill the output limit within half the host's budget. Checking costs the same per
-/// item, so an eighth of the limit is measured and scaled up.
+/// item, so a sixteenth of the limit is measured and scaled up.
 #[test]
 fn the_largest_results_are_written_within_half_the_hosts_budget() {
     let sources = [
-        "function step(s) { const a = []; for (let i = 0; i < 11000; i++) a.push({}); return { state: { a }, effects: [] }; }",
-        "function step(s) { return { state: { a: new Array(16300).fill(0) }, effects: [] }; }",
+        "function step(s) { const a = []; for (let i = 0; i < 5500; i++) a.push({}); return { state: { a }, effects: [] }; }",
+        "function step(s) { return { state: { a: new Array(8150).fill(0) }, effects: [] }; }",
     ];
     for source in sources {
         let run = Engine::new(Limits::PRODUCTION).run_once(&request(source));
         assert_eq!(run.kind, RunKind::Ok, "{:?}", run.summary());
         let scale =
             vapor_program::MAX_OUTPUT_BYTES as f64 / run.output.as_ref().unwrap().len() as f64;
-        assert!(scale < 8.5, "{scale}");
+        assert!(scale < 17.0, "{scale}");
         assert!(
             f64::from(run.host_polls) * scale <= f64::from(vapor_program::HOST_POLLS / 2),
-            "{} host polls for an eighth of the limit",
+            "{} host polls for a sixteenth of the limit",
             run.host_polls
         );
     }

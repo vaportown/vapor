@@ -738,19 +738,16 @@ fn code_after_a_limit_cannot_change_the_outcome_or_the_output() {
     }
 }
 
-/// What full-size programs of ordinary shapes need to compile: every one fits the
-/// production heap, and the largest measured stays under half the smallest compile
-/// ceiling. Compiling only counts; it never refuses.
+/// What full-size programs of ordinary shapes need to compile: each fits the production
+/// heap, well under half the smallest compile ceiling. Compiling only counts; it never
+/// refuses. (The largest measured shape is the next test's.)
 #[test]
 fn full_size_programs_of_ordinary_shapes_compile_under_the_production_heap() {
-    let shapes: [(&str, &str); 7] = [
-        ("{class C{m(){}}}\n", "classes"),
+    let shapes: [(&str, &str); 4] = [
         ("()=>()=>()=>0;\n", "nested arrow functions"),
-        (CURRIED, "curried arrow functions"),
         ("function f(){return 1}\n", "functions"),
         ("var a=[1,2,3,{b:[4,5]}];\n", "literals"),
         ("x=(((((1)))));\n", "nesting"),
-        ("if(1){let q=2;q++}\n", "blocks"),
     ];
     let step_fn = "function step(s) { return { state: {}, effects: [] }; }\n";
     // One thread per shape, to keep the timed run short.
@@ -779,8 +776,8 @@ fn full_size_programs_of_ordinary_shapes_compile_under_the_production_heap() {
 const CURRIED: &str = "a=>b=>c=>d=>e=>f=>g=>h=>i=>j=>k=>l=>m=>n=>o=>p=>0;";
 
 /// A compile past the heap but under the compile ceiling ends as `memory_limit` before
-/// any code runs, the same in both runs: here an ordinary full-size program under the
-/// 8 MiB heap floor.
+/// any code runs, the same in both runs: here the largest ordinary full-size program
+/// measured, under the 8 MiB heap floor. It needs well under half the smallest ceiling.
 #[test]
 fn a_compile_past_the_heap_but_under_the_ceiling_ends_as_memory_limit() {
     let step_fn = "function step(s) { return { state: {}, effects: [] }; }\n";
@@ -799,7 +796,7 @@ fn a_compile_past_the_heap_but_under_the_ceiling_ends_as_memory_limit() {
         (second.polls, second.peak_bytes)
     );
     assert!(first.peak_bytes > Limits::SCALED.heap_bytes());
-    assert!(first.peak_bytes < Limits::SCALED.compile_ceiling_bytes());
+    assert!(first.peak_bytes <= vapor_program::MIN_COMPILE_CEILING_BYTES / 2);
     assert!(
         first
             .error

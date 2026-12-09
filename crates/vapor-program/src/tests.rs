@@ -258,8 +258,12 @@ fn a_compile_past_the_ceiling_ends_the_process() {
         eprintln!("returned {:?}", run.summary());
         std::process::exit(42);
     }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    // Through `sh`, only to turn off a core file for the abort; `exec` keeps the signal.
+    let out = std::process::Command::new("/bin/sh")
         .args([
+            "-c",
+            "ulimit -c 0; exec \"$0\" \"$@\"",
+            &std::env::current_exe().unwrap().to_string_lossy(),
             "--exact",
             "tests::a_compile_past_the_ceiling_ends_the_process",
             "--test-threads=1",
