@@ -158,6 +158,35 @@ impl PromptDelivery {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long to wait, once the client has exited, for the reader to deliver the rest of
+/// its output. The reader reaches the end of the output within milliseconds of the exit;
+/// half a second leaves room for a loaded machine. The wait is bounded because a process
+/// the client started in the background can hold the terminal open after it exits.
+const EXIT_OUTPUT_WAIT: Duration = Duration::from_millis(500);
+
+/// Collects the output a client wrote before it exited that the reader has yet to
+/// deliver. Returns the chunks, and whether the reader reached the end of the output
+/// (`false` when the wait ran out first).
+fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<u8>>, bool) {
+    #[cfg(test)]
+    tests::EXIT_SEEN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    let deadline = Instant::now() + wait;
+    let mut chunks = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(PtyEvent::Output(chunk)) => chunks.push(chunk),
+            Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (chunks, true);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return (chunks, false),
+        }
+    }
+}
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1526,11 +1555,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Check if the child exited without closing yet.
                     if let Ok(Some(status)) = active.child.try_wait() {
-                        // Drain remaining buffered output before exiting.
-                        while let Ok(PtyEvent::Output(chunk)) = active.rx.try_recv() {
+                        // The reader may not have read the client's last output yet, so
+                        // wait for it to reach the end of the terminal's output.
+                        let (rest, ended) = output_after_exit(&active.rx, EXIT_OUTPUT_WAIT);
+                        for chunk in rest {
                             let _ = host_out.write_all(&chunk);
                             let _ = host_out.flush();
                             active.absorb(&chunk, false);
+                        }
+                        if !ended {
+                            eprintln!(
+                                "\r\nvapor: warning: the client exited, but a process it started \
+                                 holds its terminal open; output written there after {} ms is \
+                                 not shown\r",
+                                EXIT_OUTPUT_WAIT.as_millis()
+                            );
                         }
                         break i32::try_from(status.exit_code()).unwrap_or(1);
                     }
@@ -3014,6 +3053,45 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// Runs once when the session loop has seen the client exit, before it takes in
+        /// the rest of the output. Exists only in test builds.
+        pub(super) static EXIT_SEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn output_the_reader_delivers_after_the_exit_is_seen_reaches_the_screen() {
+        // The reader holds the client's last output until the loop has seen the exit:
+        // the order a loaded machine produces.
+        let (tx, rx) = mpsc::channel();
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        EXIT_SEEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || seen_tx.send(()).unwrap()));
+        });
+        let reader = std::thread::spawn(move || {
+            seen_rx.recv().unwrap();
+            tx.send(PtyEvent::Output(b"last line\r\n".to_vec()))
+                .unwrap();
+            tx.send(PtyEvent::Eof).unwrap();
+        });
+        let (chunks, ended) = output_after_exit(&rx, Duration::from_secs(10));
+        reader.join().unwrap();
+        assert_eq!(chunks, [b"last line\r\n".to_vec()]);
+        assert!(ended);
+    }
+
+    #[test]
+    fn output_after_exit_stops_waiting_when_the_terminal_stays_open() {
+        // A process the client started keeps the terminal open, so the reader never ends.
+        let (tx, rx) = mpsc::channel();
+        tx.send(PtyEvent::Output(b"before".to_vec())).unwrap();
+        let (chunks, ended) = output_after_exit(&rx, Duration::from_millis(50));
+        assert_eq!(chunks, [b"before".to_vec()]);
+        assert!(!ended);
+        drop(tx);
+    }
 
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
