@@ -906,6 +906,60 @@ async fn a_cancel_during_a_read_answers_at_once_and_wins_over_what_the_read_foun
     assert!(world.forge.merges().is_empty() && world.inbox(&record).is_empty());
 }
 
+// The store fails while a cancelled read is being saved. The cancel is still
+// noted when the step is repeated, so the passing checks queue no merge.
+#[tokio::test]
+async fn a_cancel_survives_a_step_the_store_could_not_save() {
+    let mut world = World::new("cancel-save").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world
+        .forge
+        .set(|a| a.gate = Some((began.clone(), release.clone())));
+
+    world.now += 60;
+    let (state, now) = (world.state.clone(), world.now);
+    let tick = tokio::spawn(async move { state.landing_tick(now).await });
+    began.notified().await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+
+    // Every write to the landing fails until the trigger is dropped.
+    let other = rusqlite::Connection::open(world.home.join("vapor.db")).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse_landing BEFORE UPDATE ON landings
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+        )
+        .unwrap();
+    world.forge.set(|a| a.gate = None);
+    release.notify_one();
+    let _ = tick.await.unwrap();
+    let kept = world.state.vapor_store().unwrap().landing(&id).unwrap();
+    assert!(
+        kept.unwrap().next_poll.is_some(),
+        "the failed step stored nothing"
+    );
+    assert!(world.forge.merges().is_empty());
+
+    other.execute_batch("DROP TRIGGER refuse_landing;").unwrap();
+    drop(other);
+    world.now += 600;
+    world.tick().await;
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "cancelled".into())
+    );
+    let left = world.state.vapor_store().unwrap().landing(&id).unwrap();
+    assert_eq!(left.unwrap().next_poll, None);
+}
+
 // A page in a browser can reach the daemon's port. It cannot register a landing,
 // which would queue a merge with the person's forge sign-in, or cancel one.
 #[tokio::test]

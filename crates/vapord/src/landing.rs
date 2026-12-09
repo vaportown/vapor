@@ -656,11 +656,13 @@ fn check_name(name: &str) -> String {
 const LOG_PATH: usize = 180;
 
 /// `path` as a typed line can carry it, or `None`: the wrapper prefixes each line
-/// with `Vapor: `, drops `@` and control characters from it, and cuts it at 500
-/// characters, so a path it would change or cut is not named at all.
+/// with `Vapor: `, drops `@` and control characters from it, makes one space of
+/// several, and cuts it at 500 characters, so a path it would change or cut is
+/// not named at all.
 fn typable(path: &Path) -> Option<&str> {
     path.to_str().filter(|text| {
         text.len() <= LOG_PATH
+            && !text.contains("  ")
             && text
                 .chars()
                 .all(|c| c == ' ' || (c.is_ascii_graphic() && c != '@'))
@@ -1128,7 +1130,9 @@ impl DaemonState {
         let Some(row) = db.landing(id)? else {
             return Ok(());
         };
-        if notes.cancelling().remove(id) {
+        // The note stays until the landing is over ([`LandingNotes::forget`]): if
+        // this step cannot be stored, the step that repeats it cancels too.
+        if notes.cancelling().contains(id) {
             seen = Observation::Cancelled;
         }
         let at = now.saturating_add(started.elapsed().as_secs());
@@ -1613,11 +1617,14 @@ mod tests {
             }
         }
         assert!(message(NotifyKind::Failed, &state, Some(&longest)).contains("/ppp"));
+        let spaced = Path::new("/home/one space/l-1/aaaaaaa-c.log");
+        assert!(message(NotifyKind::Failed, &state, Some(spaced)).contains("/home/one space/"));
         // A path the wrapper would cut or change is not named.
         for path in [
             format!("/{}", "p".repeat(LOG_PATH)),
             "/Users/a@b/.local/state/vapor/landings/l-1/aaaaaaa-c.log".to_owned(),
             "/home/u\u{1b}[2J/l-1/aaaaaaa-c.log".to_owned(),
+            "/home/two  spaces/l-1/aaaaaaa-c.log".to_owned(),
         ] {
             let line = message(NotifyKind::Failed, &state, Some(Path::new(&path)));
             assert!(fits(&line) && !line.contains(&path), "{line}");

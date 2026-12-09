@@ -371,11 +371,14 @@ fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String
 }
 
 /// What a cancel prints: the landing as it is left, or, for a 202, that the
-/// read in flight ends it.
+/// read in flight ends it. A merge that read was already queueing is the
+/// forge's by then, so the sentence names the command that withdraws one.
 fn cancelled(status: u16, left: &Value) -> String {
     if status == 202 || running(left) {
+        let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
+        let pr = left["pr"].as_u64().unwrap_or(0);
         format!(
-            "vapord stops watching when the read in progress ends, and queues no merge from it: {}",
+            "vapord stops watching when the read in progress ends: {}\nA merge that was being queued at this moment cannot be recalled. To withdraw a queued merge, run `gh pr merge --disable-auto {pr} -R {repo}`.",
             line(left)
         )
     } else {
@@ -620,7 +623,10 @@ mod tests {
             "Stopped watching: a/b#1  abandoned  0/0 checks  cancelled"
         );
         let busy = json!({"repo": "a/b", "pr": 1, "phase": "checking"});
-        assert!(cancelled(202, &busy).starts_with("vapord stops watching when the read"));
+        assert_eq!(
+            cancelled(202, &busy),
+            "vapord stops watching when the read in progress ends: a/b#1  checking  0/0 checks\nA merge that was being queued at this moment cannot be recalled. To withdraw a queued merge, run `gh pr merge --disable-auto 1 -R a/b`."
+        );
         // The guard's refusals are JSON; older answers are text.
         assert_eq!(
             reason(r#"{"error":"send the local\u001b token"}"#),
