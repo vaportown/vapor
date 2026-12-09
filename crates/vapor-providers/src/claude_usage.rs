@@ -1486,8 +1486,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_claude_usage_sync_invokes_mock_binary_with_strict_flags_and_env() {
-        use std::os::unix::fs::PermissionsExt;
-
         let fixture_dir = PrivateTempDir::create().expect("fixture dir");
         let config_dir = fixture_dir.path().join("cfg");
         fs::create_dir(&config_dir).expect("create config dir");
@@ -1538,10 +1536,7 @@ fi
 
 printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},"usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 25% used · resets 3pm (UTC)\nCurrent week (all models): 99% used · resets Nov 28 at 2am (UTC)\nCurrent week (sonnet): 30% used · resets Nov 28 at 2am (UTC)"}'
 "#;
-        fs::write(&mock_bin, script).expect("write mock script");
-        let mut perms = fs::metadata(&mock_bin).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).expect("chmod");
+        crate::test_scripts::write_executable(&mock_bin, script);
 
         let obs = utc_ts(2026, 11, 24, 12, 0, 0);
         let report = probe_claude_usage_sync(
