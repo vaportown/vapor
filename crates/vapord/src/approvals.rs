@@ -86,11 +86,24 @@ impl ApprovalHistory {
         *queue = Some(tx);
     }
 
-    /// Keeps `record` as the newest copy of its request.
-    pub(crate) fn record(&self, record: &ApprovalRecord) {
+    /// Keeps `record` as the newest copy of its request, unless it would reopen a request
+    /// that is settled: a `Reviewing` report never replaces a final record. A later final
+    /// report does. Returns whether the record was kept.
+    pub(crate) fn record(&self, record: &ApprovalRecord) -> bool {
         let Ok(mut history) = self.inner.lock() else {
-            return;
+            return false;
         };
+        if record.state == ApprovalState::Reviewing
+            && history
+                .sessions
+                .get(&record.session_id.0)
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|r| r.approval_id == record.approval_id && r.state.is_final())
+                })
+        {
+            return false;
+        }
         let session = record.session_id.0.clone();
         history.order.retain(|id| *id != session);
         history.order.push_back(session.clone());
@@ -111,13 +124,14 @@ impl ApprovalHistory {
                 list.pop_front();
             }
         }
+        true
     }
 
-    /// Marks the requests of the session a wrapper ran as `session_id` that are still
-    /// being reviewed as withdrawn at `now_secs`, for a session that ended or whose
-    /// process is gone: no one will answer them in that client. Returns the records it
-    /// changed. Final records and escalated ones are left as they are, and a later report
-    /// of the same request from a live wrapper replaces the withdrawn copy.
+    /// Marks the open requests of the session a wrapper ran as `session_id`, those under
+    /// review and those left to a person, as withdrawn at `now_secs`, for a session that
+    /// ended or whose process is gone: no one can answer them in that client. Returns the
+    /// records it changed. Final records are left as they are; a later final report of the
+    /// same request replaces the withdrawn copy, and a later `Reviewing` one does not.
     pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ApprovalRecord> {
         let Ok(mut history) = self.inner.lock() else {
             return Vec::new();
@@ -126,7 +140,7 @@ impl ApprovalHistory {
             return Vec::new();
         };
         list.iter_mut()
-            .filter(|r| r.state == ApprovalState::Reviewing)
+            .filter(|r| !r.state.is_final())
             .map(|r| {
                 r.state = ApprovalState::Withdrawn;
                 r.decided_at_secs = Some(now_secs);
@@ -280,17 +294,17 @@ mod tests {
         history.record(&record("s", 3, ApprovalState::Escalated));
         history.record(&record("other", 1, ApprovalState::Reviewing));
         let changed = history.settle_open("s", 50);
-        assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].approval_id, "s/1");
-        assert_eq!(changed[0].state, ApprovalState::Withdrawn);
-        assert_eq!(changed[0].decided_at_secs, Some(50));
+        let ids: Vec<_> = changed.iter().map(|r| r.approval_id.as_str()).collect();
+        assert_eq!(ids, ["s/1", "s/3"]);
+        assert!(changed.iter().all(|r| r.state == ApprovalState::Withdrawn));
+        assert!(changed.iter().all(|r| r.decided_at_secs == Some(50)));
         let states: Vec<_> = history.for_session("s").iter().map(|r| r.state).collect();
         assert_eq!(
             states,
             [
                 ApprovalState::Withdrawn,
                 ApprovalState::Approved,
-                ApprovalState::Escalated
+                ApprovalState::Withdrawn
             ]
         );
         assert_eq!(
@@ -300,8 +314,11 @@ mod tests {
         // Settling again changes nothing, and an unknown session has nothing to settle.
         assert!(history.settle_open("s", 60).is_empty());
         assert!(history.settle_open("gone", 60).is_empty());
-        // A live wrapper's later report of the same request replaces the withdrawn copy.
-        history.record(&record("s", 1, ApprovalState::Approved));
+        // A late report that the request is under review does not reopen it.
+        assert!(!history.record(&record("s", 1, ApprovalState::Reviewing)));
+        assert_eq!(history.for_session("s")[0].state, ApprovalState::Withdrawn);
+        // A live wrapper's later final report of the same request replaces the withdrawn copy.
+        assert!(history.record(&record("s", 1, ApprovalState::Approved)));
         assert_eq!(history.for_session("s")[0].state, ApprovalState::Approved);
     }
 

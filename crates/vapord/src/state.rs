@@ -1094,8 +1094,10 @@ impl DaemonState {
             self.observe_terminal_title(session_id, title);
         }
         if let PoolEvent::ApprovalUpdated(approval) = &event {
-            self.inner.runtime.approvals.record(approval);
-            if tokio::runtime::Handle::try_current().is_ok() {
+            // A report that would reopen a settled request is not kept, nor sent to Trail.
+            if self.inner.runtime.approvals.record(approval)
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
@@ -4359,8 +4361,8 @@ impl DaemonState {
         Ok(expired)
     }
 
-    /// Marks the requests still under review in a session that ended, or whose process is
-    /// gone, as withdrawn, and hands each change to Trail: no one will answer them there.
+    /// Marks the open requests of a session that ended, or whose process is gone, as
+    /// withdrawn, and hands each change to Trail: no one can answer them there.
     fn settle_open_approvals(&self, session_id: &str) {
         let approvals = &self.inner.runtime.approvals;
         for record in approvals.settle_open(session_id, Self::now_secs()) {
@@ -4492,14 +4494,14 @@ impl DaemonState {
                         .as_ref()
                         .is_some_and(|b| closed_panes.contains(b))
                         && !lost_in_restart(current.updated_at_secs, booted_at);
-                    if let Some(session) = &current.session_id {
-                        ended_sessions.push(session.0.clone());
-                    }
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
                     } else {
                         store.session_lost(current.session_id.as_ref()?, now)?
                     };
+                    if let Some(session) = &current.session_id {
+                        ended_sessions.push(session.0.clone());
+                    }
                     Some(if store.get(&task.id).is_none() {
                         PoolEvent::TaskRemoved { task_id: task.id }
                     } else {

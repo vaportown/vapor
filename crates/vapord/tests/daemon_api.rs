@@ -2178,6 +2178,11 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     let settled = state.session_approvals("sess-term-1").unwrap();
     assert_eq!(settled[0].state, ApprovalState::Withdrawn);
     assert!(settled[0].decided_at_secs.is_some());
+    // A late report that it is under review does not reopen it.
+    state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-1")));
+    assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
+    let settled = state.session_approvals("sess-term-1").unwrap();
+    assert_eq!(settled[0].state, ApprovalState::Withdrawn);
 
     // A wrapper that died without reporting an exit is settled by the liveness sweep.
     let mut gone = std::process::Command::new("true").spawn().expect("spawn");
