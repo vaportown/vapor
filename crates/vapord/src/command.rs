@@ -229,7 +229,9 @@ mod shutdown {
     }
 }
 
-async fn run(cfg: CliConfig) -> Result<(), String> {
+/// Serves until a stop signal (`Ok(false)`) or until the daemon should restart into an
+/// installed release (`Ok(true)`).
+async fn run(cfg: CliConfig) -> Result<bool, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -477,6 +479,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
 
     let search_upkeep =
         crate::workspace_http::spawn_search_upkeep(state.clone(), shutdown_rx.clone());
+    let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());
 
     let mut server_handles = Vec::new();
 
@@ -533,8 +536,14 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         })
     });
 
-    stop.await;
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());
+    let restarting = tokio::select! {
+        () = stop => false,
+        () = restart.notified() => true,
+    };
     eprintln!("vapord shutting down...");
+    updates.abort();
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]
     embedding_index.abort();
@@ -542,6 +551,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     landing_supervisor.abort();
     retention.abort();
     search_upkeep.abort();
+    if let Some(sender) = telemetry_sender {
+        sender.abort();
+    }
     // Running trigger commands are stopped and their firings recorded as stopped,
     // never done, before the evaluator goes.
     state.stop_trigger_runs().await;
@@ -578,7 +590,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         let _ = std::fs::remove_file(path);
     }
 
-    Ok(())
+    Ok(restarting)
 }
 
 #[tokio::main]
@@ -601,10 +613,17 @@ pub async fn run_from_env() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = run(cfg).await {
-        eprintln!("vapord: {err}");
-        return ExitCode::FAILURE;
+    crate::telemetry::init();
+    let outcome = run(cfg).await;
+    if !matches!(outcome, Ok(true)) {
+        crate::update::forget_start();
     }
-
-    ExitCode::SUCCESS
+    match outcome {
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => crate::update::restart_process(),
+        Err(err) => {
+            eprintln!("vapord: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

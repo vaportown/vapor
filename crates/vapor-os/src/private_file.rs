@@ -17,6 +17,9 @@ pub enum Create {
     /// Open the file for reading and writing, creating it when it is missing and keeping
     /// what it holds. A link at the name is refused.
     OpenOrCreate,
+    /// Open the file for appending, creating it when it is missing and keeping what it
+    /// holds; every write goes to the end. A link at the name is refused.
+    Append,
 }
 
 /// Creates the folder `path` readable only by this user. With `recursive`, missing parent
@@ -62,6 +65,10 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
                 .create(true)
                 .truncate(false)
                 .custom_flags(libc::O_NOFOLLOW),
+            Create::Append => options
+                .append(true)
+                .create(true)
+                .custom_flags(libc::O_NOFOLLOW),
         };
         options.open(path)
     }
@@ -69,6 +76,31 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     {
         let _ = (path, how);
         Err(crate::unsupported("creating a private file"))
+    }
+}
+
+/// Opens (creating, owner-only) the lock file `path` and takes an exclusive `flock` on
+/// it, waiting for other holders. The lock is released when the returned file is dropped.
+pub fn lock(path: &Path) -> io::Result<File> {
+    let file = open(path, Create::OpenOrCreate)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which is open for this call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(crate::unsupported("locking a file"))
     }
 }
 
@@ -186,5 +218,45 @@ mod tests {
         let link = root.0.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(open(&link, Create::OpenOrCreate).is_err());
+    }
+
+    #[test]
+    fn append_creates_owner_only_and_adds_to_the_end() {
+        let root = temp("append");
+        let path = root.0.join("spool");
+        open(&path, Create::Append)
+            .unwrap()
+            .write_all(b"a")
+            .unwrap();
+        open(&path, Create::Append)
+            .unwrap()
+            .write_all(b"b")
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ab");
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open(&link, Create::Append).is_err());
+    }
+
+    #[test]
+    fn lock_files_are_owner_only_and_exclusive() {
+        let root = temp("lock");
+        let path = root.0.join("x.lock");
+        let held = lock(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = path.clone();
+        let waiter = std::thread::spawn(move || {
+            let _second = lock(&other).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(held);
+        rx.recv().unwrap();
+        waiter.join().unwrap();
     }
 }

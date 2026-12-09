@@ -10,7 +10,11 @@
  * firing, and, after a daemon restart, a session the daemon can no longer see
  * (lost). A lost session's process may still be running. A transient session is
  * restarted by its parent's supervision rule after `failed` or `lost`, within a
- * restart limit and while fuel lasts; each start costs one unit of fuel.
+ * restart limit and while fuel lasts; each start costs one unit of fuel. Only a
+ * kept mission restarts a child: P is kept and Q is not, so T never restarts.
+ * A lost session whose process is not observed gone within 120 seconds is
+ * handed to the root, whose supervision Decision stops it, while its parent is
+ * active as well as when it ends.
  *
  * A start, first or restart, is planned by a step of the parent and carried out
  * later by the executor, so the parent can begin to end in between. Two guards
@@ -26,7 +30,10 @@
  * sent and no exit came back). When the wait times out, a child that has not
  * exited is handed to the root with a supervision Decision, never left under an
  * ended parent. A lost session that is not restarted stays `lost`, not
- * `exited`, until the daemon observes that its process is gone.
+ * `exited`, until the daemon observes that its process is gone. A mission ends
+ * only when no entry about its children is pending: the hand-over at the end
+ * of the wait takes every child with a pending entry, and its entries, to the
+ * root.
  *
  * `Flaw` selects a liar configuration:
  *   "none"                  the design as modelled
@@ -45,6 +52,9 @@
  *   "no_limit"              the restart limit is not checked
  *   "lost_is_exited"        a lost session that is not restarted is recorded
  *                           exited at once, though its process may still run
+ *   "restart_unkept"        a mission that is not kept restarts its children
+ *   "end_with_pending"      a mission ends with entries about its children
+ *                           pending, which no one then takes
  *)
 
 EXTENDS Integers, FiniteSets
@@ -60,6 +70,7 @@ Missions == {"P", "Q"}
 Children == Sessions \cup {"Q"}
 Root == "root"
 HomeOf == [c \in Children |-> IF c = "T" THEN "Q" ELSE "P"]
+Kept == {"P"}
 Reasons == {"finished", "failed", "stopped", "lost"}
 
 VARIABLES
@@ -185,6 +196,7 @@ MayRestart(s, reason) ==
     /\ Flaw = "no_limit" \/ restarts[s] < MaxRestarts
     /\ FuelOK /\ gen[s] < MaxGen
     /\ parent[s] # Root
+    /\ parent[s] \in Kept \/ Flaw = "restart_unkept"
     /\ IF Flaw = "restart_while_ending"
        THEN mstatus[parent[s]] \in {"active", "ending"}
        ELSE mstatus[parent[s]] = "active"
@@ -221,6 +233,16 @@ ObserveGone(s) ==
     /\ UNCHANGED <<mstatus, parent, gen, restarts, fuel, alive, stopping, inbox, seen, late,
                    side>>
 
+\* A lost session not observed gone within 120 seconds, in a mission that is
+\* active, is handed to the root.
+HandLost(s) ==
+    /\ row[s] = "lost" /\ alive[s] # {}
+    /\ parent[s] # Root
+    /\ mstatus[parent[s]] = "active"
+    /\ parent' = [parent EXCEPT ![s] = Root]
+    /\ UNCHANGED <<mstatus, row, gen, restarts, fuel, alive, stopping, inbox, seen, late,
+                   side>>
+
 \* The root's supervision Decision for a session handed to it stops it again.
 RootStops(s) ==
     /\ parent[s] = Root
@@ -252,23 +274,27 @@ Settled(c) == IF c \in Sessions THEN row[c] \in {"none", "exited"} /\ plan[c] = 
 FinishEnd(m) ==
     /\ mstatus[m] = "ending"
     /\ \A c \in ChildrenOf(m) : Settled(c)
-    /\ \A e \in inbox : parent[e[1]] # m
+    /\ Flaw = "end_with_pending" \/ \A e \in inbox : parent[e[1]] # m
     /\ mstatus' = [mstatus EXCEPT ![m] = "ended"]
     /\ UNCHANGED <<parent, row, gen, restarts, fuel, alive, stopping, inbox, seen, late,
                    side>>
 
-\* The wait times out: children that have not exited go to the root.
+Pending(c) == \E e \in inbox : e[1] = c
+Handed(c) == ~Settled(c) \/ (Pending(c) /\ Flaw # "end_with_pending")
+
+\* The wait times out: children that have not exited, and children with
+\* pending entries, go to the root with their entries.
 TimeOut(m) ==
     /\ mstatus[m] = "ending"
     /\ \E c \in ChildrenOf(m) : ~Settled(c)
     /\ mstatus' = [mstatus EXCEPT ![m] = "ended"]
     /\ parent' = IF Flaw = "no_handover" THEN parent
-                 ELSE [c \in Children |-> IF parent[c] = m /\ ~Settled(c) THEN Root ELSE parent[c]]
+                 ELSE [c \in Children |-> IF parent[c] = m /\ Handed(c) THEN Root ELSE parent[c]]
     /\ UNCHANGED <<row, gen, restarts, fuel, alive, stopping, inbox, seen, late, side>>
 
 Next ==
     \/ \E s \in Sessions : PlanFirst(s) \/ StartPlanned(s) \/ Lose(s) \/ Fence(s)
-                          \/ Stall(s) \/ RootStops(s) \/ ObserveGone(s)
+                          \/ Stall(s) \/ RootStops(s) \/ ObserveGone(s) \/ HandLost(s)
     \/ \E s \in Sessions, g \in 1..MaxGen, r \in {"finished", "failed"} : Exit(s, g, r)
     \/ \E p \in stopping : StopLands(p[1], p[2])
     \/ \E e \in inbox : Handle(e)
@@ -304,6 +330,14 @@ RestartBound ==
 
 \* No session is started or restarted once its parent has begun to end.
 NoStartWhileEnding == late = 0
+
+\* A mission that is not kept never restarts a child.
+NoRestartUnlessKept ==
+    \A s \in Sessions : HomeOf[s] \notin Kept => restarts[s] = 0
+
+\* No entry about a child waits for a mission that has ended.
+NoPendingAfterEnd ==
+    \A e \in inbox : parent[e[1]] # Root => mstatus[parent[e[1]]] # "ended"
 
 \* Each child change is delivered once per generation.
 ExitOnce ==
