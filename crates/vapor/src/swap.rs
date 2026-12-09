@@ -917,8 +917,8 @@ impl LivePty {
     /// Keys sent here never count as submitting a turn: answers to a folder question or an
     /// approval prompt are not turns. A turn Vapor submits goes through [`Self::send_turn`].
     fn send_keys(&self, bytes: &[u8]) -> io::Result<bool> {
-        #[cfg(all(test, unix))]
-        if let Some(failed) = tests::KEYS_FAIL.with(|path| path.borrow().clone()) {
+        #[cfg(test)]
+        if let Some(failed) = key_hooks::KEYS_FAIL.with(|path| path.borrow().clone()) {
             let _ = std::fs::write(failed, b"");
             return Err(io::Error::other("the test fails every key write"));
         }
@@ -929,8 +929,8 @@ impl LivePty {
             return Ok(false);
         }
         self.write_bytes(bytes)?;
-        #[cfg(all(test, unix))]
-        if let Some(written) = tests::KEYS_WRITTEN.with(|path| path.borrow().clone()) {
+        #[cfg(test)]
+        if let Some(written) = key_hooks::KEYS_WRITTEN.with(|path| path.borrow().clone()) {
             let _ = std::fs::write(written, b"");
         }
         Ok(true)
@@ -3590,6 +3590,23 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Test hooks on a session's key writes, kept out of the platform's test module so
+/// [`LivePty::send_keys`] reads them on every platform.
+#[cfg(test)]
+mod key_hooks {
+    use std::path::PathBuf;
+
+    thread_local! {
+        /// When set, each key a session on this thread writes whole creates this file.
+        pub(super) static KEYS_WRITTEN: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        /// When set, every key write of a session on this thread fails, after creating
+        /// this file.
+        pub(super) static KEYS_FAIL: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3888,13 +3905,6 @@ mod tests {
         /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
         pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
-        /// When set, each key a session on this thread writes whole creates this file.
-        pub(super) static KEYS_WRITTEN: std::cell::RefCell<Option<PathBuf>> =
-            const { std::cell::RefCell::new(None) };
-        /// When set, every key write of a session on this thread fails, after creating
-        /// this file.
-        pub(super) static KEYS_FAIL: std::cell::RefCell<Option<PathBuf>> =
-            const { std::cell::RefCell::new(None) };
     }
 
     #[test]
@@ -4036,7 +4046,7 @@ mod tests {
         let question = frame_file(&dir, "question", vapor_vt::samples::CLAUDE_COMMAND_APPROVAL);
         let judged = dir.join("judged");
         let written = dir.join("written");
-        KEYS_WRITTEN.with(|path| *path.borrow_mut() = Some(written.clone()));
+        super::key_hooks::KEYS_WRITTEN.with(|path| *path.borrow_mut() = Some(written.clone()));
         let idle = frame_file(&dir, "idle", vapor_vt::samples::CLAUDE_IDLE);
         let script = dir.join("client.sh");
         write_script(
@@ -4072,7 +4082,7 @@ mod tests {
                 }
             })
             .run_with_writer(host, None);
-        KEYS_WRITTEN.with(|path| *path.borrow_mut() = None);
+        super::key_hooks::KEYS_WRITTEN.with(|path| *path.borrow_mut() = None);
         let _ = fs::remove_dir_all(&dir);
         let states = states.lock().unwrap().clone();
         (states, result)
@@ -4193,7 +4203,7 @@ mod tests {
         // it, so only the failed write stands between the request and Approved.
         let dir = unique_temp_dir("key-write-failed");
         let failed = dir.join("failed");
-        KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
         let states = run_approval_session(
             "key-write-failed-run",
             &format!(
@@ -4202,7 +4212,7 @@ mod tests {
             ),
             approves,
         );
-        KEYS_FAIL.with(|path| *path.borrow_mut() = None);
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
     }
