@@ -101,7 +101,7 @@
     "x86_64-unknown-linux-musl": {
       "imageMiB": 9.44,
       "executablesMiB": 16.54,
-      "note": "Set for the new static x86-64 target from its first CI release build, which measured 9,893,568 bytes image and 17,329,152 bytes of native executables, against 8,687,616 and 14,934,808 for the glibc build of the same commit. The static build carries musl and its own SQLite. Raised 16.53 -> 16.54 MiB executables for keeping vapord answering when the Mac is busy, by its measured growth on x86_64 musl (17,329,152 -> 17,333,248 bytes)."
+      "note": "Set for the new static x86-64 target from its first CI release build, which measured 9,893,568 bytes image and 17,329,152 bytes of native executables, against 8,687,616 and 14,934,808 for the glibc build of the same commit. The static build carries musl and its own SQLite. Raised 16.53 -> 16.54 MiB executables for keeping vapord answering on a busy machine (#128), by its measured growth on x86_64 musl (17,329,152 -> 17,333,248 bytes)."
     },
     "aarch64-unknown-linux-musl": {
       "imageMiB": 8.28,

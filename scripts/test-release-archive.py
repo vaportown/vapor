@@ -1,5 +1,6 @@
 """Exercise the exact distribution archive from this checkout."""
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -41,6 +42,23 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
         assert rejected.returncode != 0, rejected.stdout
         print(f"check-static-binary.sh rejects the glibc build: {rejected.stderr.strip()}")
+        # Past `file`, its readelf checks must catch what `file` would miss. A stand-in `file`
+        # calls every input static; the glibc vapor still has an interpreter, and the system
+        # SQLite it loads, a shared library, has no interpreter but needs libc.
+        sqlite = next(line.split("=>")[1].split()[0] for line in
+                      subprocess.check_output(["ldd", executables[0]], text=True).splitlines()
+                      if line.strip().startswith("libsqlite3.so"))
+        with tempfile.TemporaryDirectory(prefix="vapor-file-") as stand_in:
+            (Path(stand_in) / "file").write_text(
+                "#!/bin/sh\necho 'ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped'\n")
+            (Path(stand_in) / "file").chmod(0o755)
+            env = {**os.environ, "PATH": f"{stand_in}{os.pathsep}{os.environ['PATH']}"}
+            for path, reason in ((executables[0], "requests a program interpreter"),
+                                 (sqlite, "needs shared libraries")):
+                rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", path],
+                                          capture_output=True, text=True, env=env)
+                assert rejected.returncode != 0 and rejected.stderr.strip().endswith(f"{path}: {reason}"), rejected
+                print(f"check-static-binary.sh past a static `file` answer: {rejected.stderr.strip()}")
     elif target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", *executables], check=True)
     subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)

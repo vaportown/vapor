@@ -1,22 +1,23 @@
 #!/bin/sh
-# Install a release archive with scripts/install.sh inside containers of older glibc
-# distributions and of Alpine, then run the installed programs.
+# Install a release with scripts/install.sh inside containers of several Linux systems, then
+# run the installed programs and have the CLI talk to the daemon it started.
 # Each image is pinned by the digest of its multi-architecture index. Containers have no
-# network and a read-only root; a stand-in curl serves the archive and SHA256SUMS from a
+# network and a read-only root; a stand-in curl serves the archives and SHA256SUMS from a
 # read-only folder, so the installer runs unchanged and picks its own target.
-# Usage: test-install-containers.sh ARCHIVE EXPECTED_TARGET
+# Usage: test-install-containers.sh GLIBC_ARCHIVE STATIC_ARCHIVE
 set -eu
-archive=${1:?release archive required}
-expected=${2:?target the installer should choose required}
+glibc_archive=${1:?x86_64-unknown-linux-gnu release archive required}
+static_archive=${2:?x86_64-unknown-linux-musl release archive required}
 here=$(cd "$(dirname "$0")" && pwd)
-name=$(basename "$archive")
+name=$(basename "$static_archive")
 tag=${name#vapor-}
 tag=${tag%%-*}
 release=$(mktemp -d)
 tools=$(mktemp -d)
-trap 'rm -rf "$release" "$tools"' EXIT
-cp "$archive" "$release/"
-(cd "$release" && sha256sum "$name" > SHA256SUMS)
+built=""
+trap 'rm -rf "$release" "$tools"; [ -z "$built" ] || docker image rm --force "$built" > /dev/null 2>&1 || true' EXIT
+cp "$glibc_archive" "$static_archive" "$release/"
+(cd "$release" && sha256sum "$(basename "$glibc_archive")" "$name" > SHA256SUMS)
 cp "$here/install.sh" "$tools/install.sh"
 cat > "$tools/curl" <<'CURL'
 #!/bin/sh
@@ -37,16 +38,33 @@ CURL
 chmod 755 "$release" "$tools" "$tools/curl" "$tools/install.sh"
 chmod 644 "$release"/*
 
-# Ubuntu 22.04 (glibc 2.35) is the oldest Ubuntu LTS in standard support and Debian 12 has
-# glibc 2.36; both are older than the 2.39 the glibc build needs. Alpine uses musl.
-images="
-ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
-debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+# Ubuntu 22.04 (glibc 2.35), the oldest Ubuntu LTS in standard support, Debian 12 (2.36), and
+# AlmaLinux 9 (2.34, built from RHEL 9's sources) are older than the 2.39 the glibc build
+# needs, and Alpine uses musl: all four must get the static build. Ubuntu 24.04 (2.39)
+# must still get the glibc build.
+cases="
+ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb=x86_64-unknown-linux-musl
+debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e=x86_64-unknown-linux-musl
+almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047=x86_64-unknown-linux-musl
+alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc=x86_64-unknown-linux-musl
+ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391=x86_64-unknown-linux-gnu
 "
-for image in $images; do
+for case in $cases; do
+  image=${case%=*}
+  expected=${case##*=}
   reference=$(sh "$here/pull-image.sh" "$image")
   echo "== $image"
+  if [ "$expected" = x86_64-unknown-linux-gnu ]; then
+    # The glibc build loads the system's SQLite library, which a base image may lack.
+    built="vapor-install-test-sqlite:$$"
+    for attempt in 1 2 3; do
+      printf 'FROM %s\nRUN [ -e /usr/lib/x86_64-linux-gnu/libsqlite3.so.0 ] || { apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 && rm -rf /var/lib/apt/lists/*; }\n' \
+        "$reference" | docker build --quiet --tag "$built" - > /dev/null && break
+      [ "$attempt" -lt 3 ] || { echo "could not add SQLite to $image" >&2; exit 1; }
+      sleep $((attempt * 10))
+    done
+    reference=$built
+  fi
   docker run --rm --network none --read-only --tmpfs /tmp:exec \
     --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
     --env HOME=/tmp/home --env VAPOR_VERSION="$tag" --env VAPOR_INSTALL_DIR=/tmp/bin \
@@ -70,10 +88,18 @@ for image in $images; do
         --probe-interval-secs 0 2> /tmp/vapord.log &
       daemon=$!
       for _ in $(seq 50); do
-        grep -q "listening on unix://" /tmp/vapord.log && break
+        [ -S /tmp/vapor.sock ] && break
         sleep 0.2
       done
+      # The CLI connects to the daemon through its socket and reads its health.
+      status=$(VAPOR_DAEMON_URL=unix:///tmp/vapor.sock /tmp/bin/vapor daemon status 2>&1) || true
       kill "$daemon" 2> /dev/null || true
-      grep "listening on unix://" /tmp/vapord.log || { cat /tmp/vapord.log; exit 1; }
+      echo "vapor daemon status: $(printf "%s\n" "$status" | grep "^HTTP /v1/health:" || true)"
+      printf "%s\n" "$status" | grep -q "^HTTP /v1/health: .*(vapord ${TAG#v})$" || {
+        printf "%s\n" "$status"; cat /tmp/vapord.log; exit 1; }
     '
+  if [ -n "$built" ]; then
+    docker image rm --force "$built" > /dev/null
+    built=""
+  fi
 done

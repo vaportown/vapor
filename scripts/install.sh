@@ -23,6 +23,8 @@ need_cmd() {
 # holds every release to the same floor. Other x86-64 Linux systems get the static
 # x86_64-unknown-linux-musl archive, which needs no C library from the system.
 GLIBC_FLOOR=2.39
+# The newest release that publishes only the glibc build for x86-64 Linux.
+LAST_GLIBC_ONLY_RELEASE=v0.7.7
 
 # True when MAJOR.MINOR version $1 is at least $2.
 version_at_least() {
@@ -35,64 +37,92 @@ version_at_least() {
     [ "$have_major" -gt "$need_major" ] || { [ "$have_major" -eq "$need_major" ] && [ "$have_minor" -ge "$need_minor" ]; }
 }
 
-# Choose the x86-64 Linux archive from the output of `ldd --version` (empty when there is
-# no ldd). Prints the target, a tab, and the reason.
+# Prints MAJOR.MINOR from a version at the end of the first line of $1, which may carry
+# more parts (a development glibc reports 2.40.9000), or nothing.
+glibc_version() {
+    printf '%s\n' "$1" | tr -d '\r' | \
+        sed -n '1s/^.*[^0-9.]\([0-9]\{1,4\}\.[0-9]\{1,4\}\)\(\.[0-9]\{1,6\}\)*$/\1/p'
+}
+
+# Choose the x86-64 Linux archive from the output of `getconf GNU_LIBC_VERSION` ($1) and
+# of `ldd --version` ($2), either empty when the command is missing or fails. Prints the
+# target, a tab, "sure" or "unsure", a tab, and the reason. "unsure" means no C library
+# was identified, so the glibc build may still run.
 linux_x86_64_target() {
-    case "$1" in
-        *musl*)
-            printf '%s\t%s\n' "x86_64-unknown-linux-musl" "the C library is musl"
-            return
-            ;;
-        "")
-            printf '%s\t%s\n' "x86_64-unknown-linux-musl" "no ldd reports the C library"
-            return
-            ;;
-    esac
-    glibc="$(printf '%s\n' "$1" | sed -n '1s/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')"
+    glibc="$(glibc_version "$1")"
     if [ -z "$glibc" ]; then
-        printf '%s\t%s\n' "x86_64-unknown-linux-musl" "ldd reports no glibc version"
+        case "$2" in
+            *musl*)
+                printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" sure "the C library is musl"
+                return
+                ;;
+            "")
+                printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" unsure "neither getconf nor ldd reports the C library"
+                return
+                ;;
+        esac
+        glibc="$(glibc_version "$2")"
+    fi
+    if [ -z "$glibc" ]; then
+        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" unsure "ldd reports no glibc version"
     elif version_at_least "$glibc" "$GLIBC_FLOOR"; then
-        printf '%s\t%s\n' "x86_64-unknown-linux-gnu" "glibc $glibc meets the $GLIBC_FLOOR the glibc build needs"
+        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-gnu" sure "glibc $glibc meets the $GLIBC_FLOOR the glibc build needs"
     else
-        printf '%s\t%s\n' "x86_64-unknown-linux-musl" "glibc $glibc is older than the $GLIBC_FLOOR the glibc build needs"
+        printf '%s\t%s\t%s\n' "x86_64-unknown-linux-musl" sure "glibc $glibc is older than the $GLIBC_FLOOR the glibc build needs"
     fi
 }
 
-# Prints the target, a tab, and the reason it was chosen.
+# Prints the target, a tab, "sure" or "unsure", a tab, and the reason it was chosen.
 detect_target() {
-    if [ -n "${VAPOR_TARGET:-}" ]; then
-        case "$VAPOR_TARGET" in
-            aarch64-apple-darwin | x86_64-unknown-linux-gnu | x86_64-unknown-linux-musl | aarch64-unknown-linux-musl)
-                printf '%s\t%s\n' "$VAPOR_TARGET" "VAPOR_TARGET is set"
-                return
-                ;;
-            *)
-                err "unsupported VAPOR_TARGET: ${VAPOR_TARGET}"
-                ;;
-        esac
-    fi
     os="$(uname -s)"
     arch="$(uname -m)"
+    case "${os}/${arch}" in
+        Darwin/arm64) fits="aarch64-apple-darwin" ;;
+        Linux/x86_64) fits="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl" ;;
+        Linux/aarch64 | Linux/arm64) fits="aarch64-unknown-linux-musl" ;;
+        *) err "unsupported platform: ${os}/${arch} (supported: Darwin/arm64, Linux/x86_64, Linux/aarch64)" ;;
+    esac
+    if [ -n "${VAPOR_TARGET:-}" ]; then
+        case "$VAPOR_TARGET" in
+            aarch64-apple-darwin | x86_64-unknown-linux-gnu | x86_64-unknown-linux-musl | aarch64-unknown-linux-musl) ;;
+            *) err "unsupported VAPOR_TARGET: ${VAPOR_TARGET}" ;;
+        esac
+        case " $fits " in
+            *" $VAPOR_TARGET "*) ;;
+            *) err "VAPOR_TARGET=${VAPOR_TARGET} does not run on ${os}/${arch}; builds for this system: ${fits}" ;;
+        esac
+        printf '%s\t%s\t%s\n' "$VAPOR_TARGET" sure "VAPOR_TARGET is set"
+        return
+    fi
 
     case "${os}/${arch}" in
         Darwin/arm64)
-            printf '%s\t%s\n' "aarch64-apple-darwin" "macOS on Apple silicon"
+            printf '%s\t%s\t%s\n' "aarch64-apple-darwin" sure "macOS on Apple silicon"
             ;;
         Linux/x86_64)
+            # getconf is a compiled part of glibc; ldd is a bash script there, and musl's
+            # ldd prints its version to stderr and exits with status 1.
+            getconf_output="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
             ldd_output=""
             if command -v ldd >/dev/null 2>&1; then
-                # musl's ldd prints its version to stderr and exits with status 1.
                 ldd_output="$(ldd --version 2>&1 || true)"
             fi
-            linux_x86_64_target "$ldd_output"
-            ;;
-        Linux/aarch64 | Linux/arm64)
-            printf '%s\t%s\n' "aarch64-unknown-linux-musl" "the only ARM64 Linux build, static"
+            linux_x86_64_target "$getconf_output" "$ldd_output"
             ;;
         *)
-            err "unsupported platform: ${os}/${arch} (supported: Darwin/arm64, Linux/x86_64, Linux/aarch64)"
+            printf '%s\t%s\t%s\n' "aarch64-unknown-linux-musl" sure "the only ARM64 Linux build, static"
             ;;
     esac
+}
+
+# Downloads URL $1 to $2, trying three times: curl's own --retry skips a reset connection.
+fetch() {
+    attempt=1
+    until curl -fsSL "$1" -o "$2"; do
+        [ "$attempt" -lt 3 ] || err "failed to download $1 after 3 attempts"
+        sleep "$attempt"
+        attempt=$((attempt + 1))
+    done
 }
 
 resolve_version() {
@@ -135,6 +165,8 @@ main() {
     tab="$(printf '\t')"
     choice="$(detect_target)"
     target="${choice%%"$tab"*}"
+    choice="${choice#*"$tab"}"
+    certainty="${choice%%"$tab"*}"
     reason="${choice#*"$tab"}"
     version="$(resolve_version)"
     archive="vapor-${version}-${target}.tar.gz"
@@ -174,23 +206,23 @@ main() {
     trap 'exit 1' HUP INT TERM
 
     log "Installing vapor ${version} for ${target}: ${reason} (set VAPOR_TARGET to choose another build)..."
-    if ! curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"; then
-        # Releases before the static x86-64 archive publish only the glibc build.
-        [ "$target" = x86_64-unknown-linux-musl ] && [ -z "${VAPOR_TARGET:-}" ] || \
-            err "failed to download ${base_url}/${archive}"
+    # SHA256SUMS says which archives the release carries; a failed download never
+    # changes the choice.
+    fetch "${base_url}/SHA256SUMS" "${tmpdir}/SHA256SUMS"
+    expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"
+    if [ -z "$expected" ] && [ "$target" = x86_64-unknown-linux-musl ] && [ -z "${VAPOR_TARGET:-}" ]; then
+        # Releases through LAST_GLIBC_ONLY_RELEASE publish only the glibc build for x86-64.
+        [ "$certainty" = unsure ] || \
+            err "release ${version} has no build for this system (${reason}). Releases after ${LAST_GLIBC_ONLY_RELEASE} add a static x86-64 build: install a later release (VAPOR_VERSION selects one), or set VAPOR_TARGET=x86_64-unknown-linux-gnu to install this release's glibc build anyway."
         target=x86_64-unknown-linux-gnu
         archive="vapor-${version}-${target}.tar.gz"
+        expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"
         log "Release ${version} has no static x86-64 archive; installing ${target}, which needs glibc ${GLIBC_FLOOR} or later..."
-        curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" || \
-            err "failed to download ${base_url}/${archive}"
     fi
-    curl -fsSL "${base_url}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS" || \
-        err "failed to download ${base_url}/SHA256SUMS"
-
-    expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"
     if [ -z "$expected" ]; then
-        err "checksum for ${archive} not found in SHA256SUMS"
+        err "release ${version} has no ${archive} (not in its SHA256SUMS)"
     fi
+    fetch "${base_url}/${archive}" "${tmpdir}/${archive}"
 
     actual="$(sha256_file "${tmpdir}/${archive}")"
     if [ "$expected" != "$actual" ]; then
@@ -317,7 +349,5 @@ main() {
     log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
 }
 
-# The installer tests load the functions above without installing anything.
-if [ "${VAPOR_INSTALL_FUNCTIONS_ONLY:-}" != 1 ]; then
-    main "$@"
-fi
+# The installer tests load the functions above from a copy without this last line.
+main "$@"
