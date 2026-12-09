@@ -331,12 +331,42 @@ mod unix_e2e {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("vapor-e2e-{label}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    /// A test's own folder, removed when the test ends, whether it passes or panics.
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The name joins the process id with the start time and a counter, and the folder
+    /// must not exist yet: a folder left by an earlier run whose process id was reused
+    /// (holding its `hold.fifo`, say) is never picked up again.
+    fn unique_temp_dir(label: &str) -> TestDir {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_nanos();
+        loop {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "vapor-e2e-{label}-{}-{started:x}-{seq}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return TestDir(dir),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create temp dir {}: {err}", dir.display()),
+            }
+        }
     }
 
     /// Writes a whole screen frame to a file a mock CLI can `cat`, and returns its path.
@@ -566,8 +596,6 @@ mod unix_e2e {
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .collect();
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The incident of 2026-12-07: a rotation typed the handoff prompt and its Enter into
@@ -688,7 +716,6 @@ mod unix_e2e {
             !captured[swap_at..].contains("\x1b]7501;state=blocked"),
             "successful handoff reported as blocked: {captured}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A replacement that answers the handoff with Claude's limit menu, whose last choice
@@ -764,7 +791,6 @@ mod unix_e2e {
             last_status.starts_with("state=blocked"),
             "terminal status before exit: {last_status:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
@@ -845,7 +871,6 @@ mod unix_e2e {
             matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("Enter")),
             "status after the swap: {statuses:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing() {
@@ -876,7 +901,6 @@ mod unix_e2e {
             "{statuses:?}"
         );
         assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_rotation_reports_a_limit_after_enter_without_another_redraw() {
@@ -982,7 +1006,6 @@ mod unix_e2e {
             captured.contains("AFTER_RESPONSE=[]"),
             "unexpected input: {captured}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes() {
@@ -1026,7 +1049,6 @@ mod unix_e2e {
         assert!(
             matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("empty prompt"))
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn handoff_statuses(events: &[PoolEvent]) -> Vec<(SessionActivity, Option<&str>)> {
@@ -1271,8 +1293,6 @@ mod unix_e2e {
             captured.contains("KEYS=1b5b42,0a RECEIVED_HANDOFF:"),
             "expected arrow then Enter, then the handoff:\n{captured}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_answers_the_launch_folder_question_for_its_own_folder() {
@@ -1320,8 +1340,6 @@ mod unix_e2e {
         );
         // A question the wrapper answers itself never asks for the person.
         assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
@@ -1387,8 +1405,6 @@ mod unix_e2e {
         // Once per change: the glyph spinning in front of the same title is not a change,
         // and the title cleared on exit is not a name.
         assert_eq!(titles, vec!["Claude Code", "Router lint cleanup"]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
@@ -1484,8 +1500,6 @@ mod unix_e2e {
             vec![AttentionKind::Permission],
             "the unanswered question is reported once"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
@@ -1558,8 +1572,6 @@ mod unix_e2e {
             captured.contains("AFTER more=[]"),
             "one failure is continued once, however often it is read again:\n{captured}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn real_pty_types_nothing_when_auto_continue_is_off() {
@@ -1618,8 +1630,6 @@ mod unix_e2e {
             captured.contains("DONE keys=[]"),
             "nothing may be typed with auto-continue off:\n{captured}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     const INBOX_E2E_ID: &str = "landing/7/failed/abc1234/1";
@@ -1785,8 +1795,6 @@ mod unix_e2e {
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)],
             "the outcome is reported, and reported again when the message comes back"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The client draws the typed message and, in the same write, a dialog over it that
@@ -1837,8 +1845,6 @@ mod unix_e2e {
             ],
             "the message was typed and never submitted"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A writer for the host terminal that fails once the client prints `GONE`, as a
@@ -1926,8 +1932,6 @@ mod unix_e2e {
             })
             .is_err()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A client that takes the first Enter without starting a turn, the message still in
@@ -1965,8 +1969,6 @@ mod unix_e2e {
             settled,
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
@@ -2094,7 +2096,6 @@ mod unix_e2e {
             })
             .collect();
         let needs_you = needs_you_kinds(&events.lock().unwrap());
-        let _ = fs::remove_dir_all(&dir);
         (captured, records, needs_you)
     }
 
