@@ -14,30 +14,64 @@
 //! Every run gets a fresh runtime and context, so no state survives from one run to the
 //! next. Two limits decide an outcome, and both count the engine's own work:
 //!
-//! - **The meter** counts QuickJS's interrupt polls. The engine polls after about 10,000
-//!   steps of its own counter (backward jumps, calls, and a few array built-ins), and a
-//!   regular expression polls on its own counter. The output replacer also runs as
-//!   JavaScript, so a large result spends a little meter. A run that needs more than
-//!   [`Limits::polls`] polls ends as [`RunKind::StepLimit`].
+//! - **The meter** counts QuickJS's interrupt polls while program code runs. The engine
+//!   polls after about 10,000 steps of its own counter (backward jumps, calls, and a few
+//!   array built-ins), and a regular expression polls on its own counter. A run that
+//!   needs more than [`Limits::polls`] polls ends as [`RunKind::StepLimit`].
 //! - **The heap** counts the bytes QuickJS requests, through an allocator that belongs
 //!   to that one runtime and reports each block's requested size as its usable size.
-//!   A request past [`Limits::heap_bytes`] fails, and the run ends as
-//!   [`RunKind::MemoryLimit`] even if the program catches the error.
+//!   While code runs, a request past [`Limits::heap_bytes`] fails and the run ends as
+//!   [`RunKind::MemoryLimit`], even if the program catches the error.
+//!
+//! The work the host does in the context (loading the prelude, describing an error, and
+//! writing the result) runs prelude code only, never program code, under a small fixed
+//! budget of its own ([`HOST_POLLS`]), counted apart from the program's meter.
 //!
 //! The C stack is limited to [`Limits::stack_bytes`], measured from a runtime created at
-//! the same native depth for both runs of a step. The thread's CPU time is read at each
-//! poll as a backstop only: a run that passes it ends as [`RunKind::Backstop`], which is
-//! never compared with another run. There is no wall clock in this crate.
+//! the same native depth for both runs of a step.
 //!
-//! For one engine build on one target, the same program and input give the same poll
-//! count, peak bytes, kind, and output every time.
+//! Once a limit fires, the run's kind is fixed and its output is discarded. Program code
+//! can still run until the next poll at each place the engine unwinds through (a
+//! `catch` after a refused allocation, an iterator's `return`), but it cannot change the
+//! outcome. Promise jobs never run.
+//!
+//! # What this crate does not bound
+//!
+//! It does not bound CPU or wall time. One poll comes about every 10,000 steps whatever
+//! each step costs, so a built-in call over a large string or array can run for seconds
+//! between two polls. The thread's CPU time is read at every poll as a backstop: a run
+//! that passes it ends as [`RunKind::Backstop`], which is never compared with another
+//! run. The backstop is a hint, not a bound. The bound belongs to the process that runs
+//! the engine: an external kill at a wall deadline and the operating system's CPU limit
+//! on that process. There is no wall clock in this crate.
+//!
+//! # Determinism, and what depends on the build
+//!
+//! For one build ([`build_id`]: engine version, target, and the engine's optimisation
+//! level), the same program and input give the same poll count, peak bytes, kind, and
+//! output every time. Stack depth is per build and per target: the engine raises a stack
+//! overflow as an ordinary `RangeError`, so a program can catch it and observe how deep
+//! it got, and [`RunKind::StackLimit`] is only a classification of an uncaught error by
+//! its engine message, which a program can also throw itself. The workspace builds the
+//! engine at one pinned optimisation level ([`ENGINE_OPT_LEVEL`]) in every profile.
+//!
+//! # Where the engine may run
+//!
+//! The engine is not assumed memory-safe when an allocation is refused while compiling,
+//! so refusal is never armed there: the prelude and the program are compiled with the
+//! allocator counting but not refusing (the source is capped, so compiling is bounded),
+//! and a run whose count after compiling is past the heap limit ends as
+//! [`RunKind::MemoryLimit`] without running. Refusal is armed only while code runs.
+//! [`Limits`] are validated against floors that leave a full-size program room to
+//! compile. Even so, the engine is meant to run only inside the confined worker, never in
+//! the daemon; a repository check fails if any other crate depends on this one.
 //!
 //! # Runtimes are never freed
 //!
 //! A QuickJS runtime is collected and then forgotten after each run, never freed:
 //! freeing it can reach an engine assertion that aborts the process. [`Engine::retained`]
-//! reports how many runtimes and bytes are held this way, so the process that owns the
-//! engine can exit before they grow too large.
+//! reports how many runtimes are held this way and the bytes they requested; the process
+//! that owns the engine exits on its own measured footprint, which is larger.
 
 mod alloc;
 mod engine;
@@ -48,8 +82,33 @@ use std::time::Duration;
 pub use engine::Engine;
 
 /// The language id a definition pins: the contract (`js1`: the script shape, the
-/// prelude, and the JSON boundary) and the engine build that runs it.
+/// prelude, and the JSON boundary) and the engine version that runs it.
 pub const LANGUAGE_ID: &str = "js1/quickjs-ng-0.18.0";
+
+/// Every language id with the SHA-256 of the prelude it runs, oldest first. The prelude
+/// is part of the contract (its line numbers even show in error stacks), so a prelude
+/// edit needs a new language id appended here; a test fails otherwise.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const PRELUDES: &[(&str, &str)] = &[(
+    LANGUAGE_ID,
+    "76b5f53192ab178ed20555f0c16e37d988b47ae9dcd70d4088775898b5f45d5b",
+)];
+
+/// The optimisation level the workspace builds the engine's C sources at, in every
+/// profile. Stack depth, and so where a deep recursion overflows, depends on it.
+pub const ENGINE_OPT_LEVEL: &str = "z";
+
+/// The build a run's numbers belong to: engine version, target, and the engine's
+/// optimisation level. Polls, peaks, and outputs are compared only within one build.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        format!(
+            "quickjs-ng-0.18.0/{}/opt-{ENGINE_OPT_LEVEL}",
+            vapor_os::process::target()
+        )
+    })
+}
 
 /// The largest program source, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -59,38 +118,139 @@ pub const MAX_INPUT_BYTES: usize = 384 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// The deepest nesting the output may have.
 pub const MAX_OUTPUT_DEPTH: usize = 64;
+/// Interrupt polls the host's own work in one run may use: loading the prelude,
+/// describing an error, and writing a result of up to [`MAX_OUTPUT_BYTES`].
+pub const HOST_POLLS: u32 = 1_000;
 
-/// The limits for one run.
+/// The smallest meter [`Limits::new`] accepts.
+pub const MIN_POLLS: u32 = 10;
+/// The largest meter [`Limits::new`] accepts.
+pub const MAX_POLLS: u32 = 100_000;
+/// The smallest heap [`Limits::new`] accepts: room for a full-size program to compile,
+/// with margin.
+pub const MIN_HEAP_BYTES: usize = 8 * 1024 * 1024;
+/// The largest heap [`Limits::new`] accepts.
+pub const MAX_HEAP_BYTES: usize = 1024 * 1024 * 1024;
+/// The smallest C stack [`Limits::new`] accepts.
+pub const MIN_STACK_BYTES: usize = 64 * 1024;
+/// The largest C stack [`Limits::new`] accepts. The thread that runs the engine must
+/// have this much stack, and more for its own frames.
+pub const MAX_STACK_BYTES: usize = 1024 * 1024;
+
+/// The limits for one run, validated by [`Limits::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Interrupt polls allowed; one more ends the run as [`RunKind::StepLimit`].
-    pub polls: u32,
-    /// Requested bytes that may be live at once.
-    pub heap_bytes: usize,
-    /// Bytes of C stack the engine may use.
-    pub stack_bytes: usize,
-    /// Thread CPU time after which a run is stopped as [`RunKind::Backstop`]. A backstop
-    /// never decides between two completed runs. `None` reads no clock at all.
-    pub cpu_backstop: Option<Duration>,
+    polls: u32,
+    heap_bytes: usize,
+    stack_bytes: usize,
+    cpu_backstop: Option<Duration>,
 }
+
+/// A limit outside the range [`Limits::new`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitsError {
+    /// Polls outside [`MIN_POLLS`]..=[`MAX_POLLS`].
+    Polls,
+    /// Heap outside [`MIN_HEAP_BYTES`]..=[`MAX_HEAP_BYTES`].
+    HeapBytes,
+    /// Stack outside [`MIN_STACK_BYTES`]..=[`MAX_STACK_BYTES`].
+    StackBytes,
+}
+
+impl fmt::Display for LimitsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Polls => "the meter must be 10 to 100,000 polls",
+            Self::HeapBytes => "the heap must be 8 MiB to 1 GiB",
+            Self::StackBytes => "the stack must be 64 KiB to 1 MiB",
+        })
+    }
+}
+
+impl std::error::Error for LimitsError {}
 
 impl Limits {
     /// The limits a mission's program runs under.
-    pub const PRODUCTION: Self = Self {
-        polls: 200,
-        heap_bytes: 32 * 1024 * 1024,
-        stack_bytes: 256 * 1024,
-        cpu_backstop: Some(Duration::from_millis(500)),
-    };
+    pub const PRODUCTION: Self = Self::valid(200, 32 * 1024 * 1024, 256 * 1024, 500);
 
     /// Limits scaled down for in-process tests, so a case that runs to its limit takes a
-    /// few milliseconds: a tenth of the meter and an eighth of the heap.
-    pub const SCALED: Self = Self {
-        polls: 20,
-        heap_bytes: 4 * 1024 * 1024,
-        stack_bytes: 256 * 1024,
-        cpu_backstop: Some(Duration::from_millis(500)),
-    };
+    /// few milliseconds: a tenth of the meter and a quarter of the heap. They obey the
+    /// same floors.
+    pub const SCALED: Self = Self::valid(20, 8 * 1024 * 1024, 256 * 1024, 500);
+
+    const fn valid(polls: u32, heap_bytes: usize, stack_bytes: usize, backstop_ms: u64) -> Self {
+        match Self::new(
+            polls,
+            heap_bytes,
+            stack_bytes,
+            Some(Duration::from_millis(backstop_ms)),
+        ) {
+            Ok(limits) => limits,
+            Err(_) => panic!("built-in limits are within the floors"),
+        }
+    }
+
+    /// Limits for one run: `polls` of the meter, `heap_bytes` of requested heap,
+    /// `stack_bytes` of C stack, and a CPU backstop (`None` reads no clock at all).
+    pub const fn new(
+        polls: u32,
+        heap_bytes: usize,
+        stack_bytes: usize,
+        cpu_backstop: Option<Duration>,
+    ) -> Result<Self, LimitsError> {
+        if polls < MIN_POLLS || polls > MAX_POLLS {
+            return Err(LimitsError::Polls);
+        }
+        if heap_bytes < MIN_HEAP_BYTES || heap_bytes > MAX_HEAP_BYTES {
+            return Err(LimitsError::HeapBytes);
+        }
+        if stack_bytes < MIN_STACK_BYTES || stack_bytes > MAX_STACK_BYTES {
+            return Err(LimitsError::StackBytes);
+        }
+        Ok(Self {
+            polls,
+            heap_bytes,
+            stack_bytes,
+            cpu_backstop,
+        })
+    }
+
+    /// The same limits with another meter.
+    pub const fn with_polls(self, polls: u32) -> Result<Self, LimitsError> {
+        Self::new(polls, self.heap_bytes, self.stack_bytes, self.cpu_backstop)
+    }
+
+    /// The same limits with another heap.
+    pub const fn with_heap_bytes(self, heap_bytes: usize) -> Result<Self, LimitsError> {
+        Self::new(self.polls, heap_bytes, self.stack_bytes, self.cpu_backstop)
+    }
+
+    /// The same limits with another CPU backstop, or none.
+    pub const fn with_cpu_backstop(mut self, cpu_backstop: Option<Duration>) -> Self {
+        self.cpu_backstop = cpu_backstop;
+        self
+    }
+
+    /// Interrupt polls allowed; one more ends the run as [`RunKind::StepLimit`].
+    pub const fn polls(&self) -> u32 {
+        self.polls
+    }
+
+    /// Requested bytes that may be live at once while code runs.
+    pub const fn heap_bytes(&self) -> usize {
+        self.heap_bytes
+    }
+
+    /// Bytes of C stack the engine may use.
+    pub const fn stack_bytes(&self) -> usize {
+        self.stack_bytes
+    }
+
+    /// Thread CPU time after which a run is stopped as [`RunKind::Backstop`]. Read only at
+    /// polls, so it is a hint, not a bound.
+    pub const fn cpu_backstop(&self) -> Option<Duration> {
+        self.cpu_backstop
+    }
 }
 
 impl Default for Limits {
@@ -143,16 +303,21 @@ pub enum RunKind {
     Exception,
     /// The run needed more polls of the meter than [`Limits::polls`].
     StepLimit,
-    /// The run requested more live bytes than [`Limits::heap_bytes`].
+    /// The run requested more live bytes than [`Limits::heap_bytes`] while code ran, or
+    /// compiling left more than that.
     MemoryLimit,
-    /// The run used more C stack than [`Limits::stack_bytes`].
+    /// An uncaught `RangeError` with the engine's stack overflow message. A program can
+    /// catch a real overflow or throw such an error itself, so this is a classification
+    /// of an exception, and nothing may treat it differently from one.
     StackLimit,
-    /// The result cannot be serialized as the function's output.
+    /// The result is not plain JSON data of the function's shape: it is refused, never
+    /// rewritten.
     InvalidOutput,
     /// The input is larger than [`MAX_INPUT_BYTES`], not a JSON array, or names a
     /// function that cannot be a global name.
     ProgramInput,
-    /// The thread CPU backstop stopped the run. Host load can cause this.
+    /// The thread CPU backstop stopped the run. It is read only at polls and is not a
+    /// bound; host load can cause it, and so can a program that is slow between polls.
     Backstop,
 }
 
@@ -196,13 +361,13 @@ impl RunKind {
                 "The step recursed too deeply: use a loop with an explicit list instead of recursion."
             }
             Self::InvalidOutput => {
-                "Return {state, effects, note} made of JSON values only: no undefined, functions, symbols, BigInt, NaN, Infinity, or cycles, nested at most 64 deep."
+                "Return {state, effects, note} made of plain objects, arrays, strings, finite numbers, booleans, and null only, nested at most 64 deep, with no cycles."
             }
             Self::ProgramInput => {
                 "The input is too large or malformed; this is the caller's limit, not the program's."
             }
             Self::Backstop => {
-                "The step took too long on the clock, which can be host load; it will be retried. If it repeats, look for a built-in call over a huge array or string."
+                "The step passed its CPU time backstop. Look for a built-in call over a huge array or string, which runs long between polls of the meter."
             }
         }
     }
@@ -238,8 +403,10 @@ pub struct Run {
     pub output_sha256: Option<String>,
     /// The error, for every kind except [`RunKind::Ok`].
     pub error: Option<ProgramError>,
-    /// Interrupt polls the program used (the prelude's are not counted).
+    /// Interrupt polls the program used.
     pub polls: u32,
+    /// Interrupt polls the host's own work used, under [`HOST_POLLS`].
+    pub host_polls: u32,
     /// The most requested bytes live at once in this run's runtime.
     pub peak_bytes: usize,
     /// Requested bytes still live after the run's final collection: what forgetting
@@ -309,6 +476,8 @@ pub struct StepOutcome {
     pub kind: StepKind,
     /// The language id that ran the step.
     pub language: &'static str,
+    /// The build that ran it; see [`build_id`].
+    pub build: &'static str,
     /// Both runs, in order.
     pub runs: [Run; 2],
 }
@@ -348,7 +517,9 @@ pub fn classify(first: &Run, second: &Run) -> StepKind {
 pub struct Retained {
     /// Runtimes created and never freed.
     pub runtimes: u64,
-    /// Requested bytes those runtimes still hold.
+    /// Requested bytes those runtimes still hold. Requested bytes only: not the
+    /// allocator's headers, the system allocator's rounding, or the engine's own boxes,
+    /// so the process holds more. Exit on the process's measured footprint, not on this.
     pub bytes: u64,
 }
 

@@ -6,18 +6,20 @@ use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic::{Eval, Json, MapSet, Promise, RegExp, RegExpCompiler};
+use rquickjs::function::This;
 use rquickjs::{Array, Context, Ctx, Function as JsFunction, Runtime, Value, qjs};
 use sha2::{Digest, Sha256};
 
 use crate::alloc::{CountingAllocator, HeapMeter};
 use crate::{
-    Function, LANGUAGE_ID, Limits, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES,
-    ProgramError, Request, Retained, Run, RunKind, StepOutcome, classify,
+    Function, HOST_POLLS, LANGUAGE_ID, Limits, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES,
+    ProgramError, Request, Retained, Run, RunKind, StepOutcome, build_id, classify,
 };
 
-const PRELUDE: &str = include_str!("prelude.js");
+pub(crate) const PRELUDE: &str = include_str!("prelude.js");
+/// The file name errors in the prelude carry.
+const PRELUDE_FILE: &str = "prelude.js";
 /// The file name errors in the program's own code carry.
 const PROGRAM_FILE: &str = "program.js";
 
@@ -70,8 +72,9 @@ impl Engine {
         self.limits
     }
 
-    /// Runtimes this engine has forgotten, and the requested bytes they keep. The owner
-    /// of the process decides when that is enough to exit.
+    /// Runtimes this engine has forgotten, and the requested bytes they keep. Requested
+    /// bytes understate what the process holds; its owner exits on the process's
+    /// measured footprint.
     pub fn retained(&self) -> Retained {
         self.retained
     }
@@ -85,6 +88,7 @@ impl Engine {
         StepOutcome {
             kind: classify(&first, &second),
             language: LANGUAGE_ID,
+            build: build_id(),
             runs: [first, second],
         }
     }
@@ -95,17 +99,18 @@ impl Engine {
         if let Some(run) = refuse_before_running(request) {
             return run;
         }
-        let heap = HeapMeter::new(self.limits.heap_bytes);
+        // Refusal stays unarmed until code runs: creating the runtime and context and
+        // compiling only count.
+        let heap = HeapMeter::new(self.limits.heap_bytes());
         let Ok(runtime) = Runtime::new_with_alloc(CountingAllocator::new(heap.clone())) else {
             return limit_run(
                 RunKind::MemoryLimit,
                 &heap,
-                0,
-                "the runtime could not start within the heap limit",
+                "the runtime could not start: the system refused memory",
             );
         };
-        runtime.set_max_stack_size(self.limits.stack_bytes);
-        let gauge = Rc::new(Gauge::new(&self.limits, self.cpu_clock));
+        runtime.set_max_stack_size(self.limits.stack_bytes());
+        let gauge = Rc::new(Gauge::new(&self.limits, self.cpu_clock, heap.clone()));
         let handler = gauge.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || handler.poll())));
         let context = match Context::custom::<(Eval, Json, RegExpCompiler, RegExp, MapSet, Promise)>(
@@ -118,17 +123,19 @@ impl Engine {
                 return limit_run(
                     RunKind::MemoryLimit,
                     &heap,
-                    0,
-                    "the context could not start within the heap limit",
+                    "the context could not start: the system refused memory",
                 );
             }
         };
         let hooks = TestHooks::of(self);
-        let (finished, stack_base) = context.with(|ctx| execute(&ctx, request, &gauge, hooks));
+        let (finished, stack_base) =
+            context.with(|ctx| execute(&ctx, request, &gauge, &heap, hooks));
+        // Collecting frees only; no code runs, so nothing needs refusing.
+        heap.arm(false);
         runtime.run_gc();
         // Never `JS_FreeRuntime`: a program can leave a runtime in a state where freeing
         // it fails an engine assertion and aborts the process. Process exit returns the
-        // memory; `retained` tells the owner when to exit.
+        // memory; `retained` tells the owner how many runtimes are held.
         mem::forget(context);
         mem::forget(runtime);
         self.retain(&heap);
@@ -196,84 +203,110 @@ fn error_run(kind: RunKind, message: String) -> Run {
             stack: String::new(),
         }),
         polls: 0,
+        host_polls: 0,
         peak_bytes: 0,
         retained_bytes: 0,
         stack_base: 0,
     }
 }
 
-fn limit_run(kind: RunKind, heap: &HeapMeter, polls: u32, message: &str) -> Run {
+fn limit_run(kind: RunKind, heap: &HeapMeter, message: &str) -> Run {
     Run {
-        polls,
         peak_bytes: heap.peak(),
         retained_bytes: heap.live(),
         ..error_run(kind, message.to_owned())
     }
 }
 
-/// The interrupt handler's state: the meter and the CPU backstop.
+/// Whose work the engine is doing when it polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The prelude's own code: loading, describing an error, writing the result.
+    Host,
+    /// The program's code, and anything it calls.
+    Program,
+}
+
+/// The interrupt handler's state: the program's meter, the host's budget, and the CPU
+/// backstop. It is never switched off: every poll reads the backstop, and once any limit
+/// fires every later poll stops the run again.
 struct Gauge {
     limit: u32,
     cpu_limit: Option<Duration>,
     clock: CpuClock,
-    armed: Cell<bool>,
+    heap: Rc<HeapMeter>,
+    mode: Cell<Mode>,
     polls: Cell<u32>,
-    cpu_start: Cell<Option<Duration>>,
+    host_polls: Cell<u32>,
+    cpu_start: Option<Duration>,
     over_limit: Cell<bool>,
+    host_over: Cell<bool>,
+    memory_stop: Cell<bool>,
     backstop: Cell<bool>,
 }
 
 impl Gauge {
-    fn new(limits: &Limits, clock: CpuClock) -> Self {
+    fn new(limits: &Limits, clock: CpuClock, heap: Rc<HeapMeter>) -> Self {
+        let cpu_limit = limits.cpu_backstop();
         Self {
-            limit: limits.polls,
-            cpu_limit: limits.cpu_backstop,
+            limit: limits.polls(),
+            cpu_limit,
             clock,
-            armed: Cell::new(false),
+            heap,
+            mode: Cell::new(Mode::Host),
             polls: Cell::new(0),
-            cpu_start: Cell::new(None),
+            host_polls: Cell::new(0),
+            cpu_start: cpu_limit.and_then(|_| clock()),
             over_limit: Cell::new(false),
+            host_over: Cell::new(false),
+            memory_stop: Cell::new(false),
             backstop: Cell::new(false),
         }
     }
 
-    /// Starts counting: the prelude's polls are not the program's.
-    fn arm(&self) {
-        if self.cpu_limit.is_some() {
-            self.cpu_start.set((self.clock)());
-        }
-        self.armed.set(true);
+    fn enter(&self, mode: Mode) {
+        self.mode.set(mode);
     }
 
-    /// Stops counting, so the host can read an error after a limit fired.
-    fn disarm(&self) {
-        self.armed.set(false);
+    /// Whether a limit of the program's, or the backstop, has fired.
+    fn program_stopped(&self) -> bool {
+        self.over_limit.get() || self.memory_stop.get() || self.backstop.get()
     }
 
-    fn fired(&self) -> bool {
-        self.over_limit.get() || self.backstop.get()
+    /// Whether any limit has fired, the host's budget included.
+    fn stopped(&self) -> bool {
+        self.program_stopped() || self.host_over.get()
     }
 
     /// Called by QuickJS at each poll; `true` raises an uncatchable error. Once a limit
-    /// fires it keeps firing, so a program cannot catch it and go on.
+    /// fires it keeps firing, so no code goes on past the next poll.
     fn poll(&self) -> bool {
-        if !self.armed.get() {
-            return false;
-        }
-        if self.fired() {
+        if self.backstop.get() {
             return true;
         }
-        let polls = self.polls.get() + 1;
-        self.polls.set(polls);
-        if polls > self.limit {
-            self.over_limit.set(true);
-            return true;
-        }
-        if let (Some(limit), Some(start)) = (self.cpu_limit, self.cpu_start.get())
+        if let (Some(limit), Some(start)) = (self.cpu_limit, self.cpu_start)
             && let Some(now) = (self.clock)()
             && now.saturating_sub(start) > limit
         {
             self.backstop.set(true);
+            return true;
+        }
+        if self.stopped() {
+            return true;
+        }
+        // The out-of-memory error a refused request raises can be caught; the next poll
+        // ends the run.
+        if self.heap.refused() {
+            self.memory_stop.set(true);
+            return true;
+        }
+        let (count, limit, over) = match self.mode.get() {
+            Mode::Program => (&self.polls, self.limit, &self.over_limit),
+            Mode::Host => (&self.host_polls, HOST_POLLS, &self.host_over),
+        };
+        count.set(count.get() + 1);
+        if count.get() > limit {
+            over.set(true);
             return true;
         }
         false
@@ -284,6 +317,10 @@ impl Gauge {
 enum Finished {
     Output(String),
     Failed(RunKind, ProgramError),
+    /// A limit stopped the run; [`finish`] names it. Where the program was, if known.
+    Stopped(ProgramError),
+    /// Compiling, which never refuses, left the count past the heap limit.
+    CompiledPastLimit,
 }
 
 /// Switches only tests can turn on; empty in every other build.
@@ -310,41 +347,54 @@ fn execute(
     ctx: &Ctx<'_>,
     request: &Request<'_>,
     gauge: &Gauge,
+    heap: &HeapMeter,
     hooks: TestHooks,
 ) -> (Finished, usize) {
     let stack_base = mark_stack_top(ctx);
-    (run_in_context(ctx, request, gauge, hooks), stack_base)
+    (run_in_context(ctx, request, gauge, heap, hooks), stack_base)
 }
 
 fn run_in_context<'js>(
     ctx: &Ctx<'js>,
     request: &Request<'_>,
     gauge: &Gauge,
+    heap: &HeapMeter,
     hooks: TestHooks,
 ) -> Finished {
-    let tools = match load_prelude(ctx, hooks) {
+    let tools = match load_prelude(ctx, heap, hooks) {
         Ok(tools) => tools,
-        Err(message) => return Finished::Failed(RunKind::Exception, plain_error(message)),
+        Err(stop) => return stop,
     };
     #[cfg(test)]
     if hooks.tick {
         install_tick(ctx);
     }
-    gauge.arm();
 
-    if let Err(error) = compile_and_run(ctx, request.source) {
-        return failure(ctx, gauge, &tools, error);
+    let compiled = match compile(ctx, request.source, PROGRAM_FILE, heap) {
+        Compiled::Ready(compiled) => compiled,
+        Compiled::PastLimit => return Finished::CompiledPastLimit,
+        Compiled::Failed => return failure(ctx, gauge, heap, &tools, Phase::Compile),
+    };
+    gauge.enter(Mode::Program);
+    if run_compiled(ctx, compiled, heap).is_err() {
+        return failure(ctx, gauge, heap, &tools, Phase::Call);
     }
     let result = match tools
         .invoke
         .call::<_, Value>((request.function.name(), request.input))
     {
         Ok(value) => value,
-        Err(_) => return failure(ctx, gauge, &tools, Phase::Call),
+        Err(_) => return failure(ctx, gauge, heap, &tools, Phase::Call),
     };
+    gauge.enter(Mode::Host);
+    // A program that caught a refused request and returned is still out of memory; its
+    // result is not read.
+    if gauge.stopped() || heap.refused() {
+        return Finished::Stopped(plain_error(String::new()));
+    }
     let serialized = match tools.serialize.call::<_, Value>((result,)) {
         Ok(value) => value,
-        Err(_) => return failure(ctx, gauge, &tools, Phase::Call),
+        Err(_) => return failure(ctx, gauge, heap, &tools, Phase::Serialize),
     };
     if let Some(text) = serialized.as_string() {
         return match text.to_string() {
@@ -358,7 +408,7 @@ fn run_in_context<'js>(
     let reason = serialized
         .as_array()
         .and_then(|a| a.get::<String>(0).ok())
-        .unwrap_or_else(|| "the result is undefined".to_owned());
+        .unwrap_or_else(|| "the result could not be written".to_owned());
     Finished::Failed(RunKind::InvalidOutput, plain_error(reason))
 }
 
@@ -376,65 +426,134 @@ struct Tools<'js> {
     invoke: JsFunction<'js>,
     serialize: JsFunction<'js>,
     describe: JsFunction<'js>,
+    /// The engine's own `Error.prototype.stack` getter, a native function.
+    stack_of: JsFunction<'js>,
 }
 
-fn load_prelude<'js>(ctx: &Ctx<'js>, _hooks: TestHooks) -> Result<Tools<'js>, String> {
-    let mut options = EvalOptions::default();
-    options.global = true;
-    options.strict = true;
-    options.filename = Some("prelude.js".to_owned());
+/// The prelude as bytecode. Parsing it is most of what a short run costs, so it is
+/// compiled once per process and every run reads the same bytes, which keeps both runs of
+/// a step, and every engine, doing the same work.
+fn prelude_bytecode(_hooks: TestHooks) -> std::borrow::Cow<'static, [u8]> {
     #[cfg(test)]
-    let source = if _hooks.open_stack_trace_hook {
+    if _hooks.open_stack_trace_hook {
         let open = PRELUDE.replace(
             "delete Error[name];\n    defineProperty",
             "if (false) defineProperty",
         );
         assert_ne!(open, PRELUDE, "the prelude's stack-trace lines moved");
-        open
-    } else {
-        PRELUDE.to_owned()
+        return bytecode_of(&open).into();
+    }
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| bytecode_of(PRELUDE)).as_slice().into()
+}
+
+/// Compiles the prelude in a scratch runtime of its own, with no limit, and writes the
+/// compiled script as bytecode. The scratch runtime is forgotten like every other.
+fn bytecode_of(source: &str) -> Vec<u8> {
+    let runtime = Runtime::new().expect("a scratch runtime starts");
+    let context =
+        Context::custom::<(Eval, Json, RegExpCompiler, RegExp, MapSet, Promise)>(&runtime)
+            .expect("a scratch context starts");
+    let bytes = context.with(|ctx| {
+        let heap = HeapMeter::new(usize::MAX);
+        let Compiled::Ready(compiled) = compile(&ctx, source, PRELUDE_FILE, &heap) else {
+            panic!("the prelude compiles");
+        };
+        let raw = ctx.as_raw().as_ptr();
+        let mut size = 0;
+        // SAFETY: `compiled` is a live compiled script of this context; the returned
+        // buffer is `size` bytes allocated by this context, copied and then freed here.
+        let bytes = unsafe {
+            let buffer =
+                qjs::JS_WriteObject(raw, &mut size, compiled, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+            assert!(!buffer.is_null(), "the prelude writes as bytecode");
+            let bytes = std::slice::from_raw_parts(buffer, size as usize).to_vec();
+            qjs::js_free(raw, buffer.cast());
+            bytes
+        };
+        // SAFETY: `compiled` is owned here; wrapping it frees it when dropped.
+        drop(unsafe { Value::from_raw(ctx.clone(), compiled) });
+        bytes
+    });
+    mem::forget(context);
+    mem::forget(runtime);
+    bytes
+}
+
+/// Reads the prelude's bytecode and runs it; it returns the host's functions. Reading
+/// counts like compiling and never refuses.
+fn load_prelude<'js>(
+    ctx: &Ctx<'js>,
+    heap: &HeapMeter,
+    hooks: TestHooks,
+) -> Result<Tools<'js>, Finished> {
+    let bytes = prelude_bytecode(hooks);
+    let failed = |what: &str| {
+        let _ = ctx.catch();
+        Finished::Failed(
+            RunKind::Exception,
+            plain_error(format!("the prelude failed to {what}")),
+        )
     };
-    #[cfg(not(test))]
-    let source = PRELUDE;
-    let tools: Array = ctx.eval_with_options(source, options).map_err(|e| {
-        let detail = ctx
-            .catch()
-            .into_exception()
-            .map(|x| {
-                format!(
-                    "{} {}",
-                    x.message().unwrap_or_default(),
-                    x.stack().unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        format!("the prelude failed to load: {e} {detail}")
-    })?;
-    let get = |i: usize| -> Result<JsFunction<'js>, String> {
+    heap.arm(false);
+    // SAFETY: `bytes` is bytecode this build wrote from the prelude, and the context is
+    // live and locked by `Context::with`.
+    let compiled = unsafe {
+        qjs::JS_ReadObject(
+            ctx.as_raw().as_ptr(),
+            bytes.as_ptr(),
+            bytes.len() as _,
+            qjs::JS_READ_OBJ_BYTECODE as i32,
+        )
+    };
+    // SAFETY: `compiled` is a value this context just returned.
+    if unsafe { qjs::JS_IsException(compiled) } {
+        return Err(failed("load"));
+    }
+    if heap.peak_past_limit() {
+        // SAFETY: `compiled` is owned here; wrapping it frees it when dropped.
+        drop(unsafe { Value::from_raw(ctx.clone(), compiled) });
+        return Err(Finished::CompiledPastLimit);
+    }
+    let tools: Array = run_compiled(ctx, compiled, heap)
+        .ok()
+        .and_then(|value| value.into_array())
+        .ok_or_else(|| failed("run"))?;
+    let get = |i: usize| {
         tools
-            .get(i)
-            .map_err(|e| format!("the prelude returned no function {i}: {e}"))
+            .get::<JsFunction<'js>>(i)
+            .map_err(|_| failed("return its functions"))
     };
     Ok(Tools {
         invoke: get(0)?,
         serialize: get(1)?,
         describe: get(2)?,
+        stack_of: get(3)?,
     })
 }
 
 /// Where a run failed with a thrown value.
+#[derive(Clone, Copy)]
 enum Phase {
     Compile,
     Call,
+    Serialize,
 }
 
-/// Compiles the source as a script, then runs its top level. A compile failure is a
-/// syntax error; anything thrown after that is the program's exception.
-fn compile_and_run(ctx: &Ctx<'_>, source: &str) -> Result<(), Phase> {
+enum Compiled {
+    Ready(qjs::JSValue),
+    PastLimit,
+    Failed,
+}
+
+/// Compiles a script without running it. The heap meter counts but never refuses here:
+/// the engine is not assumed memory-safe when an allocation is refused while compiling.
+fn compile(ctx: &Ctx<'_>, source: &str, file: &str, heap: &HeapMeter) -> Compiled {
+    heap.arm(false);
     let mut text = Vec::with_capacity(source.len() + 1);
     text.extend_from_slice(source.as_bytes());
     text.push(0);
-    let file = CString::new(PROGRAM_FILE).expect("the file name has no NUL byte");
+    let file = CString::new(file).expect("the file name has no NUL byte");
     let raw = ctx.as_raw().as_ptr();
     let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
     // SAFETY: `text` is NUL-terminated past `source.len()` bytes, as QuickJS requires, and
@@ -450,24 +569,70 @@ fn compile_and_run(ctx: &Ctx<'_>, source: &str) -> Result<(), Phase> {
     };
     // SAFETY: `compiled` is a value this context just returned.
     if unsafe { qjs::JS_IsException(compiled) } {
-        return Err(Phase::Compile);
+        return Compiled::Failed;
     }
-    // SAFETY: `JS_EvalFunction` takes ownership of the compiled function.
-    let value = unsafe { qjs::JS_EvalFunction(raw, compiled) };
-    // SAFETY: `value` is owned here; wrapping it frees it when dropped.
-    let failed = unsafe { qjs::JS_IsException(value) };
-    if !failed {
-        // SAFETY: `value` is an owned, live value of this context.
-        drop(unsafe { Value::from_raw(ctx.clone(), value) });
+    if heap.peak_past_limit() {
+        // SAFETY: `compiled` is owned here; wrapping it frees it when dropped.
+        drop(unsafe { Value::from_raw(ctx.clone(), compiled) });
+        return Compiled::PastLimit;
     }
-    if failed { Err(Phase::Call) } else { Ok(()) }
+    Compiled::Ready(compiled)
 }
 
-fn failure<'js>(ctx: &Ctx<'js>, gauge: &Gauge, tools: &Tools<'js>, phase: Phase) -> Finished {
+/// Runs a compiled script's top level with refusal armed, and returns its value.
+fn run_compiled<'js>(
+    ctx: &Ctx<'js>,
+    compiled: qjs::JSValue,
+    heap: &HeapMeter,
+) -> Result<Value<'js>, ()> {
+    heap.arm(true);
+    // SAFETY: `JS_EvalFunction` takes ownership of the compiled function, which this
+    // context returned.
+    let value = unsafe { qjs::JS_EvalFunction(ctx.as_raw().as_ptr(), compiled) };
+    // SAFETY: `value` is a value this context just returned.
+    if unsafe { qjs::JS_IsException(value) } {
+        return Err(());
+    }
+    // SAFETY: `value` is an owned, live value of this context; wrapping it frees it.
+    Ok(unsafe { Value::from_raw(ctx.clone(), value) })
+}
+
+fn failure<'js>(
+    ctx: &Ctx<'js>,
+    gauge: &Gauge,
+    heap: &HeapMeter,
+    tools: &Tools<'js>,
+    phase: Phase,
+) -> Finished {
     let thrown = ctx.catch();
-    // Reading the error runs prelude code only, so the meter is not needed for it, and
-    // after a limit fires the sticky interrupt would stop it.
-    gauge.disarm();
+    gauge.enter(Mode::Host);
+    if gauge.program_stopped() || heap.refused() {
+        // A limit fired, so no JavaScript runs again, not even the prelude's. Where the
+        // program was comes from the engine's native stack getter.
+        heap.arm(false);
+        let stack = native_stack(tools, thrown);
+        let _ = ctx.catch();
+        let (line, column, stack) = program_frames(&stack);
+        return Finished::Stopped(ProgramError {
+            message: String::new(),
+            line,
+            column,
+            stack,
+        });
+    }
+    if gauge.host_over.get() {
+        let message =
+            format!("the host's own work on this run needed more than {HOST_POLLS} polls");
+        let kind = match phase {
+            Phase::Serialize => RunKind::InvalidOutput,
+            Phase::Compile => RunKind::Syntax,
+            Phase::Call => RunKind::Exception,
+        };
+        return Finished::Failed(kind, plain_error(message));
+    }
+    heap.arm(true);
+    // The prelude's describe reads own data properties only and calls no program value,
+    // so no program code runs here; it spends the host's budget.
     let described = tools
         .describe
         .call::<_, Array>((thrown,))
@@ -480,13 +645,20 @@ fn failure<'js>(ctx: &Ctx<'js>, gauge: &Gauge, tools: &Tools<'js>, phase: Phase)
             ))
         });
     let _ = ctx.catch();
-    let (name, message, stack) = described.unwrap_or_default();
+    let Some((name, message, stack)) = described else {
+        if gauge.stopped() || heap.refused() {
+            return Finished::Stopped(plain_error(String::new()));
+        }
+        return Finished::Failed(
+            phase_kind(phase),
+            plain_error("the error could not be described".to_owned()),
+        );
+    };
     let kind = match phase {
-        Phase::Compile => RunKind::Syntax,
         Phase::Call if name == "RangeError" && message == "Maximum call stack size exceeded" => {
             RunKind::StackLimit
         }
-        Phase::Call => RunKind::Exception,
+        phase => phase_kind(phase),
     };
     let message = match (name.is_empty(), message.is_empty()) {
         (_, true) => "the program failed without a message".to_owned(),
@@ -503,6 +675,28 @@ fn failure<'js>(ctx: &Ctx<'js>, gauge: &Gauge, tools: &Tools<'js>, phase: Phase)
             stack,
         },
     )
+}
+
+fn phase_kind(phase: Phase) -> RunKind {
+    match phase {
+        Phase::Compile => RunKind::Syntax,
+        Phase::Call => RunKind::Exception,
+        Phase::Serialize => RunKind::InvalidOutput,
+    }
+}
+
+/// The stack an error recorded when it was built, read by calling the engine's native
+/// getter directly; no JavaScript runs.
+fn native_stack<'js>(tools: &Tools<'js>, thrown: Value<'js>) -> String {
+    if !thrown.is_object() {
+        return String::new();
+    }
+    tools
+        .stack_of
+        .call::<_, Value>((This(thrown),))
+        .ok()
+        .and_then(|value| value.as_string().and_then(|s| s.to_string().ok()))
+        .unwrap_or_default()
 }
 
 /// The frames of a stack that are inside the program, and the first one's position.
@@ -603,13 +797,13 @@ fn shape_problem(function: Function<'_>, value: &serde_json::Value) -> Option<St
 
 /// Applies the deciding limits, which win over whatever the run reported.
 fn finish(finished: Finished, gauge: &Gauge, heap: &HeapMeter, limits: &Limits) -> Run {
-    let polls = gauge.polls.get();
     let base = Run {
         kind: RunKind::Ok,
         output: None,
         output_sha256: None,
         error: None,
-        polls,
+        polls: gauge.polls.get(),
+        host_polls: gauge.host_polls.get(),
         peak_bytes: heap.peak(),
         retained_bytes: heap.live(),
         stack_base: 0,
@@ -617,22 +811,31 @@ fn finish(finished: Finished, gauge: &Gauge, heap: &HeapMeter, limits: &Limits) 
     let limit = if gauge.backstop.get() {
         Some((
             RunKind::Backstop,
-            "the step passed its CPU time backstop".to_owned(),
+            "the run passed its CPU time backstop, which is read only at polls of the meter"
+                .to_owned(),
         ))
     } else if gauge.over_limit.get() {
         Some((
             RunKind::StepLimit,
             format!(
                 "the step needed more than {} polls of the meter",
-                limits.polls
+                limits.polls()
             ),
         ))
-    } else if heap.refused() {
+    } else if matches!(finished, Finished::CompiledPastLimit) {
+        Some((
+            RunKind::MemoryLimit,
+            format!(
+                "compiling the program needed more than {} bytes of heap",
+                limits.heap_bytes()
+            ),
+        ))
+    } else if heap.refused() || gauge.memory_stop.get() {
         Some((
             RunKind::MemoryLimit,
             format!(
                 "the step requested more than {} bytes of heap",
-                limits.heap_bytes
+                limits.heap_bytes()
             ),
         ))
     } else {
@@ -642,8 +845,8 @@ fn finish(finished: Finished, gauge: &Gauge, heap: &HeapMeter, limits: &Limits) 
         (Some((kind, message)), finished) => {
             // Keep where the program was when the limit fired.
             let (line, column, stack) = match finished {
-                Finished::Failed(_, e) => (e.line, e.column, e.stack),
-                Finished::Output(_) => (None, None, String::new()),
+                Finished::Failed(_, e) | Finished::Stopped(e) => (e.line, e.column, e.stack),
+                Finished::Output(_) | Finished::CompiledPastLimit => (None, None, String::new()),
             };
             Run {
                 kind,
@@ -666,6 +869,15 @@ fn finish(finished: Finished, gauge: &Gauge, heap: &HeapMeter, limits: &Limits) 
             error: Some(error),
             ..base
         },
+        // Only the host's budget stops a run without a limit of the program's: that is
+        // writing a result too costly to check.
+        (None, Finished::Stopped(_) | Finished::CompiledPastLimit) => Run {
+            kind: RunKind::InvalidOutput,
+            error: Some(plain_error(format!(
+                "the host's own work on this run needed more than {HOST_POLLS} polls"
+            ))),
+            ..base
+        },
     }
 }
 
@@ -673,11 +885,20 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// Test only: how often programs on this thread have called `tick()`.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TICKS: Cell<u32> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 fn install_tick(ctx: &Ctx<'_>) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static TICKS: AtomicU32 = AtomicU32::new(0);
-    let tick = JsFunction::new(ctx.clone(), || TICKS.fetch_add(1, Ordering::Relaxed))
-        .expect("tick is created");
+    let tick = JsFunction::new(ctx.clone(), || {
+        TICKS.with(|t| {
+            t.set(t.get() + 1);
+            t.get()
+        })
+    })
+    .expect("tick is created");
     ctx.globals().set("tick", tick).expect("tick is set");
 }

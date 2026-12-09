@@ -13,10 +13,7 @@ const SNAPSHOT: &str = "tests/allowlist.snapshot";
 #[test]
 fn everything_a_program_can_reach_matches_the_reviewed_snapshot() {
     // The walk is a program like any other; it needs more meter than a step.
-    let limits = Limits {
-        polls: 1_000,
-        ..Limits::PRODUCTION
-    };
+    let limits = Limits::PRODUCTION.with_polls(1_000).unwrap();
     let outcome = super::step_with(limits, WALK, super::PLAIN_INPUT);
     assert_eq!(
         outcome.kind,
@@ -87,6 +84,8 @@ fn the_snapshot_holds_no_clock_randomness_compiler_or_host_object() {
         assert!(!globals.contains(&absent), "{absent} is reachable");
     }
     assert!(!snapshot.contains(".random "), "Math.random is reachable");
+    // The host's reads of program values run no code only because there is no Proxy.
+    assert!(!snapshot.contains("Proxy"), "a Proxy is reachable");
     assert!(snapshot.contains("globalThis.Function data w-c undefined undefined\n"));
     for hook in ["prepareStackTrace", "captureStackTrace", "stackTraceLimit"] {
         assert!(

@@ -49,7 +49,7 @@ const CASES: &[Case] = &[
     case(
         "catching out of memory and returning",
         RunKind::MemoryLimit,
-        "function step(s) { try { const a = []; for (;;) a.push(new Array(1000).fill(1)); } catch (e) {} return { state: s, effects: [] }; }",
+        "function step(s) { try { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); } catch (e) {} return { state: s, effects: [] }; }",
     ),
     case(
         "deep recursion",
@@ -129,14 +129,159 @@ const CASES: &[Case] = &[
          return { state: { v: NaN }, effects: [] }; }",
     ),
     case(
-        "a getter that loops during serialization",
-        RunKind::StepLimit,
+        "a getter that loops in the result (refused: no getter is ever called)",
+        RunKind::InvalidOutput,
         "function step(s) { return { state: { get v() { for (;;) {} } }, effects: [] }; }",
     ),
     case(
-        "a toJSON that loops during serialization",
-        RunKind::StepLimit,
+        "a toJSON that loops (refused as a function: toJSON is never called)",
+        RunKind::InvalidOutput,
         "function step(s) { return { state: { v: { toJSON() { for (;;) {} } } }, effects: [] }; }",
+    ),
+    case(
+        "a slow getter on Object.prototype.value while its thrown object is described",
+        RunKind::Exception,
+        "Object.defineProperty(Object.prototype, 'value', { get() { let h = 0; for (let i = 0; i < 2e8; i++) h = (h + i) | 0; return 'x' + h; } }); \
+         function step(s) { const e = {}; Object.defineProperty(e, 'name', { __proto__: null, get() { return 1; } }); throw e; }",
+    ),
+    case(
+        "an endless getter on Object.prototype.value while its thrown object is described",
+        RunKind::Exception,
+        "Object.defineProperty(Object.prototype, 'value', { get() { for (;;) {} } }); \
+         function step(s) { const e = {}; Object.defineProperty(e, 'name', { __proto__: null, get() { return 1; } }); throw e; }",
+    ),
+    case(
+        "accessors on a caught engine error's prototype and on Error.prototype, then the step limit",
+        RunKind::StepLimit,
+        "let p; try { null.x; } catch (e) { p = Object.getPrototypeOf(e); } \
+         for (const o of [p, Error.prototype]) { Object.defineProperty(o, 'name', { get() { for (;;) {} } }); \
+         Object.defineProperty(o, 'message', { get() { for (;;) {} } }); } \
+         function step(s) { for (;;) {} }",
+    ),
+    case(
+        "code after the step limit: catch, finally, a pending promise job, and an iterator's return",
+        RunKind::StepLimit,
+        "Promise.resolve().then(() => { for (;;) {} }); \
+         const it = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; }, return() { for (;;) {} } }; } }; \
+         function step(s) { try { for (const x of it) { for (;;) {} } } catch (e) { return { state: {}, effects: [] }; } \
+         finally { return { state: {}, effects: [] }; } }",
+    ),
+    case(
+        "catching a stack overflow and returning how deep it got (a depth that differs by build and target)",
+        RunKind::Ok,
+        "let d = 0; function down(n) { d = n; return down(n + 1) + 1; } \
+         function step(s) { try { down(0); } catch (e) {} return { state: { d }, effects: [] }; }",
+    ),
+    case(
+        "throwing a self-made stack overflow error (classified by its message)",
+        RunKind::StackLimit,
+        "function step(s) { throw new RangeError('Maximum call stack size exceeded'); }",
+    ),
+    case(
+        "a Map in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: new Map([[1, 2]]) }, effects: [] }; }",
+    ),
+    case(
+        "a Set in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: new Set([1]) }, effects: [] }; }",
+    ),
+    case(
+        "a RegExp in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: /a/g }, effects: [] }; }",
+    ),
+    case(
+        "an Error in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: new Error('e') }, effects: [] }; }",
+    ),
+    case(
+        "a Promise in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: Promise.resolve(1) }, effects: [] }; }",
+    ),
+    case(
+        "a boxed boolean in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: new Boolean(true) }, effects: [] }; }",
+    ),
+    case(
+        "a boxed string in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: new String('s') }, effects: [] }; }",
+    ),
+    case(
+        "a boxed number whose prototype was set to Object.prototype",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: Object.setPrototypeOf(new Number(1), Object.prototype) }, effects: [] }; }",
+    ),
+    case(
+        "an Error whose prototype was set to null",
+        RunKind::InvalidOutput,
+        "function step(s) { const e = new Error(); delete e.message; return { state: { m: Object.setPrototypeOf(e, null) }, effects: [] }; }",
+    ),
+    case(
+        "a class instance in the result",
+        RunKind::InvalidOutput,
+        "class P { constructor() { this.x = 1; } } function step(s) { return { state: { m: new P() }, effects: [] }; }",
+    ),
+    case(
+        "a symbol-keyed property in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { [Symbol('k')]: 1 }, effects: [] }; }",
+    ),
+    case(
+        "a non-enumerable property in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { const state = {}; Object.defineProperty(state, 'k', { value: 1 }); return { state, effects: [] }; }",
+    ),
+    case(
+        "a lone surrogate in a string of the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { m: '\\ud800' }, effects: [] }; }",
+    ),
+    case(
+        "a lone surrogate in a key of the result",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { ['\\udc00']: 1 }, effects: [] }; }",
+    ),
+    case(
+        "a sparse array in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { const a = [1]; a[3] = 1; return { state: { a }, effects: [] }; }",
+    ),
+    case(
+        "an array with a named property in the result",
+        RunKind::InvalidOutput,
+        "function step(s) { const a = [1]; a.k = 1; return { state: { a }, effects: [] }; }",
+    ),
+    case(
+        "an object that only claims Array.prototype",
+        RunKind::InvalidOutput,
+        "function step(s) { return { state: { a: Object.create(Array.prototype) }, effects: [] }; }",
+    ),
+    case(
+        "a Symbol.toStringTag on Object.prototype to fool the plain-object check",
+        RunKind::InvalidOutput,
+        "Object.defineProperty(Object.prototype, Symbol.toStringTag, { get() { for (;;) {} } }); \
+         function step(s) { return { state: {}, effects: [] }; }",
+    ),
+    case(
+        "a toJSON on Object.prototype (never called; own data is written)",
+        RunKind::Ok,
+        "Object.prototype.toJSON = function () { for (;;) {} }; function step(s) { return { state: { a: 1 }, effects: [] }; }",
+    ),
+    case(
+        "a step defined as a global getter",
+        RunKind::Exception,
+        "Object.defineProperty(globalThis, 'step', { get() { for (;;) {} } });",
+    ),
+    case(
+        "a dynamic import, which returns a promise whose job never runs",
+        RunKind::Ok,
+        "function step(s) { const p = import('x'); return { state: { pending: typeof p }, effects: [] }; }",
     ),
     case(
         "a cyclic result",
@@ -287,13 +432,13 @@ const CASES: &[Case] = &[
     ),
     case(
         "the review's example: a looping stack-trace hook and a throwing getter in the output",
-        RunKind::Exception,
+        RunKind::InvalidOutput,
         "Error.stackTraceLimit = 64; Error.prepareStackTrace = (e, sites) => { for (;;) {} }; \
          function step(s) { return { state: s, effects: [], get note() { throw new Error(); } }; }",
     ),
     case(
         "the review's example: a getter that returns 1 and then NaN",
-        RunKind::Ok,
+        RunKind::InvalidOutput,
         "let n = 0; function step(s) { return { state: { get v() { return n++ ? NaN : 1; } }, effects: [] }; }",
     ),
     case(
@@ -415,7 +560,7 @@ fn a_step_limit_names_the_function_it_stopped_in() {
     // QuickJS-NG reports an interrupt inside a loop at the function's first line.
     assert_eq!(error.line, Some(1), "{error:?}");
     assert_eq!(error.stack, "at step (program.js:1:1)");
-    assert_eq!(outcome.runs[0].polls, Limits::SCALED.polls + 1);
+    assert_eq!(outcome.runs[0].polls, Limits::SCALED.polls() + 1);
 }
 
 #[test]
@@ -511,4 +656,104 @@ fn check_and_migrate_functions_return_their_own_shapes() {
     assert_eq!(bad.kind, StepKind::Run(RunKind::InvalidOutput));
     let migrated = run(&mut engine, Function::Migrate, r#"[{"a":1},1,2]"#);
     assert_eq!(migrated.output(), Some(r#"{"a":1,"v":2}"#));
+}
+
+#[test]
+fn check_and_migrate_functions_that_throw_or_loop_end_like_a_step() {
+    let source = "function step(s) {} function boom() { throw new Error('no'); } function spin() { for (;;) {} } \
+                  function migrate(s, from, to) { if (to === 2) throw new Error('no'); for (;;) {} }";
+    let mut engine = Engine::new(Limits::SCALED);
+    let mut run = |function, input| {
+        engine
+            .run_step(&Request {
+                source,
+                function,
+                input,
+            })
+            .kind
+    };
+    assert_eq!(
+        run(Function::Check("boom"), "[{}, {}]"),
+        StepKind::Run(RunKind::Exception)
+    );
+    assert_eq!(
+        run(Function::Check("spin"), "[{}, {}]"),
+        StepKind::Run(RunKind::StepLimit)
+    );
+    assert_eq!(
+        run(Function::Migrate, "[{}, 1, 2]"),
+        StepKind::Run(RunKind::Exception)
+    );
+    assert_eq!(
+        run(Function::Migrate, "[{}, 1, 3]"),
+        StepKind::Run(RunKind::StepLimit)
+    );
+}
+
+/// After a limit, program code can still run until the next poll where the engine
+/// unwinds, but it cannot change the outcome: the kind is fixed when the limit fires,
+/// and the output is discarded. These programs try everything, in both runs.
+#[test]
+fn code_after_a_limit_cannot_change_the_outcome_or_the_output() {
+    const TRIES: &str = "Promise.resolve().then(() => { for (;;) {} });\n\
+        Object.defineProperty(Object.prototype, 'toJSON', { value() { return 'x'; } });\n\
+        const it = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; }, \
+          return() { for (;;) {} } }; } };\n\
+        const result = () => ({ state: { changed: true }, effects: [] });\n";
+    let cases = [
+        (
+            RunKind::StepLimit,
+            "function step(s) { try { for (const x of it) { for (;;) {} } } catch (e) { return result(); } finally { return result(); } }",
+        ),
+        (
+            RunKind::MemoryLimit,
+            "function step(s) { try { for (const x of it) { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); } } \
+             catch (e) { return result(); } finally { return result(); } }",
+        ),
+    ];
+    for (kind, body) in cases {
+        let source = format!("{TRIES}{body}");
+        let outcome = step(&source, PLAIN_INPUT);
+        assert_eq!(outcome.kind, StepKind::Run(kind), "{:?}", outcome.runs[0]);
+        let [first, second] = &outcome.runs;
+        assert!(first.output.is_none() && second.output.is_none());
+        assert_eq!(
+            (first.polls, first.peak_bytes),
+            (second.polls, second.peak_bytes)
+        );
+    }
+}
+
+/// A full-size program compiles well within the smallest heap the limits allow, whatever
+/// its shape. Compiling only counts; it never refuses.
+#[test]
+fn a_full_size_program_compiles_within_the_heap_floor_with_margin() {
+    let shapes: [(&str, &str); 5] = [
+        ("{class C{m(){}}}\n", "classes"),
+        ("function f(){return 1}\n", "functions"),
+        ("var a=[1,2,3,{b:[4,5]}];\n", "literals"),
+        ("x=(((((1)))));\n", "nesting"),
+        ("if(1){let q=2;q++}\n", "blocks"),
+    ];
+    let step_fn = "function step(s) { return { state: {}, effects: [] }; }\n";
+    // One thread per shape, to keep the timed run short.
+    std::thread::scope(|scope| {
+        for (unit, name) in shapes {
+            scope.spawn(move || {
+                let room = vapor_program::MAX_SOURCE_BYTES - step_fn.len();
+                let source = format!("{step_fn}{}", unit.repeat(room / unit.len()));
+                let run = Engine::new(Limits::SCALED).run_once(&Request {
+                    source: &source,
+                    function: Function::Step,
+                    input: PLAIN_INPUT,
+                });
+                assert_eq!(run.kind, RunKind::Ok, "{name}: {:?}", run.summary());
+                assert!(
+                    run.peak_bytes <= vapor_program::MIN_HEAP_BYTES * 3 / 4,
+                    "{name}: {} bytes at peak leaves too little of the heap floor",
+                    run.peak_bytes
+                );
+            });
+        }
+    });
 }

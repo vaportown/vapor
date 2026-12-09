@@ -3,8 +3,13 @@
 //! QuickJS asks this allocator for every byte it uses. It records the size of each
 //! request in a header and reports that size as the block's usable size, so QuickJS's own
 //! accounting, its garbage collection threshold, and the heap limit all see requested
-//! bytes, never the platform allocator's rounding. A request that would take the live
-//! total past the limit returns null, which QuickJS raises as out of memory.
+//! bytes, never the platform allocator's rounding.
+//!
+//! The meter refuses only while it is armed, and the engine arms it only while code
+//! runs. While compiling it counts without refusing: the engine is not assumed
+//! memory-safe when an allocation is refused while compiling, so refusal is never armed
+//! there. Armed, a request that would take the live total past the limit returns null,
+//! which QuickJS raises as out of memory.
 //!
 //! The counter belongs to one runtime. Runtimes are never freed (see the crate notes), so
 //! a counter shared across runtimes would let earlier runs eat a later run's headroom and
@@ -27,6 +32,7 @@ pub(crate) struct HeapMeter {
     live: Cell<usize>,
     peak: Cell<usize>,
     limit: Cell<usize>,
+    armed: Cell<bool>,
     refused: Cell<bool>,
 }
 
@@ -45,6 +51,18 @@ impl HeapMeter {
         self.peak.get()
     }
 
+    /// Starts or stops refusing requests past the limit. Unarmed, every request the
+    /// system can meet is counted and granted.
+    pub(crate) fn arm(&self, armed: bool) {
+        self.armed.set(armed);
+    }
+
+    /// Whether the most bytes live at once so far is past the limit: after compiling
+    /// unarmed, this ends the run before any code runs.
+    pub(crate) fn peak_past_limit(&self) -> bool {
+        self.peak.get() > self.limit.get()
+    }
+
     /// Whether any request was refused at the limit. Sticky: a program that catches the
     /// out-of-memory error still ends as `memory_limit`.
     pub(crate) fn refused(&self) -> bool {
@@ -57,7 +75,7 @@ impl HeapMeter {
             .get()
             .saturating_sub(released)
             .saturating_add(requested);
-        if after > self.limit.get() {
+        if self.armed.get() && after > self.limit.get() {
             self.refused.set(true);
             return false;
         }
@@ -201,6 +219,7 @@ mod tests {
     #[test]
     fn counts_requested_bytes_and_refuses_past_the_limit() {
         let meter = HeapMeter::new(100);
+        meter.arm(true);
         let mut a = CountingAllocator::new(meter.clone());
         let p = a.alloc(30);
         assert_eq!(meter.live(), 30);
@@ -216,6 +235,21 @@ mod tests {
         unsafe { a.dealloc(p) };
         assert_eq!((meter.live(), meter.peak()), (0, 90));
         assert!(a.calloc(usize::MAX, 2).is_null());
+    }
+
+    #[test]
+    fn unarmed_it_counts_past_the_limit_without_refusing() {
+        let meter = HeapMeter::new(100);
+        let mut a = CountingAllocator::new(meter.clone());
+        let p = a.alloc(150);
+        assert!(!p.is_null());
+        assert!(!meter.refused());
+        assert!(meter.peak_past_limit());
+        // SAFETY: `p` came from `a`.
+        unsafe { a.dealloc(p) };
+        meter.arm(true);
+        assert!(a.alloc(150).is_null());
+        assert!(meter.refused());
     }
 
     #[test]

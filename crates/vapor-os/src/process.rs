@@ -213,6 +213,23 @@ pub fn footprint_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// The target this build runs on, as `arch-os-env` (for example
+/// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
+/// stack depth, is valid for.
+pub fn target() -> &'static str {
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        "none"
+    };
+    static TARGET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TARGET.get_or_init(|| format!("{}-{}-{env}", std::env::consts::ARCH, std::env::consts::OS))
+}
+
 /// The CPU time the calling thread has used. `None` where the platform does not report
 /// it, or the clock cannot be read.
 pub fn thread_cpu_time() -> Option<Duration> {
