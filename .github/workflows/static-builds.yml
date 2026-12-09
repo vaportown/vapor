@@ -1,0 +1,71 @@
+name: Static builds
+
+# The static (musl) builds' SQLite allocator and speed, on both static targets
+# (scripts/check-static-perf.sh). Not a required check: a failure here is seen on the pull
+# request and on main before a release is cut, and the release workflow runs the same
+# check before it publishes. It takes about four minutes a target, most of it the release
+# build of the tests.
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/static-builds.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "budgets.json"
+      - "crates/**"
+      - "scripts/check-static-perf.sh"
+  pull_request:
+    paths:
+      - ".github/workflows/static-builds.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "budgets.json"
+      - "crates/**"
+      - "scripts/check-static-perf.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-builds-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  check:
+    name: Static build speed (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain and strace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools strace
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: static-${{ matrix.os }}-${{ matrix.target }}
+
+      - name: Check the static build's SQLite allocator and speed
+        run: bash scripts/check-static-perf.sh "${{ matrix.target }}"

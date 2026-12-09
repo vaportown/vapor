@@ -70,14 +70,14 @@ rows = []
 failures = []
 ratchets = []
 
-known = {"linux", "macos", "linux-peers"}
+known = {"linux", "macos", "linux-peers", "linux-static"}
 for key, spec in budgets.items():
     runner = spec.get("runner", "linux")
     if runner not in known:
         failures.append(f"{key}: unknown runner {runner!r}")
         continue
     # scripts/check-view-budgets.sh checks "macos"; scripts/check-view-peers.sh checks
-    # "linux-peers".
+    # "linux-peers"; scripts/check-static-perf.sh, in the release workflow, "linux-static".
     if runner != "linux":
         continue
     if key not in measured:
