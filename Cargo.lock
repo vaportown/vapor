@@ -4306,6 +4306,9 @@ dependencies = [
 [[package]]
 name = "vapor-test-support"
 version = "0.7.8"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "vapor-triggers"
