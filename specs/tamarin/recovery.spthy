@@ -19,9 +19,24 @@ begin
  *                        this theory keeps the order only; TLC checks the
  *                        counts, the clocks, and the relay's times in
  *                        GroupRecovery.tla)
- *   <'cancel', p>        signed by any member or by the recovery key
+ *   <'cancel', p>        signed by any member
  *   <'remove', pr>       signed by a member: ends a change that pr proposed
+ *   <'rset', nk>         the immediate recovery_set: signed by a member and
+ *                        co-signed by the recovery key; ends what is pending
  *   <'refound', r>       signed by the recovery key: ends what is pending
+ *
+ * Every version is signed under the tag 'vapor-group-v1'. The recovery key
+ * signs only three things, each under its own tag: a re-founding (a
+ * version), the co-signature of an immediate recovery_set
+ * ('vapor-group-cosig-v1'), and the recovery proof
+ * ('vapor-recovery-proof-v1' over the owner's id, the origin, and the relay's
+ * nonce). A removed device signs the relay's challenge for its read-only
+ * route with its device key under 'vapor-removed-read-v1'. The nonce and
+ * the challenge are any term the relay sends; the tags, and the fixed
+ * length of the nonce and the length prefixes of the proof's fields in the
+ * design, are what keep one signature from being read as another. The
+ * session's refusal of the sync routes, and the read route's refusal of
+ * everything but the chain, are relay tests, not lemmas.
  *
  * Left to GroupRecovery.tla: one pending change at a time, the held previous
  * key and the re-founding with it, the final version, and the recovery key
@@ -39,7 +54,7 @@ builtins: signing
 
 rule Genesis:
     [ Fr(~ka), Fr(~kr), Fr(~rk) ]
-  --[ Genesis() ]->
+  --[ Genesis(), KeyOfA(pk(~ka)) ]->
     [ !Dev('A'), !Ltk('A', ~ka), !Pk('A', pk(~ka)), !Pk('R', pk(~kr)), !RecLtk(~rk),
       !RecPk(pk(~rk)), !RelayRk(pk(~rk)),
       Out(~kr), Out(<pk(~ka), pk(~kr), pk(~rk)>) ]
@@ -54,29 +69,37 @@ rule Reveal_recovery:
 
 /* The person, on A, proposes a new recovery key (the old one is lost). */
 rule A_propose:
-    let v = <'propose', ~p, pk(~nk)> in
+    let v = <'vapor-group-v1', 'propose', ~p, pk(~nk)> in
     [ !Ltk('A', ka), Fr(~p), Fr(~nk) ]
   --[ PersonProposes(~p, pk(~nk)) ]->
     [ Out(<v, sign(v, ka)>) ]
 
 /* The person, on A, confirms or cancels a proposal it shows. */
 rule A_confirm:
-    let v = <'confirm', p> in
+    let v = <'vapor-group-v1', 'confirm', p> in
     [ !Ltk('A', ka), In(p) ] --[ PersonConfirms(p) ]-> [ Out(<v, sign(v, ka)>) ]
 
 rule A_cancel:
-    let v = <'cancel', p> in
+    let v = <'vapor-group-v1', 'cancel', p> in
     [ !Ltk('A', ka), In(p) ] --[ PersonCancels(p) ]-> [ Out(<v, sign(v, ka)>) ]
 
+/* The person replaces the recovery key at once: A signs the version and the
+   recovery key co-signs it. */
+rule Person_rset:
+    let v = <'vapor-group-v1', 'rset', pk(~nk)> in
+    [ !Ltk('A', ka), !RecLtk(rk), Fr(~nk) ]
+  --[ PersonCosigns(pk(~nk)) ]->
+    [ Out(<v, sign(v, ka), sign(<'vapor-group-cosig-v1', v>, rk)>) ]
+
 rule Person_refound:
-    let v = <'refound', ~r> in
+    let v = <'vapor-group-v1', 'refound', ~r> in
     [ !RecLtk(rk), Fr(~r) ] --[ PersonRefounds(~r) ]-> [ Out(<v, sign(v, rk)>) ]
 
 /* ---------------------------- verification --------------------------- */
 
 /* A member adds a device of the attacker's (any key the attacker sends). */
 rule Accept_addN:
-    let v = <'add', k> in
+    let v = <'vapor-group-v1', 'add', k> in
     [ !Dev(D), In(<v, sig>), !Pk(S, spk), !Pk('A', pkA), !Pk('R', pkR) ]
   --[ Eq(verify(sig, v, spk), true), Neq(k, pkA), Neq(k, pkR), AddedN(D, k) ]->
     [ !NIs(D, k) ]
@@ -85,7 +108,7 @@ restriction Added_once:
   "All D k #i #j. AddedN(D, k) @ i & AddedN(D, k) @ j ==> #i = #j"
 
 rule Accept_propose:
-    let v = <'propose', p, nk> in
+    let v = <'vapor-group-v1', 'propose', p, nk> in
     [ !Dev(D), In(<v, sig>), !Pk(S, spk), !Pk('A', pkA), !Pk('R', pkR) ]
   --[ Eq(verify(sig, v, spk), true), AcceptPropose(D, p, nk),
       MemberAt(D, p, pkA), MemberAt(D, p, pkR) ]->
@@ -93,7 +116,7 @@ rule Accept_propose:
       !MemberBefore(D, p, pkA), !MemberBefore(D, p, pkR) ]
 
 rule Accept_propose_byN:
-    let v = <'propose', p, nk> in
+    let v = <'vapor-group-v1', 'propose', p, nk> in
     [ !Dev(D), In(<v, sig>), !NIs(D, k), !Pk('A', pkA), !Pk('R', pkR) ]
   --[ Eq(verify(sig, v, k), true), AcceptPropose(D, p, nk),
       MemberAt(D, p, pkA), MemberAt(D, p, pkR) ]->
@@ -119,39 +142,43 @@ rule Wait_ends:
     [ Waiting(D, p, nk) ] --[ WaitEnded(D, p) ]-> [ !WaitOver(D, p, nk) ]
 
 rule Accept_confirm:
-    let v = <'confirm', p> in
+    let v = <'vapor-group-v1', 'confirm', p> in
     [ Pending(D, p, nk, pr), In(<v, sig>), !MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]
   --[ Eq(verify(sig, v, spk), true), Confirmed(D, p, spk), Applied(D, p, nk) ]->
     [ ]
 
 rule Accept_cancel_member:
-    let v = <'cancel', p> in
+    let v = <'vapor-group-v1', 'cancel', p> in
     [ Pending(D, p, nk, pr), In(<v, sig>), !Pk(S, spk) ]
   --[ Eq(verify(sig, v, spk), true), Ended(D, p) ]->
     [ ]
 
 rule Accept_cancel_byN:
-    let v = <'cancel', p> in
+    let v = <'vapor-group-v1', 'cancel', p> in
     [ Pending(D, p, nk, pr), In(<v, sig>), !NIs(D, k) ]
   --[ Eq(verify(sig, v, k), true), Ended(D, p) ]->
     [ ]
 
-rule Accept_cancel_recovery:
-    let v = <'cancel', p> in
-    [ Pending(D, p, nk, pr), In(<v, sig>), !RecPk(rpk) ]
-  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
-    [ ]
-
 rule Accept_remove_proposer:
-    let v = <'remove', pr> in
+    let v = <'vapor-group-v1', 'remove', pr> in
     [ Pending(D, p, nk, pr), In(<v, sig>), !Pk(S, spk) ]
   --[ Eq(verify(sig, v, spk), true), Ended(D, p) ]->
     [ ]
 
 rule Accept_refound:
-    let v = <'refound', r> in
+    let v = <'vapor-group-v1', 'refound', r> in
     [ Pending(D, p, nk, pr), In(<v, sig>), !RecPk(rpk) ]
-  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
+  --[ Eq(verify(sig, v, rpk), true), Ended(D, p), RefoundAccepted(D, r) ]->
+    [ ]
+
+/* An immediate recovery_set: a member's signature and the recovery key's
+   co-signature. It ends what is pending. */
+rule Accept_rset:
+    let v = <'vapor-group-v1', 'rset', nk2> in
+    [ Pending(D, p, nk, pr), In(<v, sig, cs>), !Pk(S, spk), !RecPk(rpk) ]
+  --[ Eq(verify(sig, v, spk), true),
+      Eq(verify(cs, <'vapor-group-cosig-v1', v>, rpk), true),
+      Ended(D, p), RsetAccepted(D, nk2) ]->
     [ ]
 
 restriction Eq:
@@ -166,11 +193,14 @@ rule Relay_nonce:
     [ Fr(~n) ] --[ NonceIssued(~n) ]-> [ Nonce(~n), Out(~n) ]
 
 rule Person_proves:
-    [ !RecLtk(rk), In(n) ] --[ Proves(n) ]-> [ Out(sign(<'proof', n>, rk)) ]
+    [ !RecLtk(rk), In(n) ]
+  --[ Proves(n) ]->
+    [ Out(sign(<'vapor-recovery-proof-v1', 'owner', 'origin', n>, rk)) ]
 
 rule Relay_session:
     [ Nonce(n), !RelayRk(rpk), In(sig), Fr(~s) ]
-  --[ Eq(verify(sig, <'proof', n>, rpk), true), SessionStart(~s, n, rpk) ]->
+  --[ Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true),
+      SessionStart(~s, n, rpk) ]->
     [ !SessionOpen(~s, rpk), SessionWrite(~s, rpk) ]
 
 /* A sync read in the session: the chain. It leaves the one write. */
@@ -180,10 +210,25 @@ rule Session_read:
 /* The one write the session allows: a refound with the group's recovery
    key. */
 rule Session_refound:
-    let v = <'refound', r> in
+    let v = <'vapor-group-v1', 'refound', r> in
     [ SessionWrite(s, rpk), In(<v, sig>) ]
   --[ Eq(verify(sig, v, rpk), true), SessionRefound(s, r) ]->
     [ Out(<v, sig>) ]
+
+/* The removed device's read-only route: A, removed, signs the relay's
+   challenge with its device key, and the relay opens a read of the chain. */
+rule Relay_challenge:
+    [ Fr(~c) ] --[ ChallengeIssued(~c) ]-> [ Challenge(~c), Out(~c) ]
+
+rule Removed_signs_read:
+    [ !Ltk('A', ka), In(c) ]
+  --[ ReadSigned(c) ]->
+    [ Out(sign(<'vapor-removed-read-v1', c>, ka)) ]
+
+rule Relay_removed_read:
+    [ Challenge(c), !Pk('A', pkA), In(sig) ]
+  --[ Eq(verify(sig, <'vapor-removed-read-v1', c>, pkA), true), RemovedRead(c) ]->
+    [ Out(<'chain', c>) ]
 
 /* ------------------------------- lemmas ------------------------------ */
 
@@ -237,6 +282,27 @@ lemma proof_only_refound:
   "All s r #i. SessionRefound(s, r) @ i
      ==> ((Ex #j. PersonRefounds(r) @ j & j < i) | (Ex #j. RevealRec() @ j & j < i))
        & not (Ex r2 #k. SessionRefound(s, r2) @ k & not (#k = #i))"
+
+/* No signature is accepted as another: a re-founding is accepted only as
+   one the recovery key signed as a re-founding, a co-signature only as a
+   co-signature, a proof only as a proof, a read of the removed route only
+   as that device's read, and a confirmation by A's key only as one A
+   signed as a version. */
+lemma no_signature_accepted_as_another:
+  "(All D r #i. RefoundAccepted(D, r) @ i
+      ==> (Ex #j. PersonRefounds(r) @ j) | (Ex #j. RevealRec() @ j))
+   & (All D nk #i. RsetAccepted(D, nk) @ i
+      ==> (Ex #j. PersonCosigns(nk) @ j) | (Ex #j. RevealRec() @ j))
+   & (All s n rpk #i. SessionStart(s, n, rpk) @ i
+      ==> (Ex #j. Proves(n) @ j) | (Ex #j. RevealRec() @ j))
+   & (All c #i. RemovedRead(c) @ i ==> Ex #j. ReadSigned(c) @ j)
+   & (All D p s #i #g. Confirmed(D, p, s) @ i & KeyOfA(s) @ g
+      ==> Ex #j. PersonConfirms(p) @ j)"
+
+/* The removed device's read can happen. */
+lemma removed_read_possible:
+  exists-trace
+  "Ex c #i. RemovedRead(c) @ i"
 
 /* A session can read the chain and then post its refound. */
 lemma proof_read_then_refound:

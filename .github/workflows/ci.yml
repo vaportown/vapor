@@ -7,6 +7,9 @@ on:
       - "docs/**"
   # Pull requests always report Required; a docs-only change skips the builds.
   pull_request:
+  # Weekly on main: the heavy model configurations only.
+  schedule:
+    - cron: "23 5 * * 1"
 
 permissions:
   contents: read
@@ -28,6 +31,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       tla: ${{ steps.filter.outputs.tla }}
+      tlaheavy: ${{ steps.filter.outputs.tlaheavy }}
       lean: ${{ steps.filter.outputs.lean }}
       kani: ${{ steps.filter.outputs.kani }}
       tamarin: ${{ steps.filter.outputs.tamarin }}
@@ -41,20 +45,33 @@ jobs:
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
       - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "tla=true" >> "$GITHUB_OUTPUT"
-            echo "lean=true" >> "$GITHUB_OUTPUT"
-            echo "kani=true" >> "$GITHUB_OUTPUT"
-            echo "tamarin=true" >> "$GITHUB_OUTPUT"
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-            echo "view=true" >> "$GITHUB_OUTPUT"
+          # The heavy model configurations run only when their models, the
+          # check script, or this workflow change, and weekly on main.
+          HEAVY='^(specs/(GroupChain|GroupRecovery|Removal)[^/]*|specs/check\.sh|\.github/workflows/ci\.yml)$'
+          if [ "$EVENT" = "schedule" ]; then
+            for scope in code tla lean kani tamarin macos view; do echo "$scope=false" >> "$GITHUB_OUTPUT"; done
+            echo "tlaheavy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          DIFF="$(git diff --name-only "$BASE" "$HEAD")"
+          if [ "$EVENT" != "pull_request" ]; then
+            for scope in code tla lean kani tamarin macos view; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
+            if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ] \
+              || ! git diff --name-only "$PUSH_BEFORE" "$GITHUB_SHA" >/dev/null 2>&1 \
+              || git diff --name-only "$PUSH_BEFORE" "$GITHUB_SHA" | grep -Eq "$HEAVY"; then
+              echo "tlaheavy=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          DIFF="$(git diff --name-only "$PR_BASE" "$PR_HEAD")"
+          echo "$DIFF" | grep -Eq "$HEAVY" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Evq '^docs/' && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
@@ -124,13 +141,13 @@ jobs:
   formal-tla-group:
     name: Formal (TLA+ ${{ matrix.set }})
     needs: changes
-    if: needs.changes.outputs.tla == 'true'
+    if: needs.changes.outputs.tlaheavy == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        set: [group, group-ar, group-puppets, group-puppet-wait, liar, liar-ar, liar-split, removal, removal-kept, removal-liar, recovery, recovery-liar]
+        set: [group, group-ar, group-puppets, liar, liar-ar, liar-split, removal, removal-kept, removal-liar, removal-liar-owned, recovery, recovery-liar]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

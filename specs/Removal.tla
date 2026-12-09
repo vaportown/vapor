@@ -46,7 +46,13 @@
  * ("replaced", the first rule). A member that holds the removal version but
  * has not yet re-judged drops nothing. When it applies the removal it judges
  * its winners again and recomputes a refused one from what it keeps, and it
- * re-sends its own latest write of that field to the other member. With `Liar` the relay may deliver any item anyone signed, forks
+ * re-sends its own latest write of that field to the other member. With
+ * `AskMembers` = "refused", a member that refuses a winner asks the other
+ * member, by sealed request, for its current winner of that field; with
+ * "empty" (the rule as first worded) it asks only when it finds no valid
+ * kept item; with "no" it never asks. A member answers with its winner once
+ * that winner is valid after the removal; the asker verifies it and takes it
+ * if it beats what it has. With `Liar` the relay may deliver any item anyone signed, forks
  * included, to any member; without it, it delivers what it accepted, in any
  * order, or withholds it.
  *)
@@ -54,7 +60,7 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS Rule, Liar, Ask, Descend, Wait, Stall, Thief, ForkCheck, LinkCheck, DeviceLink,
           EpochStale,
-          Store, Keep, KeepRule,
+          Store, Keep, KeepRule, AskMembers,
           Fields, Writers, Bound, MaxT, MaxF, MaxItems
 
 Honest == {"A", "B"}
@@ -74,10 +80,11 @@ VARIABLES
     win,         \* [Honest -> [Fields -> id or 0]] the winner kept
     sup,         \* [Honest -> SUBSET <<id, time replaced>>] kept replaced items
     resend,      \* <<member, id>> re-sent items not yet delivered
-    forkShown    \* [Honest -> BOOLEAN] shows "signed two different histories"
+    forkShown,   \* [Honest -> BOOLEAN] shows "signed two different histories"
+    asks         \* <<member, field>> requests for the other member's winner
 
 vars == <<now, items, rl, removedAt, frozenHead, frozenMax,
-          reported, got, knows, rok, recv, win, sup, resend, forkShown>>
+          reported, got, knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 Ids == {it.id : it \in items}
 Item(i) == CHOOSE it \in items : it.id = i
@@ -156,17 +163,23 @@ Receive(d, i) ==
     /\ Take(d, i, ~bad)
 
 \* Applying the removal: refused winners are recomputed from what the member
-\* keeps, and its own latest write of each such field is re-sent.
+\* keeps and its own writes (which it never drops), and its own latest write
+\* of each such field is re-sent.
 Rejudge(d) ==
     LET refusedF == {fld \in Fields : win[d][fld] # 0 /\ ~ValidK(win[d][fld], TRUE)}
         mine(fld) == {i \in recv[d] : Item(i).w = d /\ Item(i).fld = fld}
         latest(fld) == CHOOSE i \in mine(fld) : \A j \in mine(fld) : j <= i
     IN /\ win' = [win EXCEPT ![d] = [fld \in Fields |->
-                     IF fld \in refusedF THEN Best(d, Kept(d), fld)
+                     IF fld \in refusedF THEN Best(d, Kept(d) \cup mine(fld), fld)
                      ELSE @[fld]]]
        /\ resend' = resend \cup {<<e, latest(fld)>> :
                         e \in Honest \ {d},
                         fld \in {g \in refusedF : mine(g) # {}}}
+       /\ asks' = CASE AskMembers = "refused" -> asks \cup {<<d, fld>> : fld \in refusedF}
+                     [] AskMembers = "empty" ->
+                          asks \cup {<<d, fld>> : fld \in {g \in refusedF :
+                                                      Best(d, Kept(d) \cup mine(g), g) = 0}}
+                     [] OTHER -> asks
 
 Init ==
     /\ now = 1 /\ items = {} /\ rl = {}
@@ -179,6 +192,7 @@ Init ==
     /\ sup = [d \in Honest |-> {}]
     /\ resend = {}
     /\ forkShown = [d \in Honest |-> FALSE]
+    /\ asks = {}
 
 \* Time passes; kept items older than `Keep` are dropped, except at a member
 \* that holds the removal version and has not yet re-judged.
@@ -189,7 +203,7 @@ Tick ==
                 IF got[d] /\ ~knows[d] THEN sup[d]
                 ELSE {p \in sup[d] : p[2] + Keep >= now'}]
     /\ UNCHANGED <<items, rl, removedAt, frozenHead, frozenMax,
-                   reported, got, knows, rok, recv, win, resend, forkShown>>
+                   reported, got, knows, rok, recv, win, resend, forkShown, asks>>
 
 Fence(fld) == IF fld = "x" THEN 0
               ELSE Max({it.f : it \in {x \in items : x.fld = fld}}) + 1
@@ -233,7 +247,7 @@ Write(w, fld) ==
        \* The writer stores its own write when the relay confirms it
        \* (Deliver), like any other item.
        /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
-                      reported, resend, got, knows, rok, recv, win, sup, forkShown>>
+                      reported, resend, got, knows, rok, recv, win, sup, forkShown, asks>>
 
 \* The thief signs with R's key at any position of R's chain, at any time.
 Forge(fld, h, f, prev) ==
@@ -248,7 +262,7 @@ Forge(fld, h, f, prev) ==
        /\ items' = items \cup {it}
        /\ ToList(it)
        /\ UNCHANGED <<now, removedAt, frozenHead, frozenMax,
-                      reported, got, knows, rok, recv, win, sup, resend, forkShown>>
+                      reported, got, knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 \* The freeze and the removal, signed by A.
 \* The relay serves A any prefix of R's list (any chain when it lies), and B
@@ -290,7 +304,7 @@ Remove ==
     /\ forkShown' = [forkShown EXCEPT !["A"] = @ \/ (need # {} /\ heads = {})]
     \* A applies the version once the relay appended it (Apply below).
     /\ UNCHANGED <<now, items, rl, got, knows, rok, recv, win, sup,
-                   resend>>
+                   resend, asks>>
 
 \* After the removal: a member receives the version, then applies it and
 \* re-judges.
@@ -299,7 +313,7 @@ GetRemoval(d) ==
     /\ ~got[d]
     /\ got' = [got EXCEPT ![d] = TRUE]
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
-                   knows, rok, recv, win, sup, resend, forkShown>>
+                   knows, rok, recv, win, sup, resend, forkShown, asks>>
 
 Apply(d) ==
     /\ got[d]
@@ -315,7 +329,7 @@ Deliver(d, i) ==
     /\ Liar \/ i \in rl \/ Item(i).w # "R"
     /\ Receive(d, i)
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
-                   frozenMax, reported, got, knows, resend>>
+                   frozenMax, reported, got, knows, resend, asks>>
 
 \* A re-sent write arrives.
 Resent(p) ==
@@ -323,7 +337,24 @@ Resent(p) ==
     /\ resend' = resend \ {p}
     /\ Receive(p[1], p[2])
     /\ UNCHANGED <<now, items, rl, removedAt, frozenHead,
-                   frozenMax, reported, got, knows>>
+                   frozenMax, reported, got, knows, asks>>
+
+\* Member e answers d's request with its current winner of the field when
+\* that winner is valid after the removal; d verifies it (the link check
+\* included) and takes it as it takes any item.
+Answer(e, a) ==
+    LET i == win[e][a[2]] IN
+    /\ a \in asks /\ e # a[1]
+    \* A member answers only with a winner valid after the removal; one with
+    \* none has nothing to answer yet, and the request stays open.
+    /\ i # 0 /\ ValidK(i, TRUE)
+    \* A member's own writes are local to it at once; the model stores them
+    \* when the relay confirms them, so a member answers once it holds its own.
+    /\ \A it \in items : (it.w = e /\ it.fld = a[2]) => it.id \in recv[e]
+    /\ asks' = asks \ {a}
+    /\ Receive(a[1], i)
+    /\ UNCHANGED <<now, items, rl, removedAt, frozenHead, frozenMax, reported,
+                   got, knows, resend>>
 
 Next ==
     \/ Tick \/ Remove
@@ -333,6 +364,7 @@ Next ==
            Forge(fld, h, f, prev)
     \/ \E d \in Honest, i \in 1..MaxItems : Deliver(d, i)
     \/ \E p \in resend : Resent(p)
+    \/ \E e \in Honest, a \in asks : Answer(e, a)
 
 Spec == Init /\ [][Next]_vars
 
@@ -362,11 +394,12 @@ EquivocationShown ==
     /\ \A d \in Honest : Forks(recv[d]) => forkShown[d]
 
 \* Members that applied the removal, received the same items, and have no
-\* re-sent write on the way show the same fields.
+\* re-sent write or request on the way show the same fields.
 RejudgeConverges ==
     \A d, e \in Honest :
         (/\ knows[d] /\ knows[e] /\ recv[d] = recv[e]
-         /\ ~\E p \in resend : p[1] \in {d, e})
+         /\ ~\E p \in resend : p[1] \in {d, e}
+         /\ ~\E a \in asks : a[1] \in {d, e})
         => win[d] = win[e]
 
 \* A member's write is never stored and later refused: an old-epoch write

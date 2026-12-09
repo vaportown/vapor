@@ -28,9 +28,11 @@
  * Kinds modelled: add, remove (cascade and keep, new epoch), the immediate
  * recovery_set (a member with approves, co-signed by the current recovery
  * key; new epoch), refound (new epoch). The members-only recovery_set, which
- * waits, is modelled in GroupRecovery.tla. rotate, caps, replace, legacy_off,
- * and clock_repair are signed by `approves` like add and change nothing these
- * properties read, so they are left out.
+ * waits, is modelled in GroupRecovery.tla. rotate, legacy_off, and
+ * clock_repair are signed by `approves` like add and change nothing these
+ * properties read, so they are left out. replace is an add after a join
+ * plus marking the old id replaced; it is not modelled here (see
+ * sync-models.md), and neither is caps revocation.
  *
  * The relay that follows its rules makes every check of a version that the
  * unencrypted record allows (signer, state, caps, which devices have boxes) and
@@ -45,8 +47,8 @@
  * A device that accepts a `refound` holds back every device it names that a
  * removal the device accepted had removed, unless the person saw that
  * removal when preparing the refound (it is on the chain the refound was made
- * from). It seals nothing while it holds a device back, until the person
- * answers on it.
+ * from). It seals nothing, and posts no epoch key, while it holds a device
+ * back, until the person answers on it.
  *
  * `Liar` = FALSE: the relay follows its rules. It appends at the head, serves
  * its chain in order, refuses a device without a bearer, and appends a
@@ -91,6 +93,9 @@
  *                     by hash
  *   "relay_any_parent"  the relay's conditional write is keyed on the parent
  *                     existing on its chain instead of on the head
+ *   "post_regardless" a named device posts its older keys at a refound
+ *                     even while it holds a device back (the earlier rule)
+ *   "seal_while_held" a device seals while it holds a device back
  *)
 EXTENDS Integers, FiniteSets, Sequences
 
@@ -132,8 +137,14 @@ VARIABLES
     stopped,   \* honest devices showing "different device lists"
     sealedE,   \* epochs some honest device sealed an item under
     pend,      \* the person's refound, fetched but not yet posted
-    posted,    \* <<refound, epoch>>: older keys named devices posted
-    ghostPre,  \* <<refound, epoch>>: keys named devices held when accepting
+    posted,    \* <<version, epoch, poster>>: an older key posted sealed under
+               \* that version's epoch
+    ghostPre,  \* <<refound, epoch, device>>: keys named devices held when accepting
+    owe,       \* <<refound, epoch>>: keys each device holds back while it
+               \* holds a device back, until the person answers there
+    leaked,    \* a device posted a removed target a key made at or after
+               \* the removal it accepted
+    heldSealed, \* a device sealed an item while it held a device back
     hremv,     \* honest removal versions each honest device accepted
     refused,   \* a refound refused by a rule-following relay, not as stale
     rolled,    \* a device's head moved back
@@ -141,11 +152,11 @@ VARIABLES
     missed,    \* an exchange between split devices left one applying
     hold,      \* devices each uncompromised device holds back after a refound
     answered,  \* removals whose target the person answered for, on each of them
-    compared   \* pairs of them that compared heads since either moved
+    compared   \* <<d, e>>: e received d's head since either moved
 
 vars == <<pool, rhead, app, head, acc, keys, stopped, sealedE, pend, posted,
           ghostPre, hremv, refused, rolled, replayed, missed, hold, answered,
-          compared>>
+          compared, owe, leaked, heldSealed>>
 
 Ids == 1..Len(pool)
 V(i) == pool[i]
@@ -262,23 +273,44 @@ HeldBy(d, x) ==
     IF x.kind # "refound" \/ Mutant = "no_hold" THEN {}
     ELSE {t \in x.st.mem : \E r \in hremv[d] : V(r).tgt = t /\ r \notin Path(x.seen)}
 
+\* Posting key e under version j's epoch, by d, gives a target of a removal
+\* d accepted a key made at or after that removal, which the person did not
+\* answer for.
+Leaks(d, j, e, ans) ==
+    \E r \in hremv[d] : e >= r /\ V(r).tgt \in V(j).boxes /\ r \notin ans
+
+\* The keys posted under version i's epoch.
+PostedFor(i) == {q[2] : q \in {q \in posted : q[1] = i}}
+
 Accept(d, i) ==
     LET x == V(i)
         isRef == x.kind = "refound"
         named == isRef /\ d \in x.st.mem
-        got == (IF NewEpoch(x.kind) /\ d \in x.boxes THEN {i} ELSE {})
+        got == (IF NewEpoch(x.kind) /\ d \in x.boxes THEN {i} \cup PostedFor(i) ELSE {})
                \cup (IF x.kind = "add" /\ x.tgt = d THEN {St(x.par).eid} ELSE {})
-               \cup (IF named THEN x.carry \cup {e \in 1..MaxV : <<i, e>> \in posted}
-                     ELSE {})
+               \cup (IF named THEN x.carry ELSE {})
+        hold1 == (hold[d] \cap x.st.mem) \cup HeldBy(d, x)
+        ans1 == IF isRef THEN answered[d] \cup {r \in hremv[d] : r \in Path(x.seen)}
+                ELSE answered[d]
+        \* A named device posts its older keys, and any it held back, only
+        \* when it holds no device back.
+        post == named /\ Mutant # "no_post"
+                /\ (hold1 = {} \/ Mutant = "post_regardless")
+        mine == keys[d] \cup {q[2] : q \in owe[d]}
+        new == IF post THEN {<<i, e, d>> : e \in mine} ELSE {}
     IN
     /\ head' = [head EXCEPT ![d] = i]
     /\ acc' = [acc EXCEPT ![d] = IF isRef THEN Max({@, x.cnt}) ELSE @]
     /\ keys' = [keys EXCEPT ![d] = @ \cup got]
     /\ stopped' = [stopped EXCEPT ![d] = IF isRef THEN FALSE ELSE @]
-    /\ posted' = IF named /\ Mutant # "no_post"
-                 THEN posted \cup {<<i, e>> : e \in keys[d]}
-                 ELSE posted
-    /\ ghostPre' = IF named THEN ghostPre \cup {<<i, e>> : e \in keys[d]}
+    /\ posted' = posted \cup new
+    /\ owe' = [owe EXCEPT ![d] =
+                 IF post THEN {}
+                 ELSE IF named /\ Mutant # "no_post" THEN @ \cup {<<i, e>> : e \in keys[d]}
+                 ELSE @]
+    /\ leaked' = (leaked \/ \E q \in new : Leaks(d, i, q[2], ans1))
+    /\ UNCHANGED heldSealed
+    /\ ghostPre' = IF named THEN ghostPre \cup {<<i, e, d>> : e \in keys[d]}
                    ELSE ghostPre
     /\ hremv' = [hremv EXCEPT ![d] =
                    IF x.kind = "remove" /\ x.sg \in HonestDevs THEN @ \cup {i}
@@ -288,9 +320,8 @@ Accept(d, i) ==
     /\ hold' = [hold EXCEPT ![d] = (@ \cap x.st.mem) \cup HeldBy(d, x)]
     \* A refound the person prepared on a chain showing the removal is the
     \* person's answer for it.
-    /\ answered' = [answered EXCEPT ![d] =
-                      IF isRef THEN @ \cup {r \in hremv[d] : r \in Path(x.seen)} ELSE @]
-    /\ compared' = {c \in compared : d \notin c}
+    /\ answered' = [answered EXCEPT ![d] = ans1]
+    /\ compared' = {c \in compared : d \notin {c[1], c[2]}}
 
 \* ------------------------------------------------------------------------
 \* The relay.
@@ -333,7 +364,8 @@ Honest(st, k, s, co, t, keep, gc, p) ==
 Room == Len(pool) < MaxV
 
 Untouched == UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv,
-                         rolled, replayed, hold, answered, compared>>
+                         rolled, replayed, hold, answered, compared, owe,
+                         leaked, heldSealed>>
 
 \* ------------------------------------------------------------------------
 \* Honest devices.
@@ -370,11 +402,13 @@ HonestSign(d) ==
 \* unless it holds a device back.
 Seal(d) ==
     /\ ~stopped[d]
-    /\ hold[d] = {}
+    /\ (hold[d] = {} \/ Mutant = "seal_while_held")
     /\ d \in St(head[d]).mem
     /\ sealedE' = sealedE \cup {St(head[d]).eid}
+    /\ heldSealed' = (heldSealed \/ hold[d] # {})
     /\ UNCHANGED <<pool, rhead, app, pend, refused, missed>>
-    /\ Untouched
+    /\ UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv, rolled,
+                   replayed, hold, answered, compared, owe, leaked>>
 
 \* Fetching from the rule-following relay: the next version on its chain
 \* after the device's head.
@@ -390,7 +424,8 @@ FetchHonest(d) ==
                  /\ IF Invalid(d, i) /\ ~stopped[d]
                     THEN /\ stopped' = [stopped EXCEPT ![d] = TRUE]
                          /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv,
-                                        rolled, replayed, hold, answered, compared>>
+                                        rolled, replayed, hold, answered, compared,
+                                        owe, leaked, heldSealed>>
                     ELSE Untouched
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, missed>>
 
@@ -403,40 +438,54 @@ FetchLiar(d) ==
          \/ /\ Invalid(d, i) /\ ~stopped[d]
             /\ stopped' = [stopped EXCEPT ![d] = TRUE]
             /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv, rolled,
-                           replayed, hold, answered, compared>>
+                           replayed, hold, answered, compared, owe, leaked,
+                           heldSealed>>
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, refused, missed>>
 
-\* The person answers a held device on d: removes it (a later HonestSign) or
-\* keeps it.
+\* The person answers a held device on d. Keep: d posts the keys it held
+\* back under the re-founding's epoch. Remove: d signs the removal of the
+\* held devices it can remove and posts those keys under that removal's
+\* epoch, which the removed devices have no box for.
 PersonAnswers(d) ==
+    LET st == St(head[d])
+        hs == hold[d] \cap st.mem \cap ThiefDevs
+    IN
     /\ hold[d] # {}
     /\ answered' = [answered EXCEPT ![d] = @ \cup {r \in hremv[d] : V(r).tgt \in hold[d]}]
     /\ hold' = [hold EXCEPT ![d] = {}]
-    /\ UNCHANGED <<pool, rhead, app, head, acc, keys, stopped, sealedE, pend,
-                   posted, ghostPre, hremv, refused, rolled, replayed, missed,
-                   compared>>
+    /\ owe' = [owe EXCEPT ![d] = {}]
+    /\ \/ /\ posted' = posted \cup {<<q[1], q[2], d>> : q \in owe[d]}
+          /\ UNCHANGED <<pool, rhead, app>>
+       \/ /\ Room /\ ~stopped[d] /\ Approves(st, d) /\ hs # {}
+          /\ \E t \in hs :
+               LET x == Honest(st, "remove", d, None, t,
+                               Cascade(st, t, d) \cap HonestDevs, {}, head[d])
+               IN /\ Post(x)
+                  /\ posted' = posted \cup {<<Len(pool) + 1, q[2], d>> : q \in owe[d]}
+    /\ UNCHANGED <<head, acc, keys, stopped, sealedE, pend, ghostPre, hremv,
+                   refused, rolled, replayed, missed, compared, leaked, heldSealed>>
 
-\* Two honest devices exchange signed messages carrying their verified heads
-\* and compare them both ways.
+\* The relay carries a signed message with d's verified head to e, one way:
+\* only e compares, and d learns nothing (the relay may drop the other
+\* direction).
 Detects(mine, theirs) ==
     \/ V(theirs).v > V(mine).v
     \/ (Mutant # "gh_v_only" /\ V(theirs).v <= V(mine).v)
 
-Exchange(d, e) ==
+Deliver(d, e) ==
     LET hd == head[d]
         he == head[e]
         oneChain == hd \in Path(he) \/ he \in Path(hd)
-        sd == ~oneChain /\ Detects(hd, he)
-        se == ~oneChain /\ Detects(he, hd)
     IN
     /\ d # e
-    /\ stopped' = [stopped EXCEPT ![d] = @ \/ sd, ![e] = @ \/ se]
-    /\ missed' = (missed \/ (~oneChain /\ ~(stopped'[d] /\ stopped'[e])))
+    /\ stopped' = [stopped EXCEPT ![e] = @ \/ (~oneChain /\ Detects(he, hd))]
+    /\ missed' = (missed \/ (~oneChain /\ ~stopped'[e]))
     \* Tracked only with `Compare`, in the configurations that test OneChain;
     \* with a relay that follows its rules OneChainAsWorded is tested instead.
-    /\ compared' = IF Compare THEN compared \cup {{d, e}} ELSE compared
+    /\ compared' = IF Compare THEN compared \cup {<<d, e>>} ELSE compared
     /\ UNCHANGED <<pool, rhead, app, head, acc, keys, sealedE, pend, posted,
-                   ghostPre, hremv, refused, rolled, replayed, hold, answered>>
+                   ghostPre, hremv, refused, rolled, replayed, hold, answered,
+                   owe, leaked, heldSealed>>
 
 \* ------------------------------------------------------------------------
 \* The person's refound: fetched and prepared on device d, then posted.
@@ -573,6 +622,9 @@ Init ==
     /\ hold = [d \in HonestDevs |-> {}]
     /\ answered = [d \in HonestDevs |-> {}]
     /\ compared = {}
+    /\ owe = [d \in HonestDevs |-> {}]
+    /\ leaked = FALSE
+    /\ heldSealed = FALSE
 
 Next ==
     \/ \E d \in HonestDevs :
@@ -582,7 +634,7 @@ Next ==
          \/ FetchLiar(d)
          \/ Prepare(d)
          \/ PersonAnswers(d)
-    \/ \E d, e \in HonestDevs : Exchange(d, e)
+    \/ \E d, e \in HonestDevs : Deliver(d, e)
     \/ PostRefound
     \/ ThiefSign
 
@@ -595,11 +647,11 @@ Chain(d) == Path(head[d])
 
 OnOneChain(d, e) == head[d] \in Chain(e) \/ head[e] \in Chain(d)
 
-\* Among devices that have compared heads (since either last moved), no two
-\* hold different chains unless both show the split.
+\* A device that received another's head (since either last moved) holds the
+\* same chain or shows the split.
 OneChain ==
     \A d, e \in HonestDevs :
-        {d, e} \in compared => (OnOneChain(d, e) \/ (stopped[d] /\ stopped[e]))
+        <<d, e>> \in compared => (OnOneChain(d, e) \/ stopped[e])
 
 \* As first worded, for all devices: false with a lying relay.
 OneChainAsWorded ==
@@ -656,25 +708,37 @@ EpochToMembersOnly ==
         NewEpoch(V(i).kind) => V(i).boxes = V(i).st.mem \cup {"rec"}
 
 \* After a refound, every key a named device held when it accepted is
-\* carried by the refound or posted for the others.
+\* carried by the refound, posted by that device, or held back while it
+\* holds a device back.
 Resealed ==
     \A g \in ghostPre :
-        g[2] \in V(g[1]).carry \/ g \in posted
+        \/ g[2] \in V(g[1]).carry
+        \/ \E q \in posted : q[2] = g[2] /\ q[3] = g[3]
+        \/ <<g[1], g[2]>> \in owe[g[3]]
+
+\* A removed device never obtains, from a device that accepted its removal,
+\* an epoch key made at or after that removal, unless the person answered
+\* for that removal there.
+RemovedGetsNoLaterKey == ~leaked
+
+\* A device seals nothing while it holds a device back.
+HeldSealsNothing == ~heldSealed
 
 \* With a rule-following relay, no item is sealed under an epoch whose
 \* version the relay did not append.
 NoSealUnderRefused == ~Liar => sealedE \subseteq app
 
-\* Devices on different chains that exchange a message both stop.
+\* A device that receives the head of a device on a different chain stops.
 SplitShown == ~missed
 
 \* Of several versions on one head, the relay appends one.
 RaceOneWins ==
     \A i, j \in app : (i # j) => V(i).par # V(j).par
 
-\* With a rule-following relay, the person's recovery key stays current and
-\* the person's refound is appended unless a higher count is on the chain,
-\* and accepted by every device that fetches it.
+\* With a rule-following relay and no members-only change confirmed (this
+\* model has none; GroupRecovery.tla has the change), the person's recovery
+\* key stays current and the person's refound is appended unless a higher
+\* count is on the chain, and accepted by every device that fetches it.
 AlwaysRecoverable ==
     ~Liar => (PersonKey(St(rhead)) # None /\ ~refused)
 
@@ -718,6 +782,7 @@ AnyRelay ==
     /\ NoRollback /\ SignerEntitled /\ CascadeApplied /\ CapsBounded
     /\ EpochToMembersOnly /\ Resealed /\ SplitShown /\ RecoveryKeyKept
     /\ RefoundNotReplayed /\ RemovalBindsSeen /\ InvalidNeverHead
+    /\ RemovedGetsNoLaterKey /\ HeldSealsNothing
 
 \* With a rule-following relay, also these.
 Safety ==
@@ -733,6 +798,9 @@ NeverCascadeKept ==
     \A d \in HonestDevs : \A i \in Chain(d) :
         ~(V(i).kind = "remove" /\ V(i).keep # {})
 NeverSplitShown == \A d \in HonestDevs : ~stopped[d]
+\* One device shows the split while the other, on another chain, does not.
+NeverOneSided ==
+    ~\E d, e \in HonestDevs : stopped[e] /\ ~stopped[d] /\ ~OnOneChain(d, e)
 NeverAddedN == \A d \in HonestDevs : "N" \notin St(head[d]).mem
 NeverHeld == \A d \in HonestDevs : hold[d] = {}
 NeverBadBoxRefused ==

@@ -28,7 +28,9 @@ begin
  * removed_cannot_read_new_epoch is falsified.
  *
  * Signers that follow the rules sign on any head the relay shows them.
- * TLC explores forks and their merge in GroupMerge.tla.
+ * TLC explores the chain (one parent per version, the relay's conditional
+ * write, splits, and the re-founding) in GroupChain.tla, and the recovery
+ * key's change that waits in GroupRecovery.tla and recovery.spthy.
  */
 
 builtins: hashing, signing, asymmetric-encryption

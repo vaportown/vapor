@@ -200,16 +200,10 @@ if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
     falsify "recovery confirmed without the device's own wait" \
         "$WORK/rec-no-wait.spthy" confirm_after_own_wait
     mutate "$RC" "$WORK/rec-refound-keeps.spthy" \
-        "!RecPk(rpk) ]
-  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
-    [ ]
-
-restriction Eq" \
-        "!RecPk(rpk) ]
-  --[ Eq(verify(sig, v, rpk), true), Ended(D, p) ]->
-    [ Pending(D, p, nk, pr) ]
-
-restriction Eq"
+        "Ended(D, p), RefoundAccepted(D, r) ]->
+    [ ]" \
+        "Ended(D, p), RefoundAccepted(D, r) ]->
+    [ Pending(D, p, nk, pr) ]"
     falsify "a refound that leaves the pending change" \
         "$WORK/rec-refound-keeps.spthy" ended_never_confirmed
     mutate "$RC" "$WORK/rec-read-consumes.spthy" \
@@ -220,6 +214,29 @@ restriction Eq"
     mutate "$RC" "$WORK/rec-nonce-1.spthy" "[ Nonce(n), !RelayRk(rpk)" "[ !Nonce(n), !RelayRk(rpk)"
     mutate "$WORK/rec-nonce-1.spthy" "$WORK/rec-nonce.spthy" "[ Nonce(~n), Out(~n) ]" "[ !Nonce(~n), Out(~n) ]"
     falsify "proof nonce not consumed" "$WORK/rec-nonce.spthy" proof_not_replayed
+    mutate "$RC" "$WORK/rec-no-proof-check.spthy" \
+        "  --[ Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true),
+      SessionStart" "  --[ SessionStart"
+    falsify "relay that does not verify the recovery proof" \
+        "$WORK/rec-no-proof-check.spthy" proof_needs_recovery_key
+    mutate "$RC" "$WORK/rec-write-1.spthy" "[ !SessionOpen(~s, rpk), SessionWrite(~s, rpk) ]" \
+        "[ !SessionOpen(~s, rpk), !SessionWrite(~s, rpk) ]"
+    mutate "$WORK/rec-write-1.spthy" "$WORK/rec-write.spthy" "[ SessionWrite(s, rpk), In(<v, sig>) ]" \
+        "[ !SessionWrite(s, rpk), In(<v, sig>) ]"
+    falsify "proof session whose write is not consumed" \
+        "$WORK/rec-write.spthy" proof_only_refound
+    mutate "$RC" "$WORK/rec-proof-1.spthy" "Out(sign(<'vapor-recovery-proof-v1', 'owner', 'origin', n>, rk))" \
+        "Out(sign(n, rk))"
+    mutate "$WORK/rec-proof-1.spthy" "$WORK/rec-proof-untagged.spthy" \
+        "Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true)" \
+        "Eq(verify(sig, n, rpk), true)"
+    falsify "recovery proof signed over the bare nonce" \
+        "$WORK/rec-proof-untagged.spthy" no_signature_accepted_as_another
+    mutate "$RC" "$WORK/rec-read-1.spthy" "Out(sign(<'vapor-removed-read-v1', c>, ka))" "Out(sign(c, ka))"
+    mutate "$WORK/rec-read-1.spthy" "$WORK/rec-read-untagged.spthy" \
+        "Eq(verify(sig, <'vapor-removed-read-v1', c>, pkA), true)" "Eq(verify(sig, c, pkA), true)"
+    falsify "removed device's read signed over the bare challenge" \
+        "$WORK/rec-read-untagged.spthy" no_signature_accepted_as_another
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
