@@ -635,6 +635,10 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     let record = world.session("w1").await;
     let body = json!({"repo": REPO, "pr": PR, "url": "", "session_id": "w1", "merge": false});
     assert_eq!(world.call("POST", "/v1/landings", Some(body)).await.0, 200);
+    // The facet says the landing only watches, from the registration on.
+    let facet =
+        |world: &World| world.state.get_task(&record).unwrap().facets["vapor.landing"].clone();
+    assert_eq!(facet(&world)["merge"], false);
     world.forge.head(SHA_A, Bucket::Pass);
     world.tick().await;
     world.tick().await;
@@ -643,12 +647,14 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
         (LandingPhase::Checking, "checks passed".into())
     );
     assert!(world.forge.merges().is_empty());
+    assert_eq!(facet(&world)["merge"], false);
 
     // Registering again without --no-merge does not switch merging on.
     let id = world.land("w1").await;
     let (_, list) = world.call("GET", "/v1/landings", None).await;
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list[0]["merge"], false);
+    assert_eq!(facet(&world)["merge"], false);
     world.tick().await;
     world.tick().await;
     assert_eq!(world.phase(&record).1, "checks passed");
@@ -659,6 +665,7 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     assert_eq!(world.call("DELETE", &path, None).await.0, 200);
     world.forge.set(|a| a.pr.as_mut().unwrap().draft = true);
     assert_ne!(world.land("w1").await, id);
+    assert_eq!(facet(&world)["merge"], true);
     world.tick().await;
     assert_eq!(world.phase(&record).1, "draft");
     world.forge.set(|a| {

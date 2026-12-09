@@ -736,6 +736,7 @@ pub fn facet(state: &LandingState) -> TaskLanding {
         checks_passed: state.checks_passed,
         checks_total: state.checks_total,
         detail: state.detail.clone(),
+        merge: state.merge,
     }
 }
 
@@ -1701,7 +1702,7 @@ mod tests {
             serde_json::json!({
                 "repo": "o/r", "pr": 84, "url": "https://github.com/o/r/pull/84",
                 "phase": "failed", "checks_passed": 1, "checks_total": 2,
-                "detail": "docs failed"
+                "detail": "docs failed", "merge": true
             })
         );
         // A state an earlier build stored, with only what it knew, still loads.

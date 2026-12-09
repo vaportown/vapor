@@ -630,6 +630,11 @@ pub struct TaskLanding {
     /// A short reason, omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Whether `vapord` queues the merge once the required checks pass. `false`
+    /// for a landing that only watches (`vapor land --no-merge`). Always sent. A
+    /// facet written before this field reads as `true`.
+    #[serde(default = "default_true")]
+    pub merge: bool,
 }
 
 impl TaskRecord {
@@ -2250,12 +2255,19 @@ mod tests {
         let facet = serde_json::json!({
             "repo": "vaportown/vapor", "pr": 84,
             "url": "https://github.com/vaportown/vapor/pull/84",
-            "phase": "checking", "checks_passed": 3, "checks_total": 5
+            "phase": "checking", "checks_passed": 3, "checks_total": 5, "merge": false
         });
         task.facets.insert(LANDING_FACET.to_string(), facet.clone());
         let landing = task.landing().unwrap();
         assert_eq!(landing.phase, LandingPhase::Checking);
         assert_eq!((landing.checks_passed, landing.checks_total), (3, 5));
+        assert!(!landing.merge);
+        // A facet from before the merge setting was sent is one that merges.
+        let mut older = facet.clone();
+        older.as_object_mut().unwrap().remove("merge");
+        let older: TaskLanding = serde_json::from_value(older).unwrap();
+        assert!(older.merge);
+        assert_eq!(serde_json::to_value(&older).unwrap()["merge"], true);
         // An empty detail stays off the wire, so the facet reads back byte for byte.
         assert_eq!(serde_json::to_value(&landing).unwrap(), facet);
         let decoded: TaskRecord =

@@ -72,7 +72,7 @@ Copy this paragraph into a repository's `AGENTS.md`:
 
 ## Phases
 
-Each registered session's record carries the landing in its `vapor.landing` facet, and Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
+Each registered session's record carries the landing in its `vapor.landing` facet: `repo`, `pr`, `url`, `phase`, `checks_passed`, `checks_total`, `detail` when there is one, and `merge`, which is `false` for a landing that only watches. A facet without `merge`, written by Vapor 0.7.8, is a landing that merges. Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
 
 | Phase | Meaning | Leaves when |
 | --- | --- | --- |

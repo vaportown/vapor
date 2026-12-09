@@ -1012,7 +1012,10 @@ impl DaemonState {
             .landing_store()?
             .landing_register(&new, now)
             .map_err(store_error)?;
-        if let Ok(current) = serde_json::from_str::<LandingState>(&row.state_json) {
+        if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
+            // The store decides the merge setting: a session that joined to only
+            // watch changed it, and the facet says so before the next step.
+            current.merge = row.merge;
             self.publish_landing(&row, &current).await;
         }
         self.landing_notes().wake.notify_one();
