@@ -19,6 +19,7 @@ on:
       - "scripts/test-release-archive.py"
       - "scripts/test-install*.py"
       - "scripts/test-runtime-footprint.py"
+      - "scripts/test-trail.py"
       - "scripts/runtime-footprint-child.c"
   workflow_dispatch:
     inputs:
@@ -108,7 +109,7 @@ jobs:
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.2.0" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.3.0" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries

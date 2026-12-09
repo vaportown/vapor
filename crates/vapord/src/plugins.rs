@@ -1465,6 +1465,9 @@ pub(crate) enum Keep {
     /// Each stream keeps its first this many bytes and counts the rest, which it
     /// reads and drops so the process never blocks on a full pipe.
     Truncate(u64),
+    /// Each stream keeps its last this many bytes and counts the rest, for output
+    /// whose end says what went wrong.
+    Tail(u64),
 }
 
 /// Why a process gave no output: it ran past its deadline, or it failed.
@@ -1495,6 +1498,7 @@ pub(crate) async fn read_stream(
     let limit = match keep {
         Keep::Refuse(_) => max,
         Keep::Truncate(n) => n,
+        Keep::Tail(n) => return read_tail(stream, n as usize, what).await,
     };
     let mut taken = stream.take(limit + 1);
     taken
@@ -1510,7 +1514,7 @@ pub(crate) async fn read_stream(
         } else {
             "plugin stderr exceeds 1 MiB".into()
         }),
-        Keep::Truncate(_) => {
+        Keep::Truncate(_) | Keep::Tail(_) => {
             buf.truncate(limit as usize);
             let rest = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
                 .await
@@ -1518,6 +1522,39 @@ pub(crate) async fn read_stream(
             Ok((buf, rest + 1))
         }
     }
+}
+
+/// Reads a stream to its end and keeps its last `keep` bytes, holding at most
+/// twice that at once.
+async fn read_tail(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    keep: usize,
+    what: &str,
+) -> Result<(Vec<u8>, u64), String> {
+    let mut buf = Vec::new();
+    let mut dropped = 0u64;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| format!("failed reading {what}: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() > keep.saturating_mul(2).max(chunk.len()) {
+            let excess = buf.len() - keep;
+            buf.drain(..excess);
+            dropped += excess as u64;
+        }
+    }
+    if buf.len() > keep {
+        let excess = buf.len() - keep;
+        buf.drain(..excess);
+        dropped += excess as u64;
+    }
+    Ok((buf, dropped))
 }
 
 pub(crate) async fn collect_output(
@@ -1538,7 +1575,7 @@ pub(crate) async fn collect_output(
     let child_stderr = child.stderr.take();
     let max_stdout = match keep {
         Keep::Refuse(max) => max,
-        Keep::Truncate(_) => MAX_HOOK_OUTPUT_BYTES,
+        Keep::Truncate(_) | Keep::Tail(_) => MAX_HOOK_OUTPUT_BYTES,
     };
 
     let io_and_wait = async {

@@ -407,6 +407,8 @@ struct RuntimeNotes {
     reports: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
+    /// The forge landings read and the supervisor's wake.
+    landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
     /// Rex's sessions as last listed, for reads that can be a moment old.
@@ -449,6 +451,7 @@ impl Default for RuntimeNotes {
             tokens: crate::tokens::TokenNotes::default(),
             reports: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
+            landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
             rex_launches: AtomicU64::new(0),
@@ -916,6 +919,32 @@ impl DaemonState {
     /// The event log's in-memory notes: the latest position and the local token.
     pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
         &self.inner.runtime.event_log
+    }
+
+    /// The landing supervisor's in-memory notes.
+    pub(crate) fn landing_notes(&self) -> &crate::landing::LandingNotes {
+        &self.inner.runtime.landing
+    }
+
+    /// Sets one facet of a session record and publishes the change. Returns whether
+    /// the record changed; an unknown record and an equal value change nothing.
+    pub(crate) fn set_task_facet(&self, id: &str, name: &str, value: serde_json::Value) -> bool {
+        let changed = {
+            let Ok(mut tasks) = self.inner.tasks.write() else {
+                return false;
+            };
+            let Some(mut current) = tasks.get(id) else {
+                return false;
+            };
+            if current.facets.get(name) == Some(&value) {
+                return false;
+            }
+            current.facets.insert(name.to_owned(), value);
+            tasks.upsert(current.clone());
+            current
+        };
+        self.publish_if_present(changed);
+        true
     }
 
     /// The trigger evaluator's in-memory notes.

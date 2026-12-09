@@ -964,6 +964,9 @@ mod tests {
             ("POST", "/v1/missions/runs/run/checkpoint"),
             ("GET", "/v1/sessions/id/inbox"),
             ("POST", "/v1/sessions/id/inbox/message"),
+            ("GET", "/v1/landings"),
+            ("POST", "/v1/landings"),
+            ("DELETE", "/v1/landings/id"),
         ] {
             assert_eq!(
                 execute_rpc(&app, method, path, Some(serde_json::json!({})))

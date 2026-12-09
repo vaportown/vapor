@@ -136,6 +136,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
+| `vapor land` · `vapor land --list` · `vapor land --cancel` | Hand a pushed pull request to `vapord` from inside a session and end the turn. The daemon watches the checks, types one line into the session when a check fails or the pull request merges, and queues the squash merge when the required checks pass. See [landing](docs/landing.md). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
 | `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
 | `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |

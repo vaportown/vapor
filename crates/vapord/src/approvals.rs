@@ -5,9 +5,10 @@
 //! session and a bounded number of sessions, and serves them at
 //! `GET /v1/tasks/{id}/approvals`, to local callers only: the cloud relay does not serve the
 //! route. Each change is also handed to the bundled `trail` binary's `record-approvals`,
-//! which keeps one row per request and state. The Trail release Vapor pins (0.2.0) predates
-//! that command, so the daemon asks the binary once whether it has it, says so once if it
-//! does not, and keeps the history in memory only. A failure there never holds up a session.
+//! which keeps one row per request and state. The Trail release Vapor bundles (0.3.0) has
+//! that command; Trail 0.2.1 and earlier do not. The daemon asks the binary once whether it
+//! has it, says so once if it does not, and then keeps the history in memory only. A
+//! failure there never holds up a session.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;

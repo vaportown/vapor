@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod event_cli;
 pub mod host_tty;
+pub mod land_cli;
 mod media;
 pub mod mission;
 pub mod mission_checkpoint;

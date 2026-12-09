@@ -593,7 +593,7 @@ pub(crate) fn refusal(
     issued: &dyn Fn(&str) -> Option<Writer>,
 ) -> Result<Option<Writer>, Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
-    let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach /v2 routes");
+    let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
     if headers.contains_key(ORIGIN) {
         return Err(forbidden);
     }
@@ -681,14 +681,7 @@ pub(crate) fn routes(
     rule: HostRule,
     auth_token: Option<String>,
 ) -> Router<DaemonState> {
-    let guard = Arc::new(Guard {
-        rule,
-        state,
-        auth_token: auth_token
-            .filter(|token| !token.trim().is_empty())
-            .map(Arc::new),
-    });
-    Router::new()
+    let routes = Router::new()
         .route("/meta", get(meta))
         .route("/events", get(events_page))
         .route("/events/stream", get(events_stream))
@@ -697,8 +690,27 @@ pub(crate) fn routes(
         // The trigger routes sit behind the same guard as the log.
         // spec[impl trigger.write.page-guard]
         .merge(crate::triggers_v2::routes())
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(guard, page_guard))
+        .fallback(not_found);
+    guarded(routes, state, rule, auth_token)
+}
+
+/// Puts `routes` behind the page guard: a request from a web page is refused,
+/// and one that changes state needs the local token, `--auth-token`, or a token
+/// this daemon issued. Routes outside `/v2` that act for the person use it too.
+pub(crate) fn guarded(
+    routes: Router<DaemonState>,
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let guard = Arc::new(Guard {
+        rule,
+        state,
+        auth_token: auth_token
+            .filter(|token| !token.trim().is_empty())
+            .map(Arc::new),
+    });
+    routes.layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 async fn not_found() -> Response {

@@ -174,7 +174,15 @@ fn scoped_router(
             .route(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
-            );
+            )
+            // A landing queues a merge with the person's forge sign-in, so its
+            // routes take the guard the `/v2` writes take.
+            .merge(crate::events_v2::guarded(
+                crate::landing::routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ));
     }
     let mut protected = protected.with_state(state);
 
