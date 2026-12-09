@@ -696,6 +696,69 @@ mod unix_e2e {
         );
     }
 
+    /// The client a session moved to starts with nothing remembered of the limit that
+    /// moved it: its own limit is walked again.
+    fn real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit() {
+        let dir = unique_temp_dir("second-walk");
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("a", "Account A"), ("b", "Account B"), ("c", "Account C")] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            store
+                .upsert_account(make_claude_account(&format!("claude:{id}"), label, &cfg))
+                .unwrap();
+        }
+        let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        let scripts = [
+            format!("#!/bin/sh\n{WATCHDOG}\ncat '{menu}'\nsleep 30\n"),
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line\n\
+                 cat '{working}'\nsleep 0.2\ncat '{menu}'\nsleep 30\n"
+            ),
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n"
+            ),
+        ];
+        let paths: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .zip(scripts)
+            .map(|(id, body)| {
+                let path = dir.join(format!("mock_claude_{id}.sh"));
+                write_executable_script(&path, &body);
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-second-walk-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = match account.id.0.as_str() {
+                    "claude:a" => paths[0].clone(),
+                    "claude:b" => paths[1].clone(),
+                    _ => paths[2].clone(),
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(2), "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
+        assert!(
+            captured.contains("RECEIVED_HANDOFF"),
+            "captured:\n{captured}"
+        );
+    }
+
     /// When every other harness is at the same model's limit, the session says which model
     /// ran out, what became of each harness, and that another model keeps it working.
     fn real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model() {
@@ -813,6 +876,8 @@ mod unix_e2e {
             1,
             "a redraw of the same limit does not start another walk:\n{captured}"
         );
+        // The person is told once, though the redraw came in two pieces.
+        assert_eq!(said.len(), 1, "{said:?}");
         // The half-drawn read in between does not end what the person is told.
         let last = events
             .lock()
@@ -832,7 +897,8 @@ mod unix_e2e {
 
     /// A Codex client at its limit gets one earned reset redeemed in place. The client
     /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
-    /// again.
+    /// again. Once the person submits a turn and the client refuses it, that limit is a new
+    /// one, and a reset is claimed for it, though no screen at work was read between.
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
@@ -847,7 +913,8 @@ mod unix_e2e {
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\ncat '{refusal}'\nsleep 0.1\n\
-                 head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.2\n\
+                 head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
+                 printf 'WAITING'\nIFS= read -r line\ncat '{refusal}'\nsleep 0.1\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n"
             ),
         );
@@ -860,6 +927,19 @@ mod unix_e2e {
         let counted = Arc::clone(&claims);
         let script = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        // The person presses Enter once the client waits for a turn.
+        let (keys, typed) = mpsc::channel::<Vec<u8>>();
+        let watched = host_out.clone();
+        let person = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !watched.as_string().contains("WAITING") {
+                if std::time::Instant::now() > deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = keys.send(b"go\r".to_vec());
+        });
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script.clone();
@@ -877,14 +957,16 @@ mod unix_e2e {
                     source: "test".into(),
                 })
             })
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(host_out.clone(), Some(typed))
             .expect("session should run");
+        person.join().unwrap();
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert!(captured.contains("DONE"), "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(0), "captured:\n{captured}");
-        assert_eq!(claims.load(Ordering::SeqCst), 1, "captured:\n{captured}");
+        // One for the first refusal, none for its redraw, one for the refusal of the turn.
+        assert_eq!(claims.load(Ordering::SeqCst), 2, "captured:\n{captured}");
     }
 
     /// A pool that offers `claude:b` again whatever the request excludes.
@@ -2570,6 +2652,7 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
