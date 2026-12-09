@@ -122,7 +122,12 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
             packed.unlink()
         (payload / "SHA256SUMS").unlink(missing_ok=True)
 
-    environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+    # HOME is this test's folder, so the install folder is under HOME and gets the linked
+    # layout: each release in the data folder under HOME and the receipt in the
+    # configuration folder, both inside this test's folder.
+    home = root
+    environment = dict({k: v for k, v in os.environ.items() if not k.startswith("XDG_")},
+                       HOME=str(home), PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                        VAPOR_VERSION=f"v{version}" if cli_binary else "v0.6.6", VAPOR_INSTALL_DIR=str(installed),
                        TEST_INSTALL_PAYLOAD=str(payload), TEST_INSTALL_TOOLS=str(tools),
                        VAPOR_TARGET={("Darwin", "arm64"): "aarch64-apple-darwin",
@@ -134,8 +139,7 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
         result = subprocess.run(["sh", str(installer)], env=env, capture_output=True, text=True, timeout=30)
         assert (result.returncode == 0) == expect_success, (result.stdout, result.stderr)
 
-    home = root / "home"
-    home.mkdir()
+    releases = home / ".local/share/vapor/versions"
     fixture_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root),
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
     plugins = root / "plugins"
@@ -178,8 +182,19 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                         assert (installed / name).stat().st_ino != before[name], (name, "inode overwritten")
                         assert digest(installed / name) == digest(payload / name)
                     assert (installed / "vapor").samefile(installed / "vapord") == bool(cli_binary)
+                    # Each command is a link through `current` into the release's folder.
+                    for name in ("vapor", "vapord"):
+                        assert os.readlink(installed / name) == str(home / ".local/share/vapor/current" / name)
+                    # A reinstall of the same version gets a folder of its own.
+                    switched = os.readlink(home / ".local/share/vapor/current")
+                    assert switched.split("+")[0] == f"versions/{environment['VAPOR_VERSION'][1:]}", switched
+                    assert (attempt == 0) == ("+" not in switched), switched
+                    receipt = json.loads((home / ".config/vapor/install.json").read_text())
+                    assert receipt["install_method"] == "script" and receipt["install_dir"] == str(installed), receipt
+                    assert receipt["version"] == environment["VAPOR_VERSION"][1:], receipt
+                    assert receipt["layout"] == "linked", receipt
+                    assert not [p for p in releases.iterdir() if p.name.startswith(".")], "staging left behind"
                     if cli_binary:
-                        assert not (installed / "vapord").is_symlink()
                         assert not (installed / "vapor").samefile(installed / "vapor-plugin-host")
                         for name in ("vapor", "vapord"):
                             observed = subprocess.check_output([str(installed / name), "--version"], env=fixture_env, text=True, timeout=10)
@@ -254,8 +269,19 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
         assert (blocked / "vapord").is_symlink()
         assert {item.name for item in foreign.iterdir()} == {"keep"}
         assert {item.name for item in blocked.iterdir()} == {"vapor", "vapord"}
+
+        # A folder outside HOME keeps plain files: nothing in it leads into a home folder.
+        with tempfile.TemporaryDirectory(prefix="vapor-shared-") as shared:
+            shared = Path(shared).resolve()
+            install(destination=shared)
+            for name in ("vapor", "vapord"):
+                assert not (shared / name).is_symlink() and (shared / name).is_file(), name
+                assert digest(shared / name) == digest(payload / name)
+            assert not [p for p in shared.iterdir() if p.name.startswith(".")], "staging left behind"
+            receipt = json.loads((home / ".config/vapor/install.json").read_text())
+            assert receipt["layout"] == "plain" and receipt["install_dir"] == str(shared), receipt
 print(f"PASS ({part}): " + {
     "running": "atomic replacement preserves running inode + active lease/state; same-version repeat and failed staging cleanly preserve owned paths",
-    "blocked": "an install over a linked directory fails and moves nothing into it",
+    "blocked": "an install over a linked directory fails and moves nothing into it; a folder outside HOME keeps plain files",
     "all": "atomic replacement preserves running inode + active lease/state; same-version repeat, failed staging, and a linked directory cleanly preserve owned paths",
 }[part])
