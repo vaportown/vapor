@@ -50,6 +50,21 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         );
         return Ok(0);
     }
+    let mut args = args;
+    if args.iter().any(|a| a == "approvals") {
+        // One read of vapord's sessions; Trail runs without it when vapord is down.
+        let tasks = match VaporClient::from_env() {
+            Ok(client) => client.list_tasks().await.ok(),
+            Err(_) => None,
+        };
+        let tasks: Option<Vec<(String, Option<String>)>> = tasks.map(|tasks| {
+            tasks
+                .into_iter()
+                .map(|t| (t.id, t.session_id.map(|s| s.0)))
+                .collect()
+        });
+        name_trail_session(&mut args, tasks.as_deref());
+    }
     let path = vapor_providers::trail::executable_path().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(path);
     cmd.args(args);
@@ -63,6 +78,51 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         cmd.status()
             .map(|s| s.code().unwrap_or(1))
             .map_err(|e| e.to_string())
+    }
+}
+
+/// The prefix vapord puts before a terminal session's wrapper id to name its session record.
+const SESSION_RECORD_PREFIX: &str = "session-";
+
+/// Rewrites the `--session` of `approvals` to the wrapper id Trail files approvals under.
+/// `vapor sessions` shows the id of vapord's session record (`session-vapor-…`,
+/// `task-…`), while each approval carries the id of the wrapper that asked
+/// (`vapor-…`). `tasks` pairs each record's id with its wrapper's, or is `None` when
+/// vapord did not answer.
+fn name_trail_session(args: &mut [String], tasks: Option<&[(String, Option<String>)]>) {
+    let Some(start) = args.iter().position(|a| a == "approvals") else {
+        return;
+    };
+    let mut slots = args[start + 1..].iter_mut();
+    let shown = loop {
+        let Some(arg) = slots.next() else {
+            return;
+        };
+        if arg == "--session" {
+            match slots.next() {
+                Some(value) => break value,
+                None => return,
+            }
+        }
+        if arg.starts_with("--session=") {
+            break arg;
+        }
+    };
+    let (flag, id) = match shown.strip_prefix("--session=") {
+        Some(id) => ("--session=", id.to_string()),
+        None => ("", shown.clone()),
+    };
+    let tasks = tasks.unwrap_or_default();
+    let wrapper = match tasks.iter().find(|(task, _)| *task == id) {
+        Some((_, wrapper)) => wrapper.clone(),
+        // A wrapper's own id goes as given.
+        None if tasks.iter().any(|(_, w)| w.as_deref() == Some(id.as_str())) => None,
+        // vapord forgets a session record some time after its session ends, and may not be
+        // running at all; the record's id is still its wrapper's id behind the prefix.
+        None => id.strip_prefix(SESSION_RECORD_PREFIX).map(str::to_string),
+    };
+    if let Some(wrapper) = wrapper {
+        *shown = format!("{flag}{wrapper}");
     }
 }
 
@@ -595,6 +655,81 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `vapor sessions` shows `session-vapor-…` while Trail files each approval under the
+    /// wrapper's own id, `vapor-…`, so `vapor trail approvals --session` with the id the
+    /// person sees found nothing. Either form now finds the same records.
+    #[test]
+    fn approvals_take_the_session_id_the_person_sees_or_the_wrappers() {
+        let sessions = [
+            (
+                "session-vapor-3677-1796790683",
+                Some("vapor-3677-1796790683"),
+            ),
+            ("task-1796784987-2", Some("vapor-4811-1796790713")),
+            ("task-1796784398-1", None),
+        ];
+        let known = |pairs: &[(&str, Option<&str>)]| -> Vec<(String, Option<String>)> {
+            pairs
+                .iter()
+                .map(|(id, w)| ((*id).to_string(), w.map(str::to_string)))
+                .collect()
+        };
+        let run = |args: &[&str], tasks: Option<&[(String, Option<String>)]>| {
+            let mut args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            name_trail_session(&mut args, tasks);
+            args
+        };
+        let tasks = known(&sessions);
+        let tasks = Some(tasks.as_slice());
+        assert_eq!(
+            run(
+                &["approvals", "--session", "session-vapor-3677-1796790683"],
+                tasks
+            ),
+            ["approvals", "--session", "vapor-3677-1796790683"]
+        );
+        assert_eq!(
+            run(
+                &["approvals", "--all", "--session=task-1796784987-2"],
+                tasks
+            ),
+            ["approvals", "--all", "--session=vapor-4811-1796790713"]
+        );
+        // The wrapper's own id, an id vapord does not know, and a session that never had
+        // a wrapper go to Trail as given.
+        for id in ["vapor-3677-1796790683", "vapor-1-2", "task-1796784398-1"] {
+            assert_eq!(
+                run(&["approvals", "--session", id], tasks),
+                ["approvals", "--session", id]
+            );
+        }
+        // A session vapord has since removed, or vapord unreachable: the prefix vapord adds
+        // to a terminal session's id goes.
+        for tasks in [tasks, None] {
+            assert_eq!(
+                run(&["approvals", "--session", "session-vapor-1-2"], tasks),
+                ["approvals", "--session", "vapor-1-2"]
+            );
+        }
+        // A wrapper started with its own id that begins like a record's keeps it.
+        let custom = known(&[("session-session-x", Some("session-x"))]);
+        assert_eq!(
+            run(&["approvals", "--session", "session-x"], Some(&custom)),
+            ["approvals", "--session", "session-x"]
+        );
+        assert_eq!(
+            run(&["approvals", "--session", "task-1-2"], None),
+            ["approvals", "--session", "task-1-2"]
+        );
+        // Other commands, and a flag with no value, are left alone.
+        for args in [
+            &["status", "--session", "session-vapor-1-2"][..],
+            &["approvals", "--session"][..],
+        ] {
+            assert_eq!(run(args, tasks), args);
+        }
+    }
     fn sample(token: u64, seen: f64, meter_at: u64) -> Observation {
         Observation {
             token: vapor_proto::LeaseToken(token),
