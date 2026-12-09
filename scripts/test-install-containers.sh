@@ -33,7 +33,7 @@ done
 [ -n "$url" ] && [ -n "$out" ] && [ -f "/release/${url##*/}" ] || exit 22
 cp "/release/${url##*/}" "$out"
 CURL
-# The containers run as root without capabilities, so root cannot pass a private folder's mode.
+# The containers run as an unprivileged user, who must be able to read both folders.
 chmod 755 "$release" "$tools" "$tools/curl" "$tools/install.sh"
 chmod 644 "$release"/*
 
@@ -48,7 +48,7 @@ for image in $images; do
   reference=$(sh "$here/pull-image.sh" "$image")
   echo "== $image"
   docker run --rm --network none --read-only --tmpfs /tmp:exec \
-    --cap-drop ALL --security-opt no-new-privileges \
+    --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
     --env HOME=/tmp/home --env VAPOR_VERSION="$tag" --env VAPOR_INSTALL_DIR=/tmp/bin \
     --env EXPECTED="$expected" --env TAG="$tag" \
     --volume "$release:/release:ro" --volume "$tools:/tools:ro" "$reference" /bin/sh -eu -c '
