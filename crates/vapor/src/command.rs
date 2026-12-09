@@ -1894,6 +1894,17 @@ async fn run_provider(
         }
     }
     let cwd = cwd.to_string_lossy().into_owned();
+    // A session opened to resume a native session resumes that one: arguments that name
+    // or start another would leave it unclear which, so they are refused.
+    if let Some(resume) = &config.resume
+        && let Some(option) = names_a_session(&extra_args)
+    {
+        return Err(format!(
+            "This session resumes Claude session {}, so its arguments cannot use `{option}`. \
+             Remove it and start the session again.",
+            resume.id
+        ));
+    }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
     // so the provider still reports working / blocked / idle.
@@ -2097,6 +2108,20 @@ fn resume_from(
             task.id
         )),
     }
+}
+
+/// The first option before `--` in a Claude command line that resumes, continues, forks or
+/// names a native session.
+fn names_a_session(args: &[String]) -> Option<&str> {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .map(|a| a.split_once('=').map_or(a.as_str(), |(name, _)| name))
+        .find(|a| {
+            matches!(
+                *a,
+                "--resume" | "-r" | "--continue" | "-c" | "--fork-session" | "--session-id"
+            )
+        })
 }
 
 /// One thing a running session tells the daemon.
@@ -2525,6 +2550,31 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_that_name_another_session_are_found_in_any_spelling() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        for (line, option) in [
+            (args(&["--resume", id]), "--resume"),
+            (args(&["--model", "opus", "-r", id]), "-r"),
+            (args(&[&format!("--resume={id}")]), "--resume"),
+            (args(&["--continue"]), "--continue"),
+            (args(&["-c"]), "-c"),
+            (args(&["--fork-session"]), "--fork-session"),
+            (args(&[&format!("--session-id={id}")]), "--session-id"),
+        ] {
+            assert_eq!(names_a_session(&line), Some(option), "{line:?}");
+        }
+        for line in [
+            args(&[]),
+            args(&["--model", "opus"]),
+            args(&["--", "--resume", id]),
+            args(&["--resume-later"]),
+        ] {
+            assert_eq!(names_a_session(&line), None, "{line:?}");
+        }
+    }
 
     #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {

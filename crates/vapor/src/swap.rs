@@ -622,6 +622,11 @@ struct LivePty {
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
     placement: Option<claude::Placement>,
+    /// The Claude conversation this launch's command line resumes or forks: the one the
+    /// client's copy question is about.
+    resumed: Option<String>,
+    /// This launch forks `resumed` under its own id (`native_id`).
+    forks: bool,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -638,6 +643,64 @@ struct CopyWatch {
     until: Instant,
     next: Instant,
     found: bool,
+}
+
+impl CopyWatch {
+    /// Starts looking for the copy of `original` the client was asked at `at` to make in
+    /// `profile`, which held `known` before it started. With nothing to look in, the copy
+    /// is recorded at once without its id.
+    fn new(
+        original: String,
+        profile: Option<PathBuf>,
+        known: Option<std::collections::BTreeSet<String>>,
+        at: SystemTime,
+        now: Instant,
+    ) -> Self {
+        let (profile, known, until) = match (profile, known) {
+            (Some(profile), Some(known)) => (profile, known, now + COPY_WATCH_FOR),
+            _ => (PathBuf::new(), Default::default(), now),
+        };
+        Self {
+            profile,
+            original,
+            known,
+            // A file system that keeps whole seconds can date the copy before Enter.
+            since: at.checked_sub(Duration::from_secs(2)).unwrap_or(at),
+            until,
+            next: now,
+            found: false,
+        }
+    }
+
+    /// Looks for the copy, at most once every `every`. Answers once: the original and the
+    /// copy's id when it is found, or the original alone when the watch gives up.
+    fn poll(
+        &mut self,
+        now: Instant,
+        cwd: &str,
+        every: Duration,
+    ) -> Option<(String, Option<String>)> {
+        if self.found {
+            return None;
+        }
+        if now >= self.until {
+            self.found = true;
+            return Some((self.original.clone(), None));
+        }
+        if now < self.next {
+            return None;
+        }
+        self.next = now + every;
+        let copy = claude::find_copied_conversation(
+            &self.profile,
+            cwd,
+            &self.original,
+            &self.known,
+            self.since,
+        )?;
+        self.found = true;
+        Some((self.original.clone(), Some(copy)))
+    }
 }
 
 impl LivePty {
@@ -788,6 +851,8 @@ impl LivePty {
             known_conversations: None,
             login_lookup: None,
             placement: None,
+            resumed: None,
+            forks: false,
         })
     }
 
@@ -826,62 +891,35 @@ impl LivePty {
     /// then on the copy is the conversation this client continues. Returns the copied
     /// conversation's id alone, once, when the copy cannot be looked for or was not found
     /// in time.
+    /// Answers once, when the copy is found or the watch gives up: the original, the
+    /// copy's id, and whether the session continues on the copy. A fork continues on the
+    /// fork Vapor named, so a copy under another id is recorded and not followed.
     fn find_copy(
         &mut self,
         now: Instant,
         cwd: &str,
         every: Duration,
-    ) -> Option<(String, Option<String>)> {
+    ) -> Option<(String, Option<String>, bool)> {
         if self.copy_watch.is_none()
             && let Some(at) = self.copier.copied_at()
-            && let Some(original) = self.native_id.clone()
+            && let Some(original) = self.resumed.clone()
         {
-            let (Some(profile), Some(known)) = (
+            self.copy_watch = Some(CopyWatch::new(
+                original,
                 provider_config_dir(&self.account, ProviderKind::Claude),
                 self.known_conversations.take(),
-            ) else {
-                // Nothing to look in: the copy is recorded without its id.
-                self.copy_watch = Some(CopyWatch {
-                    profile: PathBuf::new(),
-                    original: original.clone(),
-                    known: Default::default(),
-                    since: at,
-                    until: now,
-                    next: now,
-                    found: true,
-                });
-                return Some((original, None));
-            };
-            self.copy_watch = Some(CopyWatch {
-                profile,
-                original,
-                known,
-                // A file system that keeps whole seconds can date the copy before Enter.
-                since: at.checked_sub(Duration::from_secs(2)).unwrap_or(at),
-                until: now + COPY_WATCH_FOR,
-                next: now,
-                found: false,
-            });
+                at,
+                now,
+            ));
         }
-        let watch = self.copy_watch.as_mut()?;
-        if watch.found || now < watch.next {
-            return None;
+        let (original, copy) = self.copy_watch.as_mut()?.poll(now, cwd, every)?;
+        let follows = copy
+            .as_ref()
+            .is_some_and(|copy| !self.forks || self.native_id.as_ref() == Some(copy));
+        if follows {
+            self.native_id.clone_from(&copy);
         }
-        if now > watch.until {
-            watch.found = true;
-            return Some((watch.original.clone(), None));
-        }
-        watch.next = now + every;
-        let copy = claude::find_copied_conversation(
-            &watch.profile,
-            cwd,
-            &watch.original,
-            &watch.known,
-            watch.since,
-        )?;
-        watch.found = true;
-        self.native_id = Some(copy.clone());
-        Some((watch.original.clone(), Some(copy)))
+        Some((original, copy, follows))
     }
 
     /// Takes in a chunk of the client's output: the screen model, its input modes, and its
@@ -1257,18 +1295,19 @@ impl LivePty {
     /// question, and the conversation Vapor placed for it to resume. Each goes only while
     /// nothing used it; otherwise it stays. Returns the copy's record, when Vapor had the
     /// client make one.
-    fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
-        let copy = self.take_back_copy(cwd, ended);
+    fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Vec<CopyTakenBack> {
+        let mut left = Vec::new();
+        left.extend(self.take_back_copy(cwd, ended));
         if let Some(placement) = self.placement.take() {
             // A placement the client changed stays; so does the copy it moved aside.
-            let _ = claude::undo_placement(&placement);
+            left.extend(placement_kept(&placement, self.started_at));
         }
-        copy
+        left
     }
 
     fn take_back_copy(&self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
         let at = self.copier.copied_at()?;
-        let original = self.native_id.clone()?;
+        let original = self.resumed.clone()?;
         let profile = provider_config_dir(&self.account, ProviderKind::Claude);
         let copy = profile
             .as_ref()
@@ -1297,7 +1336,27 @@ impl LivePty {
     }
 }
 
-/// A copy Vapor had the client of a passed-over launch make, and what became of it.
+/// Takes back `placement`, made at `at`, and returns its record when it stays.
+fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyTakenBack> {
+    let claude::Undone::Kept(_) = claude::undo_placement(placement) else {
+        return None;
+    };
+    let id = placement
+        .path
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".jsonl")?
+        .to_owned();
+    Some(CopyTakenBack {
+        from_id: id,
+        to_id: None,
+        copied_at: at,
+        outcome: NativeSessionCopyOutcome::PlacementKept,
+    })
+}
+
+/// A copy Vapor made, or had the client of a passed-over launch make, and what became
+/// of it.
 struct CopyTakenBack {
     from_id: String,
     to_id: Option<String>,
@@ -2029,10 +2088,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
             let mut found_copy = None;
-            if let Some((original, copy)) =
+            if let Some((original, copy, follows)) =
                 active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
             {
-                found_copy.clone_from(&copy);
+                if follows {
+                    found_copy.clone_from(&copy);
+                }
                 self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
                     session_id: self.config.session_id.clone(),
                     account_id: active.account.id.clone(),
@@ -2040,7 +2101,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     from_id: original,
                     to_id: copy.clone(),
                     copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
-                    outcome: NativeSessionCopyOutcome::Continued,
+                    outcome: if follows || copy.is_none() {
+                        NativeSessionCopyOutcome::Continued
+                    } else {
+                        NativeSessionCopyOutcome::Kept
+                    },
                 }));
             }
             if let Some(copy) = found_copy {
@@ -2861,8 +2926,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Ok(pty)
             }
             Err(err) => {
-                if let Some(placement) = placement {
-                    let _ = claude::undo_placement(&placement);
+                if let Some(kept) =
+                    placement.and_then(|placement| placement_kept(&placement, SystemTime::now()))
+                {
+                    self.record_left(&lease.account_id, lease.provider, kept);
                 }
                 Err(err)
             }
@@ -2893,8 +2960,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
-        let resumes = lease.provider == ProviderKind::Claude
-            && claude::resumed_conversation(&spec.argv).is_some();
+        // A fork is asked about a copy as a resume is, should the client ask.
+        let resumed = (lease.provider == ProviderKind::Claude)
+            .then(|| {
+                claude::resumed_conversation(&spec.argv)
+                    .or_else(|| claude::forked_conversation(&spec.argv))
+            })
+            .flatten()
+            .map(|(_, id)| id);
+        let resumes = resumed.is_some();
+        let forks = claude::forked_conversation(&spec.argv).is_some();
         let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
         // profile did not hold.
@@ -2920,6 +2995,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.pace,
         );
         pty.known_conversations = known;
+        pty.resumed = resumed;
+        pty.forks = forks;
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -2938,23 +3015,34 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rx: None,
             deadline: None,
         });
+        // The lease heartbeat's sampler also records the source, but on its own thread,
+        // which a pass that ends within a moment can outrun. A segment left without a
+        // source cannot be measured, and the daemon then waits minutes to try again.
+        if let (Some(source), Some(home)) = (&pty.trail_source, std::env::var_os("HOME")) {
+            source.record_mission_source(Path::new(&home), lease.token);
+        }
         Ok(pty)
     }
 
     /// Takes back what a stopped launch the session passed over was left, and records the
     /// copy Vapor had its client make, if any.
     fn take_back_passed_over(&self, rep: &mut LivePty) {
-        if let Some(copy) = rep.take_back(&self.config.cwd, SystemTime::now()) {
-            self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
-                session_id: self.config.session_id.clone(),
-                account_id: rep.account.id.clone(),
-                provider: rep.provider,
-                from_id: copy.from_id,
-                to_id: copy.to_id,
-                copied_at_secs: unix_secs(copy.copied_at),
-                outcome: copy.outcome,
-            }));
+        for left in rep.take_back(&self.config.cwd, SystemTime::now()) {
+            self.record_left(&rep.account.id, rep.provider, left);
         }
+    }
+
+    /// Records what Vapor copied to harness `account`, or left there, and what became of it.
+    fn record_left(&self, account: &AccountId, provider: ProviderKind, left: CopyTakenBack) {
+        self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+            session_id: self.config.session_id.clone(),
+            account_id: account.clone(),
+            provider,
+            from_id: left.from_id,
+            to_id: left.to_id,
+            copied_at_secs: unix_secs(left.copied_at),
+            outcome: left.outcome,
+        }));
     }
 
     /// Reports a change to an approval request: the event for the daemon, and for a client
@@ -3106,9 +3194,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 fork => {
                     let id = fork.unwrap_or_else(vapor_providers::trail::random_conversation_id);
-                    if let Some(id) = claude::pin_fork(&mut extra, &id) {
-                        self.fork.replace(Some(id));
-                    }
+                    let Some(id) = claude::pin_fork(&mut extra, &id) else {
+                        return Err("`--session-id` with `--fork-session` names the fork, and \
+                                    must be a session id (a UUID)"
+                            .into());
+                    };
+                    self.fork.replace(Some(id));
                     if let Some(resume) = self.holder_of(&source) {
                         self.place_resumed_conversation(&resume, account)?;
                     }
@@ -4760,6 +4851,72 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
+    #[test]
+    fn a_copy_watch_answers_once_with_the_copy_or_gives_up() {
+        let dir = unique_temp_dir("copy-watch");
+        let cwd = dir.to_string_lossy().into_owned();
+        let (original, copy) = (
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
+        );
+        let every = Duration::from_secs(1);
+        let start = Instant::now();
+        let at = SystemTime::now();
+        let watch = |profile: Option<PathBuf>| {
+            CopyWatch::new(
+                original.into(),
+                profile,
+                Some(Default::default()),
+                at,
+                start,
+            )
+        };
+
+        // Nothing turns up: it looks every `every`, then gives up once, without an id.
+        let mut empty = watch(Some(dir.join("profile")));
+        assert_eq!(empty.poll(start, &cwd, every), None);
+        assert_eq!(empty.poll(start + every / 2, &cwd, every), None);
+        assert_eq!(
+            empty.poll(start + COPY_WATCH_FOR - every, &cwd, every),
+            None
+        );
+        assert_eq!(
+            empty.poll(start + COPY_WATCH_FOR, &cwd, every),
+            Some((original.into(), None))
+        );
+        assert_eq!(empty.poll(start + COPY_WATCH_FOR * 2, &cwd, every), None);
+
+        // With nothing to look in, it gives up at once.
+        let mut blind = watch(None);
+        assert_eq!(
+            blind.poll(start, &cwd, every),
+            Some((original.into(), None))
+        );
+        assert_eq!(blind.poll(start + every, &cwd, every), None);
+
+        // The copy turns up: it is named once.
+        let profile = dir.join("profile");
+        let projects = profile.join("projects").join(claude::slug_for_cwd(&cwd));
+        std::fs::create_dir_all(&projects).unwrap();
+        let mut found = watch(Some(profile));
+        assert_eq!(found.poll(start, &cwd, every), None);
+        std::fs::write(
+            projects.join(format!("{copy}.jsonl")),
+            format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            found.poll(start + every / 2, &cwd, every),
+            None,
+            "not yet due"
+        );
+        assert_eq!(
+            found.poll(start + every, &cwd, every),
+            Some((original.into(), Some(copy.into())))
+        );
+        assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+    }
+
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = SWAP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -5150,6 +5307,85 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
             ["claude-fable-20-1", "gemini-22-carbon-high"]
         );
         assert!(history.iter().all(|r| r.observed_model.is_none()));
+    }
+
+    /// A Mission pass whose client checkpointed and exited within a moment of starting
+    /// left `segment-1` without `source-1` when the lease heartbeat's sampler thread had
+    /// not run yet. The daemon could not measure the pass and retried five minutes later,
+    /// which failed the release smoke test with "second pass did not settle". No Trail
+    /// executable sits beside this test binary, so the sampler never starts here, and the
+    /// source must come from the launch itself.
+    #[test]
+    fn mission_pass_that_ends_at_once_still_names_its_transcript() {
+        const TEST: &str = "swap::tests::mission_pass_that_ends_at_once_still_names_its_transcript";
+        if std::env::var_os("VAPOR_TEST_MISSION_SOURCE_CHILD").is_none() {
+            let home = unique_temp_dir("mission-source");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VAPOR_TEST_MISSION_SOURCE_CHILD", "1")
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(vapor_providers::trail::executable_path().is_err());
+        let claude = home.join("claude-profile");
+        fs::create_dir_all(&claude).unwrap();
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+    echo '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","orgId":"test","accountId":"fixture"}'
+elif [ ! -t 0 ]; then
+    read -r request
+    echo '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"fable","resolvedModel":"claude-fable-20-1","supportedEffortLevels":["high","max"]}]}}}'
+fi
+"#,
+        );
+        let store = LocalPoolStore::in_memory();
+        let installation = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+        let mut account = codex_account("claude:fixture", "Fixture", &claude, false);
+        account.provider = ProviderKind::Claude;
+        account.host_id = Some(installation);
+        account.pinned_host = Some(HostId("local".into()));
+        store.upsert_account(account).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_str().unwrap());
+        config.mission_class = Some(WorkClass::Taste);
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        vapor_providers::mission_receipts::prepare(&home, run).unwrap();
+        config.mission_run_id = Some(run.into());
+        config.admission_timeout = Duration::from_secs(3);
+        let outcome = PtySessionRunner::new(config, store)
+            .run_with_writer(BufWriter::default(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        let sources = vapor_providers::mission_receipts::sources(&home, run)
+            .unwrap()
+            .expect("every segment of the pass names its transcript");
+        let [(_, source)] = sources.as_slice() else {
+            panic!("one segment expected: {sources:?}");
+        };
+        assert_eq!(source.harness, "claude");
+        assert_eq!(
+            source.path,
+            claude
+                .canonicalize()
+                .unwrap()
+                .join("projects")
+                .join(vapor_providers::claude::slug_for_cwd(
+                    home.to_str().unwrap()
+                ))
+                .join(format!("{}.jsonl", source.id))
+        );
     }
 
     #[test]
