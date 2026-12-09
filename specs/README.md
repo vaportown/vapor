@@ -35,7 +35,7 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 Reports open or update notification records by key while surfaces answer, acknowledge, and resolve them in any order. TLC checks that a key names at most one unresolved record, that a record takes at most one answer, that an answer naming a version applies only to that version, and that a resolved record never changes. The `vapor-notify` property tests drive the same rules through the state machine, and the `vapor-store` tests through the table's unique index.
 
-### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`, `MissionActorDefinition.tla`, `MissionActorMove.tla`)
+### 5. The mission actor (`MissionActorStep.tla`, `MissionActorSupervision.tla`, `MissionActorDecision.tla`, `MissionActorDefinition.tla`, `MissionActorMove.tla`, `MissionActorEffects.tla`, `MissionActorDecide.tla`)
 
 A mission is a supervised actor: it takes one event from its mailbox at a time, commits a new state and the effects it asks for in one transaction, and the daemon carries out each effect and records its result. These models check the rules of that actor while its design is written, before the code exists.
 
@@ -74,11 +74,12 @@ Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpo
 | `WithdrawnNeverApplies` | A withdrawn Decision never applies an answer | an ended asker whose Decision stays open |
 | `AskerToldOnce` | The asker hears one outcome | the deadline fires on an answered Decision |
 
-`MissionActorDefinition.tla`: a mission pinned to one version of its definition, with a child mission and the global definition. A definition is modelled by the parts that carry authority: its grants (a set) and its evolve setting. The person writes versions for any owner and answers Decisions. A mission's agent changes its own definition: under `self`, a change that passes the checks applies at the next step boundary; under `ask`, or when a check fails, it becomes a Decision for the person. An `apply` answer runs every check again against the pinned version, and a person's change waiting for the boundary is never displaced by an agent's. Two grants, three changes.
+`MissionActorDefinition.tla`: a mission pinned to one version of its definition, with a child mission and the global definition. A definition is modelled by the parts that carry authority: its grants (a set) and its evolve setting. The person writes versions for any owner and answers Decisions. A mission's agent changes its own definition: under `self`, a change that passes the checks applies at the next step boundary; under `ask`, or when a check fails, it becomes a Decision for the person. An agent's change is an effect of a step, so it is checked in the transaction that commits the step, after anything the person wrote while the step ran. An `apply` answer runs every check again against the pinned version, and a person's change waiting for the boundary is never displaced by an agent's. Two grants, three changes.
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
-| `SelfChangeNarrows` | An agent's act never adds a grant a mission holds or changes its evolve setting, never reaches another mission or the global definition, no answer applies a change its Decision did not list, and a person's queued change is the one that takes effect | a grant check against the head instead of the pinned version; `apply` not checked again; `apply` that checks grants but not the evolve setting; an agent's revert that skips the checks; no owner check; an agent's change displacing a person's |
+| `SelfChangeNarrows` | An agent's act never adds a grant a mission holds or changes its evolve setting, never reaches another mission or the global definition, and no answer applies a change its Decision did not list | a grant check against the head instead of the pinned version; `apply` not checked again; `apply` that checks grants but not the evolve setting; an agent's revert that skips the checks; no owner check |
+| `PersonChangeKept` | A person's change waiting for the step boundary is the one that takes effect | an agent's change displacing a person's; an agent's change checked against what its step read when it started |
 | `ChildWithinParent` | A child mission's grants are contained in its parent's | a child's grants stored when it starts instead of met with its parent's |
 | `StepUnderPin` | Every step commits under the version it started with | a pin that moves during a step |
 
@@ -92,6 +93,27 @@ A child's grants are the meet of its own version with its parent's at every use,
 | `EventsToOneMailbox` | Every event about the session reaches exactly one mailbox, and none is dropped by an old mission that ended | "left" written to the old mailbox ahead of earlier events |
 | `ActsOnlyAsParent` | An effect on the session is carried out only by its parent at that moment | no parent check when an effect starts; planned effects surviving the move with no parent check |
 | `FuelOnce` | At most one mission holds a reservation for the session, and each unit is charged once | the old reservation surviving a move between kept missions |
+
+`MissionActorEffects.tla`: effects on one session while an earlier effect's outcome is unknown. A step plans a prompt, a start that continues the session, or a stop (only the stop is repeat-safe). An effect's key is `<claim>:<step>.<index>`. The executor starts an effect in one transaction that writes the started row and the request, after checking that the session is the mission's child, that the mission is active, and that no row on the session that blocks the command is unknown: a row of the same command, and for a continuing start also a prompt row. The same refusal runs when a step plans the effect. A lost outcome makes the row unknown with an outcome Decision; a later exact observation resolves it. Answering "leave it unknown" closes the Decision and keeps the refusal. Three steps.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `UnknownPendingRefused` | No effect starts while a row on the same session that blocks it is unknown, whether or not its Decision is open | no refusal; the refusal follows open Decisions, so "leave it unknown" lifts it; an unknown prompt not blocking a continuing start |
+| `DidNotByPerson` | For a command that is not repeat-safe, only the person says an unknown effect did not happen, or retries it | a rule answers "it did not happen" for a prompt |
+| `StartRechecked` | An effect starts only while its session is the mission's child and the mission is active | no parent check at start; no active check at start |
+| `RequestWithStart` | A started row always has its request written with it | the row and the request written apart |
+
+`MissionActorDecide.tla`: the `decide` grant and a Decision about a session racing that session's move. Two missions under the root and a child of one; each pinned version lists the kinds of Decision its mission may answer without the person and says who wrote it. A mission holds its version's kinds met with its parent's. A Decision about the session is asked in the session's mission; the rules stage runs in the asking transaction, the program's answer arrives later, and the person answers last. A stage runs only while its mission holds `decide` for the kind, and the answer's conditional write checks the grant again. Moving the session withdraws its open Decision in the mission it left and opens the successor in the mission it joined, in the same transaction, from the first stage; a late answer from the old mission changes nothing. A self-change may list only kinds its mission holds, and never approvals. Two kinds, two versions written, two Decisions asked.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `DecideGranted` | A stage other than the person's answers only while its mission holds `decide` for the kind | a rule answers without the grant; a program's answer written after the person removed the grant |
+| `DecisionFollowsMove` | An answer to a Decision about the session comes only from the session's mission when it is written | a move that leaves the Decision with the old mission |
+| `AskSurvivesMove` | A Decision withdrawn by a move has its successor in the new mission, opened in the same transaction | a move that withdraws without a successor |
+| `NoAnswerAcrossMove` | No answer computed under the old mission applies to the successor | the old mission's late answer written to the successor |
+| `DecideWithinParent` | The kinds a child is taken to hold are contained in its parent's | a child's kinds stored at its save |
+| `SelfNeverAddsDecide` | A self-change never adds a kind any mission holds | a self-change listing kinds its mission does not hold |
+| `ApprovalOnlyFromPerson` | Only a version the person wrote lists approvals | a self-change keeping approvals its mission holds |
 
 Not modelled: liveness (every entry eventually consumed), mailbox lanes and bounds, keeping a session as a mission (it changes no parent), and the program's confinement.
 
