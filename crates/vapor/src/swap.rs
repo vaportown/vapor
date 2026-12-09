@@ -1282,7 +1282,7 @@ impl LivePty {
             .as_ref()
             .zip(copy.as_ref())
             .is_some_and(|(profile, id)| {
-                remove_unused_copy(&claude::conversation_path(profile, cwd, id), ended)
+                claude::remove_unused_copy(profile, cwd, &original, id, ended).is_ok()
             });
         Some(CopyTakenBack {
             from_id: original,
@@ -1303,14 +1303,6 @@ struct CopyTakenBack {
     to_id: Option<String>,
     copied_at: SystemTime,
     outcome: NativeSessionCopyOutcome,
-}
-
-/// Removes the copy at `path` that a client Vapor stopped at `ended` made, if nothing
-/// wrote to it since: a file written after the client was gone was used by something else.
-fn remove_unused_copy(path: &Path, ended: SystemTime) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.file_type().is_file() && meta.modified().is_ok_and(|at| at <= ended))
-        && std::fs::remove_file(path).is_ok()
 }
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
@@ -2327,6 +2319,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         if let Some(mut rep) = pending_pty.take() {
             rep.kill_and_reap();
+            self.take_back_passed_over(&mut rep);
         }
 
         if let Some(active_lease) = rotation.active_lease() {
@@ -2586,17 +2579,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     if let Some(mut rep) = pending_pty.take() {
                         rep.kill_and_reap();
-                        if let Some(copy) = rep.take_back(&self.config.cwd, SystemTime::now()) {
-                            self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
-                                session_id: self.config.session_id.clone(),
-                                account_id: rep.account.id.clone(),
-                                provider: rep.provider,
-                                from_id: copy.from_id,
-                                to_id: copy.to_id,
-                                copied_at_secs: unix_secs(copy.copied_at),
-                                outcome: copy.outcome,
-                            }));
-                        }
+                        self.take_back_passed_over(&mut rep);
                     }
                     if !discard_handoff_id.is_empty() {
                         let path =
@@ -2956,6 +2939,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             deadline: None,
         });
         Ok(pty)
+    }
+
+    /// Takes back what a stopped launch the session passed over was left, and records the
+    /// copy Vapor had its client make, if any.
+    fn take_back_passed_over(&self, rep: &mut LivePty) {
+        if let Some(copy) = rep.take_back(&self.config.cwd, SystemTime::now()) {
+            self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+                session_id: self.config.session_id.clone(),
+                account_id: rep.account.id.clone(),
+                provider: rep.provider,
+                from_id: copy.from_id,
+                to_id: copy.to_id,
+                copied_at_secs: unix_secs(copy.copied_at),
+                outcome: copy.outcome,
+            }));
+        }
     }
 
     /// Reports a change to an approval request: the event for the daemon, and for a client

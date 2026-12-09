@@ -3040,7 +3040,7 @@ mod unix_e2e {
         fs::create_dir_all(&projects_b).unwrap();
         fs::write(
             projects_a.join(format!("{original}.jsonl")),
-            "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n",
+            "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n{\"type\":\"user\",\"uuid\":\"m-1\"}\n",
         )
         .unwrap();
         // B holds an older copy of the conversation, which the placement moves aside.
@@ -3081,7 +3081,7 @@ mod unix_e2e {
                  stty -icanon -echo\n\
                  cat '{f0}'\n{k3}\ncat '{f1}'\n{k3}\ncat '{f2}'\n{k1}\n\
                  cat '{f3}'\n{k3}\ncat '{f4}'\n{k1}\n\
-                 printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
+                 printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n{{\"type\":\"user\",\"uuid\":\"m-1\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  cat '{limit}'\n\
                  sleep 30\n",

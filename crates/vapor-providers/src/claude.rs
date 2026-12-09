@@ -337,6 +337,9 @@ pub struct Placement {
     pub wrote: Option<FileStamp>,
     /// Where the older copy that stood at `path` was moved aside, if one was.
     pub moved_aside: Option<PathBuf>,
+    /// The copy the placement was made from, which must still be there for the placement
+    /// to be taken back.
+    pub source: PathBuf,
 }
 
 /// A file's length, modification time, and a digest of its bytes, to tell whether it
@@ -394,29 +397,97 @@ pub fn undo_placement(placement: &Placement) -> Undone {
     let Some(wrote) = &placement.wrote else {
         return Undone::Nothing;
     };
-    if FileStamp::of(&placement.path).as_ref() != Some(wrote) {
-        return Undone::Kept(format!(
-            "{} changed since it was placed",
-            placement.path.display()
-        ));
+    let is_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+    // The placed file may be the last copy left.
+    if !is_file(&placement.source) {
+        return Undone::Kept(format!("{} is gone", placement.source.display()));
     }
     if let Some(aside) = &placement.moved_aside
-        && !fs::symlink_metadata(aside).is_ok_and(|m| m.file_type().is_file())
+        && !is_file(aside)
     {
         return Undone::Kept(format!("{} is gone", aside.display()));
     }
-    if let Err(err) = fs::remove_file(&placement.path) {
-        return Undone::Kept(format!(
-            "could not remove {}: {err}",
-            placement.path.display()
-        ));
+    if let Err(why) = remove_if_unchanged(&placement.path, wrote) {
+        return Undone::Kept(why);
     }
     if let Some(aside) = &placement.moved_aside
-        && let Err(err) = fs::rename(aside, &placement.path)
+        && let Err(err) = put_back(aside, &placement.path)
     {
         return Undone::Kept(format!("could not put back {}: {err}", aside.display()));
     }
     Undone::Removed
+}
+
+/// Moves `from` to `to` unless something is at `to`, which stays as it is.
+fn put_back(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
+/// Removes `path` while it is still the file `stamp` describes. The file is first moved
+/// out of the way and stamped again there, so a write that lands while it is checked is
+/// not lost: the file then goes back.
+fn remove_if_unchanged(path: &Path, stamp: &FileStamp) -> Result<(), String> {
+    if FileStamp::of(path).as_ref() != Some(stamp) {
+        return Err(format!("{} changed since", path.display()));
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".vapor-removing-{}", std::process::id()));
+    let aside = PathBuf::from(aside);
+    fs::rename(path, &aside).map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+    if FileStamp::of(&aside).as_ref() != Some(stamp) {
+        return Err(match put_back(&aside, path) {
+            Ok(()) => format!("{} changed as it was removed", path.display()),
+            Err(err) => format!(
+                "{} changed as it was removed, and stays at {}: {err}",
+                path.display(),
+                aside.display()
+            ),
+        });
+    }
+    fs::remove_file(&aside).map_err(|e| format!("could not remove {}: {e}", aside.display()))
+}
+
+/// Removes the copy `copy` the client made in `profile` of conversation `original` (the
+/// file Vapor placed there for it) when Vapor answered its copy question and then stopped
+/// it at `ended`. Only a copy that carries the original's last record, that nothing wrote
+/// to after `ended`, and that stays the same while it is removed goes; anything else stays,
+/// and the reason is returned.
+pub fn remove_unused_copy(
+    profile: &Path,
+    cwd: &str,
+    original: &str,
+    copy: &str,
+    ended: SystemTime,
+) -> Result<(), String> {
+    let path = conversation_path(profile, cwd, copy);
+    let stamp = FileStamp::of(&path).ok_or_else(|| format!("{} is gone", path.display()))?;
+    if stamp.modified > ended {
+        return Err(format!(
+            "{} was written after its client stopped",
+            path.display()
+        ));
+    }
+    // The copy is the original's: the original's last record, by its id, is in it.
+    let last = fs::read_to_string(conversation_path(profile, cwd, original))
+        .ok()
+        .and_then(|text| {
+            let line = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())?
+                .to_owned();
+            let record: Value = serde_json::from_str(&line).ok()?;
+            record["uuid"].as_str().map(str::to_owned)
+        })
+        .ok_or_else(|| format!("{original} has no record to match its copy by"))?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !text.lines().skip(1).any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|record| record["uuid"] == last.as_str())
+    }) {
+        return Err(format!("{} is not a copy of {original}", path.display()));
+    }
+    remove_if_unchanged(&path, &stamp)
 }
 
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
@@ -447,6 +518,7 @@ pub fn place_conversation(
         path,
         wrote: None,
         moved_aside: None,
+        source: from.clone(),
     };
     if from == to || want.is_none() {
         return have
@@ -462,11 +534,18 @@ pub fn place_conversation(
         fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
         moved_aside = Some(kept);
     }
-    stage_file_atomic(&from, &to).map_err(|e| format!("could not copy conversation {id}: {e}"))?;
+    if let Err(err) = stage_file_atomic(&from, &to) {
+        // The older copy goes back where it was.
+        if let Some(kept) = &moved_aside {
+            let _ = put_back(kept, &to);
+        }
+        return Err(format!("could not copy conversation {id}: {err}"));
+    }
     Ok(Placement {
         wrote: FileStamp::of(&to),
         path: to,
         moved_aside,
+        source: from,
     })
 }
 
@@ -1111,6 +1190,29 @@ mod tests {
         assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
         assert!(placed.path.is_file());
 
+        // Something appeared where the older copy goes back: it stays, and so does the
+        // older copy.
+        let root = unique_temp_dir("place-undo-taken");
+        let (src, dst) = (root.join("a"), root.join("b"));
+        write_at(&conversation_path(&src, cwd, id), "new\n", 3_000);
+        write_at(&conversation_path(&dst, cwd, id), "old\n", 1_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 5).unwrap();
+        let aside = placed.moved_aside.clone().unwrap();
+        assert!(remove_if_unchanged(&placed.path, placed.wrote.as_ref().unwrap()).is_ok());
+        fs::write(&placed.path, "theirs\n").unwrap();
+        assert!(put_back(&aside, &placed.path).is_err());
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "theirs\n");
+        assert_eq!(fs::read_to_string(&aside).unwrap(), "old\n");
+
+        // The source is gone: the placed copy is the last one, and stays.
+        let root = unique_temp_dir("place-undo-source");
+        let (src, dst) = (root.join("a"), root.join("b"));
+        write_at(&conversation_path(&src, cwd, id), "only\n", 3_000);
+        let placed = place_conversation(&src, &dst, cwd, id, 5).unwrap();
+        fs::remove_file(conversation_path(&src, cwd, id)).unwrap();
+        assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
+        assert_eq!(fs::read_to_string(&placed.path).unwrap(), "only\n");
+
         // The moved-aside copy went missing: nothing is removed.
         let root = unique_temp_dir("place-undo-aside");
         let (src, dst) = (root.join("a"), root.join("b"));
@@ -1120,6 +1222,48 @@ mod tests {
         fs::remove_file(placed.moved_aside.as_ref().unwrap()).unwrap();
         assert!(matches!(undo_placement(&placed), Undone::Kept(_)));
         assert_eq!(fs::read_to_string(&placed.path).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn only_an_unused_copy_of_the_original_is_removed() {
+        let root = unique_temp_dir("copy-remove");
+        let (cwd, original, copy) = (
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
+        );
+        let owner =
+            format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\n");
+        let body =
+            "{\"type\":\"user\",\"uuid\":\"m-1\"}\n{\"type\":\"assistant\",\"uuid\":\"m-2\"}\n";
+        write_at(&conversation_path(&root, cwd, original), body, 1_000);
+        let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let copy_path = conversation_path(&root, cwd, copy);
+
+        // Written after its client stopped: kept.
+        write_at(&copy_path, &format!("{owner}{body}"), 3_000);
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        // Not the original's: kept.
+        write_at(
+            &copy_path,
+            &format!("{owner}{{\"uuid\":\"other\"}}\n"),
+            2_000,
+        );
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        assert!(copy_path.is_file());
+        // The owner line alone does not make it the original's.
+        write_at(&copy_path, &owner.replace(copy, "m-2"), 2_000);
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
+        // The original's, and untouched since its client stopped: removed.
+        write_at(&copy_path, &format!("{owner}{body}"), 2_000);
+        assert_eq!(
+            remove_unused_copy(&root, cwd, original, copy, at(2_000)),
+            Ok(())
+        );
+        assert!(!copy_path.exists());
+        assert!(conversation_path(&root, cwd, original).is_file());
+        // Gone already: nothing to do, and it says so.
+        assert!(remove_unused_copy(&root, cwd, original, copy, at(2_000)).is_err());
     }
 
     #[test]
