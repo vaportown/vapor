@@ -985,7 +985,7 @@ mod tests {
     fn an_append_gives_up_within_its_own_busy_timeout() {
         let path = temp_db("busy");
         let store = VaporStore::open(&path, "h").unwrap();
-        let other = rusqlite::Connection::open(&path).unwrap();
+        let other = crate::sqlite_ffi::open_raw_for_tests(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let one = Append::built_in(
             draft("harness.updated", "a", 1),

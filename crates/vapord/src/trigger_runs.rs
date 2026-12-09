@@ -2207,7 +2207,7 @@ mod tests {
 
     fn sql(state: &DaemonState, statement: &str) {
         let path = state.database_path().unwrap();
-        rusqlite::Connection::open(path)
+        vapor_store::sqlite_ffi::open_raw_for_tests(path)
             .unwrap()
             .execute_batch(statement)
             .unwrap();
