@@ -19,6 +19,7 @@ members = [
     "crates/vapor-view",
     "crates/vapor-view-peers",
     "crates/vapor-os",
+    "crates/vapor-device",
     "crates/vapor-telemetry",
     "crates/vapor-update",
     "crates/vapor-test-support",
@@ -98,6 +99,14 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-sim]
+opt-level = 2
+
+# The group record decoder runs once per byte position in its mutation tests, and the
+# group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
+[profile.dev.package.vapor-device]
+opt-level = 2
+
+[profile.dev.package.ring]
 opt-level = 2
 
 # Property tests spend most of their time in proptest's own random source and value
