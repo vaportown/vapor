@@ -1419,7 +1419,7 @@ mod tests {
     #[cfg(unix)]
     fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        crate::test_scripts::write_executable(&path, body);
+        vapor_test_support::write_executable(&path, body, 0o755);
         path
     }
 

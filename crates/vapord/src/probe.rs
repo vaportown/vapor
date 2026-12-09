@@ -1226,11 +1226,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_global_agy_meter_cannot_be_copied_to_multiple_accounts() {
-        use std::os::unix::fs::PermissionsExt;
         let home = unique_temp_dir("ambiguous-agy");
         let script = home.join("agy");
-        fs::write(&script, "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        vapor_test_support::write_executable(
+            &script,
+            "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'",
+            0o755,
+        );
         let accounts = [
             sample_account("antigravity:local", "local", ProviderKind::Antigravity),
             sample_account("antigravity:other", "other", ProviderKind::Antigravity),
@@ -1253,11 +1255,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probes_antigravity_via_agy_usage_json() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = unique_temp_dir("agy-probe");
         let script = home.join("fake-agy");
-        fs::write(
+        vapor_test_support::write_executable(
             &script,
             r#"#!/bin/sh
 if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]; then
@@ -1266,9 +1266,8 @@ if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE"
 fi
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let mut agy = sample_account(
             "antigravity:local",
@@ -1308,7 +1307,7 @@ exit 1
     #[tokio::test]
     async fn refresh_respects_native_claude_signout_and_profile_scope() {
         use crate::state::DaemonState;
-        use std::{env, os::unix::fs::PermissionsExt};
+        use std::env;
         use vapor_proto::{AccountReadiness, HostId};
 
         const NAME: &str = "probe::tests::refresh_respects_native_claude_signout_and_profile_scope";
@@ -1330,7 +1329,9 @@ exit 1
         let profile = home.join(".claude");
         fs::create_dir_all(&profile).unwrap();
         let bin = home.join("claude");
-        fs::write(&bin, r#"#!/bin/sh
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
 if [ "$*" = 'auth status --json' ]; then
     if [ -p "$CLAUDE_CONFIG_DIR/release" ]; then : > "$CLAUDE_CONFIG_DIR/entered"; read -r _ < "$CLAUDE_CONFIG_DIR/release"; fi
     cat "$CLAUDE_CONFIG_DIR/status"
@@ -1340,8 +1341,9 @@ elif [ -f "$CLAUDE_CONFIG_DIR/next" ]; then
 else
     exit 2
 fi
-"#).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+            0o700,
+        );
         let state = DaemonState::new(Default::default(), Some(home.join("pool.json")), None);
         let mut native = sample_account("claude:default", "Personal", ProviderKind::Claude);
         native.config_dir = Some(profile.to_str().unwrap().into());
@@ -1732,8 +1734,6 @@ fi
     #[cfg(unix)]
     #[tokio::test]
     async fn probes_native_claude_and_codex_with_json_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = unique_temp_dir("native-probe");
         let vapor_cfg = home.join(".config/vapor");
         fs::create_dir_all(&vapor_cfg).unwrap();
@@ -1758,17 +1758,16 @@ fi
         .unwrap();
 
         let fake_claude = home.join("fake-claude");
-        fs::write(
+        vapor_test_support::write_executable(
             &fake_claude,
             r#"#!/bin/sh
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let fake_codex = home.join("fake-codex");
-        fs::write(
+        vapor_test_support::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -1788,9 +1787,8 @@ while IFS= read -r line; do
   esac
 done
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let accounts = vec![
             sample_account("claude:native-c", "native-c", ProviderKind::Claude),
@@ -1893,11 +1891,9 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn probes_multiple_accounts_concurrently() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = unique_temp_dir("concurrent-probe");
         let slow_claude = home.join("slow-claude");
-        fs::write(
+        vapor_test_support::write_executable(
             &slow_claude,
             r#"#!/bin/sh
 # A successful result proves that all six native probes overlapped.
@@ -1917,9 +1913,8 @@ while :; do
 done
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 25%% used (resets 4pm)\\nCurrent week (all models): 50%% used (resets Dec 10, 12pm)"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&slow_claude, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let accounts: Vec<AccountRecord> = (0..6)
             .map(|i| {

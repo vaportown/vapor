@@ -310,7 +310,6 @@ mod harness {
 mod unix_e2e {
     use std::fs;
     use std::io::{self, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -411,8 +410,7 @@ mod unix_e2e {
     }
 
     fn write_executable_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write script");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        vapor_test_support::write_executable(path, body, 0o755);
     }
 
     #[derive(Clone, Default)]

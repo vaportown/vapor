@@ -21,37 +21,6 @@ pub mod onboarding;
 pub mod stage;
 pub mod trail;
 
-#[cfg(all(test, unix))]
-pub(crate) mod test_scripts {
-    use std::io::Write;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    /// Writes an executable script for a test to run directly. A child process writes
-    /// it, never this one: another test thread that forks while this process holds the
-    /// file open for writing carries the writer into its child until that child execs,
-    /// and running the script meanwhile fails with "Text file busy" (ETXTBSY on Linux).
-    pub(crate) fn write_executable(path: &Path, body: &str) {
-        let mut writer = Command::new("/bin/sh")
-            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("start the script writer");
-        writer
-            .stdin
-            .take()
-            .expect("writer stdin")
-            .write_all(body.as_bytes())
-            .expect("write script");
-        assert!(
-            writer.wait().expect("script writer").success(),
-            "write {}",
-            path.display()
-        );
-    }
-}
-
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;

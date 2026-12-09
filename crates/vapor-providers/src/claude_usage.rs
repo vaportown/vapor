@@ -1536,7 +1536,7 @@ fi
 
 printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},"usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 25% used · resets 3pm (UTC)\nCurrent week (all models): 99% used · resets Nov 28 at 2am (UTC)\nCurrent week (sonnet): 30% used · resets Nov 28 at 2am (UTC)"}'
 "#;
-        crate::test_scripts::write_executable(&mock_bin, script);
+        vapor_test_support::write_executable(&mock_bin, script, 0o755);
 
         let obs = utc_ts(2026, 11, 24, 12, 0, 0);
         let report = probe_claude_usage_sync(

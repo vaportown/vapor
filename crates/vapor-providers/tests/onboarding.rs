@@ -325,7 +325,7 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
 #[cfg(unix)]
 #[test]
 fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
-    use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+    use std::{env, fs, path::PathBuf, process::Command};
 
     const CHILD: &str = "VAPOR_FIXTURE_CLAUDE_DISCOVERY";
     if env::var_os(CHILD).is_none() {
@@ -336,7 +336,7 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
         let dir = home.join(".claude");
         fs::create_dir_all(&dir).unwrap();
         let bin = home.join("mock-claude");
-        fs::write(
+        vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
 [ "$*" = "auth status --json" ] || exit 19
@@ -347,9 +347,8 @@ case "$(cat "$CLAUDE_CONFIG_DIR/mode")" in
   *) echo 'temporarily unavailable'; exit 2;;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let result = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",

@@ -40,6 +40,7 @@ seccompiler = "0.5"
 libc.workspace = true
 
 [dev-dependencies]
+vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
 vapor-store = { workspace = true, features = ["test-template"] }

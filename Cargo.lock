@@ -4149,6 +4149,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-test-support",
  "vapor-tui",
  "vapor-vt",
 ]
@@ -4243,6 +4244,7 @@ dependencies = [
  "sha2 0.10.9",
  "vapor-core",
  "vapor-proto",
+ "vapor-test-support",
 ]
 
 [[package]]
@@ -4300,6 +4302,10 @@ dependencies = [
  "vapor-notify",
  "vapor-proto",
 ]
+
+[[package]]
+name = "vapor-test-support"
+version = "0.7.8"
 
 [[package]]
 name = "vapor-triggers"
@@ -4405,6 +4411,7 @@ dependencies = [
  "vapor-providers",
  "vapor-search",
  "vapor-store",
+ "vapor-test-support",
  "vapor-triggers",
  "webpki-roots 0.26.11",
 ]
