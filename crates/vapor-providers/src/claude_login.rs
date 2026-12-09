@@ -1,0 +1,1045 @@
+//! Renews a Claude Code sign-in through the harness's Vapor Browser profile.
+//!
+//! `claude auth login` prints nothing secret on its terminal: it hands the authorize
+//! URL to `$BROWSER`. Vapor sets `$BROWSER` to a private helper that writes the URL
+//! to a file only this user can read, opens it in the harness's browser profile,
+//! brings the window to the front so Claude enables its Authorize button, and clicks
+//! Authorize once, only when the page shows the account the harness is signed in to.
+//! The CLI then receives its callback and exits 0.
+//!
+//! Safety rules:
+//! - The authorize URL carries OAuth state. It is never logged, is written only to a
+//!   0600 file in a 0700 directory, and the directory is removed on every exit path.
+//! - Vapor clicks only a single visible, enabled button whose whole text is
+//!   "Authorize", on `https://claude.ai/oauth/authorize`, when the page shows exactly
+//!   one "Logged in as" email equal to the harness's own. It never clicks Decline,
+//!   Switch account, or anything about plans or billing, and clicks at most once per
+//!   CLI login.
+//! - While a login is pending, and after it is stopped, the existing sign-in stays
+//!   valid, so a stopped attempt changes nothing.
+
+use crate::browser::{BrowserTransport, TabGuard};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Vapor renews a sign-in that expires within this many seconds.
+pub const RENEW_WITHIN_SECS: u64 = 3 * 86_400;
+/// Status lines mention a sign-in that expires within this many seconds.
+pub const SHOW_WITHIN_SECS: u64 = 7 * 86_400;
+
+const URL_TIMEOUT: Duration = Duration::from_secs(20);
+const URL_POLL: Duration = Duration::from_millis(25);
+const PAGE_POLL: Duration = Duration::from_millis(300);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const ENABLE_TIMEOUT: Duration = Duration::from_secs(15);
+const AFTER_CLICK_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest one renewal waits, including for the person to sign in.
+pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+
+const AUTHORIZE_ORIGIN: &str = "https://claude.ai";
+const AUTHORIZE_PATH: &str = "/oauth/authorize";
+const SUCCESS_ORIGIN: &str = "https://platform.claude.com";
+const SUCCESS_PATH: &str = "/oauth/code/success";
+const AUTHORIZE_LABEL: &str = "authorize";
+/// Text that must never appear on a control Vapor clicks.
+pub const NEVER_CLICK: [&str; 5] = ["decline", "switch", "upgrade", "buy", "billing"];
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// When the sign-in of `status` (`claude auth status --json`) expires, in Unix
+/// seconds. `None` when it is signed out or does not say.
+pub fn expires_at(status: &Value) -> Option<u64> {
+    if status.get("loggedIn")?.as_bool()? {
+        crate::antigravity::parse_rfc3339_to_unix_secs(status.get("loginExpiresAt")?.as_str()?)
+    } else {
+        None
+    }
+}
+
+/// "2d", "5h", "40m", or "expired": how long until `expires_at_secs`.
+pub fn remaining(expires_at_secs: u64, now_secs: u64) -> String {
+    let left = expires_at_secs.saturating_sub(now_secs);
+    match left {
+        0 => "expired".into(),
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3_600 => format!("{}h", s / 3_600),
+        s => format!("{}m", s.div_ceil(60)),
+    }
+}
+
+/// Who a profile is signed in to, from `claude auth status --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signer {
+    pub email: String,
+    pub org_id: Option<String>,
+    pub expires_at_secs: Option<u64>,
+}
+
+impl Signer {
+    pub fn from_status(status: &Value) -> Option<Self> {
+        if status.get("loggedIn")?.as_bool() != Some(true) {
+            return None;
+        }
+        let email = status.get("email")?.as_str()?.trim();
+        let (name, domain) = email.split_once('@')?;
+        if name.is_empty()
+            || domain.is_empty()
+            || domain.contains('@')
+            || email.len() > 254
+            || email.bytes().any(|c| !c.is_ascii_graphic())
+        {
+            return None;
+        }
+        Some(Self {
+            email: email.to_ascii_lowercase(),
+            org_id: status
+                .get("orgId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            expires_at_secs: expires_at(status),
+        })
+    }
+
+    /// The new expiry when `after` is the same account, signed in, with a later
+    /// expiry than before.
+    pub fn renewed_by(&self, after: Option<&Value>) -> Result<u64, String> {
+        let Some(next) = after.and_then(Self::from_status) else {
+            return Err("Claude Code does not report a sign-in after the renewal.".into());
+        };
+        if next.email != self.email || next.org_id != self.org_id {
+            return Err("Claude Code reports a different account after the renewal.".into());
+        }
+        match (next.expires_at_secs, self.expires_at_secs) {
+            (Some(new), Some(old)) if new > old => Ok(new),
+            (Some(new), None) => Ok(new),
+            _ => Err("The sign-in expiry did not move after the renewal.".into()),
+        }
+    }
+}
+
+/// One visible button on the authorize page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageButton {
+    pub text: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// What [`PAGE_INSPECTION_JS`] reports. It carries the page's origin and path but
+/// never its query, which holds OAuth state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageObservation {
+    pub origin: String,
+    pub path: String,
+    #[serde(default)]
+    pub logged_in_as: Vec<String>,
+    #[serde(default)]
+    pub is_login_page: bool,
+    #[serde(default)]
+    pub is_challenge_page: bool,
+    #[serde(default)]
+    pub buttons: Vec<PageButton>,
+}
+
+/// What the page in the tab is, for the email the harness is signed in to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageState {
+    /// The authorize page for the expected account. `enabled` when exactly one
+    /// Authorize button can be clicked.
+    Authorize { enabled: bool },
+    /// Claude asks the person to sign in first.
+    SignIn,
+    /// The browser profile is signed in to another account.
+    WrongAccount,
+    /// The page Claude shows after Authorize.
+    Done,
+    /// Not loaded far enough to tell.
+    Loading,
+    /// A page Vapor does not act on, and why.
+    Refused(String),
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn trimmed_path(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
+/// Classifies one observation. The same rules guard the click in
+/// [`authorize_click_js`], which checks them again in the page before clicking.
+pub fn classify(page: &PageObservation, expected_email: &str) -> PageState {
+    if page.is_challenge_page {
+        return PageState::Refused("Claude asks for browser verification in Vapor Browser.".into());
+    }
+    if page.origin == SUCCESS_ORIGIN && trimmed_path(&page.path) == SUCCESS_PATH {
+        return PageState::Done;
+    }
+    let on_authorize =
+        page.origin == AUTHORIZE_ORIGIN && trimmed_path(&page.path) == AUTHORIZE_PATH;
+    if !on_authorize {
+        return if page.is_login_page {
+            PageState::SignIn
+        } else {
+            PageState::Loading
+        };
+    }
+    let mut emails: Vec<String> = page.logged_in_as.iter().map(|e| normalize(e)).collect();
+    emails.sort();
+    emails.dedup();
+    match emails.as_slice() {
+        [] if page.is_login_page => PageState::SignIn,
+        [] => PageState::Loading,
+        [one] if one.eq_ignore_ascii_case(expected_email.trim()) => {
+            let authorize: Vec<&PageButton> = page
+                .buttons
+                .iter()
+                .filter(|b| normalize(&b.text) == AUTHORIZE_LABEL)
+                .collect();
+            let enabled = authorize.len() == 1
+                && !authorize[0].disabled
+                && !NEVER_CLICK
+                    .iter()
+                    .any(|word| normalize(&authorize[0].text).contains(word));
+            if authorize.len() > 1 {
+                return PageState::Refused("The page shows more than one Authorize button.".into());
+            }
+            PageState::Authorize { enabled }
+        }
+        [_] => PageState::WrongAccount,
+        _ => PageState::Refused("The page shows more than one signed-in account.".into()),
+    }
+}
+
+/// Synchronous: Vapor Browser's `eval` cannot return a Promise.
+pub const PAGE_INSPECTION_JS: &str = r#"(() => {
+  const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const path = location.pathname || '';
+  const lowerPath = path.toLowerCase();
+  const body = normalize(document.body ? document.body.innerText : '');
+  const loggedInAs = [];
+  const re = /Logged in as\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi;
+  let m;
+  while ((m = re.exec(body)) !== null) loggedInAs.push(m[1].toLowerCase());
+  const isLoginPage =
+    lowerPath.startsWith('/login') || lowerPath.startsWith('/signin') || lowerPath.startsWith('/auth') ||
+    (Boolean(document.querySelector('input[type="email"], input[name="email"], input[type="password"]')) &&
+      !lowerPath.startsWith('/oauth/authorize'));
+  const lowerTitle = (document.title || '').toLowerCase();
+  const lowerBody = body.toLowerCase();
+  const isChallengePage =
+    Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]')) ||
+    lowerTitle.includes('just a moment') || lowerBody.includes('verify you are human');
+  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .filter(isVisible)
+    .map((el) => ({
+      text: normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || ''),
+      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
+    }));
+  return JSON.stringify({
+    origin: location.origin || '', path, loggedInAs, isLoginPage, isChallengePage, buttons
+  });
+})();"#;
+
+/// A synchronous expression that clicks Authorize once and returns `true`, or
+/// returns `false` without clicking when any rule of [`classify`] fails in the page.
+pub fn authorize_click_js(expected_email: &str) -> String {
+    let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
+    let never = serde_json::to_string(&NEVER_CLICK).expect("strings");
+    format!(
+        r#"(() => {{
+  if (location.origin !== '{AUTHORIZE_ORIGIN}' || !['{AUTHORIZE_PATH}', '{AUTHORIZE_PATH}/'].includes(location.pathname)) return false;
+  const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const expected = {email};
+  const body = normalize(document.body ? document.body.innerText : '');
+  const emails = new Set();
+  const re = /Logged in as\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}})/gi;
+  let m;
+  while ((m = re.exec(body)) !== null) emails.add(m[1].toLowerCase());
+  if (emails.size !== 1 || !emails.has(expected)) return false;
+  const isVisible = (el) => {{
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }};
+  const label = (el) => normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
+  const matches = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .filter((el) => isVisible(el) && label(el) === '{AUTHORIZE_LABEL}');
+  if (matches.length !== 1) return false;
+  const el = matches[0];
+  if ({never}.some((word) => label(el).includes(word))) return false;
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+  el.click();
+  return true;
+}})();"#
+    )
+}
+
+/// A running `claude auth login`, as the renewal sees it.
+pub trait LoginProcess {
+    /// `Some(true)` once it exited 0, `Some(false)` once it exited otherwise.
+    fn try_wait(&mut self) -> Option<bool>;
+}
+
+/// `claude auth login` with its `$BROWSER` captured. Dropping it stops the login
+/// and removes the private directory that held the URL.
+pub struct CliLogin {
+    child: Option<Child>,
+    dir: PathBuf,
+    exited: Option<bool>,
+}
+
+impl CliLogin {
+    /// Starts `<bin> auth login --claudeai --email <email>` for `profile`.
+    pub fn start(bin: &str, profile: &Path, email: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-claude-login-{}-{}-{:016x}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            rand::random::<u64>()
+        ));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("Vapor could not create a private folder for the sign-in: {e}"))?;
+        let mut login = Self {
+            child: None,
+            dir,
+            exited: None,
+        };
+        let helper = login.dir.join("browser");
+        let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
+        let script = format!(
+            "#!/bin/sh\numask 077\nprintf '%s' \"$1\" > {part} && mv {part} {url}\n",
+            part = quoted(&login.dir.join("url.part")),
+            url = quoted(&login.dir.join("url")),
+        );
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&helper)
+                .map_err(|e| format!("Vapor could not write the sign-in helper: {e}"))?;
+            file.write_all(script.as_bytes())
+                .map_err(|e| format!("Vapor could not write the sign-in helper: {e}"))?;
+        }
+        let child = Command::new(bin)
+            .args(["auth", "login", "--claudeai", "--email", email])
+            .env("CLAUDE_CONFIG_DIR", profile)
+            .env("BROWSER", &helper)
+            .current_dir(&login.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("Vapor could not start Claude Code: {e}"))?;
+        login.child = Some(child);
+        Ok(login)
+    }
+
+    /// Waits for the authorize URL the helper wrote, and deletes it once read.
+    pub fn wait_for_url(&mut self) -> Result<String, String> {
+        let file = self.dir.join("url");
+        let deadline = Instant::now() + URL_TIMEOUT;
+        loop {
+            if let Ok(url) = fs::read_to_string(&file) {
+                let _ = fs::remove_file(&file);
+                let url = url.trim().to_owned();
+                if !(url.starts_with("https://claude.com/")
+                    || url.starts_with("https://claude.ai/"))
+                {
+                    return Err(
+                        "Claude Code opened a sign-in page Vapor does not recognize.".into(),
+                    );
+                }
+                return Ok(url);
+            }
+            if self.try_wait().is_some() {
+                return Err("Claude Code exited before it opened its sign-in page.".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("Claude Code did not open its sign-in page.".into());
+            }
+            std::thread::sleep(URL_POLL);
+        }
+    }
+}
+
+impl LoginProcess for CliLogin {
+    fn try_wait(&mut self) -> Option<bool> {
+        if self.exited.is_none()
+            && let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.exited = Some(status.success());
+        }
+        self.exited
+    }
+}
+
+impl Drop for CliLogin {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if self.exited.is_none() && matches!(child.try_wait(), Ok(None)) {
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    // The login runs in its own process group; stop all of it.
+                    // SAFETY: signalling a process group this login started.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Who the renewal is for.
+pub struct Renewal<'a> {
+    /// The Vapor Browser profile: the harness id.
+    pub profile: &'a str,
+    /// The harness's label, for the window's banner.
+    pub label: &'a str,
+    /// The email `claude auth status` reports for the profile.
+    pub email: &'a str,
+    /// Open the page only when the browser profile exists. Automatic renewals set
+    /// this, so a profile that was never signed in does not open a window by itself.
+    pub require_profile: bool,
+}
+
+/// Why a renewal stopped, and whether the person has to sign in to Claude in the
+/// browser profile first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: String,
+    pub sign_in: bool,
+}
+
+impl Failure {
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            sign_in: false,
+        }
+    }
+
+    fn sign_in(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            sign_in: true,
+        }
+    }
+}
+
+/// What the renewal reports while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// The page asks the person to sign in; the window is in front.
+    NeedsSignIn,
+}
+
+pub fn renew_message(label: &str) -> String {
+    format!("Renewing the Claude Code sign-in for {label}.")
+}
+
+pub fn sign_in_message(email: &str) -> String {
+    format!("Sign in to Claude as {email}, then click Authorize.")
+}
+
+pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
+
+/// Hides the window Vapor showed, on every exit path.
+struct Shown<'a, T: BrowserTransport + ?Sized> {
+    client: &'a T,
+    tab: &'a str,
+    on: bool,
+}
+
+impl<T: BrowserTransport + ?Sized> Drop for Shown<'_, T> {
+    fn drop(&mut self) {
+        if self.on {
+            let deadline = self.client.now() + Duration::from_secs(2);
+            let _ = self.client.show_window(self.tab, false, None, deadline);
+        }
+    }
+}
+
+/// Opens `url` in the harness's profile and drives the page until `process` exits.
+/// `Ok(())` means the CLI exited 0; the caller still checks the new status.
+pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
+    client: &T,
+    process: &mut P,
+    url: &str,
+    who: &Renewal<'_>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(), Failure> {
+    let start = client.now();
+    let deadline = start + LOGIN_TIMEOUT;
+    let unavailable = |e: String| {
+        Failure::new(format!(
+            "Vapor Browser is unavailable ({e}). Open it and try again."
+        ))
+    };
+    if who.require_profile {
+        let profiles = client
+            .list_connected_profiles(start + PAGE_TIMEOUT)
+            .map_err(unavailable)?;
+        if !profiles.iter().any(|p| p == who.profile) {
+            return Err(Failure::sign_in(format!(
+                "Vapor Browser has no {} profile signed in to Claude.",
+                who.profile
+            )));
+        }
+    }
+    let tab = client
+        .open_tab(url, who.profile, start + PAGE_TIMEOUT)
+        .map_err(unavailable)?;
+    let _tab = TabGuard::new(client, tab.clone());
+    // Dropped before the tab guard: the window hides, then the tab closes.
+    let mut shown = Shown {
+        client,
+        tab: &tab,
+        on: false,
+    };
+    let mut sign_in_shown = false;
+    let mut authorize_since: Option<Instant> = None;
+    let mut clicked_at: Option<Instant> = None;
+    let mut known = false;
+    loop {
+        if let Some(success) = process.try_wait() {
+            return if success {
+                Ok(())
+            } else {
+                Err(Failure::new(
+                    "Claude Code exited before the sign-in finished.",
+                ))
+            };
+        }
+        let now = client.now();
+        if now >= deadline {
+            return Err(Failure::new(
+                "The sign-in did not finish within 10 minutes.",
+            ));
+        }
+        if let Some(at) = clicked_at {
+            if now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT {
+                return Err(Failure::new(
+                    "Claude Code did not finish the sign-in after Authorize.",
+                ));
+            }
+            client.sleep(PAGE_POLL);
+            continue;
+        }
+        let page = client
+            .eval_js(&tab, PAGE_INSPECTION_JS, deadline)
+            .ok()
+            .and_then(|v| serde_json::from_str::<PageObservation>(v.as_str()?).ok());
+        let state = page
+            .as_ref()
+            .map_or(PageState::Loading, |p| classify(p, who.email));
+        match state {
+            PageState::Done => known = true,
+            PageState::WrongAccount => return Err(Failure::sign_in(WRONG_ACCOUNT)),
+            PageState::Refused(reason) => return Err(Failure::new(reason)),
+            PageState::SignIn => {
+                known = true;
+                authorize_since = None;
+                if !sign_in_shown {
+                    client
+                        .show_window(&tab, true, Some(&sign_in_message(who.email)), deadline)
+                        .map_err(unavailable)?;
+                    sign_in_shown = true;
+                    shown.on = true;
+                    progress(Progress::NeedsSignIn);
+                }
+            }
+            PageState::Authorize { enabled } => {
+                known = true;
+                if !shown.on {
+                    client
+                        .show_window(&tab, true, Some(&renew_message(who.label)), deadline)
+                        .map_err(unavailable)?;
+                    shown.on = true;
+                }
+                let since = *authorize_since.get_or_insert(now);
+                if enabled {
+                    // Recorded before the click: one CLI login is never authorized twice.
+                    clicked_at = Some(now);
+                    let clicked = client
+                        .eval_js(&tab, &authorize_click_js(who.email), deadline)
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    if !clicked {
+                        return Err(Failure::new(
+                            "Vapor did not click Authorize because the page changed.",
+                        ));
+                    }
+                } else if now.saturating_duration_since(since) >= ENABLE_TIMEOUT {
+                    return Err(Failure::new(
+                        "The Authorize button did not become available.",
+                    ));
+                }
+            }
+            PageState::Loading => {
+                if !known && now.saturating_duration_since(start) >= PAGE_TIMEOUT {
+                    return Err(Failure::new("The Claude sign-in page did not load."));
+                }
+            }
+        }
+        client.sleep(PAGE_POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+
+    const EMAIL: &str = "builder@example.org";
+
+    fn authorize(email: &str, disabled: bool) -> PageObservation {
+        PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: AUTHORIZE_PATH.into(),
+            logged_in_as: vec![email.into()],
+            is_login_page: false,
+            is_challenge_page: false,
+            buttons: vec![
+                PageButton {
+                    text: "Authorize".into(),
+                    disabled,
+                },
+                PageButton {
+                    text: "Decline".into(),
+                    disabled: false,
+                },
+                PageButton {
+                    text: "Switch account".into(),
+                    disabled: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn expiry_is_read_only_from_a_signed_in_status() {
+        let status = json!({"loggedIn": true, "loginExpiresAt": "2026-12-12T08:34:15.921Z"});
+        assert_eq!(expires_at(&status), Some(1_797_064_455));
+        assert_eq!(
+            expires_at(&json!({"loggedIn": false, "loginExpiresAt": "2026-12-12T08:34:15Z"})),
+            None
+        );
+        assert_eq!(expires_at(&json!({"loggedIn": true})), None);
+        assert_eq!(
+            expires_at(&json!({"loggedIn": true, "loginExpiresAt": "soon"})),
+            None
+        );
+        assert_eq!(remaining(1_000 + 2 * 86_400 + 5, 1_000), "2d");
+        assert_eq!(remaining(1_000 + 5 * 3_600, 1_000), "5h");
+        assert_eq!(remaining(1_000 + 61, 1_000), "2m");
+        assert_eq!(remaining(1_000, 2_000), "expired");
+    }
+
+    #[test]
+    fn a_renewal_counts_only_for_the_same_account_with_a_later_expiry() {
+        let before = Signer::from_status(&json!({
+            "loggedIn": true, "email": "Builder@Example.org", "orgId": "org-1",
+            "loginExpiresAt": "2026-12-12T08:34:15Z"
+        }))
+        .unwrap();
+        assert_eq!(before.email, EMAIL);
+        let after = |email: &str, org: &str, at: &str| json!({"loggedIn": true, "email": email, "orgId": org, "loginExpiresAt": at});
+        assert_eq!(
+            before.renewed_by(Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z"))),
+            Ok(1_799_483_655)
+        );
+        for wrong in [
+            after("other@example.org", "org-1", "2027-01-09T08:34:15Z"),
+            after(EMAIL, "org-2", "2027-01-09T08:34:15Z"),
+            after(EMAIL, "org-1", "2026-12-12T08:34:15Z"),
+            json!({"loggedIn": false}),
+        ] {
+            assert!(before.renewed_by(Some(&wrong)).is_err(), "{wrong}");
+        }
+        assert!(before.renewed_by(None).is_err());
+        assert!(Signer::from_status(&json!({"loggedIn": true, "email": "no-at"})).is_none());
+    }
+
+    #[test]
+    fn only_the_expected_accounts_enabled_authorize_button_is_clickable() {
+        assert_eq!(
+            classify(&authorize(EMAIL, false), "BUILDER@example.org"),
+            PageState::Authorize { enabled: true }
+        );
+        assert_eq!(
+            classify(&authorize(EMAIL, true), EMAIL),
+            PageState::Authorize { enabled: false }
+        );
+        assert_eq!(
+            classify(&authorize("someone@example.org", false), EMAIL),
+            PageState::WrongAccount
+        );
+        let mut two = authorize(EMAIL, false);
+        two.logged_in_as.push("someone@example.org".into());
+        assert!(matches!(classify(&two, EMAIL), PageState::Refused(_)));
+        let mut doubled = authorize(EMAIL, false);
+        doubled.buttons.push(PageButton {
+            text: " authorize ".into(),
+            disabled: false,
+        });
+        assert!(matches!(classify(&doubled, EMAIL), PageState::Refused(_)));
+        let mut none = authorize(EMAIL, false);
+        none.buttons.retain(|b| b.text != "Authorize");
+        assert_eq!(
+            classify(&none, EMAIL),
+            PageState::Authorize { enabled: false }
+        );
+        let mut elsewhere = authorize(EMAIL, false);
+        elsewhere.origin = "https://claude.ai.example.org".into();
+        assert_eq!(classify(&elsewhere, EMAIL), PageState::Loading);
+        let mut other_path = authorize(EMAIL, false);
+        other_path.path = "/oauth/authorize/extra".into();
+        assert_eq!(classify(&other_path, EMAIL), PageState::Loading);
+        let login = PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: "/login".into(),
+            is_login_page: true,
+            ..PageObservation::default()
+        };
+        assert_eq!(classify(&login, EMAIL), PageState::SignIn);
+        let done = PageObservation {
+            origin: SUCCESS_ORIGIN.into(),
+            path: SUCCESS_PATH.into(),
+            ..PageObservation::default()
+        };
+        assert_eq!(classify(&done, EMAIL), PageState::Done);
+        let challenge = PageObservation {
+            is_challenge_page: true,
+            ..authorize(EMAIL, false)
+        };
+        assert!(matches!(classify(&challenge, EMAIL), PageState::Refused(_)));
+    }
+
+    #[test]
+    fn the_click_expression_repeats_every_guard_in_the_page() {
+        let js = authorize_click_js("Builder@Example.org");
+        for needle in [
+            "location.origin !== 'https://claude.ai'",
+            "'/oauth/authorize'",
+            "\"builder@example.org\"",
+            "emails.size !== 1",
+            "matches.length !== 1",
+            "aria-disabled",
+            "\"decline\"",
+            "\"switch\"",
+            "el.click()",
+        ] {
+            assert!(js.contains(needle), "{needle}");
+        }
+        assert!(!PAGE_INSPECTION_JS.contains("location.href"));
+        assert!(!PAGE_INSPECTION_JS.contains("location.search"));
+    }
+
+    /// A page that walks through `pages` one inspection at a time and stays on the
+    /// last, with virtual time.
+    struct MockBrowser {
+        now: Cell<Instant>,
+        profiles: Vec<String>,
+        pages: RefCell<Vec<PageObservation>>,
+        clicks: Cell<usize>,
+        shown: RefCell<Vec<(bool, Option<String>)>>,
+        opened: Cell<usize>,
+        closed: Cell<usize>,
+    }
+
+    impl MockBrowser {
+        fn new(pages: Vec<PageObservation>) -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+                profiles: vec!["claude:work".into()],
+                pages: RefCell::new(pages),
+                clicks: Cell::new(0),
+                shown: RefCell::default(),
+                opened: Cell::new(0),
+                closed: Cell::new(0),
+            }
+        }
+    }
+
+    impl BrowserTransport for MockBrowser {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn sleep(&self, duration: Duration) {
+            self.now.set(self.now.get() + duration);
+        }
+        fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
+            Ok(self.profiles.clone())
+        }
+        fn open_tab(&self, url: &str, profile: &str, _: Instant) -> Result<String, String> {
+            assert_eq!(profile, "claude:work");
+            assert!(url.starts_with("https://claude.com/"));
+            self.opened.set(self.opened.get() + 1);
+            Ok("tab-1".into())
+        }
+        fn eval_js(&self, _: &str, expression: &str, _: Instant) -> Result<Value, String> {
+            if expression.contains("el.click()") {
+                let pages = self.pages.borrow();
+                let page = pages.first().unwrap();
+                let ok = classify(page, EMAIL) == PageState::Authorize { enabled: true };
+                if ok {
+                    self.clicks.set(self.clicks.get() + 1);
+                }
+                return Ok(Value::Bool(ok));
+            }
+            let mut pages = self.pages.borrow_mut();
+            let page = if pages.len() > 1 {
+                pages.remove(0)
+            } else {
+                pages[0].clone()
+            };
+            Ok(Value::String(serde_json::to_string(&page).unwrap()))
+        }
+        fn close_tab(&self, _: &str) {
+            self.closed.set(self.closed.get() + 1);
+        }
+        fn show_window(
+            &self,
+            _: &str,
+            visible: bool,
+            message: Option<&str>,
+            _: Instant,
+        ) -> Result<(), String> {
+            self.shown
+                .borrow_mut()
+                .push((visible, message.map(str::to_owned)));
+            Ok(())
+        }
+    }
+
+    /// Exits 0 once the browser has clicked, or never.
+    struct MockLogin<'a> {
+        browser: &'a MockBrowser,
+        exits_after_click: bool,
+    }
+
+    impl LoginProcess for MockLogin<'_> {
+        fn try_wait(&mut self) -> Option<bool> {
+            (self.exits_after_click && self.browser.clicks.get() > 0).then_some(true)
+        }
+    }
+
+    fn who(require_profile: bool) -> Renewal<'static> {
+        Renewal {
+            profile: "claude:work",
+            label: "Work",
+            email: EMAIL,
+            require_profile,
+        }
+    }
+
+    const URL: &str = "https://claude.com/cai/oauth/authorize?fixture=1";
+
+    #[test]
+    fn an_enabled_authorize_button_is_clicked_once_and_the_window_hidden() {
+        let loading = PageObservation::default();
+        let browser = MockBrowser::new(vec![
+            loading,
+            authorize(EMAIL, true),
+            authorize(EMAIL, false),
+        ]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let mut reported = Vec::new();
+        let result = drive(&browser, &mut login, URL, &who(true), &mut |p| {
+            reported.push(p)
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(browser.clicks.get(), 1);
+        assert_eq!(browser.opened.get(), 1);
+        assert_eq!(browser.closed.get(), 1);
+        assert_eq!(
+            *browser.shown.borrow(),
+            vec![
+                (
+                    true,
+                    Some("Renewing the Claude Code sign-in for Work.".into())
+                ),
+                (false, None)
+            ]
+        );
+        assert!(reported.is_empty());
+    }
+
+    #[test]
+    fn a_button_that_never_enables_falls_back_without_a_click() {
+        let browser = MockBrowser::new(vec![authorize(EMAIL, true)]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        assert_eq!(
+            result,
+            Err(Failure::new(
+                "The Authorize button did not become available."
+            ))
+        );
+        assert_eq!(browser.clicks.get(), 0);
+        assert_eq!(browser.closed.get(), 1);
+        assert_eq!(
+            browser.shown.borrow().last(),
+            Some(&(false, None)),
+            "the window hides when the renewal stops"
+        );
+    }
+
+    // Regression: a profile signed in to another account must never be authorized for
+    // this harness, and the window is not brought forward for it.
+    #[test]
+    fn a_different_account_aborts_without_showing_or_clicking() {
+        let browser = MockBrowser::new(vec![authorize("someone@example.org", false)]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        assert_eq!(result, Err(Failure::sign_in(WRONG_ACCOUNT)));
+        assert_eq!(browser.clicks.get(), 0);
+        assert!(browser.shown.borrow().is_empty());
+        assert_eq!(browser.closed.get(), 1);
+    }
+
+    #[test]
+    fn a_sign_in_page_shows_the_window_and_reports_it() {
+        let login_page = PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: "/login".into(),
+            is_login_page: true,
+            ..PageObservation::default()
+        };
+        let browser = MockBrowser::new(vec![
+            login_page.clone(),
+            login_page,
+            authorize(EMAIL, false),
+        ]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let mut reported = Vec::new();
+        let result = drive(&browser, &mut login, URL, &who(false), &mut |p| {
+            reported.push(p)
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(reported, vec![Progress::NeedsSignIn]);
+        assert_eq!(
+            browser.shown.borrow()[0],
+            (
+                true,
+                Some("Sign in to Claude as builder@example.org, then click Authorize.".into())
+            )
+        );
+        assert_eq!(browser.clicks.get(), 1);
+    }
+
+    #[test]
+    fn an_automatic_renewal_needs_an_existing_profile() {
+        let mut browser = MockBrowser::new(vec![authorize(EMAIL, false)]);
+        browser.profiles.clear();
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        assert!(result.unwrap_err().sign_in);
+        assert_eq!(browser.opened.get(), 0);
+    }
+
+    #[test]
+    fn a_login_that_never_exits_after_the_click_times_out_after_one_click() {
+        let browser = MockBrowser::new(vec![authorize(EMAIL, false)]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: false,
+        };
+        let result = drive(&browser, &mut login, URL, &who(true), &mut |_| {});
+        assert!(result.is_err());
+        assert_eq!(browser.clicks.get(), 1);
+    }
+
+    #[test]
+    fn the_cli_login_hands_its_url_to_a_private_file_and_cleans_up() {
+        let fixture = std::env::temp_dir().join(format!(
+            "vapor-claude-login-fixture-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&fixture).unwrap();
+        let bin = fixture.join("claude");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+[ "$1 $2 $3 $4" = "auth login --claudeai --email" ] || exit 9
+[ -n "$CLAUDE_CONFIG_DIR" ] || exit 8
+mode=$(ls -ld "$(dirname "$BROWSER")" | cut -c1-10)
+[ "$mode" = "drwx------" ] || exit 7
+"$BROWSER" "https://claude.com/cai/oauth/authorize?state=fixture&email=$5"
+exit 0
+"#,
+            0o700,
+        );
+        let mut login = CliLogin::start(bin.to_str().unwrap(), &fixture, EMAIL).unwrap();
+        let dir = login.dir.clone();
+        let url = login.wait_for_url().unwrap();
+        assert_eq!(
+            url,
+            format!("https://claude.com/cai/oauth/authorize?state=fixture&email={EMAIL}")
+        );
+        assert!(
+            !dir.join("url").exists(),
+            "the URL file is deleted once read"
+        );
+        let mut exited = None;
+        for _ in 0..2_000 {
+            exited = login.try_wait();
+            if exited.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(exited, Some(true));
+        drop(login);
+        assert!(!dir.exists(), "the private folder is removed");
+        let _ = fs::remove_dir_all(&fixture);
+    }
+}
