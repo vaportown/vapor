@@ -10,6 +10,7 @@ pub mod naming;
 pub mod ranking;
 pub mod rotation;
 pub mod routing_config;
+pub mod settings;
 
 pub use contracts::*;
 pub use dispatch::{
