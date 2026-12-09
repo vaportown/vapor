@@ -1,5 +1,5 @@
 //! One row of the list of missions and sessions: its shape, its state word, its state
-//! sentence, and its needs-you count.
+//! sentence, and how many things in it wait on the person.
 //!
 //! Every surface (the daemon's list, the terminal interface, and the app core for the
 //! Mac and the phone) shows a mission's state with one word from [`RowState`] and one
@@ -7,12 +7,13 @@
 //! either is computed. It is pure: no store, no clock, no environment, and no locale. The
 //! caller passes the mission's records as [`MissionRowInput`] and the time as [`Clock`].
 //!
-//! Every word the sentence can contain is in one table, [`say`], so wording changes in
-//! one place.
+//! The sentence repeats only text the caller marks display-safe (see
+//! [`DecisionInput::text`], [`Outcome`]). Every word it adds is in one table, [`say`],
+//! so wording changes in one place.
 
 use serde::{Deserialize, Serialize};
 use vapor_proto::missions::MissionStatus;
-use vapor_proto::{AttentionKind, TaskState};
+use vapor_proto::{AttentionKind, LandingPhase, TaskRecord, TaskState};
 
 /// The longest state sentence, in characters (Unicode scalar values), as the activity
 /// line counts them. Surfaces fit it to their width; this bounds what they receive.
@@ -56,7 +57,7 @@ impl Phase {
     ];
 }
 
-/// Why a session's turn is stopped. Today's attention kinds map onto the first six (see
+/// Why a session's turn is stopped. Today's attention kinds map onto five of these (see
 /// [`From<AttentionKind>`](#impl-From<AttentionKind>-for-PauseKind)); the rest have no
 /// producer yet. A kind this build does not know reads as [`PauseKind::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -94,9 +95,9 @@ impl PauseKind {
     ];
 
     /// Whether this pause waits on the person. An interrupted turn waits on a prompt the
-    /// person may never send, a fuel stop on its mission, agents and lanes on themselves,
-    /// and a lost process on nothing; an unknown kind is not assumed to need anyone (its
-    /// needs-you record, if one was opened, raises the row on its own).
+    /// person may never send, a fuel stop on its mission, lanes on themselves, and a lost
+    /// process on its Decision (which, once open, counts on its own); an unknown kind is
+    /// not assumed to need anyone.
     #[must_use]
     pub const fn needs_person(self) -> bool {
         matches!(
@@ -134,7 +135,7 @@ pub enum ChildActivity {
         phase: Option<Phase>,
     },
     Paused {
-        kind: PauseKind,
+        pause: PauseKind,
     },
     Ready,
     Ended,
@@ -143,29 +144,43 @@ pub enum ChildActivity {
 }
 
 impl ChildActivity {
-    /// The activity a session record of today's wire shows: its state, and its attention
-    /// while it waits on a person. Attention on an ended session is ignored, as the
-    /// session list does.
+    /// The activity a session record of today's wire shows, matching today's session
+    /// list: attention on a live session waits on the person; a ready session whose pull
+    /// request is still landing (checks running, a check failed, or the merge queued) is
+    /// working; an exited or failed one has ended (its [`Outcome::from_task`] tells which).
     #[must_use]
-    pub fn from_task(state: TaskState, attention: Option<AttentionKind>) -> Self {
-        match (state, attention) {
+    pub fn from_task(task: &TaskRecord) -> Self {
+        match (task.state, task.attention.as_ref()) {
             (TaskState::Exited | TaskState::Failed, _) => Self::Ended,
-            (_, Some(kind)) => Self::Paused { kind: kind.into() },
+            (_, Some(attention)) => Self::Paused {
+                pause: attention.kind.into(),
+            },
             (TaskState::Launching | TaskState::Working | TaskState::Waiting, None) => {
                 Self::Working { phase: None }
             }
+            (TaskState::Idle, None) if lands(task) => Self::Working { phase: None },
             (TaskState::Idle, None) => Self::Ready,
         }
     }
 }
 
-/// One session record whose stay in the mission is open. A conversation that was resumed
-/// or restarted can have several records, each passed here; a session that moved out,
-/// or whose record was removed, is not passed and counts only in
+fn lands(task: &TaskRecord) -> bool {
+    task.landing().is_some_and(|landing| {
+        matches!(
+            landing.phase,
+            LandingPhase::Checking | LandingPhase::Failed | LandingPhase::Merging
+        )
+    })
+}
+
+/// One session record of the mission whose stay is open. A conversation that was resumed
+/// or restarted can have several records; pass the older ones with `retired` set (or
+/// leave them out): a retired record never drives the row. A session that moved out, or
+/// whose record was removed, is not passed and counts only in
 /// [`MissionRowInput::children_ever`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildInput {
-    /// The session's id, as needs-you records name it.
+    /// The session's id, as Decisions name it.
     pub session: String,
     #[serde(flatten)]
     pub activity: ChildActivity,
@@ -173,12 +188,62 @@ pub struct ChildInput {
     /// not read.
     #[serde(default)]
     pub queued: bool,
+    /// A newer record continues this conversation.
+    #[serde(default)]
+    pub retired: bool,
 }
 
 impl ChildInput {
-    /// Started and not ended: what "open" means for the row.
+    /// Started, not ended, and not retired: what "open" means for the row.
     fn open(&self) -> bool {
-        !self.queued && self.activity != ChildActivity::Ended
+        !self.retired && !self.queued && self.activity != ChildActivity::Ended
+    }
+
+    fn live(&self) -> bool {
+        !self.retired
+    }
+
+    fn pause(&self) -> Option<PauseKind> {
+        match self.activity {
+            ChildActivity::Paused { pause } if self.open() => Some(pause),
+            _ => None,
+        }
+    }
+
+    fn working(&self) -> bool {
+        self.open()
+            && matches!(
+                self.activity,
+                ChildActivity::Working { .. } | ChildActivity::Unknown
+            )
+    }
+
+    fn ready(&self) -> bool {
+        self.open() && self.activity == ChildActivity::Ready
+    }
+}
+
+/// A child mission, as its own row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChildMissionInput {
+    pub state: RowState,
+    pub waiting_on_you: u32,
+}
+
+impl ChildMissionInput {
+    /// Its count, read as at least one when its word is needs you, so the parent's word
+    /// and count agree even when the two disagree in the input.
+    fn waiting(self) -> u32 {
+        if self.state == RowState::NeedsYou {
+            self.waiting_on_you.max(1)
+        } else {
+            self.waiting_on_you
+        }
+    }
+
+    /// Something in it is under way: not ended, idle, or waiting for a time.
+    fn open(self) -> bool {
+        self.state > RowState::Waiting
     }
 }
 
@@ -221,7 +286,37 @@ pub enum PauseReason {
     Other,
 }
 
-/// What a needs-you record is about.
+/// How an ended row ended. The texts are display-safe: a reason the caller already
+/// reduced (as today's request headline is), and the destination's title.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    Finished,
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The person stopped it.
+    Stopped,
+    /// Its session moved to the mission titled `to`.
+    Moved {
+        to: String,
+    },
+}
+
+impl Outcome {
+    /// How a session record of today's wire ended, if it has.
+    #[must_use]
+    pub fn from_task(task: &TaskRecord) -> Option<Self> {
+        match task.state {
+            TaskState::Exited => Some(Self::Finished),
+            TaskState::Failed => Some(Self::Failed { reason: None }),
+            _ => None,
+        }
+    }
+}
+
+/// What a Decision is about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordSubject {
@@ -255,14 +350,18 @@ pub enum DecisionStage {
 
 /// One Decision about the mission or one of its sessions, of any kind. The row counts
 /// it when it is open and has reached the person: the stage decides, never the kind.
-/// Until Decisions exist, an open notification of kind `needs_you` is passed as
-/// `open` at the `person` stage; passive follow-ups are not passed.
+/// Until Decisions exist, an open notification of kind `needs_you` is passed as `open`
+/// at the `person` stage; passive follow-ups are not passed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionInput {
     pub subject: RecordSubject,
     pub state: DecisionState,
     pub stage: DecisionStage,
-    /// Its short text ("publish 1.8.1?"); shown when it is the only one counted.
+    /// Display-safe text, shown when this is the only thing waiting on the person: the
+    /// Decision's kind label and subject ("Approve: publish 1.8.1?"), or a headline the
+    /// caller already reduced as today's request headline is. Never a raw question,
+    /// command, or transcript text. Control and bidirectional format characters are
+    /// removed here; nothing else is redacted here.
     pub text: String,
 }
 
@@ -301,7 +400,7 @@ pub struct MissionRowInput {
     /// second child.
     pub children_ever: u32,
     #[serde(default)]
-    pub child_missions: u32,
+    pub child_missions: Vec<ChildMissionInput>,
     #[serde(default)]
     pub children: Vec<ChildInput>,
     /// A rule, program, or manager of the mission is deciding.
@@ -309,21 +408,26 @@ pub struct MissionRowInput {
     pub deciding: bool,
     #[serde(default)]
     pub decisions: Vec<DecisionInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_due: Option<NextDue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_work_secs: Option<u64>,
     /// Starts the mission planned that wait for a slot under its parallel limit and have
     /// no session record yet.
     #[serde(default)]
     pub starts_waiting: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<NextDue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_work_secs: Option<u64>,
     /// The mission's limit on sessions running at once, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<u32>,
+    /// How it ended, shown on an ended row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
 }
 
-/// The moment a sentence is written for, and the person's offset from UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The moment a sentence is written for, and the person's offset from UTC at that
+/// moment. Every time in the sentence uses that one offset, so a time across a
+/// daylight-saving change is shown an hour off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Clock {
     pub now_secs: u64,
     pub utc_offset_secs: i32,
@@ -341,8 +445,9 @@ pub enum Shape {
     Mission,
 }
 
-/// The one word a row shows. Declared from lowest to highest precedence, so the greater
-/// of two states is the one shown.
+/// The one word a row shows: a closed list of eight, so a reader that meets another
+/// word fails instead of guessing. Declared from lowest to highest precedence, so the
+/// greater of two states is the one shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowState {
@@ -382,7 +487,9 @@ pub struct MissionRow {
     pub shape: Shape,
     pub state: RowState,
     pub sentence: String,
-    pub needs_you: u32,
+    /// How many things in the row wait on the person; above 0 exactly when the state is
+    /// `needs_you`.
+    pub waiting_on_you: u32,
     pub title: String,
     /// Absent on a session-shaped row, which shows no mission name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,7 +501,7 @@ pub struct MissionRow {
 // ---------------------------------------------------------------------------
 
 /// The row for `input` at `clock`.
-// spec[verify mission.status.needs-you-first]
+// spec[impl mission.status.needs-you-first]
 #[must_use]
 pub fn row(input: &MissionRowInput, clock: Clock) -> MissionRow {
     let shape = shape(input);
@@ -402,7 +509,7 @@ pub fn row(input: &MissionRowInput, clock: Clock) -> MissionRow {
         shape,
         state: state(input),
         sentence: sentence(input, clock),
-        needs_you: needs_you(input),
+        waiting_on_you: waiting_on_you(input),
         title: input.title.clone(),
         name: match shape {
             Shape::Session => None,
@@ -411,159 +518,219 @@ pub fn row(input: &MissionRowInput, clock: Clock) -> MissionRow {
     }
 }
 
-/// An ephemeral mission that has had one session and has no child mission is drawn as
-/// that session; any other is drawn as a mission. Shape follows history, never state: a
-/// mission that lost one of two sessions stays a mission.
+/// A mission that is not kept, has had at most one conversation, and has no child
+/// mission is drawn as that session; any other is drawn as a mission. Shape follows
+/// history, never state: a mission that lost one of two conversations stays a mission.
 #[must_use]
 pub fn shape(input: &MissionRowInput) -> Shape {
-    if !input.kept && input.children_ever <= 1 && input.child_missions == 0 {
+    if !input.kept && input.children_ever <= 1 && input.child_missions.is_empty() {
         Shape::Session
     } else {
         Shape::Mission
     }
 }
 
-/// The open Decisions that reached the person, about the mission or about a session
-/// whose stay is open in it. A Decision about a session that left the mission, one still
-/// at an earlier stage, and one answered, expired, or withdrawn are not counted.
+/// Whether the row has ended: the mission's status is ended, or a session-shaped row's
+/// session has ended and nothing waits to start. Ended absorbs: nothing on an ended row,
+/// not even a Decision opened late, makes it need you, as today's session line ignores
+/// attention on an ended session.
 #[must_use]
-pub fn needs_you(input: &MissionRowInput) -> u32 {
-    u32::try_from(counted_records(input).count()).unwrap_or(u32::MAX)
+pub fn ended(input: &MissionRowInput) -> bool {
+    if input.status == Lifecycle::Ended {
+        return true;
+    }
+    let mut live = input.children.iter().filter(|c| c.live()).peekable();
+    shape(input) == Shape::Session
+        && live.peek().is_some()
+        && live.all(|c| !c.queued && c.activity == ChildActivity::Ended)
+        && input.starts_waiting == 0
 }
 
-fn counted_records(input: &MissionRowInput) -> impl Iterator<Item = &DecisionInput> {
-    input.decisions.iter().filter(|record| {
-        record.waits_on_person()
-            && match &record.subject {
+/// Decisions that count: open, at the person stage, about the mission or about a live
+/// session of it that has not ended.
+fn counted_decisions(input: &MissionRowInput) -> impl Iterator<Item = &DecisionInput> {
+    input.decisions.iter().filter(|d| {
+        d.waits_on_person()
+            && match &d.subject {
                 RecordSubject::Mission => true,
-                RecordSubject::Session { id } => input.children.iter().any(|c| &c.session == id),
+                RecordSubject::Session { id } => input
+                    .children
+                    .iter()
+                    .any(|c| c.live() && c.activity != ChildActivity::Ended && &c.session == id),
             }
     })
 }
 
-/// Pending dispatches and planned starts waiting for a slot.
-fn queued(input: &MissionRowInput) -> usize {
+/// Open sessions paused for a reason that needs the person and with no counted Decision
+/// of their own yet.
+fn uncovered_pauses(input: &MissionRowInput) -> impl Iterator<Item = (&ChildInput, PauseKind)> {
+    input.children.iter().filter_map(move |c| {
+        let pause = c.pause().filter(|p| p.needs_person())?;
+        let covered = counted_decisions(input)
+            .any(|d| matches!(&d.subject, RecordSubject::Session { id } if *id == c.session));
+        (!covered).then_some((c, pause))
+    })
+}
+
+/// How many things wait on the person: open Decisions at the person stage, sessions
+/// paused for the person with no Decision yet, and what child missions count. Zero on
+/// an ended row.
+#[must_use]
+pub fn waiting_on_you(input: &MissionRowInput) -> u32 {
+    if ended(input) {
+        return 0;
+    }
+    let own = counted_decisions(input).count() + uncovered_pauses(input).count();
+    input
+        .child_missions
+        .iter()
+        .fold(u32::try_from(own).unwrap_or(u32::MAX), |sum, m| {
+            sum.saturating_add(m.waiting())
+        })
+}
+
+fn queued_count(input: &MissionRowInput) -> usize {
     let starts = usize::try_from(input.starts_waiting).unwrap_or(usize::MAX);
     input
         .children
         .iter()
-        .filter(|c| c.queued)
+        .filter(|c| c.live() && c.queued)
         .count()
         .saturating_add(starts)
 }
 
-fn open_children(input: &MissionRowInput) -> impl Iterator<Item = &ChildInput> {
-    input.children.iter().filter(|c| c.open())
-}
-
-fn paused_kind(child: &ChildInput) -> Option<PauseKind> {
-    match child.activity {
-        ChildActivity::Paused { kind } => Some(kind),
-        _ => None,
+/// The row's one word. Ended when the row has ended (see [`ended`]); otherwise needs you
+/// whenever something waits on the person. A
+/// session-shaped row otherwise shows its session's own activity, which only the
+/// mission's end changes. A mission-shaped row takes the highest of: working (a session
+/// working, a handler deciding, or the mission ending), paused, queued (only when
+/// nothing else is open), ready, and for a kept mission waiting or idle; else ended.
+/// Child missions contribute their own state by the same precedence.
+#[must_use]
+pub fn state(input: &MissionRowInput) -> RowState {
+    if ended(input) {
+        return RowState::Ended;
+    }
+    if waiting_on_you(input) > 0 {
+        return RowState::NeedsYou;
+    }
+    match shape(input) {
+        Shape::Session => session_state(input),
+        Shape::Mission => mission_state(input),
     }
 }
 
-fn is_working(child: &ChildInput) -> bool {
-    matches!(
-        child.activity,
-        ChildActivity::Working { .. } | ChildActivity::Unknown
-    )
+fn session_state(input: &MissionRowInput) -> RowState {
+    if input.status == Lifecycle::Ended {
+        return RowState::Ended;
+    }
+    let live = || input.children.iter().filter(|c| c.live());
+    if live().any(ChildInput::working) {
+        RowState::Working
+    } else if live().any(|c| c.pause().is_some()) {
+        RowState::Paused
+    } else if queued_count(input) > 0 {
+        RowState::Queued
+    } else if live().any(ChildInput::ready) {
+        RowState::Ready
+    } else if live().any(|c| c.activity == ChildActivity::Ended) {
+        RowState::Ended
+    } else {
+        RowState::Idle
+    }
 }
 
-/// The row's one word, by precedence: needs you, working, paused, queued, ready,
-/// waiting, idle, ended. An unknown activity counts as working and never as needs you.
-#[must_use]
-pub fn state(input: &MissionRowInput) -> RowState {
-    if needs_you(input) > 0
-        || open_children(input).any(|c| paused_kind(c).is_some_and(PauseKind::needs_person))
-    {
-        RowState::NeedsYou
-    } else if input.deciding
+fn mission_state(input: &MissionRowInput) -> RowState {
+    let own = if input.deciding
         || input.status == Lifecycle::Ending
-        || open_children(input).any(is_working)
+        || input.children.iter().any(ChildInput::working)
     {
         RowState::Working
     } else if input.status == Lifecycle::Paused
-        || open_children(input).any(|c| paused_kind(c).is_some())
+        || input.children.iter().any(|c| c.pause().is_some())
     {
         RowState::Paused
-    } else if queued(input) > 0 {
-        RowState::Queued
-    } else if open_children(input).any(|c| c.activity == ChildActivity::Ready) {
+    } else if input.children.iter().any(ChildInput::ready) {
         RowState::Ready
-    } else if input.status != Lifecycle::Ended && shape(input) == Shape::Mission {
-        if input.next_due.is_some() {
-            RowState::Waiting
-        } else {
-            RowState::Idle
-        }
-    } else {
+    } else if queued_count(input) > 0 && !input.child_missions.iter().any(|m| m.open()) {
+        RowState::Queued
+    } else if input.status == Lifecycle::Ended || !input.kept {
         RowState::Ended
-    }
+    } else if input.next_due.is_some() {
+        RowState::Waiting
+    } else {
+        RowState::Idle
+    };
+    input
+        .child_missions
+        .iter()
+        .map(|m| m.state)
+        .fold(own, RowState::max)
 }
 
 /// The row's state sentence: at most [`SENTENCE_LIMIT`] characters, built only from
 /// `input` and `clock`, the same every time for the same arguments.
 #[must_use]
 pub fn sentence(input: &MissionRowInput, clock: Clock) -> String {
-    fit(&compose(input, clock))
+    fit(&clean(&compose(input, clock)))
+}
+
+fn count_where<T>(items: &[T], keep: impl Fn(&T) -> bool) -> usize {
+    items.iter().filter(|item| keep(item)).count()
 }
 
 fn compose(input: &MissionRowInput, clock: Clock) -> String {
     let shape = shape(input);
-    let open: Vec<&ChildInput> = open_children(input).collect();
+    let children = &input.children;
+    let missions = &input.child_missions;
     let answered = || {
-        let done = input
-            .children
-            .iter()
-            .filter(|c| {
-                !c.queued && matches!(c.activity, ChildActivity::Ready | ChildActivity::Ended)
-            })
-            .count();
+        let live: Vec<&ChildInput> = children.iter().filter(|c| c.live()).collect();
+        let done = count_where(&live, |c| {
+            !c.queued && matches!(c.activity, ChildActivity::Ready | ChildActivity::Ended)
+        });
         say(Words::Answered {
             done,
-            total: input.children.len(),
+            total: live.len(),
         })
     };
     match state(input) {
         RowState::NeedsYou => {
-            let records: Vec<&DecisionInput> = counted_records(input).collect();
-            match records.as_slice() {
-                [one] => say(Words::NeedsYouOn(&clean(&one.text))),
-                [] => {
-                    let kinds: Vec<PauseKind> = open
-                        .iter()
-                        .filter_map(|c| paused_kind(c))
-                        .filter(|k| k.needs_person())
-                        .collect();
-                    match kinds.as_slice() {
-                        [kind] => say(Words::Pause(*kind)),
-                        _ => say(Words::SessionsNeedYou(kinds.len())),
-                    }
-                }
-                many => say(Words::RecordsNeedYou(many.len())),
+            let decisions: Vec<&DecisionInput> = counted_decisions(input).collect();
+            let pauses: Vec<PauseKind> = uncovered_pauses(input).map(|(_, p)| p).collect();
+            match (
+                waiting_on_you(input),
+                decisions.as_slice(),
+                pauses.as_slice(),
+            ) {
+                (1, [one], []) => say(Words::NeedsYouOn(&one.text)),
+                (1, [], [pause]) => say(Words::Pause(*pause)),
+                (1, _, _) => say(Words::State(RowState::NeedsYou)),
+                (n, _, _) => say(Words::ThingsNeedYou(n)),
             }
         }
         RowState::Working => {
-            if input.status == Lifecycle::Ending {
-                return say(Words::Ending(open.len()));
+            if shape == Shape::Mission && input.status == Lifecycle::Ending {
+                return say(Words::Ending(count_where(children, ChildInput::open)));
             }
             if input.group {
                 return answered();
             }
-            let working: Vec<&&ChildInput> = open.iter().filter(|c| is_working(c)).collect();
+            let working: Vec<&ChildInput> = children.iter().filter(|c| c.working()).collect();
             match (shape, working.as_slice()) {
-                (_, []) => say(Words::Deciding),
-                (Shape::Session, [one]) => match one.activity {
+                (Shape::Session, [one, ..]) => match one.activity {
                     ChildActivity::Working { phase: Some(phase) } => say(Words::Phase(phase)),
                     ChildActivity::Unknown => say(Words::NoSignal),
                     _ => say(Words::State(RowState::Working)),
                 },
-                (_, many) => say(Words::SessionsWorking(many.len())),
+                (Shape::Mission, [_, ..]) => say(Words::SessionsWorking(working.len())),
+                _ => match count_where(missions, |m| m.state == RowState::Working) {
+                    0 => say(Words::Deciding),
+                    n => say(Words::MissionsWorking(n)),
+                },
             }
         }
         RowState::Paused => {
-            if input.status == Lifecycle::Paused {
+            if shape == Shape::Mission && input.status == Lifecycle::Paused {
                 return match input.pause_reason {
                     PauseReason::Person | PauseReason::Other => say(Words::State(RowState::Paused)),
                     PauseReason::Fuel { until_secs } => {
@@ -574,31 +741,33 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
                     }
                 };
             }
-            let kinds: Vec<PauseKind> = open.iter().filter_map(|c| paused_kind(c)).collect();
-            match kinds.as_slice() {
-                [kind] => say(Words::Pause(*kind)),
+            let pauses: Vec<PauseKind> = children.iter().filter_map(ChildInput::pause).collect();
+            match pauses.as_slice() {
+                [] => say(Words::MissionsPaused(count_where(missions, |m| {
+                    m.state == RowState::Paused
+                }))),
+                [pause] => say(Words::Pause(*pause)),
                 many => say(Words::SessionsPaused(many.len())),
             }
         }
-        RowState::Queued => {
-            let queued = queued(input);
-            let limit = match shape {
+        RowState::Queued => say(Words::Queued {
+            queued: queued_count(input),
+            limit: match shape {
                 Shape::Mission => input.max_parallel,
                 Shape::Session => None,
-            };
-            say(Words::Queued { queued, limit })
-        }
+            },
+        }),
         RowState::Ready => {
             if input.group {
                 return answered();
             }
-            let ready = open
-                .iter()
-                .filter(|c| c.activity == ChildActivity::Ready)
-                .count();
+            let ready = count_where(children, ChildInput::ready);
             match shape {
                 Shape::Session => say(Words::State(RowState::Ready)),
-                Shape::Mission => say(Words::SessionsReady(ready)),
+                Shape::Mission if ready > 0 => say(Words::SessionsReady(ready)),
+                Shape::Mission => say(Words::MissionsReady(count_where(missions, |m| {
+                    m.state == RowState::Ready
+                }))),
             }
         }
         RowState::Waiting => match input.next_due {
@@ -609,37 +778,121 @@ fn compose(input: &MissionRowInput, clock: Clock) -> String {
             Some(t) => say(Words::LastWork(&ago(t, clock))),
             None => say(Words::NoWork),
         },
-        RowState::Ended => say(Words::State(RowState::Ended)),
+        RowState::Ended => match &input.outcome {
+            Some(Outcome::Finished) => say(Words::Finished),
+            Some(Outcome::Failed { reason: None }) => say(Words::Failed),
+            Some(Outcome::Failed {
+                reason: Some(reason),
+            }) => say(Words::FailedBecause(reason)),
+            Some(Outcome::Stopped) => say(Words::Stopped),
+            Some(Outcome::Moved { to }) => say(Words::MovedTo(to)),
+            None => say(Words::State(RowState::Ended)),
+        },
     }
 }
 
-/// Control characters and runs of white space become one space; the ends are trimmed.
+/// Characters a sentence never carries: bidirectional controls and other invisible
+/// format characters. The zero-width joiner is kept; it belongs to emoji sequences.
+fn is_hidden_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Control and hidden format characters are removed, runs of white space become one
+/// space, and the ends are trimmed. Stops reading once past the limit.
 fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(4 * SENTENCE_LIMIT));
+    let mut out = String::with_capacity(text.len().min(4 * SENTENCE_LIMIT + 4));
+    let mut count = 0;
     let mut space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            space = !out.is_empty();
-        } else {
-            if space {
-                out.push(' ');
-                space = false;
-            }
-            out.push(ch);
+        if is_hidden_format(ch) {
+            continue;
         }
-        if out.chars().count() > SENTENCE_LIMIT {
+        if ch.is_whitespace() || ch.is_control() {
+            space = count > 0;
+            continue;
+        }
+        if space {
+            out.push(' ');
+            count += 1;
+            space = false;
+        }
+        out.push(ch);
+        count += 1;
+        if count > SENTENCE_LIMIT + 1 {
             break;
         }
     }
     out
 }
 
-/// Cuts `text` to [`SENTENCE_LIMIT`] characters, ending a cut one with `…`.
+/// A character that attaches to the one before it: a combining mark of the common
+/// blocks, a variation selector, an emoji skin-tone modifier, or a joiner. Marks of
+/// other scripts are not recognized (this crate carries no Unicode tables), so a cut can
+/// still fall before one of those.
+fn attaches(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{200D}'
+    )
+}
+
+fn regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+/// Cuts `text` to [`SENTENCE_LIMIT`] characters, ending a cut one with `…`. The cut
+/// backs off so it never leaves a joiner at the end, never separates a character from a
+/// mark that attaches to it, and never splits a flag's pair of regional indicators.
 fn fit(text: &str) -> String {
-    if text.chars().count() <= SENTENCE_LIMIT {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= SENTENCE_LIMIT {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(SENTENCE_LIMIT - 1).collect();
+    let mut keep = SENTENCE_LIMIT - 1;
+    loop {
+        if keep == 0 {
+            break;
+        }
+        let last = chars[keep - 1];
+        let next = chars[keep];
+        let split_flag = regional_indicator(last)
+            && regional_indicator(next)
+            && chars[..keep]
+                .iter()
+                .rev()
+                .take_while(|c| regional_indicator(**c))
+                .count()
+                % 2
+                == 1;
+        if attaches(next) || last == '\u{200D}' || split_flag {
+            keep -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut out: String = chars[..keep].iter().collect();
     out.truncate(out.trim_end().len());
     out.push(CUT_MARK);
     out
@@ -681,13 +934,19 @@ fn day_word(secs: u64, clock: Clock) -> String {
     }
 }
 
+fn day_time(secs: u64, clock: Clock) -> String {
+    say(Words::DayTime {
+        day: &day_word(secs, clock),
+        time: &hh_mm(local(secs, clock).1),
+    })
+}
+
 /// When a fuel stop ends: the bare time within a day, a day word with it beyond.
 fn until_time(secs: u64, clock: Clock) -> String {
-    let (_, of_day) = local(secs, clock);
     if i128::from(secs) - i128::from(clock.now_secs) < DAY_SECS {
-        hh_mm(of_day)
+        hh_mm(local(secs, clock).1)
     } else {
-        format!("{} {}", day_word(secs, clock), hh_mm(of_day))
+        day_time(secs, clock)
     }
 }
 
@@ -699,11 +958,7 @@ fn next_time(due: NextDue, clock: Clock) -> String {
             None => say(Words::Due),
         };
     }
-    let start = format!(
-        "{} {}",
-        day_word(due.at_secs, clock),
-        hh_mm(local(due.at_secs, clock).1)
-    );
+    let start = day_time(due.at_secs, clock);
     match end {
         Some(end) if i128::from(end) - i128::from(due.at_secs) < DAY_SECS => say(Words::Window {
             start: &start,
@@ -711,7 +966,7 @@ fn next_time(due: NextDue, clock: Clock) -> String {
         }),
         Some(end) => say(Words::WindowLong {
             start: &start,
-            end: &format!("{} {}", day_word(end, clock), hh_mm(local(end, clock).1)),
+            end: &day_time(end, clock),
         }),
         None => start,
     }
@@ -766,21 +1021,29 @@ enum Words<'a> {
     NoSignal,
     Deciding,
     NeedsYouOn(&'a str),
-    RecordsNeedYou(usize),
-    SessionsNeedYou(usize),
+    ThingsNeedYou(u32),
     SessionsWorking(usize),
+    MissionsWorking(usize),
     SessionsPaused(usize),
+    MissionsPaused(usize),
     SessionsReady(usize),
+    MissionsReady(usize),
     Answered { done: usize, total: usize },
     Queued { queued: usize, limit: Option<u32> },
     Ending(usize),
     Fuel,
     FuelUntil(&'a str),
+    Finished,
+    Failed,
+    FailedBecause(&'a str),
+    Stopped,
+    MovedTo(&'a str),
     Next(&'a str),
     Due,
     DueUntil(&'a str),
     Window { start: &'a str, end: &'a str },
     WindowLong { start: &'a str, end: &'a str },
+    DayTime { day: &'a str, time: &'a str },
     LastWork(&'a str),
     NoWork,
     UnderAMinute,
@@ -800,20 +1063,20 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn sessions(n: usize) -> String {
-    if n == 1 {
-        "1 session".to_owned()
-    } else {
-        format!("{n} sessions")
-    }
-}
-
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
     }
+}
+
+fn sessions(n: usize) -> String {
+    plural(n, "session", "sessions")
+}
+
+fn missions(n: usize) -> String {
+    plural(n, "mission", "missions")
 }
 
 /// The fixed words.
@@ -845,11 +1108,14 @@ fn say_static(words: Words<'_>) -> &'static str {
         Words::Pause(PauseKind::Budget) => "Out of fuel for this mission",
         Words::Pause(PauseKind::Lanes) => "Waiting on its agents",
         Words::Pause(PauseKind::Held) => "Held by Vapor",
-        Words::Pause(PauseKind::Lost) => "Process lost",
+        Words::Pause(PauseKind::Lost) => "Lost contact",
         Words::Pause(PauseKind::Other) => "Paused",
         Words::NoSignal => "No recent signal",
         Words::Deciding => "Deciding the next step",
         Words::Fuel => "Paused for fuel",
+        Words::Finished => "Finished",
+        Words::Failed => "Failed",
+        Words::Stopped => "Stopped by you",
         Words::Due => "due",
         Words::NoWork => "No work yet",
         Words::UnderAMinute => "under a minute ago",
@@ -865,16 +1131,18 @@ fn say_static(words: Words<'_>) -> &'static str {
 /// Every sentence a row can show.
 fn say(words: Words<'_>) -> String {
     match words {
-        Words::NeedsYouOn("") => say_static(Words::State(RowState::NeedsYou)).to_owned(),
+        Words::NeedsYouOn(text) if clean(text).is_empty() => {
+            say_static(Words::State(RowState::NeedsYou)).to_owned()
+        }
         Words::NeedsYouOn(text) => format!("Needs you: {text}"),
-        Words::RecordsNeedYou(n) => format!("{n} need you"),
-        Words::SessionsNeedYou(n) => format!("{} need you", sessions(n)),
+        Words::ThingsNeedYou(n) => format!("{n} need you"),
         Words::SessionsWorking(n) => format!("{} working", sessions(n)),
+        Words::MissionsWorking(n) => format!("{} working", missions(n)),
         Words::SessionsPaused(n) => format!("{} paused", sessions(n)),
+        Words::MissionsPaused(n) => format!("{} paused", missions(n)),
         Words::SessionsReady(n) => format!("{} ready", sessions(n)),
+        Words::MissionsReady(n) => format!("{} ready", missions(n)),
         Words::Answered { done, total } => format!("{done} of {total} answered"),
-        Words::Ending(0) => "Ending".to_owned(),
-        Words::Ending(n) => format!("Ending: stopping {}", sessions(n)),
         Words::Queued { queued, limit } => {
             let head = if queued <= 1 {
                 "Queued for a free slot".to_owned()
@@ -886,11 +1154,19 @@ fn say(words: Words<'_>) -> String {
                 None => head,
             }
         }
+        Words::Ending(0) => "Ending".to_owned(),
+        Words::Ending(n) => format!("Ending: stopping {}", sessions(n)),
         Words::FuelUntil(time) => format!("Paused for fuel until {time}"),
+        Words::FailedBecause(reason) if clean(reason).is_empty() => {
+            say_static(Words::Failed).to_owned()
+        }
+        Words::FailedBecause(reason) => format!("Failed: {reason}"),
+        Words::MovedTo(title) => format!("Moved to {title}"),
         Words::Next(when) => format!("Next: {when}"),
         Words::DueUntil(end) => format!("due until {end}"),
         Words::Window { start, end } => format!("{start}\u{2013}{end}"),
         Words::WindowLong { start, end } => format!("{start} to {end}"),
+        Words::DayTime { day, time } => format!("{day} {time}"),
         Words::LastWork(when) => format!("Last work {when}"),
         Words::MinutesAgo(n) => format!("{} ago", plural(n, "minute", "minutes")),
         Words::HoursAgo(n) => format!("{} ago", plural(n, "hour", "hours")),

@@ -20,6 +20,7 @@ fn child(id: &str, activity: ChildActivity) -> ChildInput {
         session: id.into(),
         activity,
         queued: false,
+        retired: false,
     }
 }
 
@@ -27,11 +28,11 @@ fn working() -> ChildActivity {
     ChildActivity::Working { phase: None }
 }
 
-fn paused(kind: PauseKind) -> ChildActivity {
-    ChildActivity::Paused { kind }
+fn paused(pause: PauseKind) -> ChildActivity {
+    ChildActivity::Paused { pause }
 }
 
-/// An ephemeral mission with one working session: drawn as that session.
+/// An ephemeral mission with one session: drawn as that session.
 fn session_shaped(activity: ChildActivity) -> MissionRowInput {
     MissionRowInput {
         status: Lifecycle::Active,
@@ -41,7 +42,7 @@ fn session_shaped(activity: ChildActivity) -> MissionRowInput {
         title: "Fix the release asset hash".into(),
         name: None,
         children_ever: 1,
-        child_missions: 0,
+        child_missions: Vec::new(),
         children: vec![child("task-1", activity)],
         deciding: false,
         decisions: Vec::new(),
@@ -49,6 +50,7 @@ fn session_shaped(activity: ChildActivity) -> MissionRowInput {
         next_due: None,
         last_work_secs: None,
         max_parallel: None,
+        outcome: None,
     }
 }
 
@@ -78,6 +80,10 @@ fn mission_record(text: &str) -> DecisionInput {
     decision(RecordSubject::Mission, text)
 }
 
+fn about(id: &str, text: &str) -> DecisionInput {
+    decision(RecordSubject::Session { id: id.into() }, text)
+}
+
 fn every_activity() -> Vec<ChildActivity> {
     let mut all = vec![working()];
     all.extend(Phase::ALL.map(|phase| ChildActivity::Working { phase: Some(phase) }));
@@ -94,11 +100,11 @@ fn every_activity() -> Vec<ChildActivity> {
 // Every activity, phase, and pause kind, for both shapes
 // ---------------------------------------------------------------------------
 
-fn expected_session(activity: ChildActivity) -> (RowState, &'static str) {
+fn expected_session(activity: ChildActivity) -> (RowState, &'static str, u32) {
     use ChildActivity as A;
     use PauseKind as K;
     match activity {
-        A::Working { phase: None } => (RowState::Working, "Working"),
+        A::Working { phase: None } => (RowState::Working, "Working", 0),
         A::Working { phase: Some(p) } => (
             RowState::Working,
             match p {
@@ -111,34 +117,35 @@ fn expected_session(activity: ChildActivity) -> (RowState, &'static str) {
                 Phase::Retrying => "Retrying",
                 Phase::Other => "Working",
             },
+            0,
         ),
-        A::Paused { kind } => match kind {
-            K::Permission => (RowState::NeedsYou, "Needs approval"),
-            K::Question => (RowState::NeedsYou, "Asked you"),
-            K::Plan => (RowState::NeedsYou, "Plan to approve"),
-            K::Auth => (RowState::NeedsYou, "Sign-in needed"),
-            K::Limit => (RowState::NeedsYou, "Usage limit"),
-            K::Error => (RowState::NeedsYou, "Stopped on an error"),
-            K::Held => (RowState::NeedsYou, "Held by Vapor"),
-            K::Interrupted => (RowState::Paused, "Interrupted"),
-            K::Budget => (RowState::Paused, "Out of fuel for this mission"),
-            K::Lanes => (RowState::Paused, "Waiting on its agents"),
-            K::Lost => (RowState::Paused, "Process lost"),
-            K::Other => (RowState::Paused, "Paused"),
+        A::Paused { pause } => match pause {
+            K::Permission => (RowState::NeedsYou, "Needs approval", 1),
+            K::Question => (RowState::NeedsYou, "Asked you", 1),
+            K::Plan => (RowState::NeedsYou, "Plan to approve", 1),
+            K::Auth => (RowState::NeedsYou, "Sign-in needed", 1),
+            K::Limit => (RowState::NeedsYou, "Usage limit", 1),
+            K::Error => (RowState::NeedsYou, "Stopped on an error", 1),
+            K::Held => (RowState::NeedsYou, "Held by Vapor", 1),
+            K::Interrupted => (RowState::Paused, "Interrupted", 0),
+            K::Budget => (RowState::Paused, "Out of fuel for this mission", 0),
+            K::Lanes => (RowState::Paused, "Waiting on its agents", 0),
+            K::Lost => (RowState::Paused, "Lost contact", 0),
+            K::Other => (RowState::Paused, "Paused", 0),
         },
-        A::Ready => (RowState::Ready, "Ready"),
-        A::Ended => (RowState::Ended, "Ended"),
-        A::Unknown => (RowState::Working, "No recent signal"),
+        A::Ready => (RowState::Ready, "Ready", 0),
+        A::Ended => (RowState::Ended, "Ended", 0),
+        A::Unknown => (RowState::Working, "No recent signal", 0),
     }
 }
 
-fn expected_mission(activity: ChildActivity) -> (RowState, &'static str) {
+fn expected_mission(activity: ChildActivity) -> (RowState, &'static str, u32) {
     match activity {
         ChildActivity::Working { .. } | ChildActivity::Unknown => {
-            (RowState::Working, "1 session working")
+            (RowState::Working, "1 session working", 0)
         }
-        ChildActivity::Ready => (RowState::Ready, "1 session ready"),
-        ChildActivity::Ended => (RowState::Idle, "No work yet"),
+        ChildActivity::Ready => (RowState::Ready, "1 session ready", 0),
+        ChildActivity::Ended => (RowState::Idle, "No work yet", 0),
         paused @ ChildActivity::Paused { .. } => expected_session(paused),
     }
 }
@@ -146,29 +153,26 @@ fn expected_mission(activity: ChildActivity) -> (RowState, &'static str) {
 #[test]
 fn every_activity_on_a_session_shaped_row() {
     for activity in every_activity() {
-        let input = session_shaped(activity);
-        let row = row(&input, CLOCK);
-        let (state, sentence) = expected_session(activity);
+        let row = row(&session_shaped(activity), CLOCK);
+        let (state, sentence, count) = expected_session(activity);
         assert_eq!(row.shape, Shape::Session, "{activity:?}");
         assert_eq!(
-            (row.state, row.sentence.as_str()),
-            (state, sentence),
+            (row.state, row.sentence.as_str(), row.waiting_on_you),
+            (state, sentence, count),
             "{activity:?}"
         );
-        assert_eq!(row.needs_you, 0, "{activity:?}");
     }
 }
 
 #[test]
 fn every_activity_on_a_mission_shaped_row() {
     for activity in every_activity() {
-        let input = kept(vec![child("task-1", activity)]);
-        let row = row(&input, CLOCK);
-        let (state, sentence) = expected_mission(activity);
+        let row = row(&kept(vec![child("task-1", activity)]), CLOCK);
+        let (state, sentence, count) = expected_mission(activity);
         assert_eq!(row.shape, Shape::Mission, "{activity:?}");
         assert_eq!(
-            (row.state, row.sentence.as_str()),
-            (state, sentence),
+            (row.state, row.sentence.as_str(), row.waiting_on_you),
+            (state, sentence, count),
             "{activity:?}"
         );
     }
@@ -199,43 +203,162 @@ fn pause_kinds_that_need_the_person() {
 fn unknown_activity_shows_as_working_and_never_needs_you() {
     let row = row(&session_shaped(ChildActivity::Unknown), CLOCK);
     assert_eq!(row.state, RowState::Working);
-    assert_eq!(row.needs_you, 0);
+    assert_eq!(row.waiting_on_you, 0);
 }
 
 #[test]
-fn todays_session_records_map_to_an_activity() {
-    use AttentionKind as K;
-    use TaskState as S;
-    let cases = [
-        (S::Launching, None, working()),
-        (S::Working, None, working()),
-        (S::Waiting, None, working()),
-        (S::Idle, None, ChildActivity::Ready),
-        (S::Exited, None, ChildActivity::Ended),
-        (S::Failed, None, ChildActivity::Ended),
-        (
-            S::Waiting,
-            Some(K::Permission),
-            paused(PauseKind::Permission),
-        ),
-        (S::Working, Some(K::Question), paused(PauseKind::Question)),
-        (S::Idle, Some(K::Auth), paused(PauseKind::Auth)),
-        (S::Waiting, Some(K::Limit), paused(PauseKind::Limit)),
-        (S::Launching, Some(K::Error), paused(PauseKind::Error)),
-        (S::Exited, Some(K::Question), ChildActivity::Ended),
-        (S::Failed, Some(K::Error), ChildActivity::Ended),
+fn a_lost_session_is_paused_until_its_decision_exists() {
+    let mut input = session_shaped(paused(PauseKind::Lost));
+    assert_eq!(
+        (super::state(&input), super::sentence(&input, CLOCK)),
+        (RowState::Paused, "Lost contact".to_owned())
+    );
+    input
+        .decisions
+        .push(about("task-1", "Resume: lost contact"));
+    let row = row(&input, CLOCK);
+    assert_eq!(
+        (row.state, row.sentence.as_str(), row.waiting_on_you),
+        (RowState::NeedsYou, "Needs you: Resume: lost contact", 1)
+    );
+}
+
+#[test]
+fn a_pause_with_its_decision_counts_once() {
+    let mut input = kept(vec![
+        child("a", paused(PauseKind::Question)),
+        child("b", paused(PauseKind::Permission)),
+    ]);
+    assert_eq!(waiting_on_you(&input), 2);
+    assert_eq!(super::sentence(&input, CLOCK), "2 need you");
+    input.decisions.push(about("a", "Answer: which branch?"));
+    assert_eq!(waiting_on_you(&input), 2);
+    input.children.pop();
+    assert_eq!(waiting_on_you(&input), 1);
+    assert_eq!(
+        super::sentence(&input, CLOCK),
+        "Needs you: Answer: which branch?"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A session-shaped row is its session
+// ---------------------------------------------------------------------------
+
+// The statement that an ephemeral mission with one session looks like that session is
+// not yet in the public spec.
+#[test]
+fn mission_inputs_never_override_a_session_shaped_row() {
+    let activities = [
+        working(),
+        paused(PauseKind::Interrupted),
+        ChildActivity::Ready,
+        ChildActivity::Ended,
+        ChildActivity::Unknown,
     ];
-    for (state, attention, expected) in cases {
-        assert_eq!(
-            ChildActivity::from_task(state, attention),
-            expected,
-            "{state:?} {attention:?}"
-        );
+    for activity in activities {
+        let (expected, sentence, _) = expected_session(activity);
+        for status in [Lifecycle::Active, Lifecycle::Paused, Lifecycle::Ending] {
+            for deciding in [false, true] {
+                let mut input = session_shaped(activity);
+                input.status = status;
+                input.deciding = deciding;
+                input.pause_reason = PauseReason::Fuel { until_secs: None };
+                let row = row(&input, CLOCK);
+                assert_eq!(
+                    (row.state, row.sentence.as_str()),
+                    (expected, sentence),
+                    "{activity:?} {status:?} {deciding}"
+                );
+            }
+        }
+        // The mission's end does change it.
+        let mut input = session_shaped(activity);
+        input.status = Lifecycle::Ended;
+        assert_eq!(super::state(&input), RowState::Ended, "{activity:?}");
+    }
+}
+
+#[test]
+fn a_session_shaped_row_with_no_record_is_idle_or_queued() {
+    let mut input = session_shaped(working());
+    input.children.clear();
+    input.children_ever = 0;
+    assert_eq!(super::state(&input), RowState::Idle);
+    input.starts_waiting = 1;
+    assert_eq!(
+        (super::state(&input), super::sentence(&input, CLOCK)),
+        (RowState::Queued, "Queued for a free slot".to_owned())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ended absorbs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_decision_on_an_ended_row_never_makes_it_need_you() {
+    let mut input = session_shaped(ChildActivity::Ended);
+    input.outcome = Some(Outcome::Finished);
+    input.decisions = vec![about("task-1", "late approval"), mission_record("late")];
+    let row = row(&input, CLOCK);
+    assert_eq!(
+        (row.state, row.sentence.as_str(), row.waiting_on_you),
+        (RowState::Ended, "Finished", 0)
+    );
+    // A mission whose status ended, with a session that still asks.
+    let mut input = kept(vec![child("a", paused(PauseKind::Question))]);
+    input.status = Lifecycle::Ended;
+    input.decisions.push(mission_record("late"));
+    let shown = super::row(&input, CLOCK);
+    assert_eq!((shown.state, shown.waiting_on_you), (RowState::Ended, 0));
+    // In a mission that has not ended, a Decision about an ended session does not count.
+    let mut input = kept(vec![
+        child("a", ChildActivity::Ended),
+        child("b", working()),
+    ]);
+    input.decisions.push(about("a", "late"));
+    assert_eq!(
+        (super::state(&input), waiting_on_you(&input)),
+        (RowState::Working, 0)
+    );
+}
+
+#[test]
+fn an_ended_row_names_its_outcome() {
+    let cases = [
+        (None, "Ended"),
+        (Some(Outcome::Finished), "Finished"),
+        (Some(Outcome::Failed { reason: None }), "Failed"),
+        (
+            Some(Outcome::Failed {
+                reason: Some("API error 529".into()),
+            }),
+            "Failed: API error 529",
+        ),
+        (
+            Some(Outcome::Failed {
+                reason: Some("\u{202E} ".into()),
+            }),
+            "Failed",
+        ),
+        (Some(Outcome::Stopped), "Stopped by you"),
+        (
+            Some(Outcome::Moved {
+                to: "Billing".into(),
+            }),
+            "Moved to Billing",
+        ),
+    ];
+    for (outcome, sentence) in cases {
+        let mut input = session_shaped(ChildActivity::Ended);
+        input.outcome = outcome.clone();
+        assert_eq!(super::sentence(&input, CLOCK), sentence, "{outcome:?}");
     }
 }
 
 // ---------------------------------------------------------------------------
-// Precedence
+// Precedence on a kept mission
 // ---------------------------------------------------------------------------
 
 /// Adds to `input` what makes `state` hold, on a kept mission.
@@ -246,10 +369,7 @@ fn make_hold(input: &mut MissionRowInput, state: RowState) {
         RowState::Paused => input
             .children
             .push(child("p", paused(PauseKind::Interrupted))),
-        RowState::Queued => input.children.push(ChildInput {
-            queued: true,
-            ..child("q", working())
-        }),
+        RowState::Queued => input.starts_waiting += 1,
         RowState::Ready => input.children.push(child("r", ChildActivity::Ready)),
         RowState::Waiting => {
             input.next_due = Some(NextDue {
@@ -262,19 +382,17 @@ fn make_hold(input: &mut MissionRowInput, state: RowState) {
     }
 }
 
-/// Waiting and idle are defined on a mission that has not ended, and waiting means
-/// something is due while idle means nothing is: these pairs cannot both hold.
+/// Pairs that cannot both hold on a kept mission: ended absorbs every other state,
+/// waiting and idle exclude each other, and queued holds only with nothing else open,
+/// which a ready session is.
 fn exclusive(a: RowState, b: RowState) -> bool {
-    use RowState::{Ended, Idle, Waiting};
-    matches!(
-        (a, b),
-        (Waiting, Idle)
-            | (Idle, Waiting)
-            | (Waiting, Ended)
-            | (Ended, Waiting)
-            | (Idle, Ended)
-            | (Ended, Idle)
-    )
+    use RowState::{Ended, Idle, Queued, Ready, Waiting};
+    a == Ended
+        || b == Ended
+        || matches!(
+            (a, b),
+            (Waiting, Idle) | (Idle, Waiting) | (Queued, Ready) | (Ready, Queued)
+        )
 }
 
 #[test]
@@ -287,61 +405,27 @@ fn each_state_alone() {
 }
 
 #[test]
-fn every_pair_of_states_shows_the_higher() {
+fn every_pair_of_states_shows_the_higher_or_excludes() {
     let order = RowState::BY_PRECEDENCE;
     for (i, &high) in order.iter().enumerate() {
         for &low in &order[i + 1..] {
-            assert!(high > low);
             let mut input = kept(Vec::new());
             make_hold(&mut input, low);
             make_hold(&mut input, high);
             let shown = super::state(&input);
-            if exclusive(high, low) {
+            if low == RowState::Ended && high != RowState::Idle {
+                assert_eq!(shown, RowState::Ended, "{high:?} on an ended mission");
+            } else if exclusive(high, low) {
                 assert!(shown == high || shown == low, "{high:?} with {low:?}");
             } else {
                 assert_eq!(shown, high, "{high:?} over {low:?}");
-                // The order the conditions were added in does not matter.
-                let mut other = kept(Vec::new());
-                make_hold(&mut other, high);
-                make_hold(&mut other, low);
-                assert_eq!(
-                    super::state(&other),
-                    high,
-                    "{high:?} over {low:?}, reversed"
-                );
             }
         }
     }
-}
-
-#[test]
-fn every_pair_on_a_session_shaped_row() {
-    // A session-shaped row has one session; the pairs it can hold come from records, the
-    // mission's own pause, a queued prompt, and the session's activity.
-    let activities = [
-        (RowState::Working, working()),
-        (RowState::Paused, paused(PauseKind::Lanes)),
-        (RowState::Ready, ChildActivity::Ready),
-        (RowState::Ended, ChildActivity::Ended),
-    ];
-    for (state, activity) in activities {
-        let mut input = session_shaped(activity);
-        input.decisions.push(decision(
-            RecordSubject::Session {
-                id: "task-1".into(),
-            },
-            "legacy branch?",
-        ));
-        assert_eq!(super::state(&input), RowState::NeedsYou, "{state:?}");
-        input.decisions.clear();
-        input.status = Lifecycle::Paused;
-        let expected = state.max(RowState::Paused);
-        assert_eq!(super::state(&input), expected, "paused over {state:?}");
-    }
-    let mut input = session_shaped(ChildActivity::Ended);
-    input.children[0].queued = true;
-    assert_eq!(super::state(&input), RowState::Queued);
-    assert_eq!(super::sentence(&input, CLOCK), "Queued for a free slot");
+    // Queued and ready: ready, because a ready session is open.
+    let mut input = kept(vec![child("r", ChildActivity::Ready)]);
+    input.starts_waiting = 1;
+    assert_eq!(super::state(&input), RowState::Ready);
 }
 
 // spec[verify mission.status.needs-you-first]
@@ -353,11 +437,13 @@ fn needs_you_beats_a_fuel_stop() {
         until_secs: Some(at(1, 0, 0)),
     };
     assert_eq!(super::state(&input), RowState::Paused);
-    input.decisions.push(mission_record("raise the budget?"));
+    input
+        .decisions
+        .push(mission_record("Approve: raise the budget?"));
     assert_eq!(super::state(&input), RowState::NeedsYou);
     assert_eq!(
         super::sentence(&input, CLOCK),
-        "Needs you: raise the budget?"
+        "Needs you: Approve: raise the budget?"
     );
 }
 
@@ -378,7 +464,6 @@ fn example_two_of_three_answered() {
     assert_eq!(row.shape, Shape::Mission);
     assert_eq!(row.state, RowState::Working);
     assert_eq!(row.sentence, "2 of 3 answered");
-    // All answered: the row is ready and says so the same way.
     input.children[2].activity = ChildActivity::Ready;
     assert_eq!(super::sentence(&input, CLOCK), "3 of 3 answered");
 }
@@ -393,13 +478,26 @@ fn example_paused_for_fuel_until_midnight() {
     let row = row(&input, CLOCK);
     assert_eq!(row.state, RowState::Paused);
     assert_eq!(row.sentence, "Paused for fuel until 00:00");
-    // Further than a day, the day is named; with no time, none is given.
     input.pause_reason = PauseReason::Fuel {
         until_secs: Some(at(2, 0, 0)),
     };
     assert_eq!(
         super::sentence(&input, CLOCK),
         "Paused for fuel until Fri 00:00"
+    );
+    // A stop that ends at this very second, or has ended, names no time.
+    for until in [NOW, NOW - 1] {
+        input.pause_reason = PauseReason::Fuel {
+            until_secs: Some(until),
+        };
+        assert_eq!(super::sentence(&input, CLOCK), "Paused for fuel");
+    }
+    input.pause_reason = PauseReason::Fuel {
+        until_secs: Some(NOW + 60),
+    };
+    assert_eq!(
+        super::sentence(&input, CLOCK),
+        "Paused for fuel until 15:01"
     );
     input.pause_reason = PauseReason::Fuel { until_secs: None };
     assert_eq!(super::sentence(&input, CLOCK), "Paused for fuel");
@@ -443,11 +541,11 @@ fn example_needs_you_with_the_question() {
     let row = row(&input, CLOCK);
     assert_eq!(row.state, RowState::NeedsYou);
     assert_eq!(row.sentence, "Needs you: publish 1.8.1?");
-    assert_eq!(row.needs_you, 1);
+    assert_eq!(row.waiting_on_you, 1);
 }
 
 // ---------------------------------------------------------------------------
-// Sentences the design leaves open
+// Mission-shaped rows the design names
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -455,6 +553,7 @@ fn counts_agree_in_number() {
     assert_eq!(sessions(0), "0 sessions");
     assert_eq!(sessions(1), "1 session");
     assert_eq!(sessions(2), "2 sessions");
+    assert_eq!(missions(1), "1 mission");
     let mut input = kept(vec![
         child("a", working()),
         child("b", ChildActivity::Unknown),
@@ -466,11 +565,6 @@ fn counts_agree_in_number() {
     ];
     assert_eq!(super::sentence(&input, CLOCK), "2 sessions paused");
     input.children = vec![
-        child("a", paused(PauseKind::Question)),
-        child("b", paused(PauseKind::Auth)),
-    ];
-    assert_eq!(super::sentence(&input, CLOCK), "2 sessions need you");
-    input.children = vec![
         child("a", ChildActivity::Ready),
         child("b", ChildActivity::Ready),
     ];
@@ -478,54 +572,118 @@ fn counts_agree_in_number() {
     input.children.clear();
     input.decisions = vec![mission_record("one"), mission_record("two")];
     assert_eq!(super::sentence(&input, CLOCK), "2 need you");
-    input.decisions = vec![mission_record(" \n\t ")];
+    input.decisions = vec![mission_record(" \n\t \u{202E}")];
     assert_eq!(super::sentence(&input, CLOCK), "Needs you");
 }
 
 #[test]
-fn deciding_and_queued() {
+fn deciding_queued_and_ending() {
     let mut input = kept(Vec::new());
     input.deciding = true;
     assert_eq!(super::state(&input), RowState::Working);
     assert_eq!(super::sentence(&input, CLOCK), "Deciding the next step");
     input.deciding = false;
-    let queued = || ChildInput {
+    input.starts_waiting = 1;
+    assert_eq!(super::sentence(&input, CLOCK), "Queued for a free slot");
+    input.children = vec![ChildInput {
         queued: true,
         ..child("q", working())
-    };
-    input.children = vec![queued()];
-    assert_eq!(super::sentence(&input, CLOCK), "Queued for a free slot");
-    input.children = vec![queued(), queued()];
+    }];
     input.max_parallel = Some(4);
     assert_eq!(
         super::sentence(&input, CLOCK),
         "2 queued for a free slot (limit 4)"
     );
+    let cases = [
+        (vec![], "Ending"),
+        (vec![child("a", working())], "Ending: stopping 1 session"),
+        (
+            vec![
+                child("a", working()),
+                child("b", paused(PauseKind::Lanes)),
+                child("c", ChildActivity::Ended),
+            ],
+            "Ending: stopping 2 sessions",
+        ),
+    ];
+    for (children, sentence) in cases {
+        let mut input = kept(children);
+        input.status = Lifecycle::Ending;
+        let row = row(&input, CLOCK);
+        assert_eq!(
+            (row.state, row.sentence.as_str()),
+            (RowState::Working, sentence)
+        );
+    }
+    assert_eq!(Lifecycle::from(MissionStatus::Paused), Lifecycle::Paused);
+    assert_eq!(Lifecycle::from(MissionStatus::Active), Lifecycle::Active);
+    assert_eq!(Lifecycle::from(MissionStatus::Ended), Lifecycle::Ended);
 }
 
 #[test]
-fn ended_and_idle_without_work() {
-    let mut input = kept(Vec::new());
-    assert_eq!(super::sentence(&input, CLOCK), "No work yet");
-    input.status = Lifecycle::Ended;
-    input.next_due = Some(NextDue {
-        at_secs: at(1, 1, 0),
-        until_secs: None,
-    });
-    assert_eq!(super::state(&input), RowState::Ended);
-    assert_eq!(super::sentence(&input, CLOCK), "Ended");
-    // An ephemeral mission whose sessions all ended and that waits on a timer.
+fn waiting_and_idle_belong_to_kept_missions() {
     let mut group = kept(vec![
         child("a", ChildActivity::Ended),
         child("b", ChildActivity::Ended),
     ]);
-    group.kept = false;
     group.next_due = Some(NextDue {
         at_secs: at(1, 15, 0),
         until_secs: None,
     });
     assert_eq!(super::sentence(&group, CLOCK), "Next: tomorrow 15:00");
+    group.kept = false;
+    assert_eq!(super::state(&group), RowState::Ended);
+    group.next_due = None;
+    assert_eq!(super::state(&group), RowState::Ended);
+    group.kept = true;
+    assert_eq!(super::sentence(&group, CLOCK), "No work yet");
 }
+
+#[test]
+fn child_missions_contribute_their_state_and_count() {
+    let parent = |state: RowState, waiting_on_you: u32| {
+        let mut input = kept(vec![child("a", ChildActivity::Ready)]);
+        input.child_missions = vec![ChildMissionInput {
+            state,
+            waiting_on_you,
+        }];
+        input
+    };
+    let cases = [
+        (RowState::Working, 0, RowState::Working, "1 mission working"),
+        (RowState::Paused, 0, RowState::Paused, "1 mission paused"),
+        (RowState::Idle, 0, RowState::Ready, "1 session ready"),
+        (RowState::Ended, 0, RowState::Ready, "1 session ready"),
+        (RowState::NeedsYou, 2, RowState::NeedsYou, "2 need you"),
+        (RowState::NeedsYou, 1, RowState::NeedsYou, "Needs you"),
+    ];
+    for (child_state, count, shown, sentence) in cases {
+        let input = parent(child_state, count);
+        let row = row(&input, CLOCK);
+        assert_eq!(
+            (
+                row.shape,
+                row.state,
+                row.sentence.as_str(),
+                row.waiting_on_you
+            ),
+            (Shape::Mission, shown, sentence, count),
+            "{child_state:?}"
+        );
+    }
+    // A queued start waits behind an open child mission.
+    let mut input = parent(RowState::Waiting, 0);
+    input.children.clear();
+    input.starts_waiting = 1;
+    assert_eq!(super::state(&input), RowState::Queued);
+    input.child_missions[0].state = RowState::Ready;
+    assert_eq!(super::state(&input), RowState::Ready);
+    assert_eq!(super::sentence(&input, CLOCK), "1 mission ready");
+}
+
+// ---------------------------------------------------------------------------
+// Time words
+// ---------------------------------------------------------------------------
 
 #[test]
 fn time_words() {
@@ -552,7 +710,6 @@ fn time_words() {
         next(at(0, 9, 0), Some(at(0, 18, 0))),
         "Next: due until 18:00"
     );
-    // A window whose end is before its start has no end.
     assert_eq!(next(at(0, 16, 0), Some(at(0, 10, 0))), "Next: today 16:00");
 
     let last = |secs: u64| {
@@ -589,29 +746,26 @@ fn the_offset_moves_the_day() {
 }
 
 // ---------------------------------------------------------------------------
-// Shape, count, and the limit
+// Shape, count, records, and the text
 // ---------------------------------------------------------------------------
 
-// The statement that an ephemeral mission with one session looks like that session is
-// not yet in the public spec.
 #[test]
 fn shape_follows_history_not_state() {
-    let one = session_shaped(working());
-    assert_eq!(shape(&one), Shape::Session);
-    // Kept with one session: a mission.
+    assert_eq!(shape(&session_shaped(working())), Shape::Session);
     assert_eq!(shape(&kept(vec![child("a", working())])), Shape::Mission);
-    // Had two sessions and one moved out: still a mission.
     let moved = MissionRowInput {
         children_ever: 2,
         ..session_shaped(working())
     };
     assert_eq!(shape(&moved), Shape::Mission);
     let parent = MissionRowInput {
-        child_missions: 1,
+        child_missions: vec![ChildMissionInput {
+            state: RowState::Ended,
+            waiting_on_you: 0,
+        }],
         ..session_shaped(working())
     };
     assert_eq!(shape(&parent), Shape::Mission);
-    // A session-shaped row shows no mission name.
     let named = MissionRowInput {
         name: Some("billing".into()),
         ..session_shaped(working())
@@ -624,30 +778,71 @@ fn shape_follows_history_not_state() {
 }
 
 #[test]
-fn needs_you_counts_the_mission_and_its_sessions_only() {
-    let mut input = kept(vec![child("task-1", working())]);
-    input.decisions = vec![
-        mission_record("a"),
-        decision(
-            RecordSubject::Session {
-                id: "task-1".into(),
-            },
-            "b",
-        ),
-        decision(
-            RecordSubject::Session {
-                id: "moved-out".into(),
-            },
-            "c",
-        ),
-    ];
-    assert_eq!(needs_you(&input), 2);
-    input.decisions.truncate(1);
-    input.decisions[0].subject = RecordSubject::Session {
-        id: "moved-out".into(),
+fn a_resumed_conversation_stays_one_child_and_retired_records_never_drive_it() {
+    let mut input = session_shaped(ChildActivity::Ready);
+    let retired = |id: &str, activity| ChildInput {
+        retired: true,
+        ..child(id, activity)
     };
-    assert_eq!(needs_you(&input), 0);
-    assert_eq!(super::state(&input), RowState::Working);
+    input.children = vec![
+        retired("task-1", paused(PauseKind::Lost)),
+        retired("task-2", paused(PauseKind::Question)),
+        child("task-3", ChildActivity::Ready),
+    ];
+    input.decisions.push(about("task-2", "stale"));
+    let row = row(&input, CLOCK);
+    assert_eq!(row.shape, Shape::Session);
+    assert_eq!(
+        (row.state, row.sentence.as_str(), row.waiting_on_you),
+        (RowState::Ready, "Ready", 0)
+    );
+    // Only retired records: nothing drives the row.
+    input.children.pop();
+    assert_eq!(super::state(&input), RowState::Idle);
+    input.children_ever = 2;
+    assert_eq!(shape(&input), Shape::Mission);
+}
+
+#[test]
+fn needs_you_counts_open_decisions_at_the_person_stage_of_any_kind() {
+    use DecisionStage as G;
+    use DecisionState as S;
+    let states = [S::Open, S::Answered, S::Expired, S::Withdrawn, S::Other];
+    let stages = [G::Rules, G::Program, G::Manager, G::Person, G::Other];
+    for state in states {
+        for stage in stages {
+            let mut input = kept(vec![child("task-1", working())]);
+            input.decisions = vec![DecisionInput {
+                stage,
+                state,
+                ..about("task-1", "approve?")
+            }];
+            let counts = state == S::Open && stage == G::Person;
+            assert_eq!(
+                waiting_on_you(&input),
+                u32::from(counts),
+                "{state:?} {stage:?}"
+            );
+            let expected = if counts {
+                RowState::NeedsYou
+            } else {
+                RowState::Working
+            };
+            assert_eq!(super::state(&input), expected, "{state:?} {stage:?}");
+        }
+    }
+    // A Decision about a session that moved out does not count.
+    let mut input = kept(vec![child("task-1", working())]);
+    input.decisions = vec![about("moved-out", "c"), mission_record("a")];
+    assert_eq!(waiting_on_you(&input), 1);
+}
+
+#[test]
+fn the_sentence_drops_hidden_characters() {
+    let text = "pay\u{202E}ment\u{200B}\u{0007}\u{2066}due\u{2069}?";
+    let mut input = kept(Vec::new());
+    input.decisions.push(mission_record(text));
+    assert_eq!(super::sentence(&input, CLOCK), "Needs you: payment due?");
 }
 
 #[test]
@@ -669,125 +864,30 @@ fn non_ascii_text_is_cut_by_character() {
     );
     assert!(row.sentence.ends_with(CUT_MARK));
     assert_eq!(row.title, "Ünïcödé 請求");
-    // Exactly at the limit, nothing is cut.
     let exact = format!("{}{}", "Needs you: ", "é".repeat(SENTENCE_LIMIT - 11));
     assert_eq!(fit(&exact), exact);
 }
 
 #[test]
-fn needs_you_counts_open_decisions_at_the_person_stage_of_any_kind() {
-    // The filter is in this function: the caller passes every Decision with its state
-    // and stage. Only open ones at the person stage count.
-    use DecisionStage as G;
-    use DecisionState as S;
-    let states = [S::Open, S::Answered, S::Expired, S::Withdrawn, S::Other];
-    let stages = [G::Rules, G::Program, G::Manager, G::Person, G::Other];
-    for state in states {
-        for stage in stages {
-            let mut input = kept(vec![child("task-1", working())]);
-            input.decisions = vec![DecisionInput {
-                subject: RecordSubject::Session {
-                    id: "task-1".into(),
-                },
-                state,
-                stage,
-                text: "approve?".into(),
-            }];
-            let counts = state == S::Open && stage == G::Person;
-            assert_eq!(needs_you(&input), u32::from(counts), "{state:?} {stage:?}");
-            let expected = if counts {
-                RowState::NeedsYou
-            } else {
-                RowState::Working
-            };
-            assert_eq!(super::state(&input), expected, "{state:?} {stage:?}");
-        }
-    }
-}
-
-#[test]
-fn a_resumed_conversation_stays_one_child() {
-    // One conversation resumed twice: three records, one child ever.
-    let mut input = session_shaped(ChildActivity::Ended);
-    input.children = vec![
-        child("task-1", ChildActivity::Ended),
-        child("task-2", ChildActivity::Ended),
-        child("task-3", working()),
-    ];
-    input.children_ever = 1;
-    let row = row(&input, CLOCK);
-    assert_eq!(row.shape, Shape::Session);
-    assert_eq!(
-        (row.state, row.sentence.as_str()),
-        (RowState::Working, "Working")
-    );
-    input.children_ever = 2;
-    assert_eq!(shape(&input), Shape::Mission);
-}
-
-#[test]
-fn ending_shows_as_working() {
-    let cases = [
-        (vec![], "Ending"),
-        (vec![child("a", working())], "Ending: stopping 1 session"),
-        (
-            vec![
-                child("a", working()),
-                child("b", paused(PauseKind::Lanes)),
-                child("c", ChildActivity::Ended),
-            ],
-            "Ending: stopping 2 sessions",
-        ),
-    ];
-    for (children, sentence) in cases {
-        let mut input = kept(children);
-        input.status = Lifecycle::Ending;
-        let row = row(&input, CLOCK);
-        assert_eq!(
-            (row.state, row.sentence.as_str()),
-            (RowState::Working, sentence)
-        );
-    }
-    // A Decision waiting on the person still comes first.
-    let mut input = kept(vec![child("a", working())]);
-    input.status = Lifecycle::Ending;
-    input.decisions.push(mission_record("stop now?"));
-    assert_eq!(super::state(&input), RowState::NeedsYou);
-    assert_eq!(Lifecycle::from(MissionStatus::Paused), Lifecycle::Paused);
-    assert_eq!(Lifecycle::from(MissionStatus::Active), Lifecycle::Active);
-    assert_eq!(Lifecycle::from(MissionStatus::Ended), Lifecycle::Ended);
-}
-
-#[test]
-fn a_start_waiting_for_a_slot_is_queued() {
-    let cases = [
-        (0, false, None, None),
-        (1, false, None, Some("Queued for a free slot")),
-        (1, false, Some(4), Some("Queued for a free slot (limit 4)")),
-        (0, true, Some(4), Some("Queued for a free slot (limit 4)")),
-        (2, true, Some(8), Some("3 queued for a free slot (limit 8)")),
-    ];
-    for (starts_waiting, pending_dispatch, max_parallel, expected) in cases {
-        let mut input = kept(vec![child("r", ChildActivity::Ready)]);
-        input.starts_waiting = starts_waiting;
-        input.max_parallel = max_parallel;
-        if pending_dispatch {
-            input.children.push(ChildInput {
-                queued: true,
-                ..child("q", working())
-            });
-        }
-        let row = row(&input, CLOCK);
-        match expected {
-            Some(sentence) => {
-                assert_eq!(
-                    (row.state, row.sentence.as_str()),
-                    (RowState::Queued, sentence)
-                );
-            }
-            None => assert_eq!(row.state, RowState::Ready),
-        }
-    }
+fn the_cut_keeps_marks_joiners_and_flags_whole() {
+    let pad = |n: usize| "a".repeat(n);
+    // A decomposed accent right after the cut: its letter goes too.
+    let cut = fit(&format!("{}e\u{0301}{}", pad(78), pad(10)));
+    assert_eq!(cut, format!("{}…", pad(78)));
+    let cut = fit(&format!("{}e\u{0301}{}", pad(77), pad(10)));
+    assert_eq!(cut, format!("{}e\u{0301}…", pad(77)));
+    // A joiner sequence across the cut: no dangling joiner.
+    let cut = fit(&format!("{}👩\u{200D}💻{}", pad(77), pad(10)));
+    assert!(!cut.contains('\u{200D}'), "{cut:?}");
+    assert_eq!(cut, format!("{}…", pad(77)));
+    // A variation selector stays with its character or both go.
+    let cut = fit(&format!("{}❤\u{FE0F}{}", pad(78), pad(10)));
+    assert_eq!(cut, format!("{}…", pad(78)));
+    // A flag's two regional indicators are not split.
+    let cut = fit(&format!("{}🇩🇪{}", pad(78), pad(10)));
+    assert_eq!(cut, format!("{}…", pad(78)));
+    let cut = fit(&format!("{}🇩🇪{}", pad(77), pad(10)));
+    assert_eq!(cut, format!("{}🇩🇪…", pad(77)));
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +897,9 @@ fn a_start_waiting_for_a_slot_is_queued() {
 #[test]
 fn row_serialises_with_snake_case_words() {
     let mut input = kept(vec![child("task-1", paused(PauseKind::Question))]);
-    input.decisions.push(mission_record("publish 1.8.1?"));
+    input
+        .decisions
+        .push(about("task-1", "Answer: publish 1.8.1?"));
     let row = row(&input, CLOCK);
     let json = serde_json::to_value(&row).unwrap();
     assert_eq!(
@@ -805,8 +907,8 @@ fn row_serialises_with_snake_case_words() {
         serde_json::json!({
             "shape": "mission",
             "state": "needs_you",
-            "sentence": "Needs you: publish 1.8.1?",
-            "needs_you": 1,
+            "sentence": "Needs you: Answer: publish 1.8.1?",
+            "waiting_on_you": 1,
             "title": "Billing",
             "name": "billing",
         })
@@ -814,8 +916,12 @@ fn row_serialises_with_snake_case_words() {
     let back: MissionRow = serde_json::from_value(json).unwrap();
     assert_eq!(back, row);
     let session = super::row(&session_shaped(working()), CLOCK);
-    let json = serde_json::to_value(&session).unwrap();
-    assert!(json.get("name").is_none());
+    assert!(
+        serde_json::to_value(&session)
+            .unwrap()
+            .get("name")
+            .is_none()
+    );
 }
 
 #[test]
@@ -827,11 +933,13 @@ fn input_reads_values_this_build_does_not_know() {
         "children_ever": 1,
         "children": [
             {"session": "a", "activity": "drifting"},
-            {"session": "b", "activity": "paused", "kind": "sleeping"},
+            {"session": "b", "activity": "paused", "pause": "sleeping"},
             {"session": "c", "activity": "working", "phase": "dreaming"},
-            {"session": "d", "activity": "ready", "queued": true},
+            {"session": "d", "activity": "ready", "queued": true, "retired": true},
         ],
-        "decisions": [{"subject": {"kind": "session", "id": "a"}, "state": "open", "stage": "person", "text": "x"}],
+        "decisions": [{"subject": {"kind": "session", "id": "a"}, "state": "pending", "stage": "oracle", "text": "x"}],
+        "pause_reason": {"by": "step_limit"},
+        "outcome": {"outcome": "failed", "reason": "exit 2"},
         "next_due": {"at_secs": 5},
     }))
     .unwrap();
@@ -843,11 +951,229 @@ fn input_reads_values_this_build_does_not_know() {
             phase: Some(Phase::Other)
         }
     );
-    assert!(input.children[3].queued);
-    assert_eq!(input.pause_reason, PauseReason::Person);
+    assert!(input.children[3].queued && input.children[3].retired);
+    assert_eq!(input.decisions[0].state, DecisionState::Other);
+    assert_eq!(input.decisions[0].stage, DecisionStage::Other);
+    assert_eq!(input.pause_reason, PauseReason::Other);
     let round: MissionRowInput =
         serde_json::from_str(&serde_json::to_string(&input).unwrap()).unwrap();
     assert_eq!(round, input);
+}
+
+// ---------------------------------------------------------------------------
+// The generated truth table
+// ---------------------------------------------------------------------------
+
+/// The rulings, written out separately from the function: what a row shows, and how
+/// many things wait on the person.
+fn oracle(i: &MissionRowInput) -> (RowState, u32) {
+    use ChildActivity as A;
+    let session = !i.kept && i.children_ever <= 1 && i.child_missions.is_empty();
+    let live: Vec<&ChildInput> = i.children.iter().filter(|c| !c.retired).collect();
+    let has_ended = i.status == Lifecycle::Ended
+        || (session
+            && !live.is_empty()
+            && live.iter().all(|c| !c.queued && c.activity == A::Ended)
+            && i.starts_waiting == 0);
+    if has_ended {
+        return (RowState::Ended, 0);
+    }
+    let running: Vec<&&ChildInput> = live.iter().filter(|c| !c.queued).collect();
+    let counted: Vec<&DecisionInput> = i
+        .decisions
+        .iter()
+        .filter(|d| d.state == DecisionState::Open && d.stage == DecisionStage::Person)
+        .filter(|d| match &d.subject {
+            RecordSubject::Mission => true,
+            RecordSubject::Session { id } => live
+                .iter()
+                .any(|c| &c.session == id && c.activity != A::Ended),
+        })
+        .collect();
+    let uncovered = running
+        .iter()
+        .filter(|c| matches!(c.activity, A::Paused { pause } if pause.needs_person()))
+        .filter(|c| {
+            !counted.iter().any(|d| {
+                d.subject
+                    == RecordSubject::Session {
+                        id: c.session.clone(),
+                    }
+            })
+        })
+        .count();
+    let count = u32::try_from(counted.len() + uncovered).unwrap()
+        + i.child_missions
+            .iter()
+            .map(|m| m.waiting_on_you)
+            .sum::<u32>();
+    if count > 0 {
+        return (RowState::NeedsYou, count);
+    }
+    let any = |f: &dyn Fn(&A) -> bool| running.iter().any(|c| f(&c.activity));
+    let is_working = |a: &A| matches!(a, A::Working { .. } | A::Unknown);
+    let is_paused = |a: &A| matches!(a, A::Paused { .. });
+    let is_ready = |a: &A| *a == A::Ready;
+    let queued = live.iter().any(|c| c.queued) || i.starts_waiting > 0;
+    if session {
+        let state = if any(&is_working) {
+            RowState::Working
+        } else if any(&is_paused) {
+            RowState::Paused
+        } else if queued {
+            RowState::Queued
+        } else if any(&is_ready) {
+            RowState::Ready
+        } else if live.is_empty() {
+            RowState::Idle
+        } else {
+            RowState::Ended
+        };
+        return (state, 0);
+    }
+    let open_missions = i.child_missions.iter().any(|m| {
+        matches!(
+            m.state,
+            RowState::NeedsYou
+                | RowState::Working
+                | RowState::Paused
+                | RowState::Queued
+                | RowState::Ready
+        )
+    });
+    let mut holds = vec![];
+    if i.deciding || i.status == Lifecycle::Ending || any(&is_working) {
+        holds.push(RowState::Working);
+    }
+    if i.status == Lifecycle::Paused || any(&is_paused) {
+        holds.push(RowState::Paused);
+    }
+    if any(&is_ready) {
+        holds.push(RowState::Ready);
+    }
+    let own_open = any(&is_working) || any(&is_paused) || any(&is_ready);
+    if queued && !own_open && !open_missions {
+        holds.push(RowState::Queued);
+    }
+    if i.kept {
+        holds.push(if i.next_due.is_some() {
+            RowState::Waiting
+        } else {
+            RowState::Idle
+        });
+    } else {
+        holds.push(RowState::Ended);
+    }
+    holds.extend(i.child_missions.iter().map(|m| m.state));
+    (holds.into_iter().max().unwrap(), 0)
+}
+
+#[test]
+fn generated_truth_table_matches_the_rulings() {
+    let queued = ChildInput {
+        queued: true,
+        ..child("", working())
+    };
+    let retired = ChildInput {
+        retired: true,
+        ..child("", paused(PauseKind::Question))
+    };
+    let kinds: Vec<ChildInput> = vec![
+        child("", working()),
+        child("", ChildActivity::Unknown),
+        child("", paused(PauseKind::Permission)),
+        child("", paused(PauseKind::Lost)),
+        child("", paused(PauseKind::Interrupted)),
+        child("", ChildActivity::Ready),
+        child("", ChildActivity::Ended),
+        queued,
+        retired,
+    ];
+    let mut sets: Vec<Vec<ChildInput>> = vec![Vec::new()];
+    for (a, first) in kinds.iter().enumerate() {
+        sets.push(vec![first.clone()]);
+        for second in &kinds[a..] {
+            sets.push(vec![first.clone(), second.clone()]);
+        }
+    }
+    for set in &mut sets {
+        for (n, c) in set.iter_mut().enumerate() {
+            c.session = format!("c{n}");
+        }
+    }
+    let shapes = [(false, 0), (false, 1), (false, 2), (true, 1)];
+    let child_missions = [
+        vec![],
+        vec![ChildMissionInput {
+            state: RowState::Working,
+            waiting_on_you: 0,
+        }],
+        vec![ChildMissionInput {
+            state: RowState::Idle,
+            waiting_on_you: 0,
+        }],
+        vec![ChildMissionInput {
+            state: RowState::NeedsYou,
+            waiting_on_you: 1,
+        }],
+    ];
+    let decision_sets = [
+        vec![],
+        vec![mission_record("m")],
+        vec![about("c0", "s")],
+        vec![DecisionInput {
+            stage: DecisionStage::Manager,
+            ..mission_record("m")
+        }],
+    ];
+    let statuses = [
+        Lifecycle::Active,
+        Lifecycle::Paused,
+        Lifecycle::Ending,
+        Lifecycle::Ended,
+    ];
+    let (mut cells, mut differ, mut seen) = (0_usize, 0_usize, [false; 8]);
+    let mut input = kept(Vec::new());
+    for (kept, ever) in shapes {
+        for missions in &child_missions {
+            for status in statuses {
+                for set in &sets {
+                    for decisions in &decision_sets {
+                        for flags in 0..8_u8 {
+                            input.kept = kept;
+                            input.children_ever = ever;
+                            input.child_missions.clone_from(missions);
+                            input.status = status;
+                            input.children.clone_from(set);
+                            input.decisions.clone_from(decisions);
+                            input.deciding = flags & 1 != 0;
+                            input.starts_waiting = u32::from(flags & 2 != 0);
+                            input.next_due = (flags & 4 != 0).then_some(NextDue {
+                                at_secs: at(1, 1, 0),
+                                until_secs: None,
+                            });
+                            let got = (state(&input), waiting_on_you(&input));
+                            cells += 1;
+                            seen[got.0 as usize] = true;
+                            if got != oracle(&input) {
+                                differ += 1;
+                                if differ == 1 {
+                                    eprintln!("{input:?}: {got:?}, rulings {:?}", oracle(&input));
+                                }
+                            }
+                            // The word and the count agree.
+                            assert_eq!(got.0 == RowState::NeedsYou, got.1 > 0, "{input:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        differ, 0,
+        "{differ} of {cells} cells differ from the rulings"
+    );
+    assert!(seen.iter().all(|s| *s), "every state appears: {seen:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -864,15 +1190,19 @@ fn any_text() -> impl Strategy<Value = String> {
         "\\PC{0,100}",
         ".{0,40}",
         Just("é".repeat(300)),
+        Just("a\u{0301}👩\u{200D}💻🇩🇪\u{202E}".repeat(20)),
     ]
 }
 
 fn any_child() -> impl Strategy<Value = ChildInput> {
-    ("[a-c]", any_activity(), any::<bool>()).prop_map(|(session, activity, queued)| ChildInput {
-        session,
-        activity,
-        queued,
-    })
+    ("[a-c]", any_activity(), any::<bool>(), any::<bool>()).prop_map(
+        |(session, activity, queued, retired)| ChildInput {
+            session,
+            activity,
+            queued,
+            retired,
+        },
+    )
 }
 
 fn any_record() -> impl Strategy<Value = DecisionInput> {
@@ -911,6 +1241,26 @@ fn any_time() -> impl Strategy<Value = u64> {
     ]
 }
 
+fn any_child_mission() -> impl Strategy<Value = ChildMissionInput> {
+    (
+        prop::sample::select(RowState::BY_PRECEDENCE.to_vec()),
+        0u32..3,
+    )
+        .prop_map(|(state, waiting_on_you)| ChildMissionInput {
+            state,
+            waiting_on_you,
+        })
+}
+
+fn any_outcome() -> impl Strategy<Value = Option<Outcome>> {
+    prop::option::of(prop_oneof![
+        Just(Outcome::Finished),
+        Just(Outcome::Stopped),
+        prop::option::of(any_text()).prop_map(|reason| Outcome::Failed { reason }),
+        any_text().prop_map(|to| Outcome::Moved { to }),
+    ])
+}
+
 prop_compose! {
     fn any_input()(
         status in prop::sample::select(vec![
@@ -925,7 +1275,7 @@ prop_compose! {
         title in any_text(),
         name in prop::option::of("[a-z]{1,8}"),
         children_ever in 0u32..4,
-        child_missions in 0u32..2,
+        child_missions in prop::collection::vec(any_child_mission(), 0..2),
         children in prop::collection::vec(any_child(), 0..5),
         deciding in any::<bool>(),
         decisions in prop::collection::vec(any_record(), 0..4),
@@ -933,6 +1283,7 @@ prop_compose! {
         next_due in prop::option::of((any_time(), prop::option::of(any_time()))),
         last_work_secs in prop::option::of(any_time()),
         max_parallel in prop::option::of(any::<u32>()),
+        outcome in any_outcome(),
     ) -> MissionRowInput {
         MissionRowInput {
             status,
@@ -950,6 +1301,7 @@ prop_compose! {
             next_due: next_due.map(|(at_secs, until_secs)| NextDue { at_secs, until_secs }),
             last_work_secs,
             max_parallel,
+            outcome,
         }
     }
 }
@@ -973,28 +1325,31 @@ proptest! {
         let first = row(&input, clock);
         prop_assert!(first.sentence.chars().count() <= SENTENCE_LIMIT, "{:?}", first.sentence);
         prop_assert!(!first.sentence.is_empty());
-        prop_assert!(!first.sentence.chars().any(char::is_control));
+        prop_assert!(!first.sentence.chars().any(|c| c.is_control() || is_hidden_format(c)));
+        prop_assert!(!first.sentence.contains("\u{200D}\u{2026}"), "{:?}", first.sentence);
         prop_assert_eq!(row(&input.clone(), clock), first.clone());
         prop_assert_eq!(first.state, state(&input));
-        prop_assert_eq!(first.needs_you, needs_you(&input));
+        prop_assert_eq!(first.waiting_on_you, waiting_on_you(&input));
+        prop_assert_eq!(first.state == RowState::NeedsYou, first.waiting_on_you > 0);
         if first.shape == Shape::Session {
             prop_assert!(first.name.is_none());
+            prop_assert!(!matches!(first.state, RowState::Waiting));
         }
-        prop_assert!(first.shape == Shape::Mission || !matches!(first.state, RowState::Waiting | RowState::Idle));
     }
 
     #[test]
-    fn a_needs_you_record_never_lowers_the_state(
+    fn a_decision_never_lowers_a_row_that_has_not_ended(
         input in any_input(),
         record in any_record(),
     ) {
         let before = state(&input);
         let mut more = input.clone();
         more.decisions.push(record);
-        prop_assert!(state(&more) >= before);
-        prop_assert!(needs_you(&more) >= needs_you(&input));
-        if needs_you(&more) > 0 {
-            prop_assert_eq!(state(&more), RowState::NeedsYou);
+        if before == RowState::Ended && ended(&input) {
+            prop_assert_eq!(state(&more), RowState::Ended);
+        } else {
+            prop_assert!(state(&more) >= before);
+            prop_assert!(waiting_on_you(&more) >= waiting_on_you(&input));
         }
     }
 }

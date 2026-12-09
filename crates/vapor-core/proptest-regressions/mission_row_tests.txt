@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1f5d6a83c2b4e8e74a609a24cab6dc796975002fc7278325fb0868331ecf64c4 # shrinks to input = MissionRowInput { status: Active, pause_reason: Person, kept: false, group: false, title: "", name: None, children_ever: 0, child_missions: [ChildMissionInput { state: NeedsYou, waiting_on_you: 0 }], children: [], deciding: false, decisions: [], starts_waiting: 0, next_due: None, last_work_secs: None, max_parallel: None, outcome: None }, clock = Clock { now_secs: 1793368810, utc_offset_secs: -14651 }
+cc 17bfd76de2b7775c1b2adef1895dd46ea112eda504f37b2dc1b25b78e7b742a5 # shrinks to input = MissionRowInput { status: Ended, pause_reason: Person, kept: false, group: false, title: "", name: None, children_ever: 0, child_missions: [ChildMissionInput { state: NeedsYou, waiting_on_you: 0 }], children: [], deciding: false, decisions: [], starts_waiting: 0, next_due: None, last_work_secs: None, max_parallel: None, outcome: None }, clock = Clock { now_secs: 0, utc_offset_secs: 0 }

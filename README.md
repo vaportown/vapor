@@ -176,7 +176,7 @@ Each wrapped session runs inside a dedicated terminal session with live window-r
 
 #### Row states
 
-Vapor has one vocabulary for the state of a session or a mission as one list row: `needs_you`, `working`, `paused`, `queued`, `ready`, `waiting`, `idle`, or `ended`, in that order of precedence, with one state sentence of at most 80 characters ("2 of 3 answered", "Paused for fuel until 00:00", "Next: tonight 01:00–06:00"). A mission that has had one conversation and that you have not kept is shown as that session; a resumed session is the same conversation. One pure function computes the word, the sentence, and the needs-you count from the mission's records and the time passed to it: `mission_row` in `crates/vapor-core/src/mission_row.rs`. No route or screen reads it yet.
+Vapor has one vocabulary for the state of a session or a mission as one list row: `needs_you`, `working`, `paused`, `queued`, `ready`, `waiting`, `idle`, or `ended`, in that order of precedence (an ended row stays ended), with one state sentence of at most 80 characters ("2 of 3 answered", "Paused for fuel until 00:00", "Next: tonight 01:00–06:00"). A mission that has had one conversation and that you have not kept is shown as that session; a resumed session is the same conversation. One pure function computes the word, the sentence, and how many things wait on you from the mission's records and the time passed to it: `mission_row` in `crates/vapor-core/src/mission_row.rs`. No route or screen reads it yet.
 
 ### Quota resets
 
