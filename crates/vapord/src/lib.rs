@@ -13,6 +13,8 @@ pub mod inbox;
 mod missions;
 mod routing_preview;
 
+#[cfg(test)]
+mod forum_search_fixture;
 mod local_auth;
 mod notifications_v2;
 pub mod plugin_host;
