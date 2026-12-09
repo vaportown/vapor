@@ -14,9 +14,9 @@
 //! moves past them, so a follower that stopped, or a daemon older than the follower
 //! running on a file that has the triggers, cannot grow it without limit, and a
 //! follower that falls further behind rebuilds.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::events::lock_until;
+use crate::events::{Deadline, lock_until};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use crate::{StoreInner, VaporStore};
 
@@ -269,7 +269,7 @@ impl VaporStore {
     ) -> Result<std::sync::MutexGuard<'_, StoreInner>, String> {
         match wait {
             None => Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner())),
-            Some(wait) => lock_until(&self.inner, Instant::now() + wait),
+            Some(wait) => lock_until(&self.inner, &Deadline::system(wait)),
         }
     }
 
