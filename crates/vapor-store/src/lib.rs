@@ -21,7 +21,7 @@ mod registry_store;
 pub mod replication;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
-pub use events::EventFilter;
+pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
@@ -124,6 +124,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;
+    landings::migrate(conn)?;
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
     facets::restore_older_client_records(conn)?;
@@ -825,7 +826,7 @@ impl VaporStore {
     pub fn get_task_until(
         &self,
         id: &str,
-        deadline: Instant,
+        deadline: &events::Deadline,
     ) -> Result<Option<TaskRecord>, String> {
         let guard = events::lock_until(&self.inner, deadline)?;
         get_task_locked(&guard.conn, id)

@@ -222,6 +222,38 @@ impl NativeSource {
         Some(vapor_providers::trail::account_key(self.kind, &subject))
     }
 
+    /// Records this client's transcript as the source of Mission pass segment `token`, when
+    /// the client runs a Mission pass and its transcript can be named, under `home`.
+    ///
+    /// The daemon measures a pass only when every segment has a source, so the wrapper
+    /// calls this once right after the client starts, before it can report the pass
+    /// finished. A Claude client launched with `--session-id` is named at once; other
+    /// clients are named once they open their transcript, by later samples.
+    pub(crate) fn record_mission_source(
+        &self,
+        home: &std::path::Path,
+        token: vapor_proto::LeaseToken,
+    ) {
+        let Some(run) = self.mission_run_id.as_deref() else {
+            return;
+        };
+        let Some((id, path)) = self.receipt_source() else {
+            return;
+        };
+        let harness = match self.kind {
+            ProviderKind::Codex => "codex",
+            ProviderKind::Claude => "claude",
+            ProviderKind::Antigravity => "antigravity",
+        };
+        let receipt = vapor_providers::mission_receipts::Source {
+            harness: harness.into(),
+            id,
+            path,
+        };
+        let _ = vapor_providers::mission_receipts::observe(home, run, token, &receipt);
+        let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
+    }
+
     pub(crate) fn receipt_source(&self) -> Option<(String, std::path::PathBuf)> {
         use vapor_providers::trail::uuid;
         if self.kind == ProviderKind::Claude
@@ -428,23 +460,8 @@ impl Tracker {
         session: &vapor_proto::SessionId,
         source: &NativeSource,
     ) {
-        if let Some(run) = source.mission_run_id.as_deref()
-            && let Some(home) = std::env::var_os("HOME")
-            && let Some((id, path)) = source.receipt_source()
-        {
-            let harness = match source.kind {
-                ProviderKind::Codex => "codex",
-                ProviderKind::Claude => "claude",
-                ProviderKind::Antigravity => "antigravity",
-            };
-            let receipt = vapor_providers::mission_receipts::Source {
-                harness: harness.into(),
-                id,
-                path,
-            };
-            let home = std::path::Path::new(&home);
-            let _ = vapor_providers::mission_receipts::observe(home, run, token, &receipt);
-            let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
+        if let Some(home) = std::env::var_os("HOME") {
+            source.record_mission_source(std::path::Path::new(&home), token);
         }
         let previous = self.previous.take();
         let Some(binding) = transport.trail_binding(token) else {

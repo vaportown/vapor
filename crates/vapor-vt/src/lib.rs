@@ -1,5 +1,6 @@
 //! Minimal 2D VT screen, provider screen classifiers, and the OSC 7501 status protocol codec.
 
+pub mod account_copy;
 mod antigravity_screen;
 pub mod approval;
 pub mod classify;
@@ -11,6 +12,10 @@ mod rows;
 pub mod samples;
 pub mod screen;
 
+pub use account_copy::{
+    AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
+    read_account_copy_question_lines,
+};
 pub use approval::{
     ApprovalKind, ApprovalRequest, read_approval_request, read_approval_request_lines,
 };

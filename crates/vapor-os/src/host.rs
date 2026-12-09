@@ -1,0 +1,181 @@
+//! Facts about the host: the operating system's version and the administrator's
+//! managed settings.
+
+/// The operating system's version as the system reports it: the product version on
+/// macOS (`15.2`), the kernel release on Linux (`6.8.0-49-generic`). `None` where it
+/// cannot be read.
+pub fn os_version() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buffer = [0u8; 64];
+        let mut len = buffer.len();
+        // SAFETY: the name is NUL-terminated, `buffer` is writable for `len` bytes, and
+        // sysctlbyname writes at most `len` bytes and stores the length it wrote.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let text = &buffer[..len.min(buffer.len())];
+        let text = text.split(|b| *b == 0).next().unwrap_or_default();
+        std::str::from_utf8(text)
+            .ok()
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: utsname is plain data; zeroes are a valid value for every field.
+        let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: `uname` fills the struct it is given.
+        if unsafe { libc::uname(&mut name) } != 0 {
+            return None;
+        }
+        // SAFETY: `release` is NUL-terminated after a successful `uname`.
+        let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+        release
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Whether the preference `key` in the domain `domain` is set to true, as macOS
+/// configuration profiles (and `defaults write`) set it: a boolean, or a number other
+/// than zero. `Some(false)` when it is set to anything else or not set; `None` on
+/// platforms with no such settings.
+pub fn preference_is_true(domain: &str, key: &str) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(cf::app_value_is_true(domain, key))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (domain, key);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod cf {
+    use std::ffi::c_void;
+
+    type CfRef = *const c_void;
+    const UTF8: u32 = 0x0800_0100;
+    const SINT64: isize = 4;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: CfRef,
+            bytes: *const u8,
+            len: isize,
+            encoding: u32,
+            external: u8,
+        ) -> CfRef;
+        fn CFPreferencesCopyAppValue(key: CfRef, app: CfRef) -> CfRef;
+        fn CFGetTypeID(cf: CfRef) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(value: CfRef) -> u8;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(value: CfRef, kind: isize, out: *mut c_void) -> u8;
+        fn CFRelease(cf: CfRef);
+    }
+
+    fn string(text: &str) -> CfRef {
+        // SAFETY: the bytes are valid UTF-8 of the length passed; a null allocator
+        // means the default one.
+        unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                text.as_ptr(),
+                text.len() as isize,
+                UTF8,
+                0,
+            )
+        }
+    }
+
+    pub(super) fn app_value_is_true(domain: &str, key: &str) -> bool {
+        let (domain, key) = (string(domain), string(key));
+        if domain.is_null() || key.is_null() {
+            // SAFETY: each non-null reference was created above and is released once.
+            unsafe {
+                if !domain.is_null() {
+                    CFRelease(domain);
+                }
+                if !key.is_null() {
+                    CFRelease(key);
+                }
+            }
+            return false;
+        }
+        // SAFETY: both arguments are live CFStrings; the result is owned by us.
+        let value = unsafe { CFPreferencesCopyAppValue(key, domain) };
+        let truthy = if value.is_null() {
+            false
+        } else {
+            // SAFETY: `value` is a live CF object; each getter is called only for its type.
+            unsafe {
+                let kind = CFGetTypeID(value);
+                let truthy = if kind == CFBooleanGetTypeID() {
+                    CFBooleanGetValue(value) != 0
+                } else if kind == CFNumberGetTypeID() {
+                    let mut out = 0i64;
+                    CFNumberGetValue(value, SINT64, (&mut out as *mut i64).cast()) != 0 && out != 0
+                } else {
+                    false
+                };
+                CFRelease(value);
+                truthy
+            }
+        };
+        // SAFETY: both were created above and are released once.
+        unsafe {
+            CFRelease(domain);
+            CFRelease(key);
+        }
+        truthy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_version_is_reported_where_the_host_has_one() {
+        let version = os_version();
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            let version = version.expect("a version");
+            assert!(
+                version.chars().next().unwrap().is_ascii_digit(),
+                "{version}"
+            );
+        } else {
+            assert!(version.is_none());
+        }
+    }
+
+    #[test]
+    fn an_unset_preference_is_not_true() {
+        let set = preference_is_true("town.vapor.test-unset-domain", "NoSuchKey");
+        if cfg!(target_os = "macos") {
+            assert_eq!(set, Some(false));
+        } else {
+            assert_eq!(set, None);
+        }
+    }
+}

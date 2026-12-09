@@ -1,0 +1,13 @@
+[package]
+name = "vapor-os"
+description = "The one place Vapor's host code asks the operating system: folders, private files, processes, and the sandbox."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5"

@@ -160,6 +160,13 @@ mod imp {
         Err(io::Error::other("raw mode is only supported on unix"))
     }
     pub fn restore(_fd: RawFd, _original: &SavedAttrs) {}
+    pub fn restore_saved() {}
+}
+
+/// Puts the terminal back as it was before raw mode, when a raw-mode session is active.
+/// Never blocks, so a panic hook may call it.
+pub fn restore_terminal() {
+    imp::restore_saved();
 }
 
 /// Returns `true` when both stdin and stdout are attached to a terminal.

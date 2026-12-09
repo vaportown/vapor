@@ -192,8 +192,14 @@ enum Phase {
     Judging,
     /// The judge approved; moving the pointer and pressing Enter.
     Approving,
-    /// Enter was pressed at this instant.
+    /// Enter was written to the client, whole, at this instant.
     Pressed(Instant),
+    /// After Enter was written at the second instant, the request left the screen at the
+    /// first, and nothing yet shows the client moved on. A client that clears its screen
+    /// or prints as it exits makes a request leave too, so this is not yet an answer: it
+    /// becomes one when the client's prompt or another request shows, or when the client
+    /// runs on for the answer's grace.
+    Left(Instant, Instant),
     /// Left to the person.
     Escalated,
     /// A person typed while the request stood, at this instant: whatever happens next is
@@ -212,6 +218,38 @@ struct Pending {
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
     moves: u32,
+    /// When the keys last handed to the caller were the Enter that answers the request. It
+    /// counts as pressed only once the caller reports them written ([`Approver::key_written`]).
+    enter_handed: Option<Instant>,
+}
+
+/// What the client's last screen showed when it exited.
+#[derive(Debug, Clone, Copy)]
+pub enum LastScreen<'a> {
+    /// Read whole, it shows this request, the one Vapor handled or another.
+    Request(&'a ApprovalRequest),
+    /// Read whole, it shows the client's empty prompt: the client moved on.
+    Prompt,
+    /// Read whole, it shows neither a request nor the prompt: a screen cleared or scrolled
+    /// at exit, which proves nothing about the request.
+    Neither,
+    /// It could not be read whole, or the client's last output did not all arrive.
+    Unread,
+}
+
+impl<'a> LastScreen<'a> {
+    /// The last screen from its reading: `whole` when all of the client's output arrived
+    /// and the screen is a complete frame, `request` the request it shows, and
+    /// `at_prompt` whether it shows the client's empty prompt.
+    #[must_use]
+    pub const fn of(whole: bool, request: Option<&'a ApprovalRequest>, at_prompt: bool) -> Self {
+        match (whole, request) {
+            (false, _) => Self::Unread,
+            (true, Some(request)) => Self::Request(request),
+            (true, None) if at_prompt => Self::Prompt,
+            (true, None) => Self::Neither,
+        }
+    }
 }
 
 /// Facts about the session a judge is told.
@@ -304,7 +342,7 @@ impl Approver {
         self.current.as_ref().is_some_and(|p| {
             matches!(
                 p.phase,
-                Phase::Judging | Phase::Approving | Phase::Pressed(_)
+                Phase::Judging | Phase::Approving | Phase::Pressed(_) | Phase::Left(..)
             )
         })
     }
@@ -326,14 +364,48 @@ impl Approver {
         })
     }
 
+    /// The caller wrote the keys of the last step to the client, whole. Only then does an
+    /// Enter that answers the request count as pressed; keys that were withheld or failed
+    /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
+    pub fn key_written(&mut self, now: Instant) {
+        if let Some(pending) = self.current.as_mut()
+            && pending.enter_handed.take().is_some()
+            && pending.phase == Phase::Approving
+        {
+            pending.phase = Phase::Pressed(now);
+        }
+    }
+
+    /// Settles the request on screen when the client exits. It is settled as its leaving
+    /// the screen would settle it only when `last` shows the client moved on: another
+    /// request, or the client's prompt. So it is approved only if Vapor's Enter was
+    /// written and the client then showed something else. A screen that merely does not
+    /// show the request, cleared or scrolled at exit, is no such evidence: in that case, as
+    /// in every other, it is withdrawn. It writes no key.
+    pub fn client_exited(&mut self, now_secs: u64, last: LastScreen<'_>) -> Option<ApprovalRecord> {
+        let done = self.current.take()?;
+        let moved_on = match last {
+            LastScreen::Request(shown) => !done.request.same_request(shown),
+            LastScreen::Prompt => true,
+            LastScreen::Neither | LastScreen::Unread => false,
+        };
+        let state = if moved_on {
+            settled_state(done.phase)
+        } else {
+            ApprovalState::Withdrawn
+        };
+        Some(settled(done.record, state, None, now_secs))
+    }
+
     /// The record of the request currently on screen, if any.
     #[must_use]
     pub fn current_record(&self) -> Option<&ApprovalRecord> {
         self.current.as_ref().map(|p| &p.record)
     }
 
-    /// One observation. `reading` is the request on screen now, `quiet_for` the time since
-    /// the client last wrote, `typed_since` the time since a person last typed in this
+    /// One observation. `reading` is the request on screen now, `at_prompt` whether the
+    /// screen shows the client's empty prompt, `quiet_for` the time since the client last
+    /// wrote, `typed_since` the time since a person last typed in this
     /// terminal. `provider`, `account` and `facts` describe the client on screen.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
@@ -341,6 +413,7 @@ impl Approver {
         now: Instant,
         now_secs: u64,
         reading: Option<&ApprovalRequest>,
+        at_prompt: bool,
         quiet_for: Duration,
         typed_since: Option<Duration>,
         provider: ProviderKind,
@@ -350,6 +423,29 @@ impl Approver {
         modes: &TermModes,
     ) -> ApproverStep {
         let mut step = ApproverStep::default();
+
+        // A pressed request that left the screen is an answer once the client shows it moved
+        // on, or runs on for the answer's grace; back on screen, it is pressed again.
+        let grace = self.pace.answer_grace;
+        if let Some(pending) = self.current.as_mut()
+            && let Phase::Left(left_at, pressed_at) = pending.phase
+        {
+            match reading {
+                Some(r) if pending.request.same_request(r) => {
+                    pending.phase = Phase::Pressed(pressed_at);
+                }
+                Some(_) => {}
+                None if at_prompt || now.duration_since(left_at) >= grace => {}
+                None => return step,
+            }
+        } else if reading.is_none()
+            && !at_prompt
+            && let Some(pending) = self.current.as_mut()
+            && let Phase::Pressed(pressed_at) = pending.phase
+        {
+            pending.phase = Phase::Left(now, pressed_at);
+            return step;
+        }
 
         // The request on screen is no longer the one being handled: settle the old one.
         let same = match (&self.current, reading) {
@@ -361,13 +457,12 @@ impl Approver {
             if let Some(done) = self.current.take() {
                 // While the frame is part-way drawn a request can vanish for a moment; the
                 // caller only passes `None` for a complete frame.
-                let state = match done.phase {
-                    Phase::Pressed(_) => ApprovalState::Approved,
-                    Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
-                    Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
-                };
-                step.records
-                    .push(settled(done.record, state, None, now_secs));
+                step.records.push(settled(
+                    done.record,
+                    settled_state(done.phase),
+                    None,
+                    now_secs,
+                ));
             }
             if let Some(request) = reading {
                 self.seq += 1;
@@ -437,6 +532,23 @@ impl Approver {
         }
 
         match pending.phase {
+            Phase::Approving
+                if pending
+                    .enter_handed
+                    .is_some_and(|at| now.duration_since(at) >= pace.answer_grace) =>
+            {
+                // The Enter was handed out but never written: the screen withheld it or the
+                // write failed. The request needs the person, as an Enter the client
+                // ignored would.
+                pending.phase = Phase::Escalated;
+                pending.record = settled(
+                    pending.record.clone(),
+                    ApprovalState::Escalated,
+                    Some("Vapor could not write its answer to the client."),
+                    now_secs,
+                );
+                step.records.push(pending.record.clone());
+            }
             Phase::Approving => {
                 let settle =
                     (pace.settle + pace.settle_per_move * pending.moves).min(pace.settle_cap);
@@ -454,9 +566,9 @@ impl Approver {
                         return step;
                     }
                 }
-                if key == FolderStep::Confirm {
-                    pending.phase = Phase::Pressed(now);
-                } else {
+                // Enter counts as pressed only once the caller has written it.
+                pending.enter_handed = (key == FolderStep::Confirm).then_some(now);
+                if key != FolderStep::Confirm {
                     if pending.moves >= MAX_MOVES {
                         pending.phase = Phase::Escalated;
                         pending.record = settled(
@@ -617,9 +729,19 @@ impl Approver {
                 acted_on: None,
                 last_sent: None,
                 moves: 0,
+                enter_handed: None,
             },
             judge,
         )
+    }
+}
+
+/// The state of a request that is no longer on screen, from how far Vapor got with it.
+const fn settled_state(phase: Phase) -> ApprovalState {
+    match phase {
+        Phase::Pressed(_) | Phase::Left(..) => ApprovalState::Approved,
+        Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
+        Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
     }
 }
 
@@ -688,6 +810,8 @@ mod tests {
         start: Instant,
         facts: SessionFacts,
         modes: TermModes,
+        /// Whether the screen shows the client's empty prompt.
+        prompt: bool,
     }
 
     impl Rig {
@@ -701,10 +825,26 @@ mod tests {
                     task: Some("Fix the build".into()),
                 },
                 modes: TermModes::default(),
+                prompt: false,
             }
         }
 
         fn at(
+            &mut self,
+            ms: u64,
+            reading: Option<&ApprovalRequest>,
+            typed_ms_ago: Option<u64>,
+        ) -> ApproverStep {
+            let step = self.unwritten_at(ms, reading, typed_ms_ago);
+            if step.keys.is_some() {
+                self.approver
+                    .key_written(self.start + Duration::from_millis(ms));
+            }
+            step
+        }
+
+        /// [`Self::at`], with the step's keys never written to the client.
+        fn unwritten_at(
             &mut self,
             ms: u64,
             reading: Option<&ApprovalRequest>,
@@ -715,6 +855,7 @@ mod tests {
                 now,
                 1_000 + ms / 1000,
                 reading,
+                self.prompt,
                 Duration::from_secs(1),
                 typed_ms_ago.map(Duration::from_millis),
                 ProviderKind::Claude,
@@ -906,6 +1047,129 @@ mod tests {
         assert!(rig.approver.judged(&id, late, 1_006).is_none());
     }
 
+    fn approve(rig: &mut Rig, id: &str) {
+        let verdict = Ok((
+            Verdict::Approve {
+                rationale: "Tests.".into(),
+            },
+            judge(),
+        ));
+        assert!(rig.approver.judged(id, verdict, 1_001).is_none());
+    }
+
+    /// A rig whose request the judge approved, with the request on screen.
+    fn approved_rig() -> (Rig, ApprovalRequest) {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        approve(&mut rig, &id);
+        (rig, r)
+    }
+
+    #[test]
+    fn a_request_pressed_before_the_client_moved_on_is_settled_approved_at_the_exit() {
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // The client took the Enter, cleared the request, and exited.
+        let done = rig
+            .approver
+            .client_exited(1_002, LastScreen::Prompt)
+            .expect("settled");
+        assert_eq!(done.state, ApprovalState::Approved);
+        assert_eq!(done.rationale.as_deref(), Some("Tests."));
+        assert_eq!(done.decided_at_secs, Some(1_002));
+        assert_eq!(rig.approver.client_exited(1_003, LastScreen::Prompt), None);
+        // Another request on the last screen means the pressed one left it.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        let other = request("cargo build", 0);
+        let done = rig
+            .approver
+            .client_exited(1_002, LastScreen::Request(&other));
+        assert_eq!(done.unwrap().state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn a_pressed_request_still_on_the_last_screen_is_withdrawn_at_the_exit() {
+        // The Enter was written, but the client exited without showing it took it.
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        let done = rig.approver.client_exited(1_002, LastScreen::Request(&r));
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // A last screen that could not be read whole proves nothing either.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        let done = rig.approver.client_exited(1_002, LastScreen::Unread);
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // Nor does a screen that shows neither the request nor the prompt: one cleared, or
+        // scrolled by output, at the exit.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        let done = rig.approver.client_exited(1_002, LastScreen::Neither);
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn an_enter_that_was_withheld_or_failed_is_not_pressed() {
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // Without the write the request is not pressed: Vapor is not counted as having
+        // answered it. Within the answer's grace it waits on Vapor.
+        assert!(rig.approver.engaged());
+        assert!(rig.at(3_000, Some(&r), None).records.is_empty());
+        // Past the grace it is left to the person, as an Enter the client ignored would be.
+        let escalated = rig.at(3_400, Some(&r), None).records;
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(escalated[0].state, ApprovalState::Escalated);
+        assert_eq!(
+            escalated[0].rationale.as_deref(),
+            Some("Vapor could not write its answer to the client.")
+        );
+        assert!(!rig.approver.engaged());
+        // A cleared last screen at the exit proves nothing: withdrawn.
+        let done = rig.approver.client_exited(1_005, LastScreen::Neither);
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // Before the grace, withdrawn at the exit even with the client's prompt shown.
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        let done = rig.approver.client_exited(1_001, LastScreen::Prompt);
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+        // And it is withdrawn if it leaves the screen while the client runs.
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        let left = rig.at(600, None, None).records;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn a_request_whose_key_was_never_handed_out_is_withdrawn_at_the_exit() {
+        // Still with the judge.
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        rig.at(0, Some(&r), None);
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Prompt)
+            .unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+        // Approved, but the client exited before the screen settled for the key.
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(100, Some(&r), None).keys, None);
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Prompt)
+            .unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+        // Nothing on screen, nothing to settle.
+        assert_eq!(
+            Rig::new(ApprovalMode::Auto)
+                .approver
+                .client_exited(1_001, LastScreen::Prompt),
+            None
+        );
+    }
+
     #[test]
     fn an_approved_request_is_pressed_once_and_recorded_when_it_leaves() {
         let mut rig = Rig::new(ApprovalMode::Auto);
@@ -934,12 +1198,74 @@ mod tests {
         assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
         // Enter is never sent twice for the same screen.
         assert_eq!(rig.at(900, Some(&r), None).keys, None);
-        let done = rig.at(1200, None, None);
+        // Gone from the screen, it waits until the client shows it moved on.
+        assert!(rig.at(1200, None, None).records.is_empty());
+        assert!(rig.approver.engaged());
+        rig.prompt = true;
+        let done = rig.at(1300, None, None);
         assert_eq!(done.records.len(), 1);
         assert_eq!(done.records[0].state, ApprovalState::Approved);
         assert_eq!(done.records[0].judge, Some(judge()));
         assert_eq!(done.records[0].rationale.as_deref(), Some("Tests."));
         assert!(!rig.approver.engaged());
+    }
+
+    #[test]
+    fn the_last_screen_settles_a_pressed_request_only_on_evidence_the_client_moved_on() {
+        let r = request("cargo test", 0);
+        let other = request("cargo build", 0);
+        // (whole, request shown, prompt shown) -> the state a pressed request settles to.
+        let cases = [
+            ((false, None, true), ApprovalState::Withdrawn),
+            ((false, Some(&other), false), ApprovalState::Withdrawn),
+            ((true, None, false), ApprovalState::Withdrawn),
+            ((true, Some(&r), false), ApprovalState::Withdrawn),
+            ((true, Some(&r), true), ApprovalState::Withdrawn),
+            ((true, None, true), ApprovalState::Approved),
+            ((true, Some(&other), false), ApprovalState::Approved),
+        ];
+        for ((whole, shown, at_prompt), state) in cases {
+            let (mut rig, r) = approved_rig();
+            assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+            let last = LastScreen::of(whole, shown, at_prompt);
+            let done = rig.approver.client_exited(1_002, last).unwrap();
+            assert_eq!(done.state, state, "{whole} {shown:?} {at_prompt}");
+        }
+        assert!(matches!(
+            LastScreen::of(false, None, true),
+            LastScreen::Unread
+        ));
+        assert!(matches!(
+            LastScreen::of(true, None, false),
+            LastScreen::Neither
+        ));
+    }
+
+    #[test]
+    fn a_pressed_request_that_left_the_screen_is_an_answer_once_the_client_runs_on() {
+        // Gone, then the client runs on without its prompt for the answer's grace (3 s).
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        assert!(rig.at(500, None, None).records.is_empty());
+        assert!(rig.at(3_400, None, None).records.is_empty());
+        let done = rig.at(3_500, None, None).records;
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].state, ApprovalState::Approved);
+        // Gone, then another request: the first was answered.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        rig.at(500, None, None);
+        let other = request("cargo build", 0);
+        let done = rig.at(600, Some(&other), None).records;
+        assert_eq!(done[0].state, ApprovalState::Approved);
+        assert_eq!(done[1].state, ApprovalState::Reviewing);
+        // Gone for a moment, then back: pressed as before, and escalated if it stays.
+        let (mut rig, r) = approved_rig();
+        rig.at(400, Some(&r), None);
+        rig.at(500, None, None);
+        assert!(rig.at(600, Some(&r), None).records.is_empty());
+        let left = rig.at(3_400, Some(&r), None).records;
+        assert_eq!(left[0].state, ApprovalState::Escalated);
     }
 
     #[test]
@@ -1165,6 +1491,115 @@ mod tests {
                 ApprovalSettings::resolve(Some(file.as_deref().map_err(Clone::clone)), None);
             assert_eq!(s.mode, ApprovalMode::Off, "{file:?}");
             assert_eq!(problems.len(), 1, "{file:?}");
+        }
+    }
+
+    /// What the scoped settings seeded from an approvals file resolve to, in this
+    /// reader's terms: the mode, the judges, the judge's deadline, and how many problems
+    /// with the file the seeding reported (its note on a clamped deadline aside, since
+    /// this reader clamps without a problem).
+    fn seeded(file: Result<&str, String>) -> (ApprovalMode, Vec<JudgeChoice>, Duration, usize) {
+        use vapor_core::settings::{Layers, TodayApprovals, TodayConfig, from_today, resolve};
+        let parsed = file.clone().and_then(|text| {
+            serde_json::from_str::<TodayApprovals>(text).map_err(|e| e.to_string())
+        });
+        let input = match &parsed {
+            Ok(f) => Ok(f),
+            Err(e) => Err(e.as_str()),
+        };
+        let seeded = from_today(&TodayConfig {
+            approvals: Some(input),
+            ..TodayConfig::default()
+        });
+        let r = resolve(&Layers {
+            global: Some(&seeded.settings),
+            ..Layers::default()
+        });
+        assert!(r.problems.is_empty(), "{file:?}: {:?}", r.problems);
+        let mode =
+            ApprovalMode::parse(r.value("/approvals/mode").unwrap().as_str().unwrap()).unwrap();
+        let judge = r.value("/approvals/judge").unwrap();
+        let defaults = JudgeConfig::default();
+        let judges = judge.get("judges").map_or(defaults.judges, |j| {
+            serde_json::from_value(j.clone()).unwrap()
+        });
+        let timeout = judge.get("timeout_secs").map_or(defaults.timeout, |t| {
+            Duration::from_secs(t.as_u64().unwrap())
+        });
+        let problems = seeded
+            .notes
+            .iter()
+            .filter(|n| n.field != "timeout_secs")
+            .count();
+        (mode, judges, timeout, problems)
+    }
+
+    // The settings seeding copies this reader's mode words, judge shape, and clamp; it
+    // must read every approvals file exactly as this reader does.
+    #[test]
+    fn seeded_settings_read_approvals_files_as_this_reader_does() {
+        let modes = [
+            None,
+            Some(r#""auto""#),
+            Some(r#"" AUTO ""#),
+            Some(r#""on""#),
+            Some(r#""review""#),
+            Some(r#""log""#),
+            Some(r#""Log-Only""#),
+            Some(r#""off""#),
+            Some(r#""ask""#),
+            Some(r#""none""#),
+            Some(r#""maybe""#),
+            Some(r#""""#),
+            Some("1"),
+        ];
+        let judges = [
+            None,
+            Some("[]"),
+            Some(r#"[{"provider":"claude","model":"sonnet"}]"#),
+            Some(r#"[{"provider":"codex","model":"m"},{"provider":"antigravity","model":"n"}]"#),
+            Some(r#"[{"provider":"claude","model":"opus","effort":"max"}]"#),
+            Some(r#"[{"provider":"nope","model":"x"}]"#),
+            Some(r#"{"provider":"claude"}"#),
+        ];
+        let timeouts = [
+            None,
+            Some("0"),
+            Some("5"),
+            Some("20"),
+            Some("601"),
+            Some("-1"),
+            Some(r#""9""#),
+        ];
+        let mut files: Vec<Result<String, String>> = vec![
+            Ok("{".into()),
+            Ok(String::new()),
+            Ok("null".into()),
+            Ok("[]".into()),
+            Ok(r#"{"mode":"auto","judge":[]}"#.into()),
+            Err("permission denied".into()),
+        ];
+        for mode in modes {
+            for judge in judges {
+                for timeout in timeouts {
+                    let fields: Vec<String> =
+                        [("mode", mode), ("judges", judge), ("timeout_secs", timeout)]
+                            .into_iter()
+                            .filter_map(|(k, v)| v.map(|v| format!("\"{k}\":{v}")))
+                            .collect();
+                    files.push(Ok(format!("{{{}}}", fields.join(","))));
+                }
+            }
+        }
+        for file in files {
+            let (today, today_problems) =
+                ApprovalSettings::resolve(Some(file.as_deref().map_err(Clone::clone)), None);
+            let (mode, judges, timeout, problems) = seeded(file.as_deref().map_err(Clone::clone));
+            assert_eq!(mode, today.mode, "{file:?}");
+            assert_eq!(judges, today.judges.judges, "{file:?}");
+            assert_eq!(timeout, today.judges.timeout, "{file:?}");
+            // An alias missing from the copy would read as unknown: off, with a problem.
+            assert_eq!(problems, today_problems.len(), "{file:?}");
         }
     }
 

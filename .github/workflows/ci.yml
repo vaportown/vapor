@@ -32,6 +32,7 @@ jobs:
       kani: ${{ steps.filter.outputs.kani }}
       macos: ${{ steps.filter.outputs.macos }}
       view: ${{ steps.filter.outputs.view }}
+      release: ${{ steps.filter.outputs.release }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -48,6 +49,8 @@ jobs:
             echo "kani=true" >> "$GITHUB_OUTPUT"
             echo "macos=true" >> "$GITHUB_OUTPUT"
             echo "view=true" >> "$GITHUB_OUTPUT"
+            # A push to main builds no release archives; a tag does, in release.yml.
+            echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
@@ -57,8 +60,17 @@ jobs:
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
+          # Every input of the release builds. This is the only copy of the list:
+          # add a path here when release-build.yml starts to read it.
+          RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
+          RELEASE="$RELEASE"'|scripts/(install\.sh|stage-[^/]*\.sh|trail-release\.sha256|runtime-sizes\.py)$'
+          RELEASE="$RELEASE"'|scripts/(check-linux-gnu-abi\.py|test-release-archive\.py|test-install[^/]*\.py)$'
+          RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
+          RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
+          RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
+          echo "$DIFF" | grep -Eq "$RELEASE" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
@@ -79,8 +91,17 @@ jobs:
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
+      - name: Fetch the base commit for the platform ledger
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE"
       - name: Verify repo hygiene & crate boundaries
+        env:
+          PLATFORM_LEDGER_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/verify-repo.sh
+      - name: Check the release manifest writer
+        run: python3 -I scripts/test-release-manifest.py
       - name: Enforce cargo-deny supply-chain policy
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
@@ -196,6 +217,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --workspace
+      - name: PTY tests left out of the timed run
+        run: cargo test --workspace --test e2e_pty_rotation -- --ignored
+      - name: Black-box installer upgrade over a running daemon
+        run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - name: Build the app core with remote view transport
         run: cargo clippy -p vapor-app-core --features view -- -D warnings
       - name: Measure the remote view transport and enforce its budgets
@@ -217,10 +242,19 @@ jobs:
       - name: Run the WebRTC peer and TURN input tests and enforce their time budget
         run: bash scripts/check-view-peers.sh
 
+  # The release archives for every target and their install tests. release.yml
+  # runs the same builds for a tag, so a pull request that breaks them, or that
+  # exceeds a size budget, fails Required here.
+  release:
+    name: Release
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    uses: ./.github/workflows/release-build.yml
+
   required:
     name: Required
     if: always()
-    needs: [changes, fast, formal-tla, formal-lean, formal-kani, macos-smoke, view-peers]
+    needs: [changes, fast, formal-tla, formal-lean, formal-kani, macos-smoke, view-peers, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -229,7 +263,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
-          SCOPED: ${{ needs.formal-tla.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }}
+          SCOPED: ${{ needs.formal-tla.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"

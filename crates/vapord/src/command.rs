@@ -148,32 +148,90 @@ fn print_help() {
     );
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+/// The signals that stop the daemon. Each handler is registered when this is called,
+/// before the daemon serves anything, so a SIGTERM that arrives as soon as the socket
+/// answers reaches the shutdown path instead of the default action, which kills the
+/// process before it persists and removes its socket. The returned future ends at the
+/// first signal.
+#[cfg(unix)]
+mod shutdown {
+    use tokio::signal::unix::{SignalKind, signal};
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let mut interrupt = signal(SignalKind::interrupt()).ok();
+        async move {
+            let terminated = async {
+                match terminate.as_mut() {
+                    Some(sig) => drop(sig.recv().await),
+                    None => std::future::pending().await,
+                }
+            };
+            let interrupted = async {
+                match interrupt.as_mut() {
+                    Some(sig) => drop(sig.recv().await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = terminated => {}
+                _ = interrupted => {}
+            }
         }
-    };
+    }
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    #[cfg(test)]
+    mod tests {
+        /// A SIGTERM raised right after the call, before the future is first polled,
+        /// still ends the future: the handler was in place. Run in a child copy of the
+        /// test binary, since without a handler the signal ends the process.
+        #[test]
+        fn a_sigterm_right_after_registration_reaches_the_shutdown_path() {
+            const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
+            const NAME: &str = "command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path";
+            if std::env::var_os(CHILD).is_some() {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let ended = runtime.block_on(async {
+                    let stop = super::signals();
+                    nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+                        .await
+                        .is_ok()
+                });
+                std::process::exit(if ended { 42 } else { 1 });
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(42),
+                "{:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
-async fn run(cfg: CliConfig) -> Result<(), String> {
+#[cfg(not(unix))]
+mod shutdown {
+    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Serves until a stop signal (`Ok(false)`) or until the daemon should restart into an
+/// installed release (`Ok(true)`).
+async fn run(cfg: CliConfig) -> Result<bool, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -276,6 +334,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         None
     };
 
+    let state_file = cfg.state.clone();
     let mut state = DaemonState::load_for_host(
         RoutingPolicy::default(),
         cfg.state,
@@ -287,14 +346,26 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));
     }
-    crate::plugin_host::set_local_directory(
-        cfg.plugins_dir
-            .clone()
-            .unwrap_or_else(|| crate::plugins::default_plugins_dir(&home)),
-    );
+    let plugins_dir = cfg
+        .plugins_dir
+        .clone()
+        .unwrap_or_else(|| crate::plugins::default_plugins_dir(&home));
+    let working = std::env::current_dir().ok();
+    crate::plugin_host::set_protected_folders(crate::plugin_host::daemon_folders(
+        &home,
+        working.as_deref(),
+        state_file.as_deref(),
+        cfg.socket.as_deref(),
+        &plugins_dir,
+        state.database_path().as_deref(),
+    ));
+    crate::plugin_host::set_local_directory(plugins_dir);
     if let Some(plugins_dir) = cfg.plugins_dir {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
     }
+
+    // Before anything is bound or served: see `shutdown`.
+    let stop = shutdown::signals();
 
     let tcp_bound = if let Some(addr) = listen_addr {
         let listener = tokio::net::TcpListener::bind(addr)
@@ -408,6 +479,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
 
     let search_upkeep =
         crate::workspace_http::spawn_search_upkeep(state.clone(), shutdown_rx.clone());
+    let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());
 
     let mut server_handles = Vec::new();
 
@@ -464,8 +536,14 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         })
     });
 
-    shutdown_signal().await;
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());
+    let restarting = tokio::select! {
+        () = stop => false,
+        () = restart.notified() => true,
+    };
     eprintln!("vapord shutting down...");
+    updates.abort();
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]
     embedding_index.abort();
@@ -473,6 +551,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     landing_supervisor.abort();
     retention.abort();
     search_upkeep.abort();
+    if let Some(sender) = telemetry_sender {
+        sender.abort();
+    }
     // Running trigger commands are stopped and their firings recorded as stopped,
     // never done, before the evaluator goes.
     state.stop_trigger_runs().await;
@@ -509,7 +590,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         let _ = std::fs::remove_file(path);
     }
 
-    Ok(())
+    Ok(restarting)
 }
 
 #[tokio::main]
@@ -532,10 +613,17 @@ pub async fn run_from_env() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = run(cfg).await {
-        eprintln!("vapord: {err}");
-        return ExitCode::FAILURE;
+    crate::telemetry::init();
+    let outcome = run(cfg).await;
+    if !matches!(outcome, Ok(true)) {
+        crate::update::forget_start();
     }
-
-    ExitCode::SUCCESS
+    match outcome {
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => crate::update::restart_process(),
+        Err(err) => {
+            eprintln!("vapord: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

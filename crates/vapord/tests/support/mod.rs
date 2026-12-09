@@ -44,7 +44,7 @@ pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
         (helper, dir.join("vapor-plugin-host")),
     ] {
         if std::fs::hard_link(source, &target).is_err() {
-            std::fs::copy(source, target).unwrap();
+            vapor_test_support::copy_executable(source, target);
         }
     }
     let output = std::process::Command::new(installed)

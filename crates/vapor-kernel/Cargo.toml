@@ -1,0 +1,17 @@
+[package]
+name = "vapor-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The mission actor without I/O: the state record, the mailbox and its keys, the
+# step, the effect journal's protocol, supervision of children, the Decision as
+# far as the step needs it, and grant containment. Nothing links it yet: the
+# store will keep the rows and the daemon will run the loop.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -16,8 +16,11 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
-      Neither happens in a client you have typed into. Switch them off with the flags
-      above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      A Claude conversation resumed on another harness is copied to it when Claude asks,
+      and only to the login that harness's profile is signed in to.
+      None of this happens in a client you have typed into. Switch the questions off with
+      --no-auto-approve or VAPOR_AUTO_APPROVE=0, and retries with --no-auto-continue or
+      VAPOR_AUTO_CONTINUE=0.
       Each client also gets the primer, a short note on working in a Vapor session that
       points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,
@@ -53,7 +56,11 @@ USAGE:
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-  vapor daemon start | restart | stop | uninstall | status
+  vapor daemon start | restart [--force] | stop | uninstall | status
+      macOS LaunchAgent, or a systemd user service on Linux. restart refuses while
+      sessions are running unless --force is given.
+  vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
+      Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]
   vapor logout
   vapor cloud status
@@ -75,6 +82,9 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
+  vapor telemetry [status | enable | disable | reset]
+      Usage data and crash reports, on by default in release builds after a one-time
+      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
   vapor --help | --version
 
 ENVIRONMENT:

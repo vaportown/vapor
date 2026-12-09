@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, Request, State};
@@ -21,8 +21,8 @@ use vapor_events::{
     StreamFrame, Timestamp, reconcile,
 };
 use vapor_proto::{AccountId, PoolEvent};
-use vapor_store::EventFilter;
 use vapor_store::triggers::TriggerRetention;
+use vapor_store::{Deadline, EventFilter, SystemClock, WaitClock};
 
 use crate::state::DaemonState;
 use crate::tokens::Writer;
@@ -33,9 +33,10 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How many events the stream sends per read of the log.
 const STREAM_BATCH: usize = 256;
 
-/// How long recording a broadcast waits when another process holds `vapor.db`'s
-/// write lock. The broadcast goes out either way; past this the event is counted
-/// as lost instead of holding up the caller.
+/// How long recording a broadcast waits on the store in all: for the lookup of the
+/// session's origin and the append together, from when the event enters the log's
+/// path. The broadcast goes out either way; past this the event is counted as lost
+/// instead of holding up the caller.
 pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
 
 /// The start of every producer id the daemon gives a wrapper report's event.
@@ -65,6 +66,23 @@ pub(crate) struct EventLogNotes {
     /// Tests run this between a session change and its publish, to act in that window.
     #[cfg(test)]
     pub(crate) before_publish: StdMutex<Option<PublishHook>>,
+    /// The clock an event's [`APPEND_BUSY`] deadline is read on.
+    clock: StdMutex<EventClock>,
+    /// What each append was given of its deadline, zero for one it skipped.
+    #[cfg(test)]
+    pub(crate) granted: StdMutex<Vec<Duration>>,
+    /// The waits an emit has reached, by name, so a test knows it is held there.
+    #[cfg(test)]
+    pub(crate) waits: StdMutex<Vec<&'static str>>,
+}
+
+#[derive(Clone)]
+struct EventClock(Arc<dyn WaitClock>);
+
+impl std::fmt::Debug for EventClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EventClock")
+    }
 }
 
 /// What a test runs between a session record change and its publish.
@@ -94,6 +112,11 @@ impl Default for EventLogNotes {
             order: StdMutex::new(()),
             #[cfg(test)]
             before_publish: StdMutex::new(None),
+            clock: StdMutex::new(EventClock(Arc::new(SystemClock))),
+            #[cfg(test)]
+            granted: StdMutex::new(Vec::new()),
+            #[cfg(test)]
+            waits: StdMutex::new(Vec::new()),
         }
     }
 }
@@ -104,6 +127,27 @@ impl EventLogNotes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The deadline of an event entering the log's path: [`APPEND_BUSY`] from now,
+    /// shared by the lookup of its origin and its append.
+    pub(crate) fn deadline(&self) -> Deadline {
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone();
+        Deadline::after(clock, APPEND_BUSY)
+    }
+
+    /// Notes that an emit reached the wait `name`. For tests.
+    #[cfg(test)]
+    pub(crate) fn note_wait(&self, name: &'static str) {
+        self.waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name);
     }
 
     /// Ends every page wait and stream, so the server's graceful shutdown never
@@ -210,7 +254,8 @@ fn now() -> Timestamp {
 }
 
 /// Appends built-in drafts in one transaction and returns the position of the last
-/// one recorded. `busy` bounds the wait for another process's write lock.
+/// one recorded. `deadline` bounds the wait for the store, and an append whose
+/// deadline has passed is not tried.
 ///
 /// A failure to record never holds up the broadcast: it is logged and counted, and
 /// `GET /v2/meta` reports the count. A wrapper report, which carries `id`, is
@@ -219,11 +264,21 @@ pub(crate) fn append_drafts(
     state: &DaemonState,
     drafts: Vec<Draft>,
     origin: Origin,
-    busy: Option<Duration>,
+    deadline: Option<&Deadline>,
     id: Option<&str>,
 ) -> Option<u64> {
     if drafts.is_empty() {
         return None;
+    }
+    let left = deadline.map(Deadline::left);
+    #[cfg(test)]
+    if let Some(left) = left {
+        state
+            .event_log()
+            .granted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(left);
     }
     let received = now();
     let count = drafts.len() as u64;
@@ -232,6 +287,11 @@ pub(crate) fn append_drafts(
         .vapor_store()
         .map_err(|e| e.to_string())
         .and_then(|db| {
+            if left.is_some_and(|left| left.is_zero()) {
+                return Err(format!(
+                    "its {APPEND_BUSY:?} deadline passed before the append"
+                ));
+            }
             let appends = drafts
                 .into_iter()
                 .enumerate()
@@ -246,7 +306,7 @@ pub(crate) fn append_drafts(
                     Ok(append)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            db.append_events(&appends, busy)
+            db.append_events_until(&appends, deadline)
         });
     match appended {
         Ok(events) => {
@@ -277,22 +337,14 @@ pub(crate) fn append_drafts(
 /// `id` is the producer id a wrapper report gives the event, so a repeated report
 /// records nothing.
 ///
-/// Callers must not hold the session table's lock: the append can wait up to
-/// [`APPEND_BUSY`] for the store.
+/// The origin of an event about a session a trigger started is looked up only
+/// when `resolve` is set: a caller that already did ([`effective_origin`]) passes
+/// the result, so each event is looked up once. `deadline` is the one the event
+/// took when it entered, which the lookup and the append share.
+///
+/// Callers must not hold the session table's lock: the lookup and the append can
+/// wait up to [`APPEND_BUSY`] for the store, in all.
 // spec[impl event.log.single]
-pub(crate) fn record(
-    state: &DaemonState,
-    event: &PoolEvent,
-    origin: Origin,
-    session: Option<&str>,
-    id: Option<&str>,
-) -> Option<u64> {
-    record_with(state, event, origin, session, id, true)
-}
-
-/// [`record`], looking up the origin of an event about a session a trigger started
-/// only when `resolve` is set: a caller that already did ([`effective_origin`])
-/// passes the result, so each event is looked up once.
 pub(crate) fn record_with(
     state: &DaemonState,
     event: &PoolEvent,
@@ -300,6 +352,7 @@ pub(crate) fn record_with(
     session: Option<&str>,
     id: Option<&str>,
     resolve: bool,
+    deadline: &Deadline,
 ) -> Option<u64> {
     match event {
         PoolEvent::TaskUpdated(task) => state
@@ -317,7 +370,7 @@ pub(crate) fn record_with(
         return None;
     }
     let origin = if resolve {
-        effective_origin(state, event, origin, session)
+        effective_origin(state, event, origin, session, deadline)
     } else {
         origin
     };
@@ -325,7 +378,7 @@ pub(crate) fn record_with(
         state,
         vapor_events::map::from_pool_event(event, session),
         origin,
-        Some(APPEND_BUSY),
+        Some(deadline),
         id,
     )
 }
@@ -336,21 +389,22 @@ pub(crate) fn record_with(
 /// depth one past that event's, so the session's own events lead back to the
 /// trigger, never fire it, and count against the firing's root event and depth.
 ///
-/// Only the stored record says so, read under the append's deadline: never the
-/// event's own payload, which the released emit route lets any local program
-/// write, and never for an event that route sent. Only record ids that begin
-/// with [`crate::trigger_runs::SESSION_PREFIX`] are looked up; only the `start`
-/// action writes such a record.
+/// Only the stored record says so, read under the event's `deadline`, which its
+/// append then shares: never the event's own payload, which the released emit
+/// route lets any local program write, and never for an event that route sent.
+/// Only record ids that begin with [`crate::trigger_runs::SESSION_PREFIX`] are
+/// looked up; only the `start` action writes such a record.
 pub(crate) fn effective_origin(
     state: &DaemonState,
     event: &PoolEvent,
     origin: Origin,
     session: Option<&str>,
+    deadline: &Deadline,
 ) -> Origin {
     if origin.cause.is_some() || origin.trust == vapor_events::Trust::Legacy {
         return origin;
     }
-    started_by_trigger(state, event, session, origin).unwrap_or(origin)
+    started_by_trigger(state, event, session, origin, deadline).unwrap_or(origin)
 }
 
 fn started_by_trigger(
@@ -358,6 +412,7 @@ fn started_by_trigger(
     event: &PoolEvent,
     session: Option<&str>,
     origin: Origin,
+    deadline: &Deadline,
 ) -> Option<Origin> {
     let id = match event {
         PoolEvent::TaskUpdated(task) => task.id.as_str(),
@@ -370,7 +425,7 @@ fn started_by_trigger(
     let task = state
         .vapor_store()
         .ok()?
-        .get_task_until(id, Instant::now() + APPEND_BUSY)
+        .get_task_until(id, deadline)
         .ok()??;
     if task.host_id.as_ref() != Some(state.host_id()) {
         return None;
@@ -381,6 +436,34 @@ fn started_by_trigger(
         cause: Some(facet["cause"].as_u64()?),
         depth: u32::try_from(facet["depth"].as_u64()?).ok()?,
     })
+}
+
+/// Records a claim for an earned reset the daemon honoured as a person's, with the
+/// handler that served it and what came of it.
+pub(crate) fn record_reset_claimed_by_person(
+    state: &DaemonState,
+    response: &vapor_proto::ClaimResetResponse,
+) {
+    if let Some((subject, refs)) = harness_target(&response.account_id.0) {
+        let draft = Draft {
+            event_type: "harness.reset.claimed",
+            subject,
+            refs,
+            time: None,
+            data: serde_json::json!({
+                "by": "person",
+                "source": response.source,
+                "status": response.status,
+            }),
+        };
+        append_drafts(
+            state,
+            vec![draft],
+            Origin::INTERNAL,
+            Some(&state.event_log().deadline()),
+            None,
+        );
+    }
 }
 
 /// Records that a harness was removed from the pool.
@@ -397,7 +480,7 @@ pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
             state,
             vec![draft],
             Origin::INTERNAL,
-            Some(APPEND_BUSY),
+            Some(&state.event_log().deadline()),
             None,
         );
     }
@@ -778,6 +861,20 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    // What a client gates on beside the event log: renaming sessions, discovering local
+    // sign-ins, and self-update with its restart policy.
+    for name in ["rename", "account-discovery", "update"] {
+        meta.features.push(vapor_events::Feature {
+            name: name.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
+    meta.update_pending =
+        Some(crate::update::pending().map(|version| vapor_events::PendingUpdate { version }));
+    meta.live_sessions = Some(crate::update::live_sessions(&state).await);
+    meta.running_jobs = Some(crate::update::running_jobs(&state));
     Json(meta)
 }
 
@@ -956,6 +1053,16 @@ impl DaemonState {
         self.event_log().head.receiver_count()
     }
 
+    /// Reads each event's deadline on `clock` instead of the wall clock. For tests.
+    #[doc(hidden)]
+    pub fn set_event_clock(&self, clock: Arc<dyn WaitClock>) {
+        *self
+            .event_log()
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = EventClock(clock);
+    }
+
     /// Sets the person's local token that `/v2` writes must present.
     pub fn set_local_token(&self, token: String) {
         *self
@@ -986,7 +1093,7 @@ impl DaemonState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
@@ -1160,5 +1267,281 @@ mod tests {
             .map_err(|r| r.0),
             Err(StatusCode::FORBIDDEN)
         );
+    }
+
+    /// A clock that moves only when a wait pauses on it, by the pause's step, until
+    /// it reaches `stop`; there it runs `at_stop` once and stands still.
+    pub(crate) struct Stepping {
+        start: std::time::Instant,
+        moved: StdMutex<Duration>,
+        stop: Option<Duration>,
+        at_stop: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Stepping {
+        pub(crate) fn new(
+            stop: Option<Duration>,
+            at_stop: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                start: std::time::Instant::now(),
+                moved: StdMutex::new(Duration::ZERO),
+                stop,
+                at_stop: StdMutex::new(at_stop),
+            })
+        }
+
+        pub(crate) fn moved(&self) -> Duration {
+            *self.moved.lock().unwrap()
+        }
+
+        /// Moves the clock on by `by`, as time passing outside any store wait.
+        fn advance(&self, by: Duration) {
+            *self.moved.lock().unwrap() += by;
+        }
+    }
+
+    impl WaitClock for Stepping {
+        fn now(&self) -> std::time::Instant {
+            self.start + self.moved()
+        }
+
+        fn pause(&self, step: Duration) {
+            let stopped = {
+                let mut moved = self.moved.lock().unwrap();
+                *moved = self
+                    .stop
+                    .map_or(*moved + step, |stop| (*moved + step).min(stop));
+                Some(*moved) == self.stop
+            };
+            if stopped && let Some(at_stop) = self.at_stop.lock().unwrap().take() {
+                at_stop();
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// A daemon with a database file, and a session record a trigger started, whose
+    /// events lead back to the firing at position 7.
+    pub(crate) fn with_started(
+        label: &str,
+    ) -> (DaemonState, std::path::PathBuf, vapor_proto::TaskRecord) {
+        let dir =
+            std::env::temp_dir().join(format!("vapord-deadline-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DaemonState::load_or_new(
+            vapor_core::RoutingPolicy::default(),
+            Some(dir.join("pool.json")),
+            None,
+        )
+        .unwrap();
+        let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+            "id": format!("{}{label}", crate::trigger_runs::SESSION_PREFIX),
+            "prompt": "p", "title": "t", "provider": "claude", "cwd": "/", "project": "p",
+            "rex_session": "s", "rex_window": null, "rex_block": null, "account_id": null,
+            "session_id": null, "pid": null, "state": "working", "headline": "Working",
+            "created_at_secs": 1, "updated_at_secs": 1, "host_id": state.host_id().0,
+            "facets": { crate::tasks::TRIGGER_FACET: {"cause": 7, "depth": 1} },
+        }))
+        .unwrap();
+        state.vapor_store().unwrap().upsert_task(&task).unwrap();
+        (state, dir, task)
+    }
+
+    /// Another process holds `vapor.db`'s write lock, and other store work holds the
+    /// store's lock while it waits on it. Returns once the store's lock is held. The
+    /// other work waits on SQLite's own busy timeout, five seconds of wall time, as
+    /// it does in the daemon: the caller rolls the other process back well before.
+    pub(crate) fn hold_store(
+        state: &DaemonState,
+        dir: &std::path::Path,
+        task: &vapor_proto::TaskRecord,
+    ) -> (
+        rusqlite::Connection,
+        std::thread::JoinHandle<Result<(), String>>,
+    ) {
+        let other = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let db = state.vapor_store().unwrap();
+        let writer = {
+            let (db, task) = (db.clone(), task.clone());
+            std::thread::spawn(move || db.upsert_task(&task))
+        };
+        // The store answers a lookup with no time to wait only while its lock is free.
+        let spent = Deadline::system(Duration::ZERO);
+        while db.get_task_until("probe", &spent).is_ok() {
+            std::thread::yield_now();
+        }
+        (other, writer)
+    }
+
+    fn cause_at(state: &DaemonState, seq: u64) -> Option<u64> {
+        let page = state
+            .vapor_store()
+            .unwrap()
+            .events_after("", seq - 1, 1, &EventFilter::default())
+            .unwrap();
+        page.events
+            .into_iter()
+            .find(|e| e.seq == seq)
+            .unwrap()
+            .cause
+    }
+
+    /// Records a session update the way a broadcast does, with a fresh deadline.
+    fn record(state: &DaemonState, task: vapor_proto::TaskRecord) -> Option<u64> {
+        let deadline = state.event_log().deadline();
+        let event = PoolEvent::TaskUpdated(task);
+        record_with(state, &event, Origin::INTERNAL, None, None, true, &deadline)
+    }
+
+    /// Returns once an emit has reached the wait `name`. It has not read the clock
+    /// for its deadline yet, whether or not it is blocked there already.
+    fn held_at(state: &DaemonState, name: &str) {
+        while !state.event_log().waits.lock().unwrap().contains(&name) {
+            std::thread::yield_now();
+        }
+    }
+
+    fn granted(state: &DaemonState) -> Vec<Duration> {
+        state.event_log().granted.lock().unwrap().clone()
+    }
+
+    // An event about a session a trigger started: the lookup of its origin waits 40 ms
+    // on the store, and the append gets the 10 ms that leaves, not 50 more.
+    #[test]
+    fn the_lookup_and_the_append_share_one_deadline() {
+        let (state, dir, task) = with_started("forty");
+        let (other, writer) = hold_store(&state, &dir, &task);
+        let other = StdMutex::new(Some(other));
+        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let other = other.lock().unwrap().take().unwrap();
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
+        state.set_event_clock(clock.clone());
+        let seq = record(&state, task);
+        writer.join().unwrap().unwrap();
+        assert_eq!(clock.moved(), Duration::from_millis(40));
+        assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
+        assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
+        assert_eq!(state.event_log().lost().0, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The lookup waits out the whole deadline: the append is not tried, and the
+    // event counts as lost once.
+    #[test]
+    fn a_lookup_that_uses_the_whole_deadline_skips_the_append() {
+        let (state, dir, task) = with_started("whole");
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        let (other, writer) = hold_store(&state, &dir, &task);
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let seq = record(&state, task);
+        assert_eq!(clock.moved(), APPEND_BUSY);
+        other.execute_batch("ROLLBACK").unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(seq, None);
+        assert_eq!(granted(&state), vec![Duration::ZERO]);
+        assert_eq!(state.event_log().lost().0, 1);
+        assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // With the store free, the lookup takes none of the deadline and the append gets
+    // all of it, for an event about a started session and for any other.
+    #[test]
+    fn a_free_store_gives_the_append_the_whole_deadline() {
+        let (state, dir, task) = with_started("free");
+        state.set_event_clock(Stepping::new(Some(Duration::ZERO), None));
+        let seq = record(&state, task);
+        record_harness_removed(&state, &AccountId("claude:work".into()));
+        assert_eq!(granted(&state), vec![APPEND_BUSY, APPEND_BUSY]);
+        assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
+        assert_eq!(state.event_log().lost().0, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The same through `emit_event`, the path a wrapper's v1 emit and the relay
+    // take: the lookup of a started session's origin waits 40 ms on the store, and
+    // the append gets the 10 ms that leaves.
+    #[test]
+    fn an_emitted_event_shares_one_deadline_between_lookup_and_append() {
+        let (state, dir, task) = with_started("emitted");
+        let (other, writer) = hold_store(&state, &dir, &task);
+        let other = StdMutex::new(Some(other));
+        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let other = other.lock().unwrap().take().unwrap();
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
+        state.set_event_clock(clock.clone());
+        state.emit_event(PoolEvent::TaskRemoved {
+            task_id: task.id.clone(),
+        });
+        writer.join().unwrap().unwrap();
+        assert_eq!(clock.moved(), Duration::from_millis(40));
+        assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        assert_eq!(cause_at(&state, head), Some(7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A session update waits more than 50 ms behind another publish for its place
+    // in the publish order. That wait is not the log's: the append still gets the
+    // whole deadline, and the event is recorded.
+    #[test]
+    fn a_wait_for_the_publish_order_does_not_spend_the_deadline() {
+        let (state, dir, task) = with_started("ordered");
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let order = state.event_log().order.lock().unwrap();
+        let emitter = {
+            let state = state.clone();
+            std::thread::spawn(move || state.emit_event(PoolEvent::TaskUpdated(task)))
+        };
+        held_at(&state, "order");
+        clock.advance(Duration::from_millis(60));
+        drop(order);
+        emitter.join().unwrap();
+        assert_eq!(granted(&state), vec![APPEND_BUSY]);
+        assert_eq!(state.event_log().lost().0, 0);
+        assert!(state.vapor_store().unwrap().event_head().unwrap() > head);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A wrapper report waits more than 50 ms for the session table, which a save of
+    // it holds while `vapor.db` is busy. That wait is not the log's: the append still
+    // gets the whole deadline, and the event is recorded.
+    #[test]
+    fn a_wait_for_the_session_table_does_not_spend_the_deadline() {
+        let (state, dir, _) = with_started("table");
+        let head = state.vapor_store().unwrap().event_head().unwrap();
+        let clock = Stepping::new(None, None);
+        state.set_event_clock(clock.clone());
+        let table = state.hold_tasks();
+        let emitter = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let started = PoolEvent::SessionStarted {
+                    session_id: vapor_proto::SessionId("table".into()),
+                    account_id: AccountId("claude:a".into()),
+                    provider: vapor_proto::ProviderKind::Claude,
+                    cwd: "/w".into(),
+                    started_at_secs: 1,
+                };
+                state.emit_report(started, "report/table/r1")
+            })
+        };
+        held_at(&state, "tasks");
+        clock.advance(Duration::from_millis(60));
+        drop(table);
+        let (seq, _) = emitter.join().unwrap();
+        assert_eq!(granted(&state), vec![APPEND_BUSY]);
+        assert!(seq.is_some_and(|seq| seq > head));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -4,27 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "budgets.json"
-      - "crates/**"
-      - "scripts/install.sh"
-      - "scripts/stage-*.sh"
-      - "scripts/trail-release.sha256"
-      - "scripts/runtime-sizes.py"
-      - "scripts/check-linux-gnu-abi.py"
-      - "scripts/test-release-archive.py"
-      - "scripts/test-install*.py"
-      - "scripts/test-install-containers.sh"
-      - "scripts/check-static-binary.sh"
-      - "scripts/check-static-perf.sh"
-      - "scripts/pull-image.sh"
-      - "scripts/test-runtime-footprint.py"
-      - "scripts/test-trail.py"
-      - "scripts/runtime-footprint-child.c"
   workflow_dispatch:
     inputs:
       tag:
@@ -41,176 +20,166 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  # The builds live in release-build.yml, which ci.yml also calls for pull requests.
   build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            musl: false
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            musl: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            musl: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            musl: false
+    name: Build
+    uses: ./.github/workflows/release-build.yml
+    with:
+      tag: ${{ inputs.tag }}
 
+  # vapor-release.json lists each archive's target, URL, size, and SHA-256, signed with
+  # Ed25519 so `vapor update` installs only what this workflow built. Writing it runs
+  # repository code and sees no key; signing runs in its own job, in the `release`
+  # environment, with no checkout and nothing but inline commands. Without the key the
+  # release ships no manifest and installed copies do not update themselves to it.
+  manifest:
+    name: Write the release manifest
+    # The build call succeeds only when every build and install test in it passed.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      keys: ${{ steps.keys.outputs.value }}
+      digest: ${{ steps.write.outputs.digest }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
-      - name: Resolve source version
+      - name: Resolve release tag
         id: tag
         env:
           REQUESTED_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
-          manifest_tag="$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
           TAG="${REQUESTED_TAG:-$REF_NAME}"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then TAG="$manifest_tag"; fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$TAG" != "$manifest_tag" ]]; then
-            echo "Release tag must match the workspace version" >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version tag such as v0.1.1" >&2
             exit 1
           fi
           echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Install musl toolchain
-        if: matrix.musl
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Download the release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          targets: ${{ matrix.target }}
+          pattern: release-*
+          path: dist
+          merge-multiple: true
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.os }}-${{ matrix.target }}
-
-      - name: Build vapor and vapord
-        shell: bash
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
-
-      - name: Package release archive
+      - name: Write vapor-release.json
+        id: write
         env:
           TAG: ${{ steps.tag.outputs.value }}
-          TARGET: ${{ matrix.target }}
+          REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
-          ARCHIVE="vapor-${TAG}-${TARGET}.tar.gz"
-          STAGE="dist/vapor-${TAG}-${TARGET}"
-          mkdir -p dist
-          sh scripts/stage-runtime.sh "target/${TARGET}/release" "$STAGE"
-          bash scripts/stage-trail.sh "$STAGE" "$TARGET"
-          cp LICENSE README.md "$STAGE/"
-          git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
-          # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
-          prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.3.1" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
-          rm -rf "$STAGE"
+          python3 -I scripts/release-manifest.py "$TAG" "$REPOSITORY" dist
+          mkdir unsigned
+          mv dist/vapor-release.json unsigned/vapor-release.unsigned.json
+          # The signing job signs only a file with this digest.
+          echo "digest=$(sha256sum unsigned/vapor-release.unsigned.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke-test the packaged native binaries
-        run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
-
-      # The static builds' SQLite allocator and speed (scripts/check-static-perf.sh). Pull
-      # requests and pushes to main run it in static-builds.yml; here it gates the release.
-      - name: Check the static build's SQLite allocator and speed
-        if: matrix.musl && github.event_name != 'pull_request'
+      # The public keys this release's programs trust, for the signing job to compare.
+      - name: Read the release key ring
+        id: keys
         shell: bash
         run: |
-          command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y strace; }
-          bash scripts/check-static-perf.sh "${{ matrix.target }}"
+          keys="$(grep -oE '"[A-Za-z0-9+/]{43}="' crates/vapor-update/src/keys.rs | tr -d '"' | tr '\n' ' ' || true)"
+          echo "value=$keys" >> "$GITHUB_OUTPUT"
 
-      - name: Upload release archive artifact
-        if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-')
+      - name: Upload the unsigned manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          name: unsigned-manifest
+          path: unsigned/vapor-release.unsigned.json
           if-no-files-found: error
 
-  linux-consumer:
-    name: Run the GNU archive on Ubuntu 26.04
-    needs: build
-    runs-on: ubuntu-26.04
+  sign:
+    name: Sign the release manifest
+    needs: manifest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The `release` environment holds VAPOR_RELEASE_SIGNING_KEY. Restrict its deployment
+    # branches and tags to protected `v*` tags so no other ref can reach it.
+    environment: release
+    permissions: {}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download the unsigned manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-x86_64-unknown-linux-gnu
-          path: dist
-      - run: python3 scripts/test-release-archive.py x86_64-unknown-linux-gnu
+          name: unsigned-manifest
+          path: manifest
 
-  linux-static-consumer:
-    name: Install on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, Ubuntu 24.04 (static) and Ubuntu 24.04 with SQLite (glibc)
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-x86_64-unknown-linux-gnu
-          path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-x86_64-unknown-linux-musl
-          path: dist
-      - name: Install with scripts/install.sh in each container and run the programs
-        run: sh scripts/test-install-containers.sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz dist/vapor-*-x86_64-unknown-linux-musl.tar.gz
+      - name: Sign vapor-release.json
+        id: sign
+        env:
+          VAPOR_RELEASE_SIGNING_KEY: ${{ secrets.VAPOR_RELEASE_SIGNING_KEY }}
+          TRUSTED_KEYS: ${{ needs.manifest.outputs.keys }}
+          EXPECTED_DIGEST: ${{ needs.manifest.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${VAPOR_RELEASE_SIGNING_KEY:-}" ]]; then
+            echo "::warning title=No signed manifest::VAPOR_RELEASE_SIGNING_KEY is not set in the release environment. This release publishes no vapor-release.json, so vapor update does not install it."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cd manifest
+          actual="$(sha256sum vapor-release.unsigned.json | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED_DIGEST" =~ ^[0-9a-f]{64}$ || "$actual" != "$EXPECTED_DIGEST" ]]; then
+            echo "The downloaded manifest's SHA-256 $actual is not the $EXPECTED_DIGEST the manifest job wrote" >&2
+            exit 1
+          fi
+          mv vapor-release.unsigned.json vapor-release.json
+          umask 077
+          key="$RUNNER_TEMP/release-signing"
+          trap 'rm -f "$key.der" "$key.pem"' EXIT
+          # An Ed25519 PKCS#8 private key is a fixed 16-byte header and the 32-byte seed.
+          printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20' > "$key.der"
+          printf '%s' "$VAPOR_RELEASE_SIGNING_KEY" | base64 -d >> "$key.der"
+          if [[ "$(wc -c < "$key.der")" -ne 48 ]]; then
+            echo "VAPOR_RELEASE_SIGNING_KEY must be a base64 32-byte Ed25519 seed" >&2
+            exit 1
+          fi
+          openssl pkey -inform DER -in "$key.der" -out "$key.pem"
+          openssl pkeyutl -sign -inkey "$key.pem" -rawin -in vapor-release.json -out "$key.sig"
+          openssl pkey -in "$key.pem" -pubout -out "$key.pub"
+          openssl pkeyutl -verify -pubin -inkey "$key.pub" -rawin -in vapor-release.json -sigfile "$key.sig"
+          base64 -w0 "$key.sig" > vapor-release.json.sig
+          echo >> vapor-release.json.sig
+          public="$(openssl pkey -pubin -in "$key.pub" -outform DER | tail -c 32 | base64 -w0)"
+          echo "Signed vapor-release.json with Ed25519 public key $public"
+          case " $TRUSTED_KEYS " in
+            *" $public "*) ;;
+            *) echo "::warning title=Signing key not in the key ring::Add $public to RELEASE_KEYS in crates/vapor-update/src/keys.rs; until a release carries it, installed copies refuse this manifest." ;;
+          esac
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
-  apple-framework:
-    if: github.event_name != 'pull_request'
-    name: Build Apple app-core XCFramework
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - name: Upload the signed manifest
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - run: bash scripts/package-app-core-xcframework.sh dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: apple-framework
+          name: release-manifest
           path: |
-            dist/VaporAppCore.xcframework.zip
-            dist/vapor_app_core.swift
-            dist/VaporSurfaceTokens.swift
-            dist/VaporAppCore-NOTICES.txt
+            manifest/vapor-release.json
+            manifest/vapor-release.json.sig
           if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
     name: Publish GitHub Release
-    needs: [build, linux-consumer, linux-static-consumer, apple-framework]
+    # The call succeeds only when every build and install test in it passed.
+    needs: [build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      # Build provenance attestations for the archives.
+      id-token: write
+      attestations: write
     steps:
       - name: Resolve release tag
         id: tag
@@ -239,6 +208,13 @@ jobs:
           sha256sum -- *.tar.gz *.xcframework.zip *.swift VaporAppCore-NOTICES.txt > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Attest build provenance for the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.xcframework.zip
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -250,3 +226,5 @@ jobs:
             dist/*.swift
             dist/VaporAppCore-NOTICES.txt
             dist/SHA256SUMS
+            dist/vapor-release.json
+            dist/vapor-release.json.sig

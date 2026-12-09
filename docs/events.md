@@ -50,6 +50,7 @@ Every event has the same envelope:
 | `session.updated`, `session.removed` | A session record changes or is removed |
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a new window title (the title itself is not recorded) |
 | `session.switch.committed` | A session switched harness at a usage limit |
+| `session.native.copied` | Vapor had Claude Code copy a session's native session, started under another login, to the login of the harness it moved to. `outcome` is `continued` for the copy the session runs on. On a harness a switch passed over, it is `removed` when Vapor took back a copy nothing used, and `kept` when it could not show that; `kept` also marks a copy a forking launch made under an id other than the fork's, which the session does not follow. `placement_kept` records the native session Vapor placed on a harness for a launch to resume, left there with any older copy it moved aside because Vapor could not show the placement was unchanged and still copied elsewhere; `from_id` names it. `to_id` is missing when the wrapper could not find the copy's id (within 10 minutes for a copy the session runs on). Holds the native session ids and the harness, never the login |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, is removed, or reports usage |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
@@ -60,7 +61,7 @@ Every event has the same envelope:
 
 Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
 
-When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost. A wrapper report counts once, from its first failed write until a repeat records it, however often its repeats fail; one held past the 256 the daemon keeps and then applied again counts again.
+When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. The 50 ms covers looking up whether a trigger started the event's session, and the append. It starts once the session table has taken the change and the event has its place among other publishes. It does not cover four other waits on `vapor.db` on the way to a broadcast, which can hold it while the database is busy: the session table's wait for a save of it, the session's notification record, the lookup of a Mission run when a Mission's session ends, and the report route's check for a report it already recorded. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost. A wrapper report counts once, from its first failed write until a repeat records it, however often its repeats fail; one held past the 256 the daemon keeps and then applied again counts again.
 
 ## Reading the log over HTTP
 
@@ -76,7 +77,7 @@ The log keeps events for 30 days and at most 250,000 of them, removing the oldes
 
 ## How the wrapper reports a session
 
-`vapor claude`, `vapor codex`, and `vapor agy` tell `vapord` when the session starts, changes activity, gets a title, switches harness, reaches a limit, and ends. A daemon that lists the `reports` feature in `/v2/meta` takes these on `POST /v2/events/reports`:
+`vapor claude`, `vapor codex`, and `vapor agy` tell `vapord` when the session starts, changes activity, gets a title, switches harness, reaches a limit, copies a native session to another login, and ends. A daemon that lists the `reports` feature in `/v2/meta` takes these on `POST /v2/events/reports`:
 
 ```json
 {"id": "w1f2a-17e3c9d2a4b5c6d7-1", "type": "session.started", "event": {"type": "session_started", "session_id": "sess-01", ...}}
@@ -86,7 +87,7 @@ The log keeps events for 30 days and at most 250,000 of them, removing the oldes
 
 A report is answered once the log holds its event. When the store does not take the event in time, the daemon answers 503, and the wrapper sends the same report again; the session list change and the broadcast are made once, and the repeat only records the event. The daemon keeps up to 256 such reports in memory for their repeats: a repeat after a daemon restart, or after more than 256 others were held, is applied again, so its session list change and broadcast happen a second time. When the store cannot say whether it holds a report, the daemon answers 503 and applies nothing. Either way the wrapper sends a report answered 503 twice more at most and then drops it, without sending it through v1.
 
-A daemon that answers 404 on `/v2/meta` predates the route, and the wrapper reports through v1 as before. When a newer daemon refuses a report, the wrapper prints a line of its own once, naming the status code, never the daemon's words, and sends that report through v1; it prints four such lines at most. When the connection fails at once or the daemon answers 503, the wrapper sends the same report again, twice at most, and then drops it rather than send it through v1, where it would be recorded a second time. A report or `/v2/meta` request that times out is not sent again, so a daemon that hangs costs a report one timeout, as v1 does, and after a `/v2/meta` timeout the wrapper reports through v1 for 30 seconds before it asks again.
+A daemon that answers 404 on `/v2/meta` predates the route, and the wrapper reports through v1 as before. A daemon whose `/v2/meta` registry does not list a report's type gets no report of that type, since neither of its routes could read it. When a newer daemon refuses a report, the wrapper prints a line of its own once, naming the status code, never the daemon's words, and sends that report through v1; it prints four such lines at most. When the connection fails at once or the daemon answers 503, the wrapper sends the same report again, twice at most, and then drops it rather than send it through v1, where it would be recorded a second time. A report or `/v2/meta` request that times out is not sent again, so a daemon that hangs costs a report one timeout, as v1 does, and after a `/v2/meta` timeout the wrapper reports through v1 for 30 seconds before it asks again.
 
 ## Tokens
 

@@ -1,7 +1,6 @@
 //! Capture a bounded native CLI response without logging its contents.
 use std::{
     io::{self, Read},
-    os::fd::AsRawFd,
     process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
@@ -68,11 +67,6 @@ fn collect(
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Native status timed out");
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
-    let mut fd = libc::pollfd {
-        fd: output.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -80,19 +74,9 @@ fn collect(
         if remaining.is_zero() {
             return Err(timed_out());
         }
-        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: poll borrows this one initialized descriptor for the call.
-        // This function is the pipe's only reader. POLLHUP also wakes it to drain EOF.
-        let ready = unsafe { libc::poll(&mut fd, 1, wait_ms) };
-        if ready == 0 {
+        // This function is the pipe's only reader. A closed pipe also wakes it to drain EOF.
+        if !vapor_os::process::wait_readable(&output, remaining)? {
             continue;
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
         }
         match output.read(&mut buffer) {
             Ok(0) => break,

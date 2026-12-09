@@ -88,7 +88,9 @@ enum Command {
     },
     DaemonInstall(InstallOptions),
     DaemonStart,
-    DaemonRestart,
+    DaemonRestart {
+        force: bool,
+    },
     DaemonStop,
     DaemonUninstall,
     DaemonStatus,
@@ -141,6 +143,8 @@ enum Command {
     Doctor {
         json: bool,
     },
+    Telemetry(Vec<String>),
+    Update(Vec<String>),
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -222,6 +226,7 @@ where
             }
         }
         "doctor" => parse_doctor_args(iter),
+        "update" | "self-update" => Ok(Command::Update(iter.collect())),
         "login" => parse_login_args(iter),
         "logout" => {
             if let Some(flag) = iter.next() {
@@ -233,6 +238,7 @@ where
             Ok(Command::Logout)
         }
         "cloud" => parse_cloud_args(iter),
+        "telemetry" => Ok(Command::Telemetry(iter.collect())),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -519,7 +525,12 @@ where
             Ok(Command::DaemonInstall(opts))
         }
         "start" => Ok(Command::DaemonStart),
-        "restart" => Ok(Command::DaemonRestart),
+        "restart" => match iter.next().as_deref() {
+            None => Ok(Command::DaemonRestart { force: false }),
+            Some("--force") => Ok(Command::DaemonRestart { force: true }),
+            Some("-h" | "--help") => Ok(Command::Help),
+            Some(other) => Err(format!("unknown flag `{other}` for `vapor daemon restart`")),
+        },
         "stop" => Ok(Command::DaemonStop),
         "uninstall" => Ok(Command::DaemonUninstall),
         "status" => Ok(Command::DaemonStatus),
@@ -982,8 +993,11 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
-      Neither happens in a client you have typed into. Switch them off with the flags
-      above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
+      A Claude conversation resumed on another harness is copied to it when Claude asks,
+      and only to the login that harness's profile is signed in to.
+      None of this happens in a client you have typed into. Switch the questions off with
+      --no-auto-approve or VAPOR_AUTO_APPROVE=0, and retries with --no-auto-continue or
+      VAPOR_AUTO_CONTINUE=0.
       Each client also gets the primer, a short note on working in a Vapor session that
       points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,
@@ -1019,7 +1033,11 @@ USAGE:
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-  vapor daemon start | restart | stop | uninstall | status
+  vapor daemon start | restart [--force] | stop | uninstall | status
+      macOS LaunchAgent, or a systemd user service on Linux. restart refuses while
+      sessions are running unless --force is given.
+  vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
+      Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]
   vapor logout
   vapor cloud status
@@ -1041,6 +1059,9 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
+  vapor telemetry [status | enable | disable | reset]
+      Usage data and crash reports, on by default in release builds after a one-time
+      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
   vapor --help | --version
 
 ENVIRONMENT:
@@ -1064,18 +1085,27 @@ pub async fn run_from_env() -> ExitCode {
     {
         eprintln!("{hint}");
     }
+    let telemetry = crate::telemetry::begin(&args);
     let cmd = match parse_args(args) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
+            telemetry.finish(crate::telemetry::Outcome::Usage);
             return ExitCode::from(2);
         }
     };
 
+    if !matches!(cmd, Command::Update(_) | Command::Version | Command::Help) {
+        crate::update_cli::daily_notice();
+    }
     match run_command(cmd).await {
-        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
+        Ok(code) => {
+            telemetry.finish(crate::telemetry::Outcome::Exit(code));
+            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+        }
         Err(err) => {
             eprintln!("error: {err}");
+            telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
     }
@@ -1104,6 +1134,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
+        Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Tui { override_graphics } => {
             let client = VaporClient::from_env()?;
             let mut feed = client.surface_feed().await;
@@ -1513,10 +1544,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             start_daemon()?;
             Ok(0)
         }
-        Command::DaemonRestart => {
+        Command::DaemonRestart { force } => {
+            crate::daemon::check_restart_allowed(force).await?;
             restart_daemon()?;
             Ok(0)
         }
+        Command::Update(args) => crate::update_cli::run(&args).await,
         Command::DaemonStop => {
             stop_daemon()?;
             Ok(0)
@@ -1562,7 +1595,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::PoolClaimReset { account_id } => {
             let client = VaporClient::from_env()?;
-            let resp = client.claim_reset(&AccountId(account_id)).await?;
+            let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;
             println!(
                 "Harness:   {} ({})",
                 resp.account_id.0,
@@ -1912,6 +1945,17 @@ async fn run_provider(
         }
     }
     let cwd = cwd.to_string_lossy().into_owned();
+    // A session opened to resume a native session resumes that one: arguments that name
+    // or start another would leave it unclear which, so they are refused.
+    if let Some(resume) = &config.resume
+        && let Some(option) = names_a_session(&extra_args)
+    {
+        return Err(format!(
+            "This session resumes Claude session {}, so its arguments cannot use `{option}`. \
+             Remove it and start the session again.",
+            resume.id
+        ));
+    }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
     // so the provider still reports working / blocked / idle.
@@ -2116,6 +2160,20 @@ fn resume_from(
             task.id
         )),
     }
+}
+
+/// The first option before `--` in a Claude command line that resumes, continues, forks or
+/// names a native session.
+fn names_a_session(args: &[String]) -> Option<&str> {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .map(|a| a.split_once('=').map_or(a.as_str(), |(name, _)| name))
+        .find(|a| {
+            matches!(
+                *a,
+                "--resume" | "-r" | "--continue" | "-c" | "--fork-session" | "--session-id"
+            )
+        })
 }
 
 /// One thing a running session tells the daemon.
@@ -2546,6 +2604,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arguments_that_name_another_session_are_found_in_any_spelling() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        for (line, option) in [
+            (args(&["--resume", id]), "--resume"),
+            (args(&["--model", "opus", "-r", id]), "-r"),
+            (args(&[&format!("--resume={id}")]), "--resume"),
+            (args(&["--continue"]), "--continue"),
+            (args(&["-c"]), "-c"),
+            (args(&["--fork-session"]), "--fork-session"),
+            (args(&[&format!("--session-id={id}")]), "--session-id"),
+        ] {
+            assert_eq!(names_a_session(&line), Some(option), "{line:?}");
+        }
+        for line in [
+            args(&[]),
+            args(&["--model", "opus"]),
+            args(&["--", "--resume", id]),
+            args(&["--resume-later"]),
+        ] {
+            assert_eq!(names_a_session(&line), None, "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
             .into_iter()
@@ -2936,7 +3019,15 @@ mod tests {
         );
         assert_eq!(
             parse_args(vec_s(&["daemon", "restart"])).unwrap(),
-            Command::DaemonRestart
+            Command::DaemonRestart { force: false }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "restart", "--force"])).unwrap(),
+            Command::DaemonRestart { force: true }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["self-update", "--check"])).unwrap(),
+            Command::Update(vec_s(&["--check"]))
         );
         assert!(parse_args(vec_s(&["cloud"])).is_err());
         assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());

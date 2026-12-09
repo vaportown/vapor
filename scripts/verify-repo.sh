@@ -11,6 +11,11 @@ python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
 python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
+# Platform conditionals live in crates/vapor-os; elsewhere their count only falls (scripts/platform-ledger.json).
+python3 -I "$ROOT_DIR/scripts/test-check-platform-cfg.py" >/dev/null || FAIL=1
+# In CI on a pull request, PLATFORM_LEDGER_BASE names the base commit: no count may rise
+# against the base's ledger either, so a count raised by hand in the same commit fails.
+python3 -I "$ROOT_DIR/scripts/check-platform-cfg.py" ${PLATFORM_LEDGER_BASE:+--base "$PLATFORM_LEDGER_BASE"} "$ROOT_DIR" || FAIL=1
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
 #    and every workflow must declare top-level `permissions:`.
@@ -31,13 +36,13 @@ for wf in "$ROOT_DIR"/.github/workflows/*.yml "$ROOT_DIR"/.github/workflows/*.ya
   done < <(grep -E '^[[:space:]]*(-[[:space:]]*)?uses:' "$wf" || true)
 done
 
-# 2. Enforce zero-I/O crate boundary: vapor-proto, vapor-events, vapor-triggers, vapor-notify, vapor-core, vapor-vt, and vapor-view must never depend
+# 2. Enforce zero-I/O crate boundary: vapor-proto, vapor-events, vapor-triggers, vapor-kernel, vapor-notify, vapor-core, vapor-vt, vapor-view, and vapor-device must never depend
 #    on async/network/PTY runtimes (tokio, axum, reqwest, portable-pty).
 if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
   cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-notify", "vapor-core", "vapor-vt", "vapor-view"}
+pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-core", "vapor-vt", "vapor-view", "vapor-device"}
 forbidden = {"tokio", "axum", "reqwest", "portable-pty"}
 errs = []
 for pkg in data["packages"]:

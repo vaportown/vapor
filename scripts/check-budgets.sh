@@ -34,6 +34,13 @@ for _ in 1 2 3; do
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
 
+# The PTY tests that `e2e_pty_rotation` leaves out of the timed run (its LONG_RUN list):
+# each spends over a second waiting on the session's pacing windows. They run here, in
+# the same job, after the timed run.
+# The same selection as the timed run, so the binary it built is reused, not rebuilt with
+# other features.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
 
@@ -49,6 +56,10 @@ python3 "$ROOT_DIR/scripts/test-runtime-footprint.py" "$release"
 python3 "$ROOT_DIR/scripts/test-install-target.py" "$ROOT_DIR/scripts/install.sh"
 python3 "$ROOT_DIR/scripts/test-install-release-choice.py" "$ROOT_DIR/scripts/install.sh"
 python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord" "$release/vapor"
+# The same black-box upgrade with a separate CLI script and a failing copy, as installs
+# of releases before the shared runtime: it runs here, after the timed suite, because
+# its installs are CPU work that no other test can overlap.
+python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord"
 python3 "$ROOT_DIR/scripts/test-install-concurrency.py" "$ROOT_DIR/scripts/install.sh" "$release"
 SIZES="$(python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release")"
 printf '%s\n' "$SIZES"

@@ -223,6 +223,49 @@ pub struct HandoffReceipt {
     pub reason: Option<String>,
 }
 
+/// A native session that another login started, copied by the client to the login of the
+/// harness a session runs on, after Vapor answered the client's question about it.
+/// Reported by the wrapper; `to_id` is the copy's own id once the wrapper found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionCopy {
+    pub session_id: SessionId,
+    /// The harness whose login received the copy.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// The native session that was copied.
+    pub from_id: String,
+    /// The copy's id, when the wrapper found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_id: Option<String>,
+    pub copied_at_secs: u64,
+    #[serde(default)]
+    pub outcome: NativeSessionCopyOutcome,
+}
+
+/// What became of a copy Vapor asked the client to make.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeSessionCopyOutcome {
+    /// The session continues on the copy.
+    #[default]
+    Continued,
+    /// The switch passed over the harness, and Vapor removed the copy it had made there,
+    /// which nothing had used.
+    Removed,
+    /// The copy stays where it was made, and the session does not continue on it: the
+    /// switch passed over the harness and Vapor could not show that it made the copy and
+    /// that nothing used it, or the launch forked the session under another id.
+    Kept,
+    /// The session Vapor placed on a harness for a launch to resume stays there, with the
+    /// older copy it moved aside, if any: the switch passed over the harness, or the
+    /// launch failed to start, and Vapor could not show that the placement was unchanged
+    /// and still copied elsewhere. `from_id` names it.
+    PlacementKept,
+    /// An outcome a newer wrapper reports.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Pool snapshot returned by `vapord` over HTTP/UDS or pushed over WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PoolSnapshot {
@@ -301,6 +344,9 @@ pub enum PoolEvent {
     /// A client's request to run a command, edit a file, or use a tool, and what Vapor or
     /// a person did about it. Sent each time the record changes; the newest copy wins.
     ApprovalUpdated(ApprovalRecord),
+    /// Vapor had a client copy a native session from another login. Older daemons and
+    /// apps do not know this event and pass over it.
+    NativeSessionCopied(NativeSessionCopy),
 }
 
 impl PoolEvent {
@@ -330,6 +376,7 @@ impl PoolEvent {
             Self::SessionStatus { .. } => "session_status",
             Self::SessionTitle { .. } => "session_title",
             Self::ApprovalUpdated(_) => "approval_updated",
+            Self::NativeSessionCopied(_) => "native_session_copied",
         }
     }
 }
@@ -630,6 +677,15 @@ pub struct TaskLanding {
     /// A short reason, omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Whether `vapord` queues the merge once the required checks pass. `false`
+    /// for a landing that only watches (`vapor land --no-merge`). Always sent. A
+    /// facet written before this field reads as `true`.
+    #[serde(default = "default_true")]
+    pub merge: bool,
+    /// The forge refused the merge of the head commit too often for `vapord` to
+    /// ask again, so the merge is the person's to make. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_refused: bool,
 }
 
 impl TaskRecord {
@@ -656,10 +712,38 @@ pub struct LandRequest {
     /// Queue the merge once the required checks pass. `false` only watches.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// The wrapper of the session that asked types the lines `vapord` holds for
+    /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub types_lines: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// What became of the merge a landing had queued when it was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeRecall {
+    /// The forge holds no queued merge for the pull request.
+    Recalled,
+    /// The pull request had merged before the merge could be recalled.
+    Merged,
+    /// The forge could not be asked, or refused. The merge may still be queued.
+    Failed,
+}
+
+impl MergeRecall {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recalled => "recalled",
+            Self::Merged => "merged",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One landing as `vapord` lists it.
@@ -684,6 +768,19 @@ pub struct LandingRecord {
     /// The session records registered on it, the newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+    /// A merge the landing queued is on the forge, as far as `vapord` knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_queued: bool,
+    /// What became of that merge when the landing was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_recall: Option<MergeRecall>,
+    /// A cancel was accepted and `vapord` has not ended the landing yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelling: bool,
+    /// The running session a line would go to has a wrapper that never asked
+    /// `vapord` for one, so the landing's lines reach nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_message: bool,
     pub created_at_secs: u64,
     pub updated_at_secs: u64,
 }
@@ -887,6 +984,18 @@ pub enum ClaimResetStatus {
     Unavailable,
 }
 
+/// Why a claim for an earned reset redeemed nothing, for a client to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimResetReason {
+    /// An unattended claim: a credit was redeemed for this account's limit window already,
+    /// and the window has not reset.
+    SpentOnThisWindow,
+    /// A reason this version does not know.
+    #[serde(other)]
+    Other,
+}
+
 /// Response returned by `POST /v1/accounts/{id}/claim-reset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimResetResponse {
@@ -894,6 +1003,10 @@ pub struct ClaimResetResponse {
     pub provider: ProviderKind,
     pub status: ClaimResetStatus,
     pub reason: Option<String>,
+    /// Why nothing was claimed, when a client is meant to act on it. Absent from older
+    /// daemons and for any other reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<ClaimResetReason>,
     pub claim_url: Option<String>,
     /// Name of the handler that served the request (e.g., `"native:codex"` or `"plugin:claude-reset"`).
     pub source: String,
@@ -1748,6 +1861,65 @@ mod tests {
         assert!(!ApprovalState::Escalated.is_final());
     }
 
+    #[test]
+    fn native_session_copied_has_a_stable_wire_shape() {
+        let event = PoolEvent::NativeSessionCopied(NativeSessionCopy {
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            from_id: "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab".into(),
+            to_id: Some("0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab".into()),
+            copied_at_secs: 100,
+            outcome: NativeSessionCopyOutcome::Continued,
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "native_session_copied",
+                "session_id": "wrap-1",
+                "account_id": "claude:b",
+                "provider": "claude",
+                "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+                "to_id": "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab",
+                "copied_at_secs": 100,
+                "outcome": "continued"
+            })
+        );
+        assert_eq!(serde_json::from_value::<PoolEvent>(value).unwrap(), event);
+        assert_eq!(event.event_name(), "native_session_copied");
+        assert!(!event.is_host_local());
+
+        // A copy whose id was never found, from a wrapper that predates `outcome`, and an
+        // outcome from a newer wrapper all read.
+        let older: PoolEvent = serde_json::from_value(serde_json::json!({
+            "type": "native_session_copied",
+            "session_id": "wrap-1",
+            "account_id": "claude:b",
+            "provider": "claude",
+            "from_id": "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "copied_at_secs": 100
+        }))
+        .unwrap();
+        let PoolEvent::NativeSessionCopied(older) = older else {
+            panic!("{older:?}");
+        };
+        assert_eq!(older.to_id, None);
+        assert_eq!(older.outcome, NativeSessionCopyOutcome::Continued);
+        let newer: NativeSessionCopyOutcome = serde_json::from_str("\"archived\"").unwrap();
+        assert_eq!(newer, NativeSessionCopyOutcome::Unknown);
+        for (outcome, name) in [
+            (NativeSessionCopyOutcome::Removed, "\"removed\""),
+            (NativeSessionCopyOutcome::Kept, "\"kept\""),
+            (
+                NativeSessionCopyOutcome::PlacementKept,
+                "\"placement_kept\"",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), name);
+        }
+    }
+
     use super::*;
     use std::path::Path;
 
@@ -1907,6 +2079,7 @@ mod tests {
             provider: ProviderKind::Codex,
             status: ClaimResetStatus::Restored,
             reason: Some("redeemed earned reset credit".to_string()),
+            reason_code: None,
             claim_url: None,
             source: "native:codex".to_string(),
         };
@@ -2212,12 +2385,24 @@ mod tests {
         let facet = serde_json::json!({
             "repo": "vaportown/vapor", "pr": 84,
             "url": "https://github.com/vaportown/vapor/pull/84",
-            "phase": "checking", "checks_passed": 3, "checks_total": 5
+            "phase": "checking", "checks_passed": 3, "checks_total": 5, "merge": false
         });
         task.facets.insert(LANDING_FACET.to_string(), facet.clone());
         let landing = task.landing().unwrap();
         assert_eq!(landing.phase, LandingPhase::Checking);
         assert_eq!((landing.checks_passed, landing.checks_total), (3, 5));
+        assert!(!landing.merge && !landing.merge_refused);
+        let mut refused = facet.clone();
+        refused["merge_refused"] = true.into();
+        let read: TaskLanding = serde_json::from_value(refused.clone()).unwrap();
+        assert!(read.merge_refused);
+        assert_eq!(serde_json::to_value(&read).unwrap(), refused);
+        // A facet from before the merge setting was sent is one that merges.
+        let mut older = facet.clone();
+        older.as_object_mut().unwrap().remove("merge");
+        let older: TaskLanding = serde_json::from_value(older).unwrap();
+        assert!(older.merge);
+        assert_eq!(serde_json::to_value(&older).unwrap()["merge"], true);
         // An empty detail stays off the wire, so the facet reads back byte for byte.
         assert_eq!(serde_json::to_value(&landing).unwrap(), facet);
         let decoded: TaskRecord =
@@ -2254,11 +2439,12 @@ mod tests {
             "session_id": "wrapper-1"
         }))
         .unwrap();
-        assert!(request.merge);
+        assert!(request.merge && !request.types_lines);
         assert_eq!(request.session_id, Some(SessionId("wrapper-1".into())));
         assert_eq!(request.task_id, None);
         let encoded = serde_json::to_value(&request).unwrap();
         assert_eq!(encoded.get("task_id"), None);
+        assert_eq!(encoded.get("types_lines"), None);
         assert_eq!(
             serde_json::from_value::<LandRequest>(encoded).unwrap(),
             request
@@ -2277,12 +2463,19 @@ mod tests {
                 merge: true,
                 head_sha: Some("0123abcd".into()),
                 sessions: vec!["record-1".into()],
+                merge_queued: false,
+                merge_recall: Some(MergeRecall::Recalled),
+                cancelling: false,
+                cannot_message: true,
                 created_at_secs: 10,
                 updated_at_secs: 20,
             },
             created: true,
         };
         let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["landing"]["merge_recall"], "recalled");
+        assert_eq!(encoded["landing"]["cannot_message"], true);
+        assert_eq!(encoded["landing"].get("merge_queued"), None);
         assert_eq!(encoded["landing"]["phase"], "failed");
         assert_eq!(encoded["landing"]["detail"], "build failed");
         assert_eq!(encoded["landing"]["pr"], 84);

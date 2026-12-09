@@ -32,27 +32,6 @@ use vapor_store::VaporStore;
 
 use crate::spawn_background;
 
-/// Whether a process with this pid still exists. A pid we may not signal still exists.
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    use nix::errno::Errno;
-    use nix::sys::signal::kill;
-    use nix::unistd::Pid;
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 0 {
-        return false;
-    }
-    !matches!(kill(Pid::from_raw(raw), None), Err(Errno::ESRCH))
-}
-
-/// Without a way to ask, assume the process is alive: never settle a task on a guess.
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
-}
-
 pub use crate::tasks::{CLOSED_FROM_VAPOR, CLOSED_IN_REX};
 
 /// Why a session could not be closed or stopped.
@@ -69,56 +48,11 @@ pub enum TaskControlError {
 /// the task's own (clock steps, coarse `ps` timing).
 const PID_REUSE_SLACK_SECS: u64 = 120;
 
-/// How long the process `pid` has been running, in seconds, or `None` when that cannot be
-/// learned (no such process, no `ps`).
-#[cfg(unix)]
-fn process_age_secs(pid: u32) -> Option<u64> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "etime=", "-p", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_elapsed(std::str::from_utf8(&out.stdout).ok()?)
-}
-
-#[cfg(not(unix))]
-fn process_age_secs(_pid: u32) -> Option<u64> {
-    None
-}
-
 /// Whether a session last heard from at `updated_at` went down with the machine: it
 /// started again (at `booted_at`) since. Its pane is then gone because Rex restarted,
 /// not because a person closed it, so the session was lost, not closed.
 fn lost_in_restart(updated_at: u64, booted_at: Option<u64>) -> bool {
     booted_at.is_some_and(|booted| updated_at < booted)
-}
-
-/// Parses the elapsed time `ps` prints, `[[dd-]hh:]mm:ss`, into seconds.
-fn parse_elapsed(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (days, clock) = match text.split_once('-') {
-        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-        None => (0, text),
-    };
-    let parts: Vec<u64> = clock
-        .split(':')
-        .map(|part| part.parse::<u64>().ok())
-        .collect::<Option<_>>()?;
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [minutes, seconds] => (0, *minutes, *seconds),
-        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
-        _ => return None,
-    };
-    if minutes > 59 || seconds > 59 {
-        return None;
-    }
-    days.checked_mul(86_400)?
-        .checked_add(hours.checked_mul(3600)?)?
-        .checked_add(minutes * 60 + seconds)
 }
 
 /// Whether a process that has run for `age_secs` started after a task was last heard from,
@@ -309,6 +243,28 @@ impl std::fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
+/// Why [`DaemonState::focus_task`] did not show a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusError {
+    /// A later request, for another session, arrived before this one's turn. Rex shows
+    /// that session, and showing this one after it would undo the later choice.
+    Superseded,
+    Failed(String),
+}
+
+impl std::fmt::Display for FocusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => {
+                f.write_str("A later request to open another session in Rex replaced this one.")
+            }
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for FocusError {}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -427,6 +383,17 @@ struct RuntimeNotes {
     rex_sessions: Mutex<Option<RecentRexSessions>>,
     /// Counts the panes vapord opened. A listing taken before the latest one is old.
     rex_launches: AtomicU64,
+    /// Held while one session is shown in Rex, with the last one shown.
+    focus_turn: Mutex<Option<RecentFocus>>,
+    /// Counts the requests to show a session in Rex.
+    focus_requests: AtomicU64,
+}
+
+/// The session Rex was last asked to show, and what it answered.
+struct RecentFocus {
+    task: String,
+    at: tokio::time::Instant,
+    response: FocusTaskResponse,
 }
 
 struct RecentRexSessions {
@@ -468,6 +435,8 @@ impl Default for RuntimeNotes {
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
             rex_launches: AtomicU64::new(0),
+            focus_turn: Mutex::default(),
+            focus_requests: AtomicU64::new(0),
         }
     }
 }
@@ -1014,12 +983,15 @@ impl DaemonState {
         record: Option<&str>,
         id: &str,
     ) -> Option<u64> {
-        crate::events_v2::record(
+        let deadline = self.event_log().deadline();
+        crate::events_v2::record_with(
             self,
             event,
             vapor_events::Origin::INTERNAL,
             record,
             Some(id),
+            true,
+            &deadline,
         )
     }
 
@@ -1032,6 +1004,7 @@ impl DaemonState {
         origin: vapor_events::Origin,
         id: Option<&str>,
     ) -> (Option<u64>, Option<String>) {
+        crate::telemetry::note_pool_event(&event);
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -1041,6 +1014,8 @@ impl DaemonState {
                 | PoolEvent::SessionEnded { .. }
                 | PoolEvent::SessionStatus { .. }
         ) {
+            #[cfg(test)]
+            self.event_log().note_wait("tasks");
             self.inner
                 .tasks
                 .write()
@@ -1054,10 +1029,17 @@ impl DaemonState {
             self.observe_terminal_title(session_id, title);
         }
         if let PoolEvent::ApprovalUpdated(approval) = &event {
-            self.inner.runtime.approvals.record(approval);
+            // A report that would reopen a settled request is not kept, sent to Trail,
+            // logged, or broadcast.
+            if !self.inner.runtime.approvals.record(approval) {
+                return (None, None);
+            }
             if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
+        }
+        if let PoolEvent::SessionEnded { session_id, .. } = &event {
+            self.settle_open_approvals(&session_id.0);
         }
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
@@ -1072,14 +1054,43 @@ impl DaemonState {
                     .session_record(wrapper)
                     .or_else(|| self.inner.tasks.try_read().ok()?.id_for_session(wrapper))
             });
+        // A session update or removal takes its place in the publish order first (see
+        // [`crate::events_v2::EventLogNotes`]). The deadline measures the log's hold on
+        // the event, which begins once that order is settled: a wait behind another
+        // publish is not the log's, and never costs the event its record.
+        let host_local = event.is_host_local();
+        let order = (!host_local
+            && matches!(
+                event,
+                PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+            ))
+        .then(|| {
+            #[cfg(test)]
+            self.event_log().note_wait("order");
+            self.publish_order()
+        });
+        // One deadline for the lookup and the append together. It starts after the
+        // wait on the session table above for the same reason.
+        let deadline = self.event_log().deadline();
         // The origin the event is recorded with, which the change it causes follows:
         // a started session's events lead back to the firing that started it.
-        let origin = crate::events_v2::effective_origin(self, &event, origin, record.as_deref());
-        let seq = if event.is_host_local() {
-            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, false)
+        let origin =
+            crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
+        let seq = if host_local {
+            crate::events_v2::record_with(
+                self,
+                &event,
+                origin,
+                record.as_deref(),
+                id,
+                false,
+                &deadline,
+            )
         } else {
-            self.publish_resolved(event, origin, record.as_deref(), id)
+            // The origin is resolved, so the log does not look it up a second time.
+            self.broadcast_with(event, origin, record.as_deref(), id, false, &deadline)
         };
+        drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
 
         if let Some(task) = updated_task {
@@ -1149,21 +1160,10 @@ impl DaemonState {
         self.broadcast(event, origin, session, id)
     }
 
-    /// [`Self::publish_as`] for an event whose origin [`crate::events_v2::effective_origin`]
-    /// gave already, so the log does not look it up a second time.
-    fn publish_resolved(
-        &self,
-        event: PoolEvent,
-        origin: vapor_events::Origin,
-        session: Option<&str>,
-        id: Option<&str>,
-    ) -> Option<u64> {
-        let _order = matches!(
-            event,
-            PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
-        )
-        .then(|| self.publish_order());
-        self.broadcast_with(event, origin, session, id, false)
+    /// Holds the session table's write lock, as a persist of it does. For tests.
+    #[cfg(test)]
+    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+        self.inner.tasks.write().unwrap()
     }
 
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1187,7 +1187,8 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
     ) -> Option<u64> {
-        self.broadcast_with(event, origin, session, id, true)
+        let deadline = self.event_log().deadline();
+        self.broadcast_with(event, origin, session, id, true, &deadline)
     }
 
     fn broadcast_with(
@@ -1197,8 +1198,10 @@ impl DaemonState {
         session: Option<&str>,
         id: Option<&str>,
         resolve: bool,
+        deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        let seq = crate::events_v2::record_with(self, &event, origin, session, id, resolve);
+        let seq =
+            crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
         match &event {
             PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
             PoolEvent::TaskRemoved { task_id } => {
@@ -2600,16 +2603,61 @@ impl DaemonState {
         Ok(task)
     }
 
-    /// Focuses the Rex session/window/block associated with `id`.
-    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, String> {
+    /// Shows the session `id` in Rex: its tab becomes the active one and its pane takes
+    /// the focus.
+    ///
+    /// Requests take turns, in the order they arrived. A person who clicks a second
+    /// session while Rex is slow to show the first has two requests running, and
+    /// whichever finished last used to win. So a request that is not the latest when its
+    /// turn comes is skipped ([`FocusError::Superseded`]), and Rex ends on the session
+    /// asked for last. A repeat for the session shown while it waited gets that answer
+    /// without asking Rex again.
+    ///
+    /// The turn belongs to the daemon, not to the request: a client that stops waiting
+    /// does not let the next request start while `rex` still runs for this one.
+    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, FocusError> {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
         if task.host_id.as_ref().is_some_and(|id| id != self.host_id()) {
-            return Err("focus this session on its owning host".into());
+            return Err(FocusError::Failed(
+                "focus this session on its owning host".into(),
+            ));
+        }
+        let request = self
+            .inner
+            .runtime
+            .focus_requests
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let arrived = tokio::time::Instant::now();
+        let state = self.clone();
+        tokio::spawn(async move { state.focus_in_turn(task, request, arrived).await })
+            .await
+            .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+            .map(Some)
+    }
+
+    async fn focus_in_turn(
+        &self,
+        task: TaskRecord,
+        request: u64,
+        arrived: tokio::time::Instant,
+    ) -> Result<FocusTaskResponse, FocusError> {
+        let notes = &self.inner.runtime;
+        let mut recent = notes.focus_turn.lock().await;
+        if let Some(shown) = recent.as_ref()
+            && shown.task == task.id
+            && shown.at > arrived
+        {
+            return Ok(shown.response.clone());
+        }
+        if notes.focus_requests.load(Ordering::SeqCst) != request {
+            return Err(FocusError::Superseded);
         }
         let rex = Arc::clone(&self.inner.rex_client);
-        let resp = crate::blocking::run(move || {
+        let shown = task.id.clone();
+        let response = crate::blocking::run(move || {
             rex.focus_block(
                 &task.rex_session,
                 task.rex_window.as_deref(),
@@ -2617,9 +2665,14 @@ impl DaemonState {
             )
         })
         .await
-        .map_err(|e| format!("focus task panicked: {e}"))??;
-
-        Ok(Some(resp))
+        .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
+        .map_err(FocusError::Failed)?;
+        *recent = Some(RecentFocus {
+            task: shown,
+            at: tokio::time::Instant::now(),
+            response: response.clone(),
+        });
+        Ok(response)
     }
 
     /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost
@@ -2639,6 +2692,11 @@ impl DaemonState {
         let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
         let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
         if let Some(resumed) = self.get_task(&new_id) {
+            return self.settle_resumed(&lost, resumed).await.map(Some);
+        }
+        // Settling the lost record moves its last change, so a request after that second
+        // derives another id from it: find the session by the record it resumes.
+        if let Some(resumed) = self.session_resumed_from(&lost.id) {
             return self.settle_resumed(&lost, resumed).await.map(Some);
         }
         let (Some(conversation), Some(account)) =
@@ -2704,6 +2762,17 @@ impl DaemonState {
             },
         };
         self.settle_resumed(&lost, resumed).await.map(Some)
+    }
+
+    /// The session opened to resume the conversation of the record `lost_id`, if any.
+    fn session_resumed_from(&self, lost_id: &str) -> Option<TaskRecord> {
+        self.list_tasks().into_iter().find(|task| {
+            task.facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|resume| resume.get("from"))
+                .and_then(|from| from.as_str())
+                == Some(lost_id)
+        })
     }
 
     /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
@@ -3748,6 +3817,7 @@ impl DaemonState {
         &self,
         account: AccountRecord,
         codex_bin: &str,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
         let owner_home = default_home_dir();
         let profile = account
@@ -3767,6 +3837,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some("This account's reset is managed by Diocles".into()),
+                reason_code: None,
                 claim_url: None,
                 source: "diocles".into(),
             });
@@ -3793,6 +3864,7 @@ impl DaemonState {
                 &journal_path,
                 now,
                 CODEX_CLAIM_TIMEOUT,
+                requester,
             )
         })
         .await
@@ -3839,6 +3911,7 @@ impl DaemonState {
                     provider: account.provider,
                     status: claim.status,
                     reason: claim.reason,
+                    reason_code: claim.reason_code,
                     claim_url: None,
                     source: "native:codex".to_string(),
                 })
@@ -3848,6 +3921,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some(err),
+                reason_code: None,
                 claim_url: None,
                 source: "native:codex".to_string(),
             }),
@@ -3856,7 +3930,11 @@ impl DaemonState {
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
-    pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
+    pub async fn claim_reset(
+        &self,
+        account_id: &AccountId,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> io::Result<ClaimResetResponse> {
         let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
             (
@@ -3878,6 +3956,7 @@ impl DaemonState {
                 provider: inferred_provider,
                 status: ClaimResetStatus::Unavailable,
                 reason: Some(format!("account '{}' not found", account_id.0)),
+                reason_code: None,
                 claim_url: None,
                 source: "none".to_string(),
             });
@@ -3885,7 +3964,7 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin).await;
+            return self.claim_codex_reset(account, &bin, requester).await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
@@ -3933,6 +4012,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: resp.status,
                         reason: resp.reason,
+                        reason_code: None,
                         claim_url: resp.claim_url,
                         source: format!("plugin:{resolved_name}"),
                     });
@@ -3943,6 +4023,7 @@ impl DaemonState {
                         provider: account.provider,
                         status: ClaimResetStatus::NotClaimed,
                         reason: Some(err),
+                        reason_code: None,
                         claim_url: None,
                         source: format!("plugin:{plugin_name}"),
                     });
@@ -3994,6 +4075,7 @@ impl DaemonState {
                     reason: Some(
                         "Verify this profile's Claude sign-in before claiming its reset.".into(),
                     ),
+                    reason_code: None,
                     claim_url: None,
                     source: "native:claude-browser".into(),
                 });
@@ -4046,6 +4128,7 @@ impl DaemonState {
                 provider: account.provider,
                 status: outcome.status,
                 reason: outcome.reason,
+                reason_code: None,
                 claim_url: outcome.claim_url,
                 source: "native:claude-browser".to_string(),
             });
@@ -4059,6 +4142,7 @@ impl DaemonState {
                 "no claim_reset handler configured for provider '{}'",
                 account.provider.as_str()
             )),
+            reason_code: None,
             claim_url: None,
             source: "none".to_string(),
         })
@@ -4214,11 +4298,25 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// Marks the open requests of a session that ended, or whose process is gone, as
+    /// withdrawn, and hands each change to Trail: no one can answer them there.
+    fn settle_open_approvals(&self, session_id: &str) {
+        let approvals = &self.inner.runtime.approvals;
+        for record in approvals.settle_open(session_id, Self::now_secs()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                approvals.send_to_trail(record);
+            }
+        }
+    }
+
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
-        self.settle_tasks_where(true, |_, pid| !process_is_alive(pid))
-            .await
+        // A process whose liveness is unknown is never settled on a guess.
+        self.settle_tasks_where(true, |_, pid| {
+            vapor_os::process::is_alive(pid) == Some(false)
+        })
+        .await
     }
 
     /// Settles tasks whose process id now belongs to a process that started after the task
@@ -4229,7 +4327,7 @@ impl DaemonState {
         let now = Self::now_secs();
         // After a restart Rex may not have the panes back yet: never call them closed.
         self.settle_tasks_where(false, |task, pid| {
-            process_age_secs(pid)
+            vapor_os::process::age_secs(pid)
                 .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
         })
         .await
@@ -4306,12 +4404,13 @@ impl DaemonState {
         let booted_at = if closed_panes.is_empty() {
             None
         } else {
-            crate::blocking::run(|| process_age_secs(1))
+            crate::blocking::run(|| vapor_os::process::age_secs(1))
                 .await
                 .ok()
                 .flatten()
                 .map(|age| now.saturating_sub(age))
         };
+        let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
                 .inner
@@ -4340,6 +4439,9 @@ impl DaemonState {
                     } else {
                         store.session_lost(current.session_id.as_ref()?, now)?
                     };
+                    if let Some(session) = &current.session_id {
+                        ended_sessions.push(session.0.clone());
+                    }
                     Some(if store.get(&task.id).is_none() {
                         PoolEvent::TaskRemoved { task_id: task.id }
                     } else {
@@ -4348,6 +4450,9 @@ impl DaemonState {
                 })
                 .collect()
         };
+        for session in &ended_sessions {
+            self.settle_open_approvals(session);
+        }
         if settled.is_empty() {
             return Ok(0);
         }
@@ -4829,6 +4934,40 @@ mod tests {
         (state, record)
     }
 
+    #[tokio::test]
+    async fn asking_again_for_a_resumed_session_finds_it_after_the_second_has_passed() {
+        let (state, id) = adopted("wrapper-lost").await;
+        let mut lost = state.get_task(&id).unwrap();
+        // The session was lost at 100 and resumed at 200, which is when its record last
+        // changed: the id of the session that took over carries 100.
+        let mut resumed = lost.clone();
+        resumed.id = format!("{id}-resume-100");
+        resumed.facets.insert(
+            vapor_proto::RESUME_FACET.to_owned(),
+            serde_json::json!({"from": id}),
+        );
+        lost.state = TaskState::Exited;
+        lost.headline = format!("Resumed as {}", resumed.id);
+        lost.updated_at_secs = 200;
+        {
+            let mut store = state.inner.tasks.write().unwrap();
+            store.upsert(lost);
+            store.upsert(resumed.clone());
+        }
+
+        let again = state.resume_task(&id).await.unwrap().unwrap();
+        assert_eq!(again.id, resumed.id);
+        assert_eq!(
+            state
+                .list_tasks()
+                .iter()
+                .filter(|task| task.id.contains("-resume-"))
+                .count(),
+            1,
+            "asking again opens no second session"
+        );
+    }
+
     /// Removes the record, as a dismissal does, the first time a session change reaches
     /// the window between the table and its publish.
     fn remove_in_the_window(state: &DaemonState) {
@@ -5055,26 +5194,7 @@ mod tests {
         assert!(!lost_in_restart(3_000, Some(2_000)));
         // When the start time is unknown, a gone pane counts as closed, as before.
         assert!(!lost_in_restart(1_000, None));
-        // The machine's start, read from pid 1, is in the past.
-        let now = DaemonState::now_secs();
-        let age = process_age_secs(1);
-        if cfg!(unix) {
-            assert!(age.is_some_and(|a| a > 0 && a < now), "{age:?}");
-        }
-    }
-
-    #[test]
-    fn elapsed_times_from_ps_are_read_in_all_their_shapes() {
-        assert_eq!(parse_elapsed("00:07"), Some(7));
-        assert_eq!(parse_elapsed("  12:34\n"), Some(754));
-        assert_eq!(parse_elapsed("01:02:03"), Some(3723));
-        assert_eq!(
-            parse_elapsed("3-04:05:06"),
-            Some(3 * 86_400 + 4 * 3600 + 5 * 60 + 6)
-        );
-        for junk in ["", "7", "aa:bb", "1:2:3:4", "00:99", "-00:01", "1-"] {
-            assert_eq!(parse_elapsed(junk), None, "{junk:?}");
-        }
+        // The machine's start, read from pid 1: vapor_os::process tests it.
     }
 
     #[test]
