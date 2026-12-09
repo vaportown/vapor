@@ -18,8 +18,7 @@ impl Installation {
     fn script(&self, name: &str, src: &str) -> PathBuf {
         let p = self.0.join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, src).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        vapor_test_support::write_executable(&p, src, 0o700);
         p
     }
     fn account(&self, kind: ProviderKind) -> AccountRecord {

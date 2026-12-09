@@ -141,7 +141,45 @@ sys.exit(1 if errs else 0)
 ' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
 fi
 
+# 6. Tests write the scripts they run with vapor_test_support::write_executable. A script
+#    written with fs::write and made executable can be run while another test thread's
+#    fork holds it open for writing, which fails with "Text file busy" (ETXTBSY) on
+#    Linux. vapor-test-support itself is for tests only: no crate may depend on it
+#    outside its dev-dependencies. plugin_scaffold.rs writes a plugin's files for a
+#    person, and runs none of them.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$ROOT_DIR" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs') <<'PY' || FAIL=1
+import re, sys
+root, files = sys.argv[1], sys.argv[2:]
+allowed = {"crates/vapor/src/plugin_scaffold.rs"}
+executable = re.compile(r"(set_mode|from_mode)\(\s*(&mut\s+\w+\s*,\s*)?0o[1357][0-7]{2}\b")
+errs = []
+for path in files:
+    if path in allowed:
+        continue
+    lines = open(f"{root}/{path}").read().split("\n")
+    for i, line in enumerate(lines):
+        if re.search(r"\bfs::write\(", line) and any(executable.search(l) for l in lines[i : i + 15]):
+            errs.append(f"{path}:{i + 1}: writes a script with fs::write and makes it executable; use vapor_test_support::write_executable")
+for e in errs:
+    print("FAIL:", e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+PY
+fi
+if command -v cargo >/dev/null 2>&1; then
+  if cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+import json, sys
+bad = [p["name"] for p in json.load(sys.stdin)["packages"]
+       for d in p["dependencies"] if d["name"] == "vapor-test-support" and d.get("kind") != "dev"]
+print(*bad, sep="\n")
+sys.exit(1 if bad else 0)
+' >/dev/null; then :; else
+    echo "FAIL: a crate depends on vapor-test-support outside its dev-dependencies" >&2
+    FAIL=1
+  fi
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step)."
+echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step; test scripts written without ETXTBSY races)."

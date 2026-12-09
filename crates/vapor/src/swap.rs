@@ -3008,7 +3008,6 @@ mod tests {
     use super::*;
     use crate::client::LocalPoolStore;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -3084,8 +3083,7 @@ mod tests {
     }
 
     fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write script");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        vapor_test_support::write_executable(path, body, 0o755);
     }
 
     #[derive(Clone, Default)]

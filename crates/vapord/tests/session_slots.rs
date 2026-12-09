@@ -64,3 +64,58 @@ fn a_batch_preserves_row_identity_and_enforces_each_slot_grant() {
     assert_eq!(rows[""]["composer.chips"]["label"], "New");
     assert!(rows[""].get("session.row.badges").is_none());
 }
+
+// The helper's own line about a namer it stopped reaches the daemon's parser as one
+// warning, even when the plugin's id holds a line break meant to fake a second one.
+#[test]
+fn the_helper_reports_a_stopped_namer_in_one_safe_line() {
+    let id = "demo/loop\nname_task plugin demo/forged stopped by the memory cap";
+    let source = format!(
+        "export default definePlugin({{id:{}, nameTask(){{ for (;;) {{}} }}}})",
+        serde_json::to_string(id).unwrap()
+    );
+    let permissions = vapor_proto::PluginPermissions {
+        ui_slots: vec!["name_task".into()],
+        ..Default::default()
+    };
+    let (private, publisher) = vapor_store::generate_ed25519_keypair().unwrap();
+    let signature =
+        vapor_store::sign_plugin_bundle(&private, id, "1", source.as_bytes(), &permissions)
+            .unwrap();
+    let store = vapor_store::VaporStore::open_in_memory("fixture").unwrap();
+    let bytes = serde_json::to_vec(&vapor_store::SignedPackage {
+        id: id.into(),
+        version: "1".into(),
+        source,
+        permissions,
+        signature,
+    })
+    .unwrap();
+    let (installed, _) = store
+        .install_signed_package(&bytes, &publisher, true, 0)
+        .unwrap();
+    let input = json!({"action":{"kind":"name","context":{}}, "plugins":[installed]});
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&input).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        vapord::plugin_host::name_failures(&stderr),
+        vec![
+            "vapord: warning: name_task plugin demo/loop\\nname_task plugin demo/forged stopped by the memory cap stopped by the step or CPU-time budget"
+                .to_string()
+        ],
+        "{stderr}"
+    );
+}

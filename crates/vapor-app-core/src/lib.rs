@@ -48,8 +48,8 @@ pub use presenter::{
     fold_project_worktrees, resolve_key_intent,
 };
 pub use ts_runtime::{
-    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_SLOT_FUEL, DEFAULT_SLOT_TIMEOUT, TsPluginEngine,
-    TsSandboxLimits, compose_slot_advice,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_SLOT_FUEL, DEFAULT_SLOT_TIMEOUT, PluginFailure,
+    TsPluginEngine, TsSandboxLimits, compose_slot_advice,
 };
 pub use ts_strip::strip_typescript;
 pub use vapor_proto::{WorkspacePage, valid_workspace_page_id};

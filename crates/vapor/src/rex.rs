@@ -195,12 +195,10 @@ mod tests {
     fn finds_rex_binary_in_path_or_fallback() {
         let dir = unique_temp_dir("bin");
         let bin_path = dir.join("rex");
-        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        vapor_test_support::write_executable(&bin_path, "#!/bin/sh\nexit 0\n", 0o755);
+        #[cfg(not(unix))]
+        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
 
         let found_in_path =
             find_rex_binary_in(Some(dir.as_os_str()), Path::new("/nonexistent/rex"));

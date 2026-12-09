@@ -626,19 +626,17 @@ async fn unix_socket_serves_health_endpoint() {
 async fn plugins_list_and_test_endpoints() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = unique_temp_dir("plugins-api");
     let plugin_dir = dir.join("echo-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
     let script = plugin_dir.join("run.sh");
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script,
         "#!/bin/sh\ncat >/dev/null\nprintf 'hello-from-plugin\\n'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let manifest = format!(
         "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
@@ -686,7 +684,6 @@ async fn plugins_list_and_test_endpoints() {
 async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().expect("create private observer directory");
     let plugin_dir = dir.path().join("session-observer");
@@ -706,12 +703,11 @@ async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     let _initial_writer = pipe.open_sender(&fifo).unwrap();
     let script = plugin_dir.join("observe.sh");
     // Raw JSON cannot contain NUL. Emit it only after cat has copied all of stdin.
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script,
         "#!/bin/sh\nexec > observed.fifo\ncat && printf '\\000'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let manifest = "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"/bin/sh\", \"observe.sh\"]\n";
     std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
@@ -840,7 +836,9 @@ fn account_fixture_home(test: &str) -> Option<PathBuf> {
         .write_all(test.as_bytes())
         .unwrap();
     let claude = home.path().join("fixture-claude");
-    std::fs::write(&claude, r#"#!/bin/sh
+    vapor_test_support::write_executable(
+        &claude,
+        r#"#!/bin/sh
 case "$*" in
   "auth status --json")
     [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ] || exit 1
@@ -851,8 +849,9 @@ case "$*" in
     echo '{"type":"result","num_turns":0,"total_cost_usd":0,"result":"Current session: 25% used · resets 3pm (UTC)"}' ;;
   *) exit 1 ;;
 esac
-"#).unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+        0o700,
+    );
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env_clear()
@@ -914,7 +913,6 @@ fn account_fixture_rejects_an_external_home_before_writing() {
 async fn claim_reset_dispatches_to_claude_capability_plugin() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    use std::os::unix::fs::PermissionsExt;
 
     let Some(dir) = account_fixture_home("claim_reset_dispatches_to_claude_capability_plugin")
     else {
@@ -924,15 +922,14 @@ async fn claim_reset_dispatches_to_claude_capability_plugin() {
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
     let script = plugin_dir.join("claim.sh");
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script,
         r#"#!/bin/sh
 cat >/dev/null
 printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://claude.ai/settings/usage"}\n'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let manifest = format!(
         "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"/bin/sh\", \"{}\"]\n",
@@ -2394,7 +2391,6 @@ set_provider = "codex"
 async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing_endpoint() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = unique_temp_dir("routing-plugin-ok");
     let home = dir.join("home");
@@ -2407,17 +2403,14 @@ async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing
     let plugin_dir = plugins_dir.join("smart-router");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let script_path = plugin_dir.join("route.sh");
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script_path,
         format!(
             "#!/bin/sh\ncat >/dev/null\necho '{{\"session_label\":\"ops\",\"window_label\":\"canary\",\"pane_label\":\"plugin-pane\",\"provider\":\"codex\",\"cwd\":\"{}\"}}'\n",
             alt_repo.display()
         ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script_path, perms).unwrap();
+        0o755,
+    );
 
     std::fs::write(
         plugin_dir.join("plugin.toml"),
@@ -2498,7 +2491,6 @@ timeout_secs = 5
 async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
-    use std::os::unix::fs::PermissionsExt;
 
     // 1. Failing (non-zero exit) plugin fails open to deterministic default_plan.
     let dir = unique_temp_dir("routing-plugin-failopen");
@@ -2510,10 +2502,11 @@ async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
     let plugin_dir = plugins_dir.join("broken-router");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let script_path = plugin_dir.join("fail.sh");
-    std::fs::write(&script_path, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
-    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script_path, perms).unwrap();
+    vapor_test_support::write_executable(
+        &script_path,
+        "#!/bin/sh\necho 'boom' >&2\nexit 1\n",
+        0o755,
+    );
 
     std::fs::write(
         plugin_dir.join("plugin.toml"),
@@ -2564,16 +2557,14 @@ timeout_secs = 5
 
 #[cfg(unix)]
 fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> PluginRegistry {
-    use std::os::unix::fs::PermissionsExt;
     let plugin = dir.join("router");
     std::fs::create_dir_all(&plugin).unwrap();
     let script = plugin.join("route.sh");
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script,
         format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{output}'\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let manifest = serde_json::json!({
         "name":"router", "mode":"hook", "command":[script],
         "capabilities":[capability], "timeout_secs":2,
@@ -3339,7 +3330,14 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
         }
     })
     .await
-    .expect("live session receives local model title and art");
+    .unwrap_or_else(|_| {
+        let current = state.get_task(&task.id).unwrap();
+        panic!(
+            "live session receives local model title and art: the title is {:?} and the art {:?}",
+            current.title,
+            current.facets.get("session-art")
+        )
+    });
     let blob = state
         .vapor_store()
         .unwrap()
@@ -3485,12 +3483,10 @@ async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
 /// Writes a plugin folder: a manifest and an executable `run.sh` with `body`.
 #[cfg(unix)]
 fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = plugins.join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("run.sh");
-    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    vapor_test_support::write_executable(&script, format!("#!/bin/sh\n{body}\n"), 0o755);
     std::fs::write(
         dir.join("plugin.toml"),
         format!(

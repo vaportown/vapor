@@ -14,4 +14,5 @@ sha2 = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+vapor-test-support = { workspace = true }
 proptest = { workspace = true }

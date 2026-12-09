@@ -762,7 +762,7 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
     assert_eq!(folder, dir.join("triggers/runs"));
     std::fs::create_dir_all(&folder).unwrap();
     let script = folder.join("run.sh");
-    std::fs::write(
+    vapor_test_support::write_executable(
         &script,
         "#!/bin/sh\nread -r event\n\
          printf '%s|%s|%s|' \"$VAPOR_FIRING\" \"${VAPOR_AUTH_TOKEN:-none}\" \"$1\"\n\
@@ -771,11 +771,8 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
          printf kept > data/kept && printf 'data|'\n\
          x=x; for n in 1 2 3 4 5 6 7 8 9 10 11 12; do x=$x$x; done; printf %s \"$x\"\n\
          exit 3\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+        0o755,
+    );
     state.run_triggers().await.unwrap();
     state.emit_event(session_ended());
     state.run_triggers().await.unwrap();

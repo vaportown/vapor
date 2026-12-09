@@ -2773,7 +2773,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn standalone_unhold_checks_native_claude_without_changing_other_profiles() {
-        use std::{env, os::unix::fs::PermissionsExt, process::Command};
+        use std::{env, process::Command};
         const FLAG: &str = "VAPOR_STANDALONE_UNHOLD_FIXTURE";
         const TEST: &str =
             "client::tests::standalone_unhold_checks_native_claude_without_changing_other_profiles";
@@ -2781,7 +2781,7 @@ mod tests {
             let home = unique_temp_path("claude-unhold");
             fs::create_dir_all(home.join(".claude")).unwrap();
             let bin = home.join("claude");
-            fs::write(
+            vapor_test_support::write_executable(
                 &bin,
                 r#"#!/bin/sh
 : > "$CLAUDE_CONFIG_DIR/entered"
@@ -2791,9 +2791,8 @@ printf '%s\n' '{"loggedIn":false}' || exit 3
 : > "$CLAUDE_CONFIG_DIR/output-written"
 exit 1
 "#,
-            )
-            .unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+                0o700,
+            );
             let output = Command::new(env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env_clear()
