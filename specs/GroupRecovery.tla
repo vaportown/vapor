@@ -890,6 +890,15 @@ Safety ==
     /\ PuppetNeverConfirms /\ RecoveryCancels /\ NeverLockedOut
     /\ RecoverySignerEntitled /\ AlwaysRecoverable
 
+\* A restriction for the order and for trace B under the time rule: the
+\* first versions after the start are those attacks' shape, two changes
+\* held: proposal, confirmation, final, proposal, confirmation. Everything
+\* else (who signs, served times, clocks, fetches, reports, and every
+\* version after the fifth) stays free.
+AttackShape == <<"propose", "confirm", "final", "propose", "confirm">>
+AttackPrefix ==
+    \A i \in 2..Len(ch) : i <= 6 => ch[i].kind = AttackShape[i - 1]
+
 \* State constraints. PKHWindow keeps the states in which
 \* PreviousKeyHonoured says anything: its premise needs true time less than
 \* W past the device's first sight of the first proposal, and with W = 1
