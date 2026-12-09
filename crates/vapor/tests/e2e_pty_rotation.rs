@@ -3681,15 +3681,10 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
-        real_pty_rotation_copies_a_conversation_another_account_started,
-        real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
-        real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
@@ -3718,13 +3713,20 @@ mod unix_e2e {
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. Each one
-    /// spends over a second waiting, most of it in windows that prove a key is never
-    /// sent, so they run on their own after the timed run (`--ignored`), in the same
-    /// required CI jobs. A test listed here is a test this file has, like any other.
+    /// spends over a second waiting: in windows that prove a key is never sent, in the
+    /// settle windows of a question walked with arrow keys, or across more than one
+    /// switch of harness. They run on their own after the timed run (`--ignored`), in the
+    /// same required CI jobs, slowest first. A test listed here is a test this file has,
+    /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
-        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
+        real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
+        real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
     ];
 }
