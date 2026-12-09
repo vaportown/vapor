@@ -1287,7 +1287,10 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        // The copy watch reads the profile twice a second in production.
+        assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
         let fast = pace.faster(10);
+        assert_eq!(fast.copy_watch_every, Duration::from_millis(50));
         assert_eq!(fast.settle, Duration::from_millis(25));
         assert_eq!(fast.deadline, Duration::from_millis(800));
         assert_eq!(pace.faster(0), pace);

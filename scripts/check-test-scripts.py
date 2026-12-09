@@ -12,9 +12,11 @@ A heuristic over the text. It fails:
   an octal literal of any width, a constant this file defines, or any other name or
   expression (a nested call included), which is assumed executable; or `set_permissions`
   with permissions taken from another file's metadata;
-- `fs::copy`, which writes the destination in the test process and keeps the source's
-  mode (tests use `vapor_test_support::copy_executable`);
-- `chmod` run as a command.
+- in test code only, `fs::copy`, which writes the destination in the test process and
+  keeps the source's mode (tests use `vapor_test_support::copy_executable`), and `chmod`
+  run as a command. Test code is a file under `tests/` or `benches/`, the test support
+  crate, and the lines of any other file from its first `#[cfg(test)]` or
+  `#[cfg(all(test` on, where Rust code keeps its test module.
 Lines that make folders are skipped, and so is `plugin_scaffold.rs`, which writes a
 plugin's files for a person and runs none.
 
@@ -35,6 +37,15 @@ CHMOD = re.compile(r'"chmod"')
 WINDOW = 40
 CONSTANT = re.compile(r"\bconst\s+(\w+)\s*:\s*\w+\s*=\s*((?:0o|0x|0b)?[0-9a-fA-F_]+)\s*;")
 FOLDER = re.compile(r"\bDirBuilder\b|\bcreate_dir")
+TEST_FILE = re.compile(r"(^|/)(tests|benches)/|^crates/vapor-test-support/")
+TEST_START = re.compile(r"^\s*#\[cfg\((test|all\(test)\b")
+
+
+def test_code_from(path, lines):
+    """The index of the first line of test code in a file, or its length when it has none."""
+    if TEST_FILE.search(path):
+        return 0
+    return next((i for i, line in enumerate(lines) if TEST_START.search(line)), len(lines))
 
 
 def executable(arg, constants):
@@ -56,6 +67,7 @@ def problems(root, files):
         text = open(f"{root}/{path}", encoding="utf-8").read()
         constants = dict(CONSTANT.findall(text))
         lines = text.split("\n")
+        tests_from = test_code_from(path, lines)
         for i, line in enumerate(lines):
             if WRITES.search(line) and any(
                     not FOLDER.search(l) and (PERMISSIONS_OF.search(l)
@@ -63,6 +75,8 @@ def problems(root, files):
                     for l in lines[i:i + WINDOW]):
                 yield (f"{path}:{i + 1}: writes a file and makes it executable; "
                        "tests use vapor_test_support::write_executable")
+            if i < tests_from:
+                continue
             if COPY.search(line):
                 yield (f"{path}:{i + 1}: copies a file, keeping its mode; "
                        "tests use vapor_test_support::copy_executable")

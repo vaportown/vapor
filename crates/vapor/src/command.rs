@@ -1544,7 +1544,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::PoolClaimReset { account_id } => {
             let client = VaporClient::from_env()?;
-            let resp = client.claim_reset(&AccountId(account_id)).await?;
+            let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;
             println!(
                 "Harness:   {} ({})",
                 resp.account_id.0,

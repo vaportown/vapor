@@ -21,7 +21,11 @@ for name, body in (
         ("a mode read back", 'fs::write(&p, "x").unwrap();\nlet m = fs::metadata(&p).unwrap().mode();\n'),
         ("a private folder", 'fs::write(&p, "x").unwrap();\nDirBuilder::new().mode(0o700).create(&d).unwrap();\n'),
         ("the shared writer", 'vapor_test_support::write_executable(&p, "#!/bin/sh\\n", 0o755);\n'),
-        ("the shared copy", 'vapor_test_support::copy_executable(&src, &p);\n')):
+        ("the shared copy", 'vapor_test_support::copy_executable(&src, &p);\n'),
+        ("fs::copy in production code",
+         'std::fs::copy(&src, &p).unwrap();\n#[cfg(test)]\nmod tests {}\n'),
+        ("chmod in production code",
+         'Command::new("chmod").arg("+x").arg(&p).status().unwrap();\n')):
     done = verdict(body)
     assert done.returncode == 0, (name, done.stderr)
     print(f"passes {name}")
@@ -41,8 +45,11 @@ for name, body in (
     print(f"catches {name}")
 
 for name, body, said in (
-        ("fs::copy", 'std::fs::copy(&src, &p).unwrap();\n', "copies a file"),
-        ("chmod as a command", 'Command::new("chmod").arg("+x").arg(&p).status().unwrap();\n', "runs chmod")):
+        ("fs::copy in a test module",
+         '#[cfg(test)]\nmod tests {\nfn t() { std::fs::copy(&src, &p).unwrap(); }\n}\n', "copies a file"),
+        ("chmod as a command in a test module",
+         '#[cfg(all(test, unix))]\nmod tests {\nfn t() { Command::new("chmod").arg(&p); }\n}\n',
+         "runs chmod")):
     done = verdict(body)
     assert done.returncode == 1 and said in done.stderr, (name, done.stderr)
     print(f"catches {name}")

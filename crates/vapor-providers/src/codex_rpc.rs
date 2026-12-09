@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vapor_proto::{BasisPoints, ClaimResetStatus, QuotaWindow, UsageSnapshot};
+use vapor_proto::{BasisPoints, ClaimResetReason, ClaimResetStatus, QuotaWindow, UsageSnapshot};
 
 /// CLI `-c` pins passed to `codex` so `app-server` talks directly to ChatGPT's
 /// OpenAI subscription backend with file-backed credentials.
@@ -62,6 +62,7 @@ pub struct CodexRateLimitsReading {
 pub struct CodexClaimOutcome {
     pub status: ClaimResetStatus,
     pub reason: Option<String>,
+    pub reason_code: Option<ClaimResetReason>,
     pub updated_usage: Option<UsageSnapshot>,
     pub idempotency_key: Option<String>,
 }
@@ -516,8 +517,53 @@ pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: 
         })
 }
 
+/// Who asks for a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRequester {
+    /// A person, with `vapor harness claim-reset`.
+    Person,
+    /// A session or the daemon, with no person asking.
+    Unattended,
+}
+
+/// Why an unattended claim for `account_id` redeemed nothing: a credit was spent on its
+/// window before it reset. It names the command a person runs to redeem another, for a
+/// caller that shows the daemon's reason as it is.
+pub fn already_spent_on_this_window(account_id: &str) -> String {
+    format!(
+        "an earned reset was redeemed for this limit window already; to redeem another, run \
+         `vapor harness claim-reset {account_id}` in your own terminal, outside a session"
+    )
+}
+
+/// The furthest ahead of the re-read a reset time from the provider is believed: a weekly
+/// window's length and an hour, so a weekly window the reset restarts is kept.
+pub const RESTORED_UNTIL_MAX_SECS: u64 = 7 * 86_400 + 3_600;
+
+/// When the window a confirmed reset opened ends, from the provider's reading right after
+/// the reset (`verified`): the reset time of the window the limit was on in `before`, and
+/// when that is not known, the earlier of the two windows' reset times. A time that is not
+/// after `now_secs`, or is more than [`RESTORED_UNTIL_MAX_SECS`] after it, is not used: the
+/// guard then falls back to [`AUTO_CLAIM_COOLDOWN_SECS`].
+fn restored_until(before: &UsageSnapshot, verified: &UsageSnapshot, now_secs: u64) -> Option<u64> {
+    let full = |window: Option<&QuotaWindow>| window.is_some_and(|w| w.used >= BasisPoints::FULL);
+    let reset = |window: Option<&QuotaWindow>| window.and_then(|w| w.resets_at_secs);
+    let (five_hour, weekly) = (verified.five_hour.as_ref(), verified.weekly.as_ref());
+    let until = match (
+        full(before.five_hour.as_ref()),
+        full(before.weekly.as_ref()),
+    ) {
+        (true, false) => reset(five_hour),
+        (false, true) => reset(weekly),
+        _ => None,
+    }
+    .or_else(|| reset(five_hour).into_iter().chain(reset(weekly)).min())?;
+    (until > now_secs && until - now_secs <= RESTORED_UNTIL_MAX_SECS).then_some(until)
+}
+
 /// Claims an earned reset credit for a rate-limited Codex account using an
-/// exclusive lock file and durable pre-consume idempotency journal.
+/// exclusive lock file and durable pre-consume idempotency journal. An unattended claim
+/// redeems nothing while a credit spent earlier on this account's window has not reset.
 pub fn claim_codex_reset_sync(
     codex_bin: &str,
     config_dir: Option<&Path>,
@@ -525,10 +571,23 @@ pub fn claim_codex_reset_sync(
     journal_path: &Path,
     observed_at_secs: u64,
     timeout: Duration,
+    requester: ClaimRequester,
 ) -> Result<CodexClaimOutcome, String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let _lock = JournalLockGuard::acquire(journal_path, deadline)?;
     let mut journal = ResetJournal::load(journal_path)?;
+    if requester == ClaimRequester::Unattended
+        && journal.spent_on_open_window(account_id, observed_at_secs)
+    {
+        return Ok(CodexClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some(already_spent_on_this_window(account_id)),
+            reason_code: Some(ClaimResetReason::SpentOnThisWindow),
+            updated_usage: None,
+            idempotency_key: None,
+        });
+    }
 
     let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline, None)?;
 
@@ -543,6 +602,7 @@ pub fn claim_codex_reset_sync(
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotClaimed,
             reason: Some("quota window already open".to_string()),
+            reason_code: None,
             updated_usage: Some(reading.usage),
             idempotency_key: None,
         });
@@ -552,6 +612,7 @@ pub fn claim_codex_reset_sync(
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotOffered,
             reason: Some("no reset credit available".to_string()),
+            reason_code: None,
             updated_usage: Some(reading.usage),
             idempotency_key: None,
         });
@@ -589,6 +650,7 @@ pub fn claim_codex_reset_sync(
             Ok(CodexClaimOutcome {
                 status: ClaimResetStatus::NotOffered,
                 reason: Some("no reset credit available".to_string()),
+                reason_code: None,
                 updated_usage: Some(reading.usage),
                 idempotency_key: Some(idempotency_key),
             })
@@ -606,6 +668,7 @@ pub fn claim_codex_reset_sync(
             Ok(CodexClaimOutcome {
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some("nothing to reset".to_string()),
+                reason_code: None,
                 updated_usage: Some(reading.usage),
                 idempotency_key: Some(idempotency_key),
             })
@@ -623,10 +686,20 @@ pub fn claim_codex_reset_sync(
                     Some(outcome_str),
                     observed_at_secs,
                 );
+                journal.mark_restored_until(
+                    &idempotency_key,
+                    // Measured from the re-read, after the lock wait and the consume.
+                    restored_until(
+                        &reading.usage,
+                        &verified.usage,
+                        observed_at_secs + started.elapsed().as_secs(),
+                    ),
+                );
                 journal.save_atomic(journal_path)?;
                 Ok(CodexClaimOutcome {
                     status: ClaimResetStatus::Restored,
                     reason: Some(format!("reset confirmed ({outcome_str})")),
+                    reason_code: None,
                     updated_usage: Some(verified.usage),
                     idempotency_key: Some(idempotency_key),
                 })
@@ -645,6 +718,7 @@ pub fn claim_codex_reset_sync(
                     reason: Some(format!(
                         "consume returned `{outcome_str}` but ordinary usage is still disallowed"
                     )),
+                    reason_code: None,
                     updated_usage: Some(verified.usage),
                     idempotency_key: Some(idempotency_key),
                 })
@@ -663,6 +737,7 @@ pub fn claim_codex_reset_sync(
             Ok(CodexClaimOutcome {
                 status: ClaimResetStatus::NotClaimed,
                 reason: Some(format!("unexpected consume outcome `{other}`")),
+                reason_code: None,
                 updated_usage: Some(reading.usage),
                 idempotency_key: Some(idempotency_key),
             })
@@ -1020,9 +1095,42 @@ struct ResetJournalEntry {
     updated_at_secs: u64,
     #[serde(default)]
     outcome: Option<String>,
+    /// When the window a confirmed reset opened resets, as the provider reported right
+    /// after the reset. Absent in journals written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_until_secs: Option<u64>,
+}
+
+impl ResetJournalEntry {
+    /// Whether this claim may have spent a credit: the provider reported a reset, or the
+    /// outcome of the consume is unknown.
+    fn may_have_spent(&self) -> bool {
+        self.status == "pending"
+            || matches!(self.outcome.as_deref(), Some("reset" | "alreadyRedeemed"))
+    }
 }
 
 impl ResetJournal {
+    /// Whether an earlier claim for `account_id` spent a credit on a window that has not
+    /// reset at `now_secs`. Without a known reset time, a claim counts for
+    /// [`AUTO_CLAIM_COOLDOWN_SECS`] after it was recorded.
+    fn spent_on_open_window(&self, account_id: &str, now_secs: u64) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.account_id == account_id && entry.may_have_spent())
+            .any(|entry| match entry.restored_until_secs {
+                // The time was measured from the re-read, which comes after the recorded
+                // time by the lock wait and the consume: an hour more covers them.
+                Some(until)
+                    if until > entry.updated_at_secs
+                        && until - entry.updated_at_secs <= RESTORED_UNTIL_MAX_SECS + 3_600 =>
+                {
+                    now_secs < until
+                }
+                _ => now_secs.saturating_sub(entry.updated_at_secs) < AUTO_CLAIM_COOLDOWN_SECS,
+            })
+    }
+
     fn load(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
             Ok(raw) => {
@@ -1066,6 +1174,7 @@ impl ResetJournal {
             created_at_secs: observed_at_secs,
             updated_at_secs: observed_at_secs,
             outcome: None,
+            restored_until_secs: None,
         });
         key
     }
@@ -1087,6 +1196,17 @@ impl ResetJournal {
             entry.status = status.to_string();
             entry.outcome = outcome.map(str::to_string);
             entry.updated_at_secs = observed_at_secs;
+        }
+    }
+
+    fn mark_restored_until(&mut self, idempotency_key: &str, until: Option<u64>) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.idempotency_key == idempotency_key)
+        {
+            entry.restored_until_secs = until;
         }
     }
 
@@ -1521,6 +1641,7 @@ exit 0
             &journal_path,
             1_764_870_000,
             Duration::from_secs(20),
+            ClaimRequester::Person,
         )
         .expect_err("rejected initialization must stop reset claiming");
         assert!(claim_error.contains("`initialize` failed"));
@@ -1773,6 +1894,7 @@ for line in sys.stdin:
             &journal_path,
             observed,
             Duration::from_secs(5),
+            ClaimRequester::Person,
         )
         .expect("claim should succeed");
 
@@ -1793,6 +1915,314 @@ for line in sys.stdin:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A mock Codex app server that reports the limit reached with credits to spare on
+    /// every first read, even right after a reset, and counts each consume in `count`.
+    /// After its own consume it reports usage open, with the window resetting at `resets`.
+    /// A Codex app server at its limit with credits to spare, which reports the limit
+    /// again in each new process. Its window resets at `before` until a credit is consumed,
+    /// then at `resets`. With `dies`, it ends after a consume without answering.
+    fn flapping_codex(dir: &Path, count: &Path, before: u64, resets: u64, dies: bool) -> PathBuf {
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+consumed = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "initialize":
+        resp = {{"id": rid, "result": {{"userAgent": "mock-codex"}}}}
+    elif method == "initialized":
+        continue
+    elif method == "account/read":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt"}}}}}}
+    elif method == "account/rateLimits/read":
+        used = 0 if consumed else 100
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
+            "ordinaryUsageAllowed": consumed,
+            "rateLimitReachedType": None if consumed else "rate_limit_reached",
+            "rateLimitsByLimitId": {{"codex": {{"primary": {{"usedPercent": used, "resetsAt": {resets} if consumed else {before}, "windowDurationMins": 300}}}}}},
+            "rateLimitResetCredits": {{"availableCount": 2, "credits": [
+                {{"creditId": "cred-a", "status": "available", "resetType": "codexRateLimits", "expiresAt": {expires}}}
+            ]}}
+        }}}}
+    elif method == "account/rateLimitResetCredit/consume":
+        with open({count:?}, "a") as f:
+            f.write("x")
+        consumed = True
+        if {dies}:
+            sys.exit(0)
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"outcome": "reset"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "unknown"}}}}
+    print(json.dumps(resp), flush=True)
+"#,
+            expires = resets + 86_400,
+            count = count.to_string_lossy(),
+            dies = if dies { "True" } else { "False" },
+        );
+        write_mock_codex(dir, "mock-codex", &script)
+    }
+
+    fn consumes(count: &Path) -> usize {
+        fs::read_to_string(count).map_or(0, |s| s.len())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_claim_redeems_one_credit_per_window_however_often_it_is_asked() {
+        let dir = unique_temp_dir("claim-once-per-window");
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        let resets = observed + 3_600;
+        // The provider reports another reset time before the consume than after it: the
+        // guard keeps the one read after.
+        let bin = flapping_codex(&dir, &count, observed + 60, resets, false);
+        let claim = |at: u64, by: ClaimRequester| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                at,
+                Duration::from_secs(5),
+                by,
+            )
+            .expect("claim runs")
+        };
+
+        assert_eq!(
+            claim(observed, ClaimRequester::Unattended).status,
+            ClaimResetStatus::Restored
+        );
+        // The provider reports the limit again at once and holds another credit.
+        let again = claim(observed + 5, ClaimRequester::Unattended);
+        assert_eq!(again.status, ClaimResetStatus::NotClaimed);
+        assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        // A caller that shows only the daemon's reason still learns how to claim by hand.
+        assert!(
+            again
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("`vapor harness claim-reset codex:a`")),
+            "{again:?}"
+        );
+        assert_eq!(consumes(&count), 1);
+        let entries = ResetJournal::load(&journal).unwrap().entries;
+        assert_eq!(entries[0].restored_until_secs, Some(resets));
+
+        // A person who asks redeems one.
+        assert_eq!(
+            claim(observed + 10, ClaimRequester::Person).status,
+            ClaimResetStatus::Restored
+        );
+        assert_eq!(consumes(&count), 2);
+        // Once the window has reset, a limit is a new one.
+        assert_eq!(
+            claim(resets, ClaimRequester::Unattended).status,
+            ClaimResetStatus::Restored
+        );
+        assert_eq!(consumes(&count), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_whose_answer_was_lost_after_the_consume_blocks_the_next_unattended_one() {
+        // The caller sees the claim fail, while the provider may have spent the credit.
+        let dir = unique_temp_dir("claim-answer-lost");
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        let dying = flapping_codex(&dir, &count, observed + 60, observed + 3_600, true);
+        let claim = |bin: &Path, at: u64| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                at,
+                Duration::from_secs(5),
+                ClaimRequester::Unattended,
+            )
+        };
+        assert!(claim(&dying, observed).is_err());
+        assert_eq!(consumes(&count), 1);
+        let answering = flapping_codex(&dir, &count, observed + 60, observed + 3_600, false);
+        let again = claim(&answering, observed + 5).expect("claim runs");
+        assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        assert_eq!(consumes(&count), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restarted_weekly_window_keeps_its_time_and_blocks_a_claim_after_six_hours() {
+        let dir = unique_temp_dir("claim-weekly");
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        // The reset restarts a weekly window: it ends a week after the re-read.
+        let resets = observed + 7 * 86_400 + 30;
+        let bin = flapping_codex(&dir, &count, observed + 60, resets, false);
+        let claim = |at: u64| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                at,
+                Duration::from_secs(5),
+                ClaimRequester::Unattended,
+            )
+            .expect("claim runs")
+        };
+        assert_eq!(claim(observed).status, ClaimResetStatus::Restored);
+        let entries = ResetJournal::load(&journal).unwrap().entries;
+        assert_eq!(entries[0].restored_until_secs, Some(resets));
+        let later = claim(observed + AUTO_CLAIM_COOLDOWN_SECS + 1);
+        assert_eq!(later.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        assert_eq!(consumes(&count), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_sessions_claiming_for_one_account_at_once_redeem_one_credit() {
+        let dir = unique_temp_dir("claim-race");
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        let bin = flapping_codex(&dir, &count, observed + 60, observed + 3_600, false);
+        // Both wait on the journal's lock, held here until both have started.
+        let held = JournalLockGuard::acquire(&journal, Instant::now() + Duration::from_secs(5))
+            .expect("lock");
+        let (started, ready) = std::sync::mpsc::channel();
+        let claims: Vec<_> = (0..2)
+            .map(|_| {
+                let (bin, journal, started) = (bin.clone(), journal.clone(), started.clone());
+                std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    claim_codex_reset_sync(
+                        bin.to_str().unwrap(),
+                        None,
+                        "codex:a",
+                        &journal,
+                        observed,
+                        Duration::from_secs(10),
+                        ClaimRequester::Unattended,
+                    )
+                    .expect("claim runs")
+                    .status
+                })
+            })
+            .collect();
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        drop(held);
+        let mut statuses: Vec<_> = claims.into_iter().map(|c| c.join().unwrap()).collect();
+        statuses.sort_by_key(|s| format!("{s:?}"));
+        assert_eq!(
+            statuses,
+            [ClaimResetStatus::NotClaimed, ClaimResetStatus::Restored]
+        );
+        assert_eq!(consumes(&count), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn window(used: u16, resets: Option<u64>) -> Option<QuotaWindow> {
+        Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: resets,
+            window_secs: 0,
+        })
+    }
+
+    fn usage(five_hour: Option<QuotaWindow>, weekly: Option<QuotaWindow>) -> UsageSnapshot {
+        UsageSnapshot {
+            five_hour,
+            weekly,
+            ..UsageSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_reset_time_is_kept_only_when_it_is_after_the_claim_and_within_a_week() {
+        let now = 1_764_870_000u64;
+        let before = usage(window(10_000, Some(now - 10)), None);
+        let after = |at: Option<u64>| usage(window(0, at), None);
+        assert_eq!(
+            restored_until(&before, &after(Some(now + 3_600)), now),
+            Some(now + 3_600)
+        );
+        assert_eq!(
+            restored_until(&before, &after(Some(now + RESTORED_UNTIL_MAX_SECS)), now),
+            Some(now + RESTORED_UNTIL_MAX_SECS)
+        );
+        // A weekly window the reset restarts, read a few seconds after the claim began.
+        let weekly = now + 7 * 86_400 + 30;
+        assert_eq!(
+            restored_until(&before, &after(Some(weekly)), now),
+            Some(weekly)
+        );
+        for unusable in [
+            Some(now),
+            Some(now - 1),
+            Some(0),
+            Some(now + RESTORED_UNTIL_MAX_SECS + 1),
+            Some(now + 8 * 86_400),
+            None,
+        ] {
+            assert_eq!(
+                restored_until(&before, &after(unusable), now),
+                None,
+                "{unusable:?}"
+            );
+        }
+        // Without a usable time, a second unattended claim waits the cooldown, not less.
+        let mut journal = ResetJournal::default();
+        let key = journal.upsert_pending("codex:a", "c", now);
+        journal.mark_outcome("codex:a", "c", &key, "restored", Some("reset"), now);
+        journal.mark_restored_until(&key, restored_until(&before, &after(Some(now)), now));
+        assert!(journal.spent_on_open_window("codex:a", now + 5));
+        assert!(journal.spent_on_open_window("codex:a", now + AUTO_CLAIM_COOLDOWN_SECS - 1));
+        // A far time written by anything else is not believed either.
+        journal.mark_restored_until(&key, Some(now + 30 * 86_400));
+        assert!(!journal.spent_on_open_window("codex:a", now + AUTO_CLAIM_COOLDOWN_SECS));
+    }
+
+    #[test]
+    fn the_reset_time_is_the_limited_windows_and_else_the_earlier_one() {
+        let now = 1_764_870_000u64;
+        let (soon, later) = (now + 3_600, now + 3 * 86_400);
+        let after = usage(window(0, Some(soon)), window(0, Some(later)));
+        let weekly_full = usage(window(4_000, None), window(10_000, None));
+        let five_hour_full = usage(window(10_000, None), window(4_000, None));
+        let unknown = usage(None, None);
+        assert_eq!(restored_until(&weekly_full, &after, now), Some(later));
+        assert_eq!(restored_until(&five_hour_full, &after, now), Some(soon));
+        assert_eq!(restored_until(&unknown, &after, now), Some(soon));
+        // The limited window's time unknown: the earlier of the two.
+        let only_five = usage(window(0, Some(soon)), window(0, None));
+        assert_eq!(restored_until(&weekly_full, &only_five, now), Some(soon));
+    }
+
+    #[test]
+    fn a_journal_written_before_reset_times_were_recorded_reads_without_them() {
+        let old = r#"{"entries":[{"account_id":"codex:a","credit_id":"c","idempotency_key":"k",
+            "status":"restored","created_at_secs":100,"updated_at_secs":100,"outcome":"reset"}]}"#;
+        let journal: ResetJournal = serde_json::from_str(old).unwrap();
+        assert_eq!(journal.entries[0].restored_until_secs, None);
+        // Without a reset time, the unattended cooldown applies.
+        assert!(journal.spent_on_open_window("codex:a", 100 + AUTO_CLAIM_COOLDOWN_SECS - 1));
+        assert!(!journal.spent_on_open_window("codex:a", 100 + AUTO_CLAIM_COOLDOWN_SECS));
+        assert!(!journal.spent_on_open_window("codex:b", 101));
     }
 
     #[cfg(unix)]
@@ -1841,6 +2271,7 @@ for line in sys.stdin:
             &journal_path,
             observed,
             Duration::from_secs(5),
+            ClaimRequester::Person,
         )
         .expect("claim should return NotOffered");
 
@@ -1868,6 +2299,7 @@ for line in sys.stdin:
                 created_at_secs: observed - 30,
                 updated_at_secs: observed - 30,
                 outcome: None,
+                restored_until_secs: None,
             }],
         };
         pre_journal.save_atomic(&journal_path).unwrap();
@@ -1934,6 +2366,7 @@ for line in sys.stdin:
             &journal_path,
             observed,
             Duration::from_secs(5),
+            ClaimRequester::Person,
         )
         .expect("retry claim should succeed");
 
@@ -1950,6 +2383,38 @@ for line in sys.stdin:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    proptest! {
+        /// A claim at or after the reset time of the window a credit opened is never
+        /// refused by the rule for that window; nor, whatever time the journal holds, is
+        /// one after both that time and the cooldown.
+        #[test]
+        fn a_claim_after_the_restored_window_resets_is_never_refused(
+            ahead in 1u64..=RESTORED_UNTIL_MAX_SECS,
+            any_until in 0u64..u64::MAX / 2,
+            later in 0u64..1_000_000_000,
+            updated in 0u64..u64::MAX / 4,
+            status in prop::sample::select(vec!["restored", "not_claimed", "pending"]),
+        ) {
+            let journal = ResetJournal {
+                entries: vec![ResetJournalEntry {
+                    account_id: "codex:a".into(),
+                    credit_id: "c".into(),
+                    idempotency_key: "k".into(),
+                    status: status.into(),
+                    created_at_secs: updated,
+                    updated_at_secs: updated,
+                    outcome: Some("reset".into()),
+                    restored_until_secs: Some(updated + ahead),
+                }],
+            };
+            prop_assert!(!journal.spent_on_open_window("codex:a", updated + ahead + later));
+            let mut journal = journal;
+            journal.entries[0].restored_until_secs = Some(any_until);
+            let after_both = any_until.max(updated + AUTO_CLAIM_COOLDOWN_SECS) + later;
+            prop_assert!(!journal.spent_on_open_window("codex:a", after_both));
+        }
     }
 
     proptest! {

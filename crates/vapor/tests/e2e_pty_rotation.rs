@@ -985,6 +985,7 @@ mod unix_e2e {
                     provider: account.provider,
                     status: ClaimResetStatus::Restored,
                     reason: None,
+                    reason_code: None,
                     claim_url: None,
                     source: "test".into(),
                 })
@@ -2782,7 +2783,7 @@ mod unix_e2e {
                  IFS= read -r line\n\
                  printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
                  cat '{working}'\n\
-                 while [ ! -f '{found}' ]; do sleep 0.02; done\n\
+                 n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
                  cat '{limit}'\n\
                  sleep 30\n",
                 found = found.display(),
@@ -2859,6 +2860,12 @@ mod unix_e2e {
             .run_with_writer(host_out.clone(), None)
             .expect("the session should copy the conversation and switch twice");
         let captured = host_out.as_string();
+        // The mock on B waits at most 5 s for the session to report the copy it found.
+        assert!(
+            !captured.contains("COPY_NEVER_FOUND"),
+            "the session never reported the copied conversation (no spawn callback with \
+             it within 5 s); captured:\n{captured}"
+        );
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(2), "captured:\n{captured}");
