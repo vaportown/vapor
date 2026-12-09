@@ -17,6 +17,9 @@ pub enum Create {
     /// Open the file for reading and writing, creating it when it is missing and keeping
     /// what it holds. A link at the name is refused.
     OpenOrCreate,
+    /// Open the file for appending, creating it when it is missing and keeping what it
+    /// holds; every write goes to the end. A link at the name is refused.
+    Append,
 }
 
 /// Creates the folder `path` readable only by this user. With `recursive`, missing parent
@@ -61,6 +64,10 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW),
+            Create::Append => options
+                .append(true)
+                .create(true)
                 .custom_flags(libc::O_NOFOLLOW),
         };
         options.open(path)
@@ -186,5 +193,24 @@ mod tests {
         let link = root.0.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(open(&link, Create::OpenOrCreate).is_err());
+    }
+
+    #[test]
+    fn append_creates_owner_only_and_adds_to_the_end() {
+        let root = temp("append");
+        let path = root.0.join("spool");
+        open(&path, Create::Append)
+            .unwrap()
+            .write_all(b"a")
+            .unwrap();
+        open(&path, Create::Append)
+            .unwrap()
+            .write_all(b"b")
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ab");
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open(&link, Create::Append).is_err());
     }
 }

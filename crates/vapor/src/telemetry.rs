@@ -1,0 +1,304 @@
+//! Usage telemetry for the CLI, and `vapor telemetry status|enable|disable|reset`.
+//!
+//! The CLI only writes events to the local spool; vapord sends them. Nothing is
+//! recorded until the first-run notice has been shown, which happens at the end of the
+//! first run with a terminal on stdin and stderr, after the command's own output.
+
+use std::io::IsTerminal;
+use std::time::Instant;
+
+use vapor_telemetry::{
+    self as telemetry, App, Event, ExitClass, Loaded, Paths, State, consent, spool,
+};
+
+/// How a command ended, for `command_run`.
+pub(crate) enum Outcome {
+    /// The arguments did not parse.
+    Usage,
+    /// The command returned this exit code.
+    Exit(i32),
+    /// The command returned an error.
+    Failed,
+}
+
+/// One CLI run's telemetry.
+pub(crate) struct Run {
+    command: &'static str,
+    started: Instant,
+    signed_in_before: bool,
+    prior_user: Option<String>,
+}
+
+/// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
+/// panic hook, which restores the terminal before it records anything.
+pub(crate) fn begin(args: &[String]) -> Run {
+    let command = command_name(args);
+    let mut run = Run {
+        command,
+        started: Instant::now(),
+        signed_in_before: false,
+        prior_user: None,
+    };
+    if command == "telemetry" {
+        return run;
+    }
+    let Some(recorder) = telemetry::init(App::Cli) else {
+        return run;
+    };
+    telemetry::install_panic_hook(crate::host_tty::restore_terminal);
+    recorder.set_command(command);
+    run.signed_in_before = recorder.paths().cloud.exists();
+    run.prior_user = telemetry::read_user_id(&recorder.paths().cloud);
+    run
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+impl Run {
+    /// Records the run: the first-run notice when due, `command_run`,
+    /// `app_daily_active`, and sign-in or sign-out. Writes local files only.
+    pub(crate) fn finish(self, outcome: Outcome) {
+        if self.command == "telemetry" {
+            return;
+        }
+        let Some(recorder) = telemetry::global() else {
+            return;
+        };
+        if recorder.notice_pending() && interactive() {
+            eprintln!("\n{}", telemetry::notice_text());
+            let _ = recorder.mark_notice_shown();
+        }
+        let exit_class = match outcome {
+            Outcome::Usage | Outcome::Exit(2) => ExitClass::UserError,
+            Outcome::Exit(0) => ExitClass::Ok,
+            Outcome::Exit(_) | Outcome::Failed => ExitClass::Error,
+        };
+        recorder.record(Event::CommandRun {
+            command: self.command,
+            exit_class,
+            duration: self.started.elapsed(),
+        });
+        recorder.daily_active();
+        if exit_class != ExitClass::Ok {
+            return;
+        }
+        let signed_in_now = recorder.paths().cloud.exists();
+        match self.command {
+            "login" | "cloud link" if signed_in_now => recorder.signed_in(),
+            "logout" | "cloud unlink" if self.signed_in_before && !signed_in_now => {
+                recorder.signed_out(self.prior_user.as_deref())
+            }
+            _ => {}
+        }
+    }
+}
+
+const HARNESS: &[(&str, &str)] = &[
+    ("ls", "harness ls"),
+    ("list", "harness ls"),
+    ("add", "harness add"),
+    ("import", "harness import"),
+    ("status", "harness status"),
+    ("hold", "harness hold"),
+    ("unhold", "harness unhold"),
+    ("qualify", "harness qualify"),
+    ("rm", "harness rm"),
+    ("remove", "harness rm"),
+    ("claim-reset", "harness claim-reset"),
+];
+const DAEMON: &[(&str, &str)] = &[
+    ("install", "daemon install"),
+    ("start", "daemon start"),
+    ("restart", "daemon restart"),
+    ("stop", "daemon stop"),
+    ("uninstall", "daemon uninstall"),
+    ("status", "daemon status"),
+];
+const PLUGIN: &[(&str, &str)] = &[
+    ("ls", "plugin ls"),
+    ("list", "plugin ls"),
+    ("install", "plugin install"),
+    ("inspect", "plugin inspect"),
+    ("registry", "plugin registry"),
+    ("reload", "plugin reload"),
+    ("eject", "plugin eject"),
+    ("new", "plugin new"),
+    ("test", "plugin test"),
+    ("bundle", "plugin bundle"),
+];
+const SESSIONS: &[(&str, &str)] = &[("rename", "sessions rename"), ("resume", "sessions resume")];
+const CLOUD: &[(&str, &str)] = &[
+    ("status", "cloud status"),
+    ("link", "cloud link"),
+    ("unlink", "cloud unlink"),
+];
+
+fn sub(second: Option<&str>, table: &[(&str, &'static str)], group: &'static str) -> &'static str {
+    second
+        .and_then(|s| table.iter().find(|(word, _)| *word == s))
+        .map_or(group, |(_, name)| name)
+}
+
+/// The enumerated name of the subcommand `args` runs: never an argument's value.
+pub(crate) fn command_name(args: &[String]) -> &'static str {
+    let Some(first) = args.first() else {
+        return "tui";
+    };
+    let second = args.get(1).map(String::as_str);
+    match crate::compat::aliases::command(first) {
+        "-h" | "--help" | "help" => "help",
+        "-V" | "--version" | "version" => "version",
+        "tui" => "tui",
+        "trail" => "trail",
+        "event" | "events" => "event",
+        "trigger" | "triggers" => "trigger",
+        "notification" | "notifications" => "notification",
+        "ask" => "ask",
+        "report" => "report",
+        "land" => "land",
+        "routing" => "routing",
+        "mission" | "missions" => "mission",
+        "claude" => "claude",
+        "codex" => "codex",
+        "agy" | "antigravity" => "agy",
+        "harness" | "harnesses" => sub(second, HARNESS, "harness"),
+        "daemon" => sub(second, DAEMON, "daemon"),
+        "plugin" | "plugins" => sub(second, PLUGIN, "plugin"),
+        "rex" => "rex",
+        "dispatch" => "dispatch",
+        "sessions" | "session" => sub(second, SESSIONS, "sessions"),
+        "search" => "search",
+        "index-media" => "index-media",
+        "doctor" => "doctor",
+        "login" => "login",
+        "logout" => "logout",
+        "cloud" => sub(second, CLOUD, "cloud"),
+        "update" => "update",
+        "telemetry" => "telemetry",
+        _ => "unknown",
+    }
+}
+
+const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset]";
+
+/// `vapor telemetry status|enable|disable|reset`.
+pub(crate) fn run(args: &[String]) -> Result<i32, String> {
+    let paths = Paths::current().ok_or("HOME must name an absolute folder")?;
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    if args.len() > 1 {
+        return Err(USAGE.to_string());
+    }
+    let failed = |e: std::io::Error| format!("could not write `{}`: {e}", paths.consent.display());
+    match sub {
+        "status" => {
+            print!("{}", status_text(&paths));
+            Ok(0)
+        }
+        "enable" => {
+            let mut consent = consent::enable(&paths.consent).map_err(failed)?;
+            if consent.notice_shown_at.is_none() {
+                eprintln!("{}", telemetry::notice_text());
+                consent.notice_shown_at =
+                    Some(telemetry::time::rfc3339(telemetry::time::now_secs()));
+                consent::save(&paths.consent, &mut consent).map_err(failed)?;
+            }
+            println!("Telemetry is on, with a new install id.");
+            print_overrides();
+            Ok(0)
+        }
+        "disable" => {
+            consent::disable(&paths.consent).map_err(failed)?;
+            spool::clear(&paths.state_dir);
+            println!(
+                "Telemetry is off for every Vapor app on this machine. Events not yet sent were deleted."
+            );
+            Ok(0)
+        }
+        "reset" => {
+            let consent = consent::reset(&paths.consent).map_err(failed)?;
+            println!("New install id: {}", consent.install_id);
+            Ok(0)
+        }
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        other => Err(format!("unknown `telemetry` subcommand `{other}`\n{USAGE}")),
+    }
+}
+
+fn print_overrides() {
+    let overrides = telemetry::process_overrides(true);
+    if let Some(first) = overrides.first() {
+        println!("It stays off in this environment: {}.", first.describe());
+    }
+}
+
+fn status_text(paths: &Paths) -> String {
+    let overrides = telemetry::process_overrides(true);
+    let loaded = consent::load(&paths.consent);
+    let remote = telemetry::state::LocalState::load_remote(&paths.state_dir);
+    let state = telemetry::policy::decide(
+        &overrides,
+        &loaded,
+        telemetry::state::remote_enabled(remote.as_ref(), telemetry::time::now_secs()),
+    );
+    let mut out = String::new();
+    let summary = match state {
+        State::On => "on".to_string(),
+        State::AwaitingNotice => "on, sending nothing until the first-run notice is shown".into(),
+        State::Off(off) => format!("off ({})", off.describe()),
+    };
+    out.push_str(&format!("Telemetry: {summary}\n"));
+    let file = match &loaded {
+        Loaded::Missing => "not created yet".to_string(),
+        Loaded::Unreadable => "unreadable".to_string(),
+        Loaded::Found(c) if c.enabled => "enabled".to_string(),
+        Loaded::Found(_) => "disabled".to_string(),
+    };
+    out.push_str(&format!(
+        "Consent file: {} ({file})\n",
+        paths.consent.display()
+    ));
+    if let Loaded::Found(c) = &loaded {
+        out.push_str(&format!(
+            "Notice shown: {}\n",
+            c.notice_shown_at.as_deref().unwrap_or("not yet")
+        ));
+        out.push_str(&format!("Install id: {}\n", c.install_id));
+    }
+    for o in &overrides {
+        out.push_str(&format!("Override: {}\n", o.describe()));
+    }
+    out.push_str(&format!(
+        "Sends to: {}/t/batch, from vapord\nDetails: {}\n",
+        telemetry::base_url(),
+        telemetry::PRIVACY_URL
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(args: &[&str]) -> &'static str {
+        command_name(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn command_names_are_enumerated_and_never_carry_argument_values() {
+        assert_eq!(name(&[]), "tui");
+        assert_eq!(name(&["harness", "ls"]), "harness ls");
+        assert_eq!(name(&["harness", "rm", "claude:work"]), "harness rm");
+        assert_eq!(name(&["harness", "secret-name"]), "harness");
+        assert_eq!(name(&["daemon", "restart"]), "daemon restart");
+        assert_eq!(name(&["search", "my private query"]), "search");
+        assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
+        assert_eq!(name(&["cloud", "link", "--json-stdin"]), "cloud link");
+        assert_eq!(name(&["/Users/me/some/path"]), "unknown");
+        assert_eq!(name(&["--version"]), "version");
+    }
+}
