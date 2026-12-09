@@ -110,7 +110,9 @@ prove() {
     fi
     echo "==> Proving $label..."
     local out="$WORK/out"
-    "$TAMARIN" "${args[@]}" "$theory" >"$out" 2>&1 || true
+    # The derivation check of the join's short-code equations takes longer
+    # than Tamarin's default of 5 seconds.
+    "$TAMARIN" --derivcheck-timeout=300 "${args[@]}" "$theory" >"$out" 2>&1 || true
     sed -n '/summary of summaries/,$p' "$out"
     local ok=1
     if ! grep -q "summary of summaries" "$out" \
