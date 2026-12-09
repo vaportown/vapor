@@ -2691,81 +2691,90 @@ mod unix_e2e {
     /// the account the profile is signed in to. Signed in to another account, or with no
     /// account on record, the question is left for the person and the session says so.
     fn real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account() {
-        for signed_in in [Some("user@example.com"), Some("other@example.com"), None] {
-            let dir = unique_temp_dir("launch-copy");
-            let cfg = dir.join("cfg");
-            fs::create_dir_all(&cfg).unwrap();
-            if let Some(login) = signed_in {
-                fs::write(
-                    cfg.join(".claude.json"),
-                    format!(r#"{{"oauthAccount":{{"emailAddress":"{login}"}}}}"#),
-                )
-                .unwrap();
-            }
-            let cwd = dir.to_string_lossy().into_owned();
-            let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
-            let projects = cfg.join("projects").join(slug_for_cwd(&cwd));
-            fs::create_dir_all(&projects).unwrap();
-            fs::write(projects.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        // The three launches run at once: two of them wait out the mock's read.
+        let runs: Vec<_> = [Some("user@example.com"), Some("other@example.com"), None]
+            .into_iter()
+            .map(|signed_in| std::thread::spawn(move || check_launch_copy(signed_in)))
+            .collect();
+        for run in runs {
+            run.join().expect("launch copy case");
+        }
+    }
 
-            let question = frame_file(&dir, "question", &account_copy_frame(false, 0));
-            let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
-            let script = dir.join("mock_claude.sh");
-            // The first key, or none within three seconds.
-            write_executable_script(
-                &script,
-                &format!(
-                    "#!/bin/sh\n\
+    fn check_launch_copy(signed_in: Option<&'static str>) {
+        let dir = unique_temp_dir("launch-copy");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        if let Some(login) = signed_in {
+            fs::write(
+                cfg.join(".claude.json"),
+                format!(r#"{{"oauthAccount":{{"emailAddress":"{login}"}}}}"#),
+            )
+            .unwrap();
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join(format!("{id}.jsonl")), "{}\n").unwrap();
+
+        let question = frame_file(&dir, "question", &account_copy_frame(false, 0));
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script = dir.join("mock_claude.sh");
+        // The first key, or none within a second and a half.
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
                      {WATCHDOG}\n\
-                     stty -icanon -echo min 0 time 30\n\
+                     stty -icanon -echo min 0 time 15\n\
                      cat '{question}'\n\
                      k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                      cat '{idle}'\n\
                      printf \"\\033[2J\\033[HFIRST_KEY=%s.\\r\\n\" \"$k\"\n\
                      exit 0\n"
-                ),
-            );
-            let store = LocalPoolStore::in_memory();
-            store
-                .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
-                .unwrap();
-            let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
-            config.session_id = SessionId("e2e-launch-copy".to_string());
-            config.cols = 200;
-            config.pace = fast_pace();
-            config.extra_args = vec!["--resume".into(), id.into()];
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-launch-copy".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), id.into()];
 
-            let script_str = script.to_string_lossy().into_owned();
-            let (events, sink) = event_log();
-            let host_out = SharedBuf::default();
-            let outcome = PtySessionRunner::new(config, store)
-                .with_spawn_customizer(move |_, mut spec| {
-                    spec.program = script_str.clone();
-                    spec
-                })
-                .with_event_callback(sink)
-                .run_with_writer(host_out.clone(), None)
-                .expect("session should run");
-            let captured = host_out.as_string();
-            assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-            let needs_you = needs_you_kinds(&events.lock().unwrap());
-            if signed_in == Some("user@example.com") {
-                assert!(
-                    captured.contains("FIRST_KEY=1b5b42."),
-                    "captured:\n{captured}"
-                );
-                assert_eq!(needs_you, Vec::new());
-            } else {
-                assert!(
-                    captured.contains("FIRST_KEY=."),
-                    "{signed_in:?}:\n{captured}"
-                );
-                assert_eq!(
-                    needs_you,
-                    vec![AttentionKind::Permission],
-                    "{signed_in:?}:\n{captured}"
-                );
-            }
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        let needs_you = needs_you_kinds(&events.lock().unwrap());
+        if signed_in == Some("user@example.com") {
+            assert!(
+                captured.contains("FIRST_KEY=1b5b42."),
+                "captured:\n{captured}"
+            );
+            assert_eq!(needs_you, Vec::new());
+        } else {
+            assert!(
+                captured.contains("FIRST_KEY=."),
+                "{signed_in:?}:\n{captured}"
+            );
+            assert_eq!(
+                needs_you,
+                vec![AttentionKind::Permission],
+                "{signed_in:?}:\n{captured}"
+            );
         }
     }
 
@@ -2774,6 +2783,8 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
+        real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
@@ -2802,7 +2813,5 @@ mod unix_e2e {
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
-        real_pty_rotation_copies_a_conversation_another_account_started,
-        real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
     ];
 }
