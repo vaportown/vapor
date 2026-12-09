@@ -619,6 +619,9 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
+    /// The conversation Vapor placed in this harness's profile for this launch to resume,
+    /// so a launch the switch passes over can take it back.
+    placement: Option<claude::Placement>,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -784,6 +787,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
+            placement: None,
         })
     }
 
@@ -1247,6 +1251,58 @@ impl LivePty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Takes back what Vapor left in this harness's profile for a launch the switch passed
+    /// over, once its client is gone: the copy the client made when Vapor answered its copy
+    /// question, and the conversation Vapor placed for it to resume. Each goes only while
+    /// nothing used it; otherwise it stays. Returns the copy's record, when Vapor had the
+    /// client make one.
+    fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
+        let copy = self.take_back_copy(cwd, ended);
+        if let Some(placement) = self.placement.take() {
+            // A placement the client changed stays; so does the copy it moved aside.
+            let _ = claude::undo_placement(&placement);
+        }
+        copy
+    }
+
+    fn take_back_copy(&self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
+        let at = self.copier.copied_at()?;
+        let original = self.native_id.clone()?;
+        let profile = provider_config_dir(&self.account, ProviderKind::Claude);
+        let copy = profile
+            .as_ref()
+            .zip(self.known_conversations.as_ref())
+            .and_then(|(profile, known)| {
+                // A file system that keeps whole seconds can date the copy before Enter.
+                let since = at.checked_sub(Duration::from_secs(2)).unwrap_or(at);
+                claude::find_copied_conversation(profile, cwd, &original, known, since)
+            });
+        let removed = profile
+            .as_ref()
+            .zip(copy.as_ref())
+            .is_some_and(|(profile, id)| {
+                claude::remove_unused_copy(profile, cwd, &original, id, ended).is_ok()
+            });
+        Some(CopyTakenBack {
+            from_id: original,
+            to_id: copy,
+            copied_at: at,
+            outcome: if removed {
+                NativeSessionCopyOutcome::Removed
+            } else {
+                NativeSessionCopyOutcome::Kept
+            },
+        })
+    }
+}
+
+/// A copy Vapor had the client of a passed-over launch make, and what became of it.
+struct CopyTakenBack {
+    from_id: String,
+    to_id: Option<String>,
+    copied_at: SystemTime,
+    outcome: NativeSessionCopyOutcome,
 }
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
@@ -1339,6 +1395,11 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// The Claude conversation a launch that resumes one continues, once the client copied
     /// it to another account under a new id, and the harness that holds the copy.
     copied: RefCell<Option<ResumeConversation>>,
+    /// The id the session's `--fork-session` launch gave its fork, which later launches
+    /// resume.
+    fork: RefCell<Option<String>>,
+    /// The conversation the last spawn spec placed for its launch to resume.
+    placed: RefCell<Option<claude::Placement>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -1366,6 +1427,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
             copied: RefCell::new(None),
+            fork: RefCell::new(None),
+            placed: RefCell::new(None),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -2256,6 +2319,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         if let Some(mut rep) = pending_pty.take() {
             rep.kill_and_reap();
+            self.take_back_passed_over(&mut rep);
         }
 
         if let Some(active_lease) = rotation.active_lease() {
@@ -2515,6 +2579,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     if let Some(mut rep) = pending_pty.take() {
                         rep.kill_and_reap();
+                        self.take_back_passed_over(&mut rep);
                     }
                     if !discard_handoff_id.is_empty() {
                         let path =
@@ -2787,6 +2852,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
+        // A conversation placed for a launch that never started is taken back.
+        let spawned = self.spawn_placed(lease, account, initial);
+        let placement = self.placed.take();
+        match spawned {
+            Ok(mut pty) => {
+                pty.placement = placement;
+                Ok(pty)
+            }
+            Err(err) => {
+                if let Some(placement) = placement {
+                    let _ = claude::undo_placement(&placement);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn spawn_placed(
+        &self,
+        lease: &vapor_proto::Lease,
+        account: AccountRecord,
+        initial: bool,
+    ) -> Result<LivePty, String> {
         let mut spec = self.build_spawn_spec(&account, initial)?;
         give_session_token(
             &mut spec,
@@ -2853,6 +2941,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Ok(pty)
     }
 
+    /// Takes back what a stopped launch the session passed over was left, and records the
+    /// copy Vapor had its client make, if any.
+    fn take_back_passed_over(&self, rep: &mut LivePty) {
+        if let Some(copy) = rep.take_back(&self.config.cwd, SystemTime::now()) {
+            self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+                session_id: self.config.session_id.clone(),
+                account_id: rep.account.id.clone(),
+                provider: rep.provider,
+                from_id: copy.from_id,
+                to_id: copy.to_id,
+                copied_at_secs: unix_secs(copy.copied_at),
+                outcome: copy.outcome,
+            }));
+        }
+    }
+
     /// Reports a change to an approval request: the event for the daemon, and for a client
     /// that does not report its own status, the status line the terminal shows.
     fn report_approval<W: Write>(
@@ -2914,14 +3018,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Ok(account) => profile(&account)?,
             Err(_) => target.clone(),
         };
-        vapor_providers::claude::place_conversation(
+        let placement = vapor_providers::claude::place_conversation(
             &source,
             &target,
             &self.config.cwd,
             &resume.id,
             now_secs(),
-        )
-        .map(|_| ())
+        )?;
+        if placement.wrote.is_some() {
+            self.placed.replace(Some(placement));
+        }
+        Ok(())
     }
 
     /// The harness whose profile holds the newest copy of Claude conversation `id` of this
@@ -2974,23 +3081,59 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             extra.extend(adapter.first_prompt_args(prompt));
         }
-        if include_initial_prompt && let Some(resume) = &self.config.resume {
-            self.place_resumed_conversation(resume, account)?;
+        self.placed.replace(None);
+        // A session opened to resume a conversation resumes it on every launch, as one
+        // whose command line names it does.
+        if let Some(resume) = &self.config.resume
+            && claude::resumed_conversation(&extra).is_none()
+            && claude::forked_conversation(&extra).is_none()
+        {
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
             extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
-        } else if account.provider == ProviderKind::Claude
+        }
+        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
+            && let Some((_, source)) = claude::forked_conversation(&extra)
+        {
+            // A fork is made once, under an id Vapor gives it, and later launches resume
+            // that fork, unless it was never written.
+            let fork = self.fork.borrow().clone();
+            let made = fork.as_ref().is_some_and(|fork| {
+                self.copied.borrow().is_some() || self.holder_of(fork).is_some()
+            });
+            match fork {
+                Some(fork) if made => {
+                    claude::continue_fork(&mut extra, &fork);
+                }
+                fork => {
+                    let id = fork.unwrap_or_else(vapor_providers::trail::random_conversation_id);
+                    if let Some(id) = claude::pin_fork(&mut extra, &id) {
+                        self.fork.replace(Some(id));
+                    }
+                    if let Some(resume) = self.holder_of(&source) {
+                        self.place_resumed_conversation(&resume, account)?;
+                    }
+                }
+            }
+        }
+        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
             && let Some((_, named)) = claude::resumed_conversation(&extra)
         {
-            // A command line that resumes a conversation by id resumes it on whichever
-            // harness is leased, and after the client copied it to another account, resumes
-            // the copy.
+            // A conversation resumed by id resumes on whichever harness is leased, and
+            // after the client copied it to another account, resumes the copy. The first
+            // launch of a session opened to resume one takes it from the harness it names.
             let copied = self.copied.borrow().clone();
+            let opened = self
+                .config
+                .resume
+                .clone()
+                .filter(|resume| resume.id == named);
             let resume = match copied {
                 Some(copy) => {
                     claude::resume_instead(&mut extra, &copy.id);
                     Some(copy)
                 }
-                None => self.holder_of(&named),
+                None if include_initial_prompt && opened.is_some() => opened,
+                None => self.holder_of(&named).or(opened),
             };
             if let Some(resume) = resume {
                 self.place_resumed_conversation(&resume, account)?;
