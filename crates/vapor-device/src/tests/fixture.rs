@@ -11,7 +11,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "6600376ffcb06208731f2aba7c6ca3da4231fa88557abc78b3ae69fc9e80f009";
+const FIXTURE_SHA256: &str = "9f29e2226e38dcb7539d499e136dcb31aece4198b58d843d31a7c46aa250efdd";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -833,6 +833,36 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             "revoked",
             text(&restoring),
             "invalid:caps-restored",
+        );
+        // Named, the phone is held to the same: at `seen`'s capabilities it is refused.
+        case(
+            "refound/across-names-a-device-with-a-revoked-capability",
+            "revoked",
+            text(&refound(
+                &v4r,
+                &v3,
+                &c.recovery,
+                &[&c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "invalid:caps-restored",
+        );
+        // The way through: a re-founding whose `seen` is this device's own head, after the
+        // revocation, lists the narrower set.
+        let past_revocation = rotate(&v4c, &c.mac1);
+        case(
+            "refound/across-seen-after-the-revocation",
+            "revoked",
+            text(&refound(
+                &past_revocation,
+                &v4c,
+                &c.recovery,
+                &[&c.phone.id, &c.mac2.id],
+                None,
+                None,
+            )),
+            "valid",
         );
         let narrowed = |m: &mut Member| m.caps = vec![Cap::Approves];
         case(
@@ -2173,25 +2203,40 @@ fn every_group_fixture_case_gets_its_outcome() {
 // decoder or the verifier goes unexercised by the shared fixture.
 #[test]
 fn every_check_turned_off_changes_some_case() {
-    let (chains, cases) = committed();
+    let (chains, mut cases) = committed();
+    // A check that only refuses can change only a refused case, so those go first, the
+    // shortest first; the valid cases, which a check that changes a value can change, last.
+    cases.sort_by_key(|(_, _, record, expect)| (expect.starts_with("valid"), record.len()));
+    // Turning a check off only lets more through, so a valid chain stays valid with the
+    // same state and its head is verified once. A check that changes how the chain is kept
+    // (not only what it accepts) has its chains verified again with the check off, so the
+    // cases after them exercise it.
+    const KEEPING: [Check; 1] = [Check::ForgottenKept];
+    let heads: Vec<Option<crate::Chain>> = chains
+        .iter()
+        .map(|(_, records)| head_of(records).expect("chain verifies"))
+        .collect();
     // Each thread turns its own check off: the switch is per thread.
     let survivors: Vec<Check> = std::thread::scope(|scope| {
         let runs: Vec<_> = Check::ALL
             .chunks(Check::ALL.len().div_ceil(8))
             .map(|checks| {
-                let (cases, chains) = (&cases, &chains);
+                let (cases, chains, heads) = (&cases, &chains, &heads);
                 scope.spawn(move || {
                     let mut survivors = Vec::new();
                     for &check in checks {
                         OFF.with(|off| off.set(Some(check)));
-                        // The chains are verified with the check off too, so a rule of how
-                        // the chain is kept is exercised by the cases after it.
-                        let heads: Vec<(&String, Result<Option<crate::Chain>, String>)> = chains
-                            .iter()
-                            .map(|(name, records)| (name, head_of(records)))
-                            .collect();
+                        type Head = Result<Option<crate::Chain>, String>;
+                        let again: Vec<std::cell::OnceCell<Head>> =
+                            chains.iter().map(|_| std::cell::OnceCell::new()).collect();
                         let killed = cases.iter().any(|(_, chain, record, expect)| {
-                            match &heads.iter().find(|(n, _)| *n == chain).expect("chain").1 {
+                            let at = chains.iter().position(|(n, _)| n == chain).expect("chain");
+                            let head = if KEEPING.contains(&check) {
+                                again[at].get_or_init(|| head_of(&chains[at].1)).as_ref()
+                            } else {
+                                Ok(&heads[at])
+                            };
+                            match head {
                                 Ok(head) => judge_after(head.as_ref(), record) != *expect,
                                 Err(_) => true,
                             }
