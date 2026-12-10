@@ -82,7 +82,7 @@
       "unit": "ms",
       "goal": 1500,
       "runner": "linux-client",
-      "note": "Warm follower tests and a real isolated daemon reading events over a Unix socket, including graceful shutdown. Four local runs took 703–1,261 ms with builds excluded.",
+      "note": "Warm follower tests and a real isolated daemon reading events over a Unix socket, including graceful shutdown. Four local runs took 703–1,261 ms with builds excluded. The first hosted Ubuntu run took 186 ms. macOS runs the same scenarios and reports its duration.",
       "crate": "vapor-client"
     },
     "vocab_tests_ms": {

@@ -22,7 +22,7 @@ elapsed = (time.monotonic_ns() - int(sys.argv[2])) // 1_000_000
 with open(sys.argv[1]) as source:
     spec = json.load(source)["budgets"]["client_tests_ms"]
 assert spec["runner"] == "linux-client" and spec["crate"] == "vapor-client"
-print(f"Event follower tests and real-daemon conformance: {elapsed} ms (limit {spec['max']} ms)")
-if elapsed > spec["max"]:
+print(f"Event follower tests and real-daemon conformance: {elapsed} ms (Linux limit {spec['max']} ms)")
+if sys.platform.startswith("linux") and elapsed > spec["max"]:
     sys.exit("BUDGET CHECK FAILED: client_tests_ms exceeded its maximum")
 PY
