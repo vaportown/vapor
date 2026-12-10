@@ -174,7 +174,9 @@ fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
     assert!(worst <= FACTOR, "{report:#?}");
 }
 
-/// The work the meter does not count, each at two operand sizes `RATIO` apart. Strings
+/// The work the meter does not count, each at two operand sizes `RATIO` apart. Ordering
+/// costs as comparing does, and a `Map` key as a `Set` key (the docs give one figure for
+/// each pair), so each pair has one row. Strings
 /// grow by doubling ropes, so a 2^`bits` rope costs no heap to speak of; the plain-loop
 /// family grows its loop body instead. Each row: (family, the small and large setups,
 /// one operation, the larger size's stated seconds per poll interval, the iterations a
@@ -232,28 +234,10 @@ const FAMILIES: &[Family] = &[
         ratio: 16.0,
     },
     Family {
-        name: "ordering two 4 Mi-unit strings",
-        small: Setup::Ropes(18),
-        large: Setup::Ropes(22),
-        operation: "z = a < b;",
-        stated: 1.0,
-        iterations: (3200, 200),
-        ratio: 16.0,
-    },
-    Family {
         name: "a 4 Mi-unit string as a Set key",
         small: Setup::Ropes(18),
         large: Setup::Ropes(22),
         operation: "z = S.has(a);",
-        stated: 4.5,
-        iterations: (800, 50),
-        ratio: 16.0,
-    },
-    Family {
-        name: "a 4 Mi-unit string as a Map key",
-        small: Setup::Ropes(18),
-        large: Setup::Ropes(22),
-        operation: "z = M.get(a);",
         stated: 4.5,
         iterations: (800, 50),
         ratio: 16.0,
@@ -328,10 +312,11 @@ const LOOP_SECONDS: f64 = 0.1;
 /// measurement does. Noise only adds time, so a real change fails each one.
 const ATTEMPTS: usize = 3;
 
-/// The seconds `work` adds to `setup` over `n` iterations, from one run each, for sizing.
+/// The seconds `body` adds to `setup` over `n` iterations, the least of two runs, for
+/// sizing.
 fn trial(setup: &str, body: &str, n: u32) -> f64 {
     let times = least_times_of(
-        1,
+        2,
         &[
             program(setup, &looped(body, 0)),
             program(setup, &looped(body, n)),
@@ -550,7 +535,8 @@ fn each_uncounted_operation_grows_no_faster_than_its_operand() {
         ));
     }
     // The self-check of the growth limit, on a 16 times row and a 64 times row.
-    for index in [0, 6] {
+    let wide = FAMILIES.iter().position(|f| f.ratio == 64.0).unwrap();
+    for index in [0, wide] {
         let (family, real) = (&FAMILIES[index], &measured_rows[index]);
         let body = family.large.body(family.operation).repeat(SLOWED);
         let first = (family.iterations.1 / SLOWED as u32).max(1);
