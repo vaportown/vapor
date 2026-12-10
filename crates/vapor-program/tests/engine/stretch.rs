@@ -18,7 +18,9 @@ use super::PLAIN_INPUT;
 const POLL_INTERVAL: f64 = 10_000.0;
 
 /// How many times each program runs; its time is the least of them.
-const REPEATS: usize = 5;
+const REPEATS: usize = 3;
+// One run would let a single burst of load decide a time.
+const _: () = assert!(REPEATS >= 3, "each time must be the least of several runs");
 
 /// A step that runs `setup` and then `work`.
 fn program(setup: &str, work: &str) -> String {
@@ -31,9 +33,14 @@ fn program(setup: &str, work: &str) -> String {
 /// machine falls on all of them alike, and returns for each the least wall time in
 /// seconds with its last run.
 fn least_times(sources: &[String]) -> Vec<(f64, Run)> {
+    least_times_of(REPEATS, sources)
+}
+
+/// [`least_times`] with `repeats` runs of each.
+fn least_times_of(repeats: usize, sources: &[String]) -> Vec<(f64, Run)> {
     let mut engine = Engine::new(Limits::PRODUCTION);
     let mut best: Vec<(f64, Option<Run>)> = sources.iter().map(|_| (f64::MAX, None)).collect();
-    for _ in 0..REPEATS {
+    for _ in 0..repeats {
         for (source, slot) in sources.iter().zip(best.iter_mut()) {
             let start = Instant::now();
             let run = engine.run_once(&Request {
@@ -170,8 +177,9 @@ fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
 /// The work the meter does not count, each at two operand sizes `RATIO` apart. Strings
 /// grow by doubling ropes, so a 2^`bits` rope costs no heap to speak of; the plain-loop
 /// family grows its loop body instead. Each row: (family, the small and large setups,
-/// one operation, the larger size's stated seconds per poll interval, iterations
-/// measured at the small and the large size, the size ratio). The stated figures are
+/// one operation, the larger size's stated seconds per poll interval, the iterations a
+/// first trial runs at the small and the large size, the size ratio). Each measured
+/// loop is sized from that trial to run about [`LOOP_SECONDS`] on the machine at hand. The stated figures are
 /// those of `docs/programs.md`, measured on an Apple M5 Max; they are printed as a
 /// report, not asserted, beyond the wide backstop below.
 struct Family {
@@ -220,7 +228,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(22),
         operation: "z = a === b;",
         stated: 1.0,
-        iterations: (1600, 100),
+        iterations: (3200, 200),
         ratio: 16.0,
     },
     Family {
@@ -229,7 +237,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(22),
         operation: "z = a < b;",
         stated: 1.0,
-        iterations: (1600, 100),
+        iterations: (3200, 200),
         ratio: 16.0,
     },
     Family {
@@ -238,7 +246,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(22),
         operation: "z = S.has(a);",
         stated: 4.5,
-        iterations: (400, 25),
+        iterations: (800, 50),
         ratio: 16.0,
     },
     Family {
@@ -247,7 +255,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(22),
         operation: "z = M.get(a);",
         stated: 4.5,
-        iterations: (400, 25),
+        iterations: (800, 50),
         ratio: 16.0,
     },
     Family {
@@ -257,7 +265,7 @@ const FAMILIES: &[Family] = &[
         // A fresh key each time: the engine keeps the last one it made from a string.
         operation: "z = (a + i) in o;",
         stated: 3.6,
-        iterations: (8000, 500),
+        iterations: (16000, 1000),
         ratio: 16.0,
     },
     Family {
@@ -266,7 +274,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(22),
         operation: "z = +a;",
         stated: 11.0,
-        iterations: (160, 10),
+        iterations: (320, 20),
         ratio: 16.0,
     },
     Family {
@@ -275,7 +283,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(28),
         operation: "z = a === b;",
         stated: 70.0,
-        iterations: (128, 2),
+        iterations: (256, 4),
         ratio: 64.0,
     },
     Family {
@@ -284,7 +292,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Ropes(28),
         operation: "z = S.has(a);",
         stated: 280.0,
-        iterations: (64, 1),
+        iterations: (128, 2),
         ratio: 64.0,
     },
     Family {
@@ -293,7 +301,7 @@ const FAMILIES: &[Family] = &[
         large: Setup::Additions(3600),
         operation: "",
         stated: 0.4,
-        iterations: (3200, 200),
+        iterations: (6400, 400),
         ratio: 16.0,
     },
 ];
@@ -312,95 +320,271 @@ const GROWTH_SLACK: f64 = 4.0;
 /// the worst of them, so only an operation that became far slower trips it.
 const BACKSTOP: f64 = 25.0;
 
-/// One family measured: its cost per operation at each size, and one poll interval
-/// (10,000 iterations) of the larger, in seconds.
-struct Measured {
-    growth: f64,
-    interval: f64,
+/// How long each measured loop runs, in seconds, whatever the machine: long enough that
+/// one burst of scheduling cannot dominate it.
+const LOOP_SECONDS: f64 = 0.1;
+
+/// How many times a row that fails is measured in all; it fails only if every
+/// measurement does. Noise only adds time, so a real change fails each one.
+const ATTEMPTS: usize = 3;
+
+/// The seconds `work` adds to `setup` over `n` iterations, from one run each, for sizing.
+fn trial(setup: &str, body: &str, n: u32) -> f64 {
+    let times = least_times_of(
+        1,
+        &[
+            program(setup, &looped(body, 0)),
+            program(setup, &looped(body, n)),
+        ],
+    );
+    times[1].0 - times[0].0
 }
 
-/// Measures `family`, with the larger size's operation repeated `slowed` times (1 for
-/// the real measure; the self-check slows it).
-fn measure(family: &Family, slowed: usize) -> Measured {
-    let (small_n, large_n) = family.iterations;
-    let small_body = family.small.body(family.operation);
-    let large_body = family.large.body(family.operation).repeat(slowed);
-    let looped = |body: &str, n: u32| format!("for (let i = 0; i < {n}; i++) {{ {body} }}");
-    let (small_setup, large_setup) = (family.small.setup(), family.large.setup());
-    // Each size also runs with no iteration, the same source otherwise, so neither the
-    // setup nor compiling is counted.
+fn looped(body: &str, n: u32) -> String {
+    format!("for (let i = 0; i < {n}; i++) {{ {body} }}")
+}
+
+/// Iterations that make `body` run about [`LOOP_SECONDS`], starting from a trial of
+/// `first` and doubling it until the trial is long enough to scale from.
+fn iterations_for(setup: &str, body: &str, first: u32) -> u32 {
+    let mut n = first.max(1);
+    loop {
+        let time = trial(setup, body, n);
+        if time >= LOOP_SECONDS / 5.0 || n >= 1 << 24 {
+            return ((f64::from(n) * LOOP_SECONDS / time.max(1e-6)).ceil() as u32).max(1);
+        }
+        n *= 2;
+    }
+}
+
+/// The seconds one iteration of `body` takes after `setup`: the least of [`REPEATS`] runs
+/// of a loop of `n` iterations (sized by [`iterations_for`]), less the same source with no iteration (so
+/// neither the setup nor compiling counts), and that loop's length in seconds.
+fn per_iteration(name: &str, setup: &str, body: &str, n: u32) -> (f64, f64) {
     let times = least_times(&[
-        program(&small_setup, &looped(&small_body, 0)),
-        program(&small_setup, &looped(&small_body, small_n)),
-        program(&large_setup, &looped(&large_body, 0)),
-        program(&large_setup, &looped(&large_body, large_n)),
+        program(setup, &looped(body, 0)),
+        program(setup, &looped(body, n)),
     ]);
     for (_, run) in &times {
-        assert!(run.error.is_none(), "{}: {:?}", family.name, run.error);
+        assert!(run.error.is_none(), "{name}: {:?}", run.error);
     }
-    let small = ((times[1].0 - times[0].0) / f64::from(small_n)).max(1e-9);
-    let large = ((times[3].0 - times[2].0) / f64::from(large_n)).max(1e-9);
+    let loop_time = times[1].0 - times[0].0;
+    ((loop_time / f64::from(n)).max(1e-9), loop_time)
+}
+
+/// One family measured: its cost per operation at each size, the cost's growth, one
+/// poll interval (10,000 iterations) of the larger size in seconds, and each measured
+/// loop's length.
+#[derive(Clone, Copy)]
+struct Measured {
+    small: f64,
+    growth: f64,
+    interval: f64,
+    loops: (f64, f64),
+}
+
+/// The iterations of `family`'s loops at each size, each about [`LOOP_SECONDS`] here.
+fn sized(family: &Family) -> (u32, u32) {
+    let (small_first, large_first) = family.iterations;
+    (
+        iterations_for(
+            &family.small.setup(),
+            &family.small.body(family.operation),
+            small_first,
+        ),
+        iterations_for(
+            &family.large.setup(),
+            &family.large.body(family.operation),
+            large_first,
+        ),
+    )
+}
+
+/// Measures `family` at both sizes, with loops of `n` iterations.
+fn measure(family: &Family, n: (u32, u32)) -> Measured {
+    let (small, small_loop) = per_iteration(
+        family.name,
+        &family.small.setup(),
+        &family.small.body(family.operation),
+        n.0,
+    );
+    let (large, large_loop) = per_iteration(
+        family.name,
+        &family.large.setup(),
+        &family.large.body(family.operation),
+        n.1,
+    );
     Measured {
+        small,
         growth: large / small,
         interval: large * POLL_INTERVAL,
+        loops: (small_loop, large_loop),
     }
 }
 
-/// Why `measured` fails the guard for `family`, if it does.
-fn verdict(family: &Family, measured: &Measured) -> Option<String> {
+/// Measures `family`'s larger size with its operation repeated `slowed` times, as if its
+/// cost grew that much faster, against the smaller size measured in `real`.
+fn measure_slowed(family: &Family, real: &Measured, slowed: usize, n: u32) -> Measured {
+    let body = family.large.body(family.operation).repeat(slowed);
+    let (large, large_loop) = per_iteration(family.name, &family.large.setup(), &body, n);
+    Measured {
+        small: real.small,
+        growth: large / real.small,
+        interval: large * POLL_INTERVAL,
+        loops: (real.loops.0, large_loop),
+    }
+}
+
+/// Why a measure fails the guard.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// The cost grew faster than the operand.
+    Growth(String),
+    /// One poll interval passed the backstop.
+    Backstop(String),
+}
+
+fn verdict(family: &Family, measured: &Measured) -> Option<Failure> {
     if measured.growth > family.ratio * GROWTH_SLACK {
-        return Some(format!(
+        return Some(Failure::Growth(format!(
             "cost grew {:.1} times for {} times the operand (limit {})",
             measured.growth,
             family.ratio,
             family.ratio * GROWTH_SLACK
-        ));
+        )));
     }
     if measured.interval > family.stated * BACKSTOP {
-        return Some(format!(
+        return Some(Failure::Backstop(format!(
             "{:.1} s a poll interval, past {} times the stated {} s",
             measured.interval, BACKSTOP, family.stated
-        ));
+        )));
     }
     None
 }
 
+/// Measures up to [`ATTEMPTS`] times, stopping at the first measure that passes, and
+/// returns every attempt with its verdict: the row fails only if the last one failed.
+fn judged(
+    family: &Family,
+    mut measure_once: impl FnMut() -> Measured,
+) -> Vec<(Measured, Option<Failure>)> {
+    let mut attempts = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let measured = measure_once();
+        let failure = verdict(family, &measured);
+        let passed = failure.is_none();
+        attempts.push((measured, failure));
+        if passed {
+            break;
+        }
+    }
+    attempts
+}
+
+fn describe(
+    family: &Family,
+    attempt: usize,
+    measured: &Measured,
+    failure: &Option<Failure>,
+) -> String {
+    format!(
+        "{} (attempt {}): {:.2} s a poll interval (stated {} s), cost x{:.1} for x{} the operand, loops {:.0} and {:.0} ms{}",
+        family.name,
+        attempt + 1,
+        measured.interval,
+        family.stated,
+        measured.growth,
+        family.ratio,
+        measured.loops.0 * 1e3,
+        measured.loops.1 * 1e3,
+        match failure {
+            Some(Failure::Growth(why) | Failure::Backstop(why)) => format!(": FAILS, {why}"),
+            None => String::new(),
+        }
+    )
+}
+
 /// Each operation the meter does not count grows no faster than its operand, measured
 /// as a ratio within this process, and stays under a wide backstop. One poll interval of
-/// each, at the size `docs/programs.md` states, is printed as a report. None of these is
-/// bounded by the meter, only by the worker's wall-clock kill. (`BigInt` is not part of
-/// the language, so it has no row.)
+/// each, at the size `docs/programs.md` states, is printed as a report, with its ratio to
+/// the plain-loop row measured in the same run. None of these is bounded by the meter,
+/// only by the worker's wall-clock kill. (`BigInt` is not part of the language, so it has
+/// no row.)
 ///
-/// The guard checks itself first: the same measure with the larger size's operation
-/// repeated 16 times (as if its cost had become quadratic) must fail it.
+/// The guard checks itself in the same test: a 16 times and a 64 times row, with the
+/// larger size's operation repeated 16 times (as if its cost grew a power faster), must
+/// fail for growth in every attempt; and a measure whose stated figure is put at a
+/// thirtieth of its interval must fail the backstop.
 #[test]
 #[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
 fn each_uncounted_operation_grows_no_faster_than_its_operand() {
+    const SLOWED: usize = 16;
     let start = Instant::now();
-    let probe = &FAMILIES[0];
-    let slowed = measure(probe, 16);
-    assert!(
-        verdict(probe, &slowed).is_some(),
-        "the guard passed a slowed operation: growth {:.1}, limit {}",
-        slowed.growth,
-        probe.ratio * GROWTH_SLACK
-    );
     let mut report = Vec::new();
     let mut failed = Vec::new();
+    let mut measured_rows = Vec::new();
     for family in FAMILIES {
-        let measured = measure(family, 1);
-        report.push(format!(
-            "{}: {:.2} s a poll interval (stated {} s), cost x{:.1} for x{} the operand",
-            family.name, measured.interval, family.stated, measured.growth, family.ratio
-        ));
-        if let Some(why) = verdict(family, &measured) {
-            failed.push(format!("{}: {why}", family.name));
+        let n = sized(family);
+        let attempts = judged(family, || measure(family, n));
+        for (i, (measured, failure)) in attempts.iter().enumerate() {
+            report.push(describe(family, i, measured, failure));
         }
+        let (last, failure) = attempts.last().unwrap();
+        if let Some(Failure::Growth(why) | Failure::Backstop(why)) = failure {
+            failed.push(format!(
+                "{}: {why}, in all {} attempts",
+                family.name,
+                attempts.len()
+            ));
+        }
+        measured_rows.push(*last);
     }
+    // A report only: each row against the plain-loop row of this run.
+    let plain = measured_rows.last().unwrap().interval;
+    for (family, measured) in FAMILIES.iter().zip(&measured_rows) {
+        report.push(format!(
+            "{}: {:.1} times the plain loop (stated {:.1})",
+            family.name,
+            measured.interval / plain,
+            family.stated / FAMILIES.last().unwrap().stated
+        ));
+    }
+    // The self-check of the growth limit, on a 16 times row and a 64 times row.
+    for index in [0, 6] {
+        let (family, real) = (&FAMILIES[index], &measured_rows[index]);
+        let body = family.large.body(family.operation).repeat(SLOWED);
+        let first = (family.iterations.1 / SLOWED as u32).max(1);
+        let n = iterations_for(&family.large.setup(), &body, first);
+        let attempts = judged(family, || measure_slowed(family, real, SLOWED, n));
+        for (i, (measured, failure)) in attempts.iter().enumerate() {
+            report.push(format!(
+                "self-check, slowed {SLOWED} times: {}",
+                describe(family, i, measured, failure)
+            ));
+        }
+        let every_growth = attempts.len() == ATTEMPTS
+            && attempts
+                .iter()
+                .all(|(_, failure)| matches!(failure, Some(Failure::Growth(_))));
+        assert!(
+            every_growth,
+            "the guard passed a slowed operation, or failed it for another reason: {report:#?}"
+        );
+    }
+    // The self-check of the backstop: a measure that passes the growth limit, against a
+    // stated figure a thirtieth of its interval.
+    let (family, real) = (&FAMILIES[0], &measured_rows[0]);
+    let forced = Family {
+        stated: real.interval / 30.0,
+        ..*family
+    };
+    let backstop = verdict(&forced, real);
+    assert!(
+        matches!(backstop, Some(Failure::Backstop(_))),
+        "the backstop passed an interval 30 times its stated figure: {backstop:?}"
+    );
     report.push(format!(
-        "self-check: the slowed operation grew x{:.1} (limit {}); measured in {:.1} s",
-        slowed.growth,
-        probe.ratio * GROWTH_SLACK,
+        "self-check of the backstop: {backstop:?}; measured in {:.1} s",
         start.elapsed().as_secs_f64()
     ));
     print_report("uncounted operations, one poll interval each", &report);
