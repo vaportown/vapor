@@ -120,6 +120,7 @@ type VaporEntryKind =
   | "mission.created"
   | "mission.ended"
   | "mission.ending"
+  | "mission.moved"
   | "mission.paused"
   | "mission.reopened"
   | "mission.resumed"

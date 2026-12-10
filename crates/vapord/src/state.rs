@@ -212,7 +212,8 @@ pub enum RemoveAccountStateError {
 
 /// Writes a keyed dispatch's session record durably, answering `false` when a
 /// record already holds the key.
-pub(crate) type RecordKeyed = Arc<dyn Fn(&TaskRecord) -> Result<bool, String> + Send + Sync>;
+pub(crate) type RecordKeyed =
+    Arc<dyn Fn(&TaskRecord, &[ProjectInfo]) -> Result<bool, String> + Send + Sync>;
 
 /// A dispatch whose session record carries a caller's key: its id derives from the
 /// key, and `record` writes it durably, with the key, before the launch, on the
@@ -2325,7 +2326,7 @@ impl DaemonState {
             // The store's transaction runs on the blocking pool, never on this
             // worker.
             let (record, initial) = (Arc::clone(&keyed.record), initial_record.clone());
-            let written = crate::blocking::run(move || record(&initial))
+            let written = crate::blocking::run(move || record(&initial, &known_projects))
                 .await
                 .map_err(|e| DispatchError::Failed(format!("writing the record failed: {e}")))?;
             if !written.map_err(DispatchError::Failed)? {
@@ -2749,7 +2750,7 @@ impl DaemonState {
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), lost.cwd.clone());
-            Arc::new(move |task: &TaskRecord| {
+            Arc::new(move |task: &TaskRecord, _| {
                 // The conversation lives under its folder and runs on Claude: a launch
                 // anywhere else could not find it.
                 if task.cwd != cwd || task.provider != ProviderKind::Claude {

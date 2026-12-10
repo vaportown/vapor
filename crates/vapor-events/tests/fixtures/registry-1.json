@@ -257,6 +257,21 @@
         },
         {
           "class": "fact",
+          "emitted": true,
+          "name": "mission.started"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "mission.ending"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "mission.moved"
+        },
+        {
+          "class": "fact",
           "emitted": false,
           "name": "mission.updated"
         },
@@ -307,7 +322,7 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "mission.ended"
         }
       ]

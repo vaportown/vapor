@@ -20,6 +20,7 @@ mod forum_merge;
 mod forum_prime;
 pub mod hlc;
 pub mod landings;
+pub mod mission_effects;
 pub mod mission_shadow;
 pub mod missions;
 pub mod notifications;
@@ -135,6 +136,7 @@ struct StoreInner {
     /// records them (the daemon's, with `forum.wake_by_event` on); `None` records none.
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
+    mission_effects_enabled: bool,
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
@@ -677,6 +679,7 @@ impl VaporStore {
                 fts5_enabled,
                 forum_events: None,
                 mission_shadow_host: None,
+                mission_effects_enabled: false,
             })),
         }
     }
