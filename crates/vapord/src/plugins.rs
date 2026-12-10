@@ -2070,6 +2070,7 @@ enabled = false
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: waits on a plugin timeout (scripts/check-budgets.sh)"]
     async fn slow_plugin_is_killed_on_timeout() {
         let tmp = TempDir::new("timeout");
 
@@ -2118,6 +2119,7 @@ enabled = false
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: waits on scripts that sleep (scripts/check-budgets.sh)"]
     async fn max_concurrency_serializes_parallel_invocations() {
         let tmp = TempDir::new("concurrency");
         let script = tmp.path().join("serial-plugin.sh");
@@ -2430,6 +2432,7 @@ with socket.socket(socket.AF_UNIX) as connection:
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts Python and waits on its descendant (scripts/check-budgets.sh)"]
     async fn routing_timeout_stops_descendant_after_its_parent_exits() {
         for ignore_termination in [false, true] {
             let tmp = TempDir::new("d");
@@ -2472,6 +2475,7 @@ with socket.socket(socket.AF_UNIX) as connection:
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts Python and waits on its descendant (scripts/check-budgets.sh)"]
     async fn cancelled_routing_hook_stops_its_owned_descendant() {
         use std::future::Future;
         use std::task::Poll;

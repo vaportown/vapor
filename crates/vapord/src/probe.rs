@@ -1326,6 +1326,7 @@ exit 1
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/check-budgets.sh)"]
     async fn refresh_respects_native_claude_signout_and_profile_scope() {
         use crate::state::DaemonState;
         use std::env;
@@ -1335,15 +1336,20 @@ exit 1
         if env::var_os("VAPOR_CLAUDE_PROBE_FIXTURE").is_none() {
             let home = tempfile::tempdir().unwrap();
             let result = std::process::Command::new(env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
+                // This test is ignored, so the child names ignored tests too; the
+                // count below proves the fixture ran rather than being filtered out.
+                .args(["--exact", NAME, "--include-ignored", "--nocapture"])
                 .env_clear()
                 .env("HOME", home.path())
                 .env("PATH", "/usr/bin:/bin")
                 .env("VAPOR_CLAUDE_PROBE_FIXTURE", "1")
                 .env("VAPOR_CLAUDE_BIN", home.path().join("claude"))
-                .status()
+                .stderr(std::process::Stdio::inherit())
+                .output()
                 .unwrap();
-            assert!(result.success());
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success(), "{stdout}");
+            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
             return;
         }
         let home = PathBuf::from(env::var_os("HOME").unwrap());
@@ -1917,6 +1923,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: polls until six script processes overlap (scripts/check-budgets.sh)"]
     async fn probes_multiple_accounts_concurrently() {
         let home = unique_temp_dir("concurrent-probe");
         let slow_claude = home.join("slow-claude");

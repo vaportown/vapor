@@ -1,0 +1,64 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Tests the timed run leaves out, as libtest leaves out an ignored test. Each one spends
+//! most of its time on processes rather than on the daemon's own code: plugin processes, a
+//! copy of this binary laid out as installed, or real rename pauses. They run after the
+//! timed run, in the same required CI job (`scripts/check-budgets.sh`, with `--ignored`).
+//!
+//! The guard below fails while an ignored test is missing from [`LONG_RUN`], a name there
+//! has no ignored test, or the budget script no longer runs them.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Every test of this binary the timed run leaves out, by its libtest name.
+const LONG_RUN: &[&str] = &[
+    "a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it",
+    "claim_reset_dispatches_to_claude_capability_plugin",
+    "dispatch_persists_model_title_and_content_addressed_icon",
+    "invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap",
+    "route_plugin_composition_preserves_bucket_intent_after_source_spill",
+    "select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions",
+    "slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran",
+    "task_lifecycle_plugins_hear_each_transition_with_flat_task_fields",
+    "titles_follow_the_terminal_title_until_a_person_pins_one",
+    "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
+];
+
+/// The command in `scripts/check-budgets.sh` that runs them, as the whole line.
+const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored";
+
+/// The ignored tests of the running test binary, as libtest lists them.
+fn ignored_tests() -> BTreeSet<String> {
+    let listed = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--list", "--ignored"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn every_test_left_out_of_the_timed_run_is_named_and_still_runs() {
+    let listed: BTreeSet<String> = LONG_RUN.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(listed.len(), LONG_RUN.len(), "a name is listed twice");
+    assert_eq!(
+        ignored_tests(),
+        listed,
+        "the ignored tests and LONG_RUN differ: name each ignored test there, and ignore each one named"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = std::fs::read_to_string(root.join("../../scripts/check-budgets.sh")).unwrap();
+    assert!(
+        script
+            .lines()
+            .any(|line| !line.trim_start().starts_with('#') && line.contains(RUN_LINE)),
+        "scripts/check-budgets.sh no longer runs daemon_api's ignored tests ({RUN_LINE})"
+    );
+}

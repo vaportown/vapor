@@ -207,6 +207,7 @@ done
     }
 
     #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/check-budgets.sh)"]
     async fn probe_claims_once_for_an_exhausted_native_account() {
         let fixture = Fixture::new();
         let state = fixture.state().await;
@@ -223,6 +224,7 @@ done
 
     // Each case has its own home, mock, and daemon state, so the cases run at once.
     #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/check-budgets.sh)"]
     async fn probe_keeps_the_credit_when_a_condition_is_missing() {
         let missing = [("used", "99"), ("reset_in", "3500"), ("no_credit", "")].map(
             |(file, value)| async move {
@@ -251,6 +253,7 @@ done
     }
 
     #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/check-budgets.sh)"]
     async fn uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown() {
         join_all(["error", "unconfirmed"].map(|mode| async move {
             let fixture = Fixture::new();

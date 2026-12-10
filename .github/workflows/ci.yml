@@ -219,6 +219,10 @@ jobs:
       - run: cargo test --workspace
       - name: PTY tests left out of the timed run
         run: cargo test --workspace --test e2e_pty_rotation -- --ignored
+      - name: Daemon tests left out of the timed run
+        run: |
+          cargo test --workspace --test daemon_api -- --ignored
+          cargo test --workspace --lib -- --ignored --exact $(sed -n '/^VAPORD_LONG_RUN=($/,/^)$/p' scripts/check-budgets.sh | sed '1d;$d')
       - name: Black-box installer upgrade over a running daemon
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - name: Build the app core with remote view transport
