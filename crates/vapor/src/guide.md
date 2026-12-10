@@ -28,7 +28,7 @@ Vapor types prompts only at an empty prompt, and never while the person is typin
 3. End your turn, unless other work remains. In a Mission pass, run the checkpoint command first.
 4. When a `Vapor:` line says a check failed, read the log file it names, fix the failure, and push to the same branch. Vapor follows the new commit. Do not run `vapor land` again, and do not merge the pull request yourself.
 
-Each line names its pull request with the repository, such as `vaportown/vapor#84`, and is true when it is typed: Vapor drops a failure on a commit that was replaced, or on a pull request that merged after the failure. Several pull requests that merged while you worked arrive as one line.
+Each line names its pull request with the repository, such as `vaportown/vapor#84`, and is true when it is typed: Vapor drops a failure on a commit that was replaced, and a failure on the commit that merged arrives beside the merge. Several pull requests that merged while you worked arrive as one line.
 
 A draft or a pull request labelled `hold` is watched and never merged. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
 

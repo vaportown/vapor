@@ -290,8 +290,9 @@ proptest! {
 
     /// A session's wrapper asks for a line between any two steps, and the daemon
     /// may stop after it queued a step's lines and before it stored the step. Every
-    /// line typed is true of the landing when it is typed, no two lines typed
-    /// contradict each other, and a landing that merged tells the session so.
+    /// line typed is true of the landing when it is typed, a landing that merged
+    /// tells the session so, and a failure that stays true on the final head is
+    /// typed in the end.
     #[test]
     fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
         run in prop::collection::vec(
@@ -305,13 +306,31 @@ proptest! {
         let mut queued: Vec<String> = Vec::new();
         let mut settled: BTreeSet<String> = BTreeSet::new();
         let mut typed: Vec<String> = Vec::new();
+        // Lines settled untyped as superseded or stale.
+        let mut dropped: Vec<String> = Vec::new();
+        // The head commits in the order the stored state took them.
+        let mut heads: Vec<String> = Vec::new();
         let ask = |state: &LandingState,
                        queued: &mut Vec<String>,
-                       typed: &mut Vec<String>|
+                       typed: &mut Vec<String>,
+                       dropped: &mut Vec<String>|
          -> Result<(), TestCaseError> {
             let waiting: Vec<&str> = queued.iter().map(String::as_str).collect();
             let fates = judge_lines(&waiting, LandingNow::Stored(state));
-            prop_assert_eq!(fates.iter().filter(|f| **f == LineFate::Type).count() <= 1, true);
+            // One line, or a failure on the merged commit and the merge.
+            let picked: Vec<&str> = waiting
+                .iter()
+                .zip(&fates)
+                .filter(|(_, f)| **f == LineFate::Type)
+                .map(|(k, _)| *k)
+                .collect();
+            prop_assert!(
+                picked.len() <= 1
+                    || (picked.len() == 2
+                        && picked.contains(&format!("failed/{}", state.head_sha).as_str())
+                        && picked.iter().any(|k| matches!(*k, "merged" | "advisory_failed"))),
+                "{:?}", picked
+            );
             let mut done = Vec::new();
             for (key, fate) in waiting.iter().zip(&fates) {
                 match fate {
@@ -319,11 +338,14 @@ proptest! {
                     LineFate::Type => {
                         match Line::parse(key) {
                             Some(Line::Failed { sha }) => {
-                                prop_assert_eq!(state.phase, LandingPhase::Failed);
+                                prop_assert!(matches!(
+                                    state.phase,
+                                    LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
+                                ) || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }
                             Some(Line::MergeFailed { sha }) => {
-                                prop_assert_eq!(state.phase, LandingPhase::Checking);
+                                prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }
                             Some(Line::Merged | Line::AdvisoryFailed) => prop_assert!(matches!(
@@ -335,13 +357,13 @@ proptest! {
                             }
                             None => prop_assert!(false, "a key no landing sends: {}", key),
                         }
-                        // Nothing typed after a merge says a check failed before it.
-                        let after_merge = typed.iter().any(|t| t == "merged" || t == "advisory_failed");
-                        prop_assert!(!after_merge || !key.starts_with("failed/"), "{} after a merge", key);
                         typed.push((*key).to_owned());
                         done.push((*key).to_owned());
                     }
-                    LineFate::Superseded | LineFate::Stale => done.push((*key).to_owned()),
+                    LineFate::Superseded | LineFate::Stale => {
+                        dropped.push((*key).to_owned());
+                        done.push((*key).to_owned());
+                    }
                 }
             }
             queued.retain(|key| !done.contains(key));
@@ -359,18 +381,21 @@ proptest! {
             }
             if asks {
                 // The lines are queued and the step is not stored yet.
-                ask(&before, &mut queued, &mut typed)?;
+                ask(&before, &mut queued, &mut typed, &mut dropped)?;
             }
             if crash {
                 // The step is lost: the daemon starts again from the stored state.
                 state = before;
             }
+            if heads.last() != Some(&state.head_sha) {
+                heads.push(state.head_sha.clone());
+            }
             if asks {
-                ask(&state, &mut queued, &mut typed)?;
+                ask(&state, &mut queued, &mut typed, &mut dropped)?;
             }
         }
         // The wrapper keeps asking once the landing is quiet.
-        ask(&state, &mut queued, &mut typed)?;
+        ask(&state, &mut queued, &mut typed, &mut dropped)?;
         let waits = queued.iter().all(|key| !state.notified(key) && !state.phase.is_final());
         prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
@@ -378,6 +403,17 @@ proptest! {
                 typed.iter().any(|t| t == "merged" || t == "advisory_failed"),
                 "merged, and the session never heard: {:?}", typed
             );
+        }
+        // A failure that stays true on the final head is typed in the end. A head
+        // that was left and taken again had its failure judged on the way.
+        let head_failure = format!("failed/{}", state.head_sha);
+        let true_at_end = matches!(
+            state.phase,
+            LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
+        ) || state.timed_out();
+        let returned = heads.iter().filter(|h| **h == state.head_sha).count() > 1;
+        if state.notified(&head_failure) && true_at_end && !returned {
+            prop_assert!(typed.contains(&head_failure), "{} never typed: {:?}", head_failure, typed);
         }
         if let Some(last) = typed.last() {
             prop_assert_eq!(typed.iter().filter(|t| *t == last).count(), 1);

@@ -1855,3 +1855,73 @@ async fn pull_requests_that_merged_meanwhile_share_one_line() {
     );
     assert_eq!(world.claim("w1").await, None);
 }
+
+#[tokio::test]
+async fn a_failure_on_the_merged_commit_is_typed_beside_the_merge() {
+    let mut world = World::new("merged-failure").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    // The pull request merges with the failed check on its head. The landing
+    // sends no second failure line: the first is the report.
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(world.inbox(&record).len(), 2);
+
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/failed/{SHA_A}"));
+    assert!(
+        text.contains("vaportown/vapor#84 at commit aaaaaaa"),
+        "{text}"
+    );
+    world.settle("w1", &key, "sent").await;
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/merged"));
+    assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+}
+
+#[tokio::test]
+async fn a_failure_is_typed_after_its_landing_timed_out_on_that_commit() {
+    let mut world = World::new("timed-out").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    world.now += 24 * 60 * 60;
+    world.tick().await;
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "timed out after 24 hours".into())
+    );
+    let (key, _) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/failed/{SHA_A}"));
+}
+
+#[tokio::test]
+async fn a_merge_is_typed_after_a_new_registration_replaced_its_landing() {
+    let mut world = World::new("replaced-landing").await;
+    let record = world.session("w1").await;
+    let first = world.land("w1").await;
+    world.tick().await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world
+        .forge
+        .set(|a| a.checks = Ok(vec![check("Required", Bucket::Pass)]));
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    // The pull request is landed again: the merged landing is replaced.
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Open);
+    let second = world.land("w1").await;
+    assert_ne!(first, second);
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{first}/merged"));
+    assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+}

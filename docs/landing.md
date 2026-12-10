@@ -118,12 +118,13 @@ Lines go to the newest registered session that is running and [can be messaged](
 
 A session can stay busy for hours while its landings move on, so the daemon checks each line against the landing as it stands when the wrapper asks for it, not when the line was queued:
 
-- A failure, or a merge the forge refused, is typed only while its commit is the landing's head and the landing is `failed` (or `checking`, for the refused merge). A failure on a commit that was replaced, or on a pull request that merged, was closed, or whose landing ended, is dropped.
-- Of the lines one landing queued, only the newest that holds is typed: once a pull request merged, the failures before it are not typed, and a failure after the merge replaces the merge line, since it says the pull request merged too.
-- A line from a landing that is gone, because it was pruned or a new `vapor land` replaced it, is dropped.
+- A failure, or a merge the forge refused, is typed only while its commit is the landing's head and the landing is `failed` (or `checking`, for the refused merge), or ended on that commit because 24 hours passed. A failure on a commit that was replaced, or on a pull request that was closed or whose landing was cancelled, is dropped.
+- A failure on the commit that merged is typed as well as the merge line, since the merge line does not report it.
+- Otherwise only the newest line of a landing that holds is typed: once a pull request merged, a refused merge before it is not typed, and a failure after the merge replaces the merge line, since it says the pull request merged too.
+- From a landing that is gone, because it was pruned or a new `vapor land` replaced it, only the merge line is typed, as it was queued. A merge stays true; the other lines and their logs may not.
 - Several pull requests that merged while the session was busy arrive as one line, such as `Vapor: Pull requests vaportown/vapor#192 and vaportown/vapor-mac#137 merged.`, as many as fit in 500 characters.
 
-A dropped line is recorded with the outcome `superseded` or `stale` and is never typed. A line whose step the daemon has not stored yet waits for the next ask, so a daemon that stops between queueing a line and storing its step loses nothing: the step that repeats it lets the line through.
+A dropped line is recorded with the outcome `superseded` or `stale` and is never typed. A line whose step the daemon has not stored yet waits for the next ask, so a daemon that stops between queueing a line and storing its step loses nothing: the step that repeats it lets the line through. A line the wrapper took and never reported on returns after two minutes and is offered again alone; a merge it carried is offered on its own, so the session may read that merge twice.
 
 ### Sessions that cannot be messaged
 

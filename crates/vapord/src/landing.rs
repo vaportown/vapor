@@ -887,7 +887,8 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
 /// other sender keeps its place. When that oldest is a merge, every merge left is
 /// reported in the same line, as far as it fits, and the others are settled with
 /// it. A merged line is written from the landing, so it names the repository
-/// even when it was queued by an older daemon.
+/// even when it was queued by an older daemon. A merged line of a landing that is
+/// gone is typed as it was stored, alone.
 pub(crate) fn plan_inbox(
     waiting: &[InboxRow],
     landing: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
@@ -937,7 +938,11 @@ pub(crate) fn plan_inbox(
     let Some(first) = (0..waiting.len()).find(deliverable) else {
         return Ok(plan);
     };
-    plan.claim = Some(if merges.contains_key(&first) {
+    // A message handed out before, whose claim was never settled, is handed out
+    // again alone: a late settle of the earlier claim then reaches only it, and
+    // what it carried before is typed on its own.
+    let again = waiting[first].claimed_at.is_some();
+    plan.claim = Some(if merges.contains_key(&first) && !again {
         let merged: Vec<usize> = (first..waiting.len())
             .filter(|at| merges.contains_key(at))
             .collect();
@@ -953,6 +958,12 @@ pub(crate) fn plan_inbox(
                 .iter()
                 .map(|at| waiting[*at].id.clone())
                 .collect(),
+        }
+    } else if let Some((repo, pr)) = merges.get(&first) {
+        InboxClaim {
+            id: waiting[first].id.clone(),
+            text: merged_line(&[(repo.as_str(), *pr)]),
+            carries: Vec::new(),
         }
     } else {
         InboxClaim {
@@ -2136,5 +2147,98 @@ mod tests {
         assert_eq!(short(HEAD), "358e171");
         assert_eq!(short("../../etc"), "unknown");
         assert_eq!(pr_url("o/n", 7), "https://github.com/o/n/pull/7");
+    }
+
+    /// A store with two merged landings and a merged line of each queued for
+    /// wrapper `w`, the first one queued first.
+    fn two_merges() -> VaporStore {
+        use vapor_store::landings::{InboxPut, NewLanding};
+        let db = VaporStore::open_in_memory("host").unwrap();
+        for (id, repo, pr, at) in [("l-a", "o/a", 1, 100), ("l-b", "o/b", 2, 101)] {
+            let mut state = LandingState::new(repo, pr, "", true, 0);
+            let merged = PrView {
+                state: PrState::Merged,
+                draft: false,
+                head_sha: HEAD.into(),
+                labels: Vec::new(),
+                auto_merge: false,
+            };
+            let seen = Observation::Poll {
+                pr: merged,
+                checks: Vec::new(),
+                required: Vec::new(),
+            };
+            let _ = step(&mut state, seen, 10);
+            assert_eq!(state.phase, LandingPhase::Merged);
+            let json = serde_json::to_string(&state).unwrap();
+            let new = NewLanding {
+                id,
+                host: "host",
+                repo,
+                pr,
+                url: "",
+                merge: true,
+                phase: "merged",
+                state_json: &json,
+                session: None,
+            };
+            db.landing_register(&new, at).unwrap();
+            let key = message_key(id, "merged");
+            let put = InboxPut {
+                id: &key,
+                session: "r",
+                wrapper_session: "w",
+                text: "Pull request merged.",
+                source: MESSAGE_SOURCE,
+            };
+            assert!(db.inbox_put(&put, at).unwrap());
+        }
+        db
+    }
+
+    #[test]
+    fn a_line_handed_out_again_carries_nothing_so_a_late_settle_reaches_only_it() {
+        use vapor_store::landings::INBOX_CLAIM_SECS;
+        let db = two_merges();
+        let (id, text) = db.inbox_claim_with("w", 200, plan_inbox).unwrap().unwrap();
+        assert_eq!(id, "landing/l-a/merged");
+        assert_eq!(text, "Pull requests o/a#1 and o/b#2 merged.");
+        // The wrapper never settled. The line comes back alone, and the merge it
+        // carried waits for its own turn.
+        let later = 200 + INBOX_CLAIM_SECS;
+        let (again, text) = db
+            .inbox_claim_with("w", later, plan_inbox)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (again.as_str(), text.as_str()),
+            (id.as_str(), "Pull request o/a#1 merged.")
+        );
+        // The earlier claim's settle arrives late: it reaches the first line only.
+        assert!(db.inbox_settle("w", &id, "sent", later + 1).unwrap());
+        let rows = db.inbox("r").unwrap();
+        assert_eq!(
+            (rows[1].state.as_str(), rows[1].outcome.as_deref()),
+            ("queued", None)
+        );
+        let (next, text) = db
+            .inbox_claim_with("w", later + 2, plan_inbox)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (next.as_str(), text.as_str()),
+            ("landing/l-b/merged", "Pull request o/b#2 merged.")
+        );
+    }
+
+    #[test]
+    fn a_merge_of_a_landing_that_is_gone_is_typed_as_it_was_stored() {
+        let db = two_merges();
+        assert!(db.landing_remove("l-a").unwrap());
+        let (id, text) = db.inbox_claim_with("w", 200, plan_inbox).unwrap().unwrap();
+        assert_eq!(
+            (id.as_str(), text.as_str()),
+            ("landing/l-a/merged", "Pull request merged.")
+        );
     }
 }

@@ -167,6 +167,8 @@ pub struct InboxRow {
     /// is `failed` with [`INBOX_SUPERSEDED`] or [`INBOX_STALE`] as its outcome.
     pub state: String,
     pub created: u64,
+    /// When it was last handed to the wrapper. Kept when an unsettled claim
+    /// returns to the queue, so a message handed out before is known as such.
     pub claimed_at: Option<u64>,
     pub settled_at: Option<u64>,
     pub outcome: Option<String>,
@@ -258,7 +260,8 @@ impl VaporStore {
     /// and it is due at once. It queues the merge only while every registration
     /// asked for that: one that asks to only watch makes it watch only for good.
     /// A landing that is over is replaced by a new one under `new.id`, with only
-    /// this session.
+    /// this session. Messages the old one queued stay, as [`Self::landing_remove`]
+    /// leaves them.
     ///
     /// Fails for a running landing with a cancel that waits to be carried out;
     /// [`Self::landing_join`] tells that case apart.
@@ -463,7 +466,9 @@ impl VaporStore {
     }
 
     /// Deletes a landing and its registrations. Returns whether it was there.
-    /// Messages already queued for its sessions stay.
+    /// Messages already queued for its sessions stay: a merge among them is still
+    /// typed, since it stays true, and the rest are settled untyped when they are
+    /// claimed.
     pub fn landing_remove(&self, id: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
@@ -528,7 +533,7 @@ impl VaporStore {
     /// id and the line to type.
     ///
     /// In one transaction: a claim older than [`INBOX_CLAIM_SECS`] returns to the
-    /// queue, with the messages it carried; a wrapper that holds a claim gets
+    /// queue, with the messages it carried, each keeping `claimed_at`; a wrapper that holds a claim gets
     /// nothing; and otherwise `plan` is given the queued messages, the oldest
     /// first, and a way to read a landing, and says which messages to settle
     /// untyped and which to hand over. A message `plan` names that is not queued
@@ -548,7 +553,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             conn.execute(
-                "UPDATE session_inbox SET state = 'queued', claimed_at = NULL, carrier = NULL \
+                "UPDATE session_inbox SET state = 'queued', carrier = NULL \
                  WHERE wrapper_session = ?1 AND state = 'claimed' AND claimed_at <= ?2",
                 &[
                     wrapper_session.into(),

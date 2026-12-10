@@ -552,6 +552,19 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             "seed {seed}: {queued:?} wait on an ended landing"
         );
     }
+    // A failure on the final head that stayed true is typed in the end.
+    let head_failure = format!("failed/{}", state.head_sha);
+    let true_at_end = matches!(
+        state.phase,
+        LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
+    ) || state.timed_out();
+    if state.notified(&head_failure) && true_at_end {
+        assert!(
+            report.typed.contains(&head_failure),
+            "seed {seed}: {head_failure} never typed: {:?}",
+            report.typed
+        );
+    }
     // A pull request that merged tells the session, whatever was lost on the way.
     if state.phase == LandingPhase::Merged {
         assert!(
@@ -583,20 +596,21 @@ fn ask_for_line(
     let keys: Vec<&str> = queued.iter().map(String::as_str).collect();
     let fates = judge_lines(&keys, LandingNow::Stored(stored));
     let mut done = Vec::new();
-    let mut picked = false;
+    let mut picked = Vec::new();
     for (key, fate) in keys.iter().zip(fates) {
         match fate {
             LineFate::Wait => {}
             LineFate::Superseded | LineFate::Stale => done.push((*key).to_owned()),
             LineFate::Type => {
-                assert!(
-                    !picked,
-                    "seed {seed}: two lines of one landing typed at once"
-                );
-                picked = true;
                 match Line::parse(key) {
                     Some(Line::Failed { sha }) => assert!(
-                        stored.phase == LandingPhase::Failed && stored.head_sha == sha,
+                        stored.head_sha == sha
+                            && (matches!(
+                                stored.phase,
+                                LandingPhase::Failed
+                                    | LandingPhase::Merged
+                                    | LandingPhase::Advisory
+                            ) || stored.timed_out()),
                         "seed {seed}: {key} typed in {:?} at {}",
                         stored.phase,
                         stored.head_sha
@@ -606,17 +620,16 @@ fn ask_for_line(
                     }
                     _ => {}
                 }
-                let merged = typed
-                    .iter()
-                    .any(|k| k == "merged" || k == "advisory_failed");
-                assert!(
-                    !(merged && key.starts_with("failed/")),
-                    "seed {seed}: {key} typed after the merge"
-                );
+                picked.push((*key).to_owned());
                 typed.push((*key).to_owned());
                 done.push((*key).to_owned());
             }
         }
     }
+    // One line, or a failure on the merged commit beside the merge.
+    assert!(
+        picked.len() <= 1 || (picked.len() == 2 && picked.iter().any(|k| k.starts_with("failed/"))),
+        "seed {seed}: {picked:?} typed at once"
+    );
     queued.retain(|key| !done.contains(key));
 }

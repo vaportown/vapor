@@ -56,6 +56,8 @@ pub const CHECK_NAME_MAX: usize = 80;
 const MERGED_KEY: &str = "merged";
 const ADVISORY_FAILED_KEY: &str = "advisory_failed";
 const NO_CHECKS_KEY: &str = "no_checks";
+/// The detail of a landing that ended because [`MAX_AGE_SECS`] passed.
+const TIMED_OUT: &str = "timed out after 24 hours";
 
 /// The forge's summary of one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -268,52 +270,82 @@ pub enum LandingNow<'a> {
 /// for each, in the same order.
 ///
 /// A line is typed only when it is true of the stored state when it is asked
-/// for: a failure names the head commit of a `failed` landing, a refused merge
-/// the head commit of a landing that is `checking`, and every other line was sent
-/// by a step the state records. Of the lines that are true, only the newest is
-/// typed: a merge says more than the failures before it, and a failure after the
-/// merge says more than the merge.
+/// for. A failure names the head commit, and the landing is `failed` on it,
+/// merged with it (the failure is then the one report of a check that failed on
+/// the merged commit), or ended on it when 24 hours passed. A refused merge names
+/// the head commit of a landing that is `checking`, or that ended on it when 24
+/// hours passed. Every other line was sent by a step the state records. Of the
+/// lines that are true, only the newest is typed: a merge says more than a
+/// refused merge before it, and a failure after the merge says more than the
+/// merge. A failure on the merged commit is the exception: the merge does not
+/// say it, so both are typed.
 ///
 /// A line the stored state does not record as sent comes from a step that is
 /// still being stored, or from one the daemon lost by stopping before it stored
 /// it. Such a line waits while the landing runs, since the step that repeats it
 /// sends nothing new under the same key, and is stale once the landing is over.
-/// With a state this build cannot read, only the newest line is typed.
+/// With a state this build cannot read, only the newest line is typed. Of a
+/// landing that is gone only the merge is typed: a pull request that merged stays
+/// merged, while a failure or its log may be out of date.
 #[must_use]
 pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
+    let mut kept = None;
     let mut fates: Vec<LineFate> = match now {
-        LandingNow::Gone => return vec![LineFate::Stale; keys.len()],
-        LandingNow::Unreadable => vec![LineFate::Type; keys.len()],
-        LandingNow::Stored(state) => keys
+        LandingNow::Gone => keys
             .iter()
-            .map(|key| {
-                if !state.notified(key) {
-                    return if state.phase.is_final() {
-                        LineFate::Stale
-                    } else {
-                        LineFate::Wait
-                    };
-                }
-                let holds = match Line::parse(key) {
-                    Some(Line::Failed { sha }) => {
-                        state.phase == LandingPhase::Failed && state.head_sha == sha
-                    }
-                    Some(Line::MergeFailed { sha }) => {
-                        state.phase == LandingPhase::Checking && state.head_sha == sha
-                    }
-                    _ => true,
-                };
-                if holds {
-                    LineFate::Type
-                } else {
-                    LineFate::Stale
-                }
+            .map(|key| match Line::parse(key) {
+                Some(Line::Merged) => LineFate::Type,
+                _ => LineFate::Stale,
             })
             .collect(),
+        LandingNow::Unreadable => vec![LineFate::Type; keys.len()],
+        LandingNow::Stored(state) => {
+            let merged = matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory);
+            let timed_out = state.timed_out();
+            keys.iter()
+                .enumerate()
+                .map(|(at, key)| {
+                    if !state.notified(key) {
+                        return if state.phase.is_final() {
+                            LineFate::Stale
+                        } else {
+                            LineFate::Wait
+                        };
+                    }
+                    let on_head = |sha: &str| state.head_sha == sha;
+                    let holds = match Line::parse(key) {
+                        Some(Line::Failed { sha }) if on_head(sha) && merged => {
+                            kept = Some(at);
+                            true
+                        }
+                        Some(Line::Failed { sha }) => {
+                            on_head(sha) && (state.phase == LandingPhase::Failed || timed_out)
+                        }
+                        Some(Line::MergeFailed { sha }) => {
+                            on_head(sha) && (state.phase == LandingPhase::Checking || timed_out)
+                        }
+                        _ => true,
+                    };
+                    if holds {
+                        LineFate::Type
+                    } else {
+                        LineFate::Stale
+                    }
+                })
+                .collect()
+        }
     };
+    // Beside a failure on the merged commit, the newest line that reports the
+    // merge is typed too, in whichever order the two were queued.
+    let merge_line = kept.and_then(|_| {
+        keys.iter().zip(&fates).rposition(|(key, fate)| {
+            *fate == LineFate::Type
+                && matches!(Line::parse(key), Some(Line::Merged | Line::AdvisoryFailed))
+        })
+    });
     if let Some(newest) = fates.iter().rposition(|fate| *fate == LineFate::Type) {
-        for fate in &mut fates[..newest] {
-            if *fate == LineFate::Type {
+        for (at, fate) in fates[..newest].iter_mut().enumerate() {
+            if *fate == LineFate::Type && kept != Some(at) && merge_line != Some(at) {
                 *fate = LineFate::Superseded;
             }
         }
@@ -474,6 +506,13 @@ impl LandingState {
         }
     }
 
+    /// Whether the landing ended because [`MAX_AGE_SECS`] passed, on its head
+    /// commit as it stood.
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.phase == LandingPhase::Abandoned && self.detail == TIMED_OUT
+    }
+
     /// Whether a message was sent under `key`.
     #[must_use]
     pub fn notified(&self, key: &str) -> bool {
@@ -554,7 +593,7 @@ impl LandingState {
             return false;
         }
         if now.saturating_sub(self.created) > MAX_AGE_SECS {
-            self.finish(LandingPhase::Abandoned, "timed out after 24 hours", out);
+            self.finish(LandingPhase::Abandoned, TIMED_OUT, out);
             return true;
         }
         false
@@ -2100,10 +2139,16 @@ mod tests {
             1_050,
         );
         assert_eq!(s.phase, Merged);
-        // After the merge no failure is true, and the merge is the news.
+        // After the merge the failure on a replaced commit is not true. The one
+        // on the merged commit is, and the merge line does not say it: both are
+        // typed, the failure first.
         assert_eq!(
             judge_lines(&[&fail_a, &fail_b, "merged"], LandingNow::Stored(&s)),
-            [Stale, Stale, Type]
+            [Stale, Type, Type]
+        );
+        assert_eq!(
+            judge_lines(&[&fail_b, "merged"], LandingNow::Stored(&s)),
+            [Type, Type]
         );
         // A failure after the merge says more than the merge.
         let mut s = new();
@@ -2141,9 +2186,10 @@ mod tests {
         // A landing that is over never sends what it did not store, and a landing
         // that is gone makes every line stale.
         assert_eq!(judge_lines(&["no_checks"], LandingNow::Stored(&s)), [Stale]);
+        // A landing that is gone keeps only its merge: that stays true.
         assert_eq!(
-            judge_lines(&["merged", &fail_a], LandingNow::Gone),
-            [Stale, Stale]
+            judge_lines(&["merged", &fail_a, "advisory_failed"], LandingNow::Gone),
+            [Type, Stale, Stale]
         );
         // A state this build cannot read: only the newest line, as it was sent.
         assert_eq!(
@@ -2175,5 +2221,30 @@ mod tests {
             1_300,
         );
         assert_eq!(judge_lines(&[&refused], LandingNow::Stored(&s)), [Stale]);
+    }
+
+    #[test]
+    fn a_line_on_the_head_stays_true_when_the_landing_times_out() {
+        use LineFate::{Stale, Type};
+        let fail_a = format!("failed/{A}");
+        let mut s = new();
+        go(
+            &mut s,
+            poll(open(A), &[check("build", Bucket::Fail)], &[]),
+            1_010,
+        );
+        go(&mut s, Observation::ForgeError, 1_000 + MAX_AGE_SECS + 1);
+        assert!(s.timed_out(), "{s:?}");
+        assert_eq!(judge_lines(&[&fail_a], LandingNow::Stored(&s)), [Type]);
+        // A cancel is not a timeout: its failure is stale.
+        let mut s = new();
+        go(
+            &mut s,
+            poll(open(A), &[check("build", Bucket::Fail)], &[]),
+            1_010,
+        );
+        go(&mut s, Observation::Cancelled, 1_030);
+        assert!(!s.timed_out() && s.phase == Abandoned);
+        assert_eq!(judge_lines(&[&fail_a], LandingNow::Stored(&s)), [Stale]);
     }
 }
