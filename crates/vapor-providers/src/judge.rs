@@ -197,21 +197,40 @@ fn run_one(
     prompt: &str,
     timeout: Duration,
 ) -> Result<Verdict, String> {
+    let stdout = run_isolated(
+        choice.provider,
+        account,
+        None,
+        &judge_argv(&choice.model),
+        prompt,
+        timeout,
+    )?;
+    parse_verdict(&answer_text(&String::from_utf8_lossy(&stdout))).map_err(|e| e.to_string())
+}
+
+/// Run one host-selected client without exposing the prompt in argv or stderr.
+pub(crate) fn run_isolated(
+    provider: ProviderKind,
+    account: &AccountRecord,
+    route: Option<&crate::mission_routing::ModelRoute>,
+    args: &[String],
+    prompt: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
-    fs::create_dir(&work).map_err(|e| format!("cannot create the judge's folder: {e}"))?;
-    let spec = adapter_for(choice.provider).build_spawn_spec(
-        account,
-        &work.to_string_lossy(),
-        None,
-        &[],
-    )?;
+    fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
+    let mut spec =
+        adapter_for(provider).build_spawn_spec(account, &work.to_string_lossy(), None, &[])?;
+    if let Some(route) = route {
+        if !route.matches_account(account) {
+            return Err("The summary model's enrolled profile changed".into());
+        }
+        route.bind_spawn(&mut spec)?;
+    }
 
     let mut command = Command::new(&spec.program);
-    command
-        .args(judge_argv(&choice.model))
-        .current_dir(&work)
-        .stderr(Stdio::null());
+    command.args(args).current_dir(&work).stderr(Stdio::null());
     for key in API_KEY_VARS {
         command.env_remove(key);
     }
@@ -222,10 +241,7 @@ fn run_one(
     if let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR")) {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let stdout =
-        run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
-    let output = String::from_utf8_lossy(&stdout);
-    parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())
+    run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))
 }
 
 /// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session

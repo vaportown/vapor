@@ -28,6 +28,30 @@ The default run counts each proposed change against existing entries and exclusi
 
 The index lives in the owner's Vapor data directory under `prompt-history/search.db`. Keep it covered by the same private host backup policy as other local application data. The importer preserves existing files with an unknown database identity.
 
+## Summarize a completed turn
+
+A person on the local host can authorize one completed turn and its preceding chapter context for a Mission. Use the pinned Trail binary's `summary-input` with `metadata_only` to obtain the canonical `session_id`, `exchange_id` and `source_revision`. Send a local, person-authenticated command to `POST /v2/missions/{mission}/commands` with a unique request ID. This example permits Claude and caps the reserved cost at one Fuel.
+
+```json
+{
+  "request_id": "summarize-1",
+  "command": "turn.summarize",
+  "args": {
+    "session_id": "<Trail session ID>",
+    "exchange_id": "<canonical exchange ID>",
+    "source_revision": "<64-character source revision>",
+    "context": "session_chapter_summaries",
+    "vendors": ["claude"],
+    "retain": "local_summaries",
+    "max_microfuel": 1000000
+  }
+}
+```
+
+The host reads the human prompt and final reply from the verified source, scrubs them and checks the current chapter against its original turns. A compatible Sonnet subscription needs a fresh usage observation, measured spare capacity and an exclusive lease. Other providers await qualification. The model returns a short turn summary and a revised chapter summary, including whether this turn starts a new chapter. History publishes both together after the host rechecks the sources and the predecessor revision. Forgetting the session or withdrawing a source also bars late publication. A second request using the same request ID reads the same outcome.
+
+The effect receipt records measured Fuel, its price basis and the model's observed outcome. The observation describes what the model inferred. An interrupted call with unknown usage keeps its reservation for reconciliation. The Mission's protected source text stays out of the effect receipt. The vendor receives the scrubbed turn and permitted context under the local person's grant.
+
 ## Forget a session
 
 ```sh

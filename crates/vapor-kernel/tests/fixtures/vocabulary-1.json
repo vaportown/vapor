@@ -64,6 +64,61 @@
     },
     {
       "args": [
+        "session_id",
+        "exchange_id",
+        "source_revision",
+        "context",
+        "vendors",
+        "retain",
+        "max_microfuel"
+      ],
+      "class": "model",
+      "grant": "turn.summarize",
+      "issue": {
+        "client": {
+          "allow": "no"
+        },
+        "manager": {
+          "allow": "no"
+        },
+        "person": {
+          "allow": "yes"
+        },
+        "program": {
+          "allow": "no"
+        },
+        "rules": {
+          "allow": "no"
+        },
+        "session": {
+          "allow": "no"
+        }
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "turn.summarize",
+      "reasons": [
+        "source",
+        "withheld",
+        "predecessor",
+        "capacity",
+        "budget",
+        "unqualified",
+        "usage",
+        "interrupted"
+      ],
+      "repeat_safe": false,
+      "status": {
+        "state": "built"
+      },
+      "subject": [
+        "session_id",
+        "exchange_id"
+      ],
+      "versioned": "turn.summarize@1"
+    },
+    {
+      "args": [
         "prompt",
         "project",
         "cwd",
@@ -3089,6 +3144,56 @@
         },
         "required": [
           "key"
+        ],
+        "type": "object"
+      },
+      "TurnSummarizeArgs": {
+        "properties": {
+          "context": {
+            "enum": [
+              "session_chapter_summaries"
+            ],
+            "type": "string"
+          },
+          "exchange_id": {
+            "type": "string"
+          },
+          "max_microfuel": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retain": {
+            "enum": [
+              "local_summaries"
+            ],
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "source_revision": {
+            "type": "string"
+          },
+          "vendors": {
+            "items": {
+              "enum": [
+                "claude",
+                "codex",
+                "antigravity"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "exchange_id",
+          "source_revision",
+          "context",
+          "vendors",
+          "retain",
+          "max_microfuel"
         ],
         "type": "object"
       }

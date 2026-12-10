@@ -48,7 +48,7 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory, spare=False):
+def replay(directory, spare=False, digest=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -88,11 +88,23 @@ elif "/usage" in args and (home/"fixture-reset").is_file():
     reset=datetime.datetime.fromtimestamp(int((home/"fixture-reset").read_text()),datetime.timezone.utc)
     print(json.dumps({"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},
         "usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 32% used · resets "+reset.strftime("%I:%M%p").lower()+" (UTC)"}))
+elif "--max-budget-usd" in args:
+    assert args[args.index("--model")+1] == "claude-sonnet-4-6"
+    assert "--no-session-persistence" in args and args[args.index("--max-turns")+1] == "1"
+    material=json.loads(sys.stdin.read().splitlines()[-1])
+    assert material["request"] == "Review the sample." and material["response"] == "Checked the sample."
+    assert "SENSITIVE TOOL TEXT" not in str(material)
+    with (home/"digest-operating-calls").open("a") as count: print(material["turn"],file=count)
+    result={"turn_summary":"Checked the sample.","chapter_summary":"The sample passed verification.",
+        "starts_chapter":material["turn"]==1,"outcome":"done","asks":[]}
+    print(json.dumps({"type":"result","num_turns":1,"is_error":False,"subtype":"success","result":json.dumps(result),
+        "modelUsage":{"claude-sonnet-4-6":{}},"usage":{"input_tokens":1000,"output_tokens":100,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0}}))
 elif "stream-json" in args:
     model=(home/"fixture-model").read_text() if (home/"fixture-model").exists() else "claude-fable-5"
     message=json.loads(sys.stdin.readline())
     print(json.dumps({"type":"control_response","response":{"request_id":message["request_id"],"response":{
-          "models":[{"value":"fable","resolvedModel":model,"supportedEffortLevels":["low","max"]}]}}}))
+          "models":[{"value":"sonnet" if model.startswith("claude-sonnet") else "fable","resolvedModel":model,"supportedEffortLevels":["low","max"]}]}}}))
 else:
     assert args[args.index("--model")+1]=="claude-fable-5"
     assert args[args.index("--effort")+1]=="max"
@@ -143,6 +155,8 @@ else:
             "VAPOR_DAEMON_URL": "unix://" + str(sock),
             "TERM": "xterm",
         }
+        if digest:
+            env["VAPOR_KERNEL"] = "on"
         daemon_args = [directory / "vapord", "--socket", sock, "--state", home / "pool.json", "--probe-interval-secs", "0"]
         with (home / "daemon.log").open("w+") as log:
             daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
@@ -160,6 +174,10 @@ else:
                     return request(sock, "GET", "/v1/missions/sample")
                 def history():
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
+                if digest:
+                    runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["replay"](
+                        directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"])
+                    return
                 if spare:
                     replay_spare(directory, home, env, sock, host, brief, profile)
                     return
@@ -402,9 +420,11 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "all"), default="all")
+    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "all"), default="all")
     options = parser.parse_args()
     if options.case in ("lifecycle", "all"):
         replay(options.directory)
     if options.case in ("spare", "all"):
         replay(options.directory, spare=True)
+    if options.case in ("digest", "all"):
+        replay(options.directory, digest=True)
