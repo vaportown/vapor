@@ -4198,6 +4198,7 @@ dependencies = [
  "vapor-events",
  "vapor-proto",
  "vapor-providers",
+ "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tui",
@@ -4394,6 +4395,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "vapor-events",
+ "vapor-kernel",
  "vapor-notify",
  "vapor-proto",
 ]

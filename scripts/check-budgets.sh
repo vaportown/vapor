@@ -122,7 +122,7 @@ rows = []
 failures = []
 ratchets = []
 
-known = {"linux", "macos", "linux-peers", "linux-static"}
+known = {"linux", "macos", "linux-peers", "linux-static", "linux-shadow"}
 for key, spec in budgets.items():
     runner = spec.get("runner", "linux")
     if runner not in known:

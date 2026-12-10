@@ -778,7 +778,14 @@ impl VaporStore {
                 return Err("Mission launch session ID already exists".into());
             }
             let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
-            super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;
+            super::write_task(
+                conn,
+                guard.fts5_enabled,
+                stamp,
+                task,
+                0,
+                guard.mission_shadow_host.as_deref(),
+            )?;
             conn.execute(
                 "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into()],

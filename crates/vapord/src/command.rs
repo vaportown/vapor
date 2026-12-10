@@ -450,6 +450,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     if let Err(err) = state.reconcile_event_log().await {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
+    let mission_shadow = crate::mission_shadow::start(&state)?;
     let retention = crate::events_v2::spawn_retention(state.clone());
     // The built-in delivery triggers exist before the evaluator's first pass.
     let notification_clock = state.start_notifications();
@@ -557,6 +558,9 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]
     embedding_index.abort();
+    if let Some(worker) = mission_shadow {
+        worker.abort();
+    }
     mission_supervisor.abort();
     landing_supervisor.abort();
     retention.abort();

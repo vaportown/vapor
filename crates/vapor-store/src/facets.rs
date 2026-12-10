@@ -578,7 +578,7 @@ fn rebuild_one(
     };
     let before = serde_json::to_string(&task.facets).map_err(|e| e.to_string())?;
     let stamp = reserve_stamp(conn, device, now_ms.min(9_999_999_999_999) * 10_000)?;
-    write_task_with(conn, fts_enabled, stamp, &task, 0, restamp)?;
+    write_task_with(conn, fts_enabled, stamp, &task, 0, restamp, None)?;
     let after = get_task_locked(conn, id)?.map(|t| t.facets);
     Ok(restamp
         || after.is_some_and(|bag| serde_json::to_string(&bag).ok().as_deref() != Some(&before)))

@@ -1,6 +1,10 @@
 # The mission actor
 
-Not used by the daemon yet. The crate `vapor-kernel` holds the rules of the mission actor without I/O, and its tests prove them; no binary links it. The store tables, the daemon's loop, and the routes that run it arrive in later changes.
+The daemon can keep a host-local mission for each session in shadow mode. The default is off. Set `VAPOR_KERNEL=shadow`, or write `{"kernel":"shadow"}` in `~/.config/vapor/kernel.json`, to enable bookkeeping at the next daemon start. Shadow mode runs child bookkeeping only. The effect executor and mission command routes described below are future slices.
+
+Run `vapor mission migrate --plan --implicit` to inspect local session membership before enabling the switch. It reports existing stays, v1 passes, sessions that need an implicit mission and dangling v1 references. Startup repair handles eligible records in batches of up to 500. The session record and its first mission stay commit together on new launches. A resumed session keeps its logical child and gets the next generation. The original stay retains its generation so late events cannot settle the continuation.
+
+`vapor doctor` reports missing membership in shadow mode. Existing v1 missions stay on their released path. The shadow tables remain local, outside the session facet bag, event log and sync outbox. Setting the switch to `off` stops shadow work at the next daemon start.
 
 A mission is one unit of work that Vapor runs for you: it starts sessions, watches them, reacts to what they do, and asks you when it cannot decide. The mission actor is the part that makes this survive a crash. Every reason for a mission to act is written down before anything acts on it, every action is written down before it touches anything, and every result is written down with what follows from it, so a daemon that stops at any point and starts again carries on without doing anything twice and without losing anything.
 
@@ -84,7 +88,7 @@ What is tested, and nothing more:
 - The timed test run uses four crash seeds that between them crash at every crash point, and one seed per timed rule. The release run, after the timed one, checks thousands of seeds, a crash at every boundary of three whole runs, every pinned rule, every other rule turned off over 300 seeds, and the traces.
 - Not yet reached by any simulated seed, so caught only by the kernel's scenarios: the prompt rules (`PromptIsASubject`, `PromptBlocksContinue`), `LogicalChild`, `GenerationFloor`, `NoRestartOnUnknown`, `ReportFence` (no wrapper of an older generation reports late), `DecideGrant` (every simulated mission holds the grant its handlers use), `MoveFailsPlanned` (masked by the executor's own re-check), and `HeldGrants` and `RecheckOnApply` (no self-change is simulated).
 
-Not simulated: a real store or executor, the daemon's loop, the rule interpreter, programs, and managers (a fixed handler stands in for all three), and imports beyond the revision raise they make. Admission is not sealed: any crate can call `Admission::for_admitting_code` and make the person's issuer. When it is sealed, the test that shows this becomes a compile-fail test, and the seal leaves a test path the simulation can use on every run.
+Not simulated: a real store or executor, the daemon's loop, the rule interpreter, programs, and managers (a fixed handler stands in for all three), and imports beyond the revision raise they make. A compile-fail test on `Admission` guards the production constructor. The simulator uses an admission fixture enabled by its build feature.
 
 The [mission lease model](../specs/README.md#6-one-running-host-for-a-kept-mission-missionclaimleasetla-missionclaimchaintla) checks that a kept mission runs unattended on one computer at a time under its stated clock and lease assumptions. A person's explicit “start now” overrides the wait.
 <!-- spec[verify claim.one-holder] -->

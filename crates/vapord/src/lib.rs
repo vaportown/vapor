@@ -15,6 +15,7 @@ pub mod events_v2;
 pub mod http;
 pub mod inbox;
 pub mod landing;
+mod mission_shadow;
 mod missions;
 mod routing_preview;
 mod shared_pass;

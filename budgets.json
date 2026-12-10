@@ -16,6 +16,41 @@
       "goal": 4,
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
+    "mission_backfill_10000_ms": {
+      "max": 1000,
+      "unit": "ms",
+      "goal": 750,
+      "runner": "linux-shadow",
+      "note": "Time for shadow repair to create local actors, children and stays for 10,000 existing local session records in a file-backed database. Initialization and read-only verification are outside the timer."
+    },
+    "mission_route_us_p95": {
+      "max": 60,
+      "unit": "us",
+      "goal": 40,
+      "runner": "linux-shadow",
+      "note": "For 200 shadow missions, the p95 cost per input event of inspecting a batch and persisting its cursor when no child entry applies. Best of three file-backed runs of 2,000 events."
+    },
+    "mission_deliver_us_p95": {
+      "max": 120,
+      "unit": "us",
+      "goal": 80,
+      "runner": "linux-shadow",
+      "note": "For 200 shadow missions, p95 time per event to admit matching pause and resume entries in bounded routing batches. Best of three file-backed runs of 2,000 events."
+    },
+    "mission_step_us_p95": {
+      "max": 400,
+      "unit": "us",
+      "goal": 250,
+      "runner": "linux-shadow",
+      "note": "P95 time to prepare and commit one shadow builtin child transition, conditional revision update and journal entry. Best of three file-backed runs of 2,000 steps."
+    },
+    "event_append_contended_us_p95": {
+      "max": 2500,
+      "unit": "us",
+      "goal": 800,
+      "runner": "linux-shadow",
+      "note": "P95 duration of one 2,000-event stream of SQLite inserts with the shadow router and stepper processing child transitions on a second file-backed connection. Best of three runs."
+    },
     "event_append_us_p95": {
       "max": 180,
       "unit": "us",

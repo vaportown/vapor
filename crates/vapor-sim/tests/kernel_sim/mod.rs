@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use vapor_kernel::decisions::{Ask, Asker, Choice, Decision, DecisionKind, DecisionState, Stage};
 use vapor_kernel::effects::{EffectState, Intent, Reason, Settle};
 use vapor_kernel::ids::{ChildRef, EffectKey, MissionId};
-use vapor_kernel::mailbox::{Accepted, Admission, Arrival, IssuerKind, Occurrence};
+use vapor_kernel::mailbox::{Accepted, Admission, Arrival, Occurrence};
 use vapor_kernel::step::{
     Committed, Handler, HandlerOutput, Handlers, NoHandlers, RecordOnly, Request, StepInput,
     commit, prepare,
@@ -646,7 +646,7 @@ fn command(
 fn kernel_admission_fixes_the_issuer_and_only_the_person_answers_for_the_person() {
     let (mut t, m, config) = one_mission();
     let id = person_only_question(&mut t, &m);
-    let admission = Admission::for_admitting_code();
+    let admission = Admission::for_simulation();
     let session = ChildRef::minted_session(
         &m,
         EffectKey {
@@ -731,19 +731,6 @@ fn kernel_admission_fixes_the_issuer_and_only_the_person_answers_for_the_person(
     );
 }
 
-/// What the admission seal, a later slice, must close: any crate can make the
-/// admitting code's capability and with it the person's issuer. The simulation does
-/// not do so to forge an entry (its checks compare every answer's path with the
-/// transaction that wrote it), but nothing in the type stops it. When admission is
-/// sealed this test stops compiling: it becomes a compile-fail test that calls the
-/// constructor from outside, and the seal leaves a test path (built by the harness,
-/// usable many times in one process) that the simulation uses on every run.
-#[test]
-fn kernel_admission_is_not_sealed_yet() {
-    let forged = Admission::for_admitting_code().person();
-    assert!(matches!(forged.kind(), IssuerKind::Person));
-}
-
 /// Depth 128 is serde_json's parse limit: the agent's text is parsed with it.
 fn nested(depth: usize) -> String {
     format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
@@ -758,7 +745,7 @@ fn kernel_deep_and_oversized_json_is_refused_not_a_crash() {
     let wide = Value::String("x".repeat(1 << 20));
 
     let (mut t, m, config) = one_mission();
-    let admission = Admission::for_admitting_code();
+    let admission = Admission::for_simulation();
     for (n, body) in [
         deep.clone(),
         wide.clone(),
