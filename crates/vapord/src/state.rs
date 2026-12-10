@@ -498,6 +498,23 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
+/// Whether `task` is a Claude session, launching or running, of conversation `id`: the
+/// one its client reported, or the one it was opened to resume.
+fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
+    let names = |facet: &str, field: &str| {
+        task.facets
+            .get(facet)
+            .and_then(|f| f.get(field))
+            .and_then(serde_json::Value::as_str)
+            == Some(id)
+    };
+    task.provider == ProviderKind::Claude
+        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+        && (names(vapor_proto::NATIVE_SESSION_FACET, "id")
+            || names(vapor_proto::RESUME_FACET, "id")
+            || names(vapor_proto::RESUME_FACET, "from"))
+}
+
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
 }
@@ -2726,10 +2743,18 @@ impl DaemonState {
     /// wrapper copies the conversation over when that is not the one it last ran on). The
     /// lost record then says which session took over. Asking again, or twice at once, for
     /// the same lost session returns the one session opened for it.
+    ///
+    /// An `id` that names no session but is a Claude conversation id opens that
+    /// conversation instead ([`Self::resume_conversation`]).
     pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        let Some(lost) = self.get_task(id) else {
-            return Ok(None);
-        };
+        match self.get_task(id) {
+            Some(lost) => self.resume_lost(lost).await.map(Some),
+            None if vapor_proto::is_conversation_id(id) => self.resume_conversation(id).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn resume_lost(&self, lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
         if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(DispatchError::BadRequest(
                 "resume this session on its owning host".into(),
@@ -2738,19 +2763,20 @@ impl DaemonState {
         let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
         let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
         if let Some(resumed) = self.get_task(&new_id) {
-            return self.settle_resumed(&lost, resumed).await.map(Some);
+            return self.settle_resumed(&lost, resumed).await;
         }
         // Settling the lost record moves its last change, so a request after that second
         // derives another id from it: find the session by the record it resumes.
         if let Some(resumed) = self.session_resumed_from(&lost.id) {
-            return self.settle_resumed(&lost, resumed).await.map(Some);
+            return self.settle_resumed(&lost, resumed).await;
         }
         let (Some(conversation), Some(account)) =
             (lost.resumable_conversation(), lost.conversation_account())
         else {
             return Err(DispatchError::BadRequest(
                 "only a Claude session lost to a crash or reboot, whose conversation Vapor \
-                 recorded, can be resumed here; open any other Claude conversation with \
+                 recorded, can be resumed by its session id; open any other Claude \
+                 conversation with `vapor sessions resume <conversation-id>`, or with \
                  `vapor claude --resume <conversation-id>` from its folder"
                     .into(),
             ));
@@ -2808,7 +2834,99 @@ impl DaemonState {
                 _ => return Err(err),
             },
         };
-        self.settle_resumed(&lost, resumed).await.map(Some)
+        self.settle_resumed(&lost, resumed).await
+    }
+
+    /// Opens a new session, in its own Rex pane, that resumes Claude conversation `id`
+    /// started outside Vapor: the newest copy any Claude profile keeps, in the folder its
+    /// transcript last recorded, on whichever Claude harness leases. `Ok(None)` when no
+    /// profile keeps it. A session lost while running the conversation is resumed as that
+    /// session, and one running it already is the answer, so asking again, or twice at
+    /// once, opens one session.
+    async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        let tasks = self.list_tasks();
+        if let Some(lost) = tasks
+            .iter()
+            .find(|t| t.resumable_conversation() == Some(id))
+        {
+            return self.resume_lost(lost.clone()).await.map(Some);
+        }
+        if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
+            return Ok(Some(open.clone()));
+        }
+        // A harness of another paired host keeps its profile on that machine.
+        let mut accounts = self.accounts().await;
+        accounts.retain(|a| a.host_id.as_ref().is_none_or(|h| h == self.host_id()));
+        let (home, conversation) = (self.effective_home_dir(), id.to_owned());
+        let now = Self::now_secs();
+        let found = crate::blocking::run(move || {
+            crate::untracked::locate(&home, &accounts, &conversation, now)
+        })
+        .await
+        .map_err(|e| DispatchError::Failed(format!("finding the conversation panicked: {e}")))?
+        .map_err(DispatchError::BadRequest)?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        // Requests for the same unchanged transcript derive the same id, so only one opens.
+        // A session that ran it under this id and ended leaves the id to a later one.
+        let mut new_id = format!("resume-{id}-{}", found.modified_secs);
+        if self
+            .get_task(&new_id)
+            .is_some_and(|t| !runs_conversation(&t, id))
+        {
+            new_id = format!("{new_id}-{now}");
+        }
+        let native = serde_json::json!({
+            "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
+        });
+        let resume = serde_json::json!({
+            "from": id, "id": id, "account_id": found.account.0,
+        });
+        let record: RecordKeyed = {
+            let (state, cwd) = (self.clone(), found.cwd.clone());
+            Arc::new(move |task: &TaskRecord| {
+                if task.cwd != cwd || task.provider != ProviderKind::Claude {
+                    return Err(format!(
+                        "the resumed session would open in {} on {}, not {cwd} on Claude",
+                        task.cwd,
+                        task.provider.as_str()
+                    ));
+                }
+                let db = state.vapor_store().map_err(|e| e.to_string())?;
+                if db.get_task(&task.id)?.is_some() {
+                    return Ok(false);
+                }
+                db.upsert_task(task)?;
+                Ok(true)
+            })
+        };
+        let keyed = Keyed {
+            id: new_id.clone(),
+            facets: [
+                (vapor_proto::RESUME_FACET.to_owned(), resume),
+                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
+            ]
+            .into(),
+            record,
+            fixed_route: true,
+        };
+        let short = id.split('-').next().unwrap_or(id);
+        let request = DispatchRequest {
+            prompt: format!("Resume Claude conversation {short}"),
+            project: None,
+            cwd: Some(found.cwd),
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        match self.dispatch_keyed(request, None, Some(&keyed)).await {
+            Ok(response) => Ok(Some(response.task)),
+            // Another request opened it first.
+            Err(err) => match self.get_task(&new_id) {
+                Some(resumed) if runs_conversation(&resumed, id) => Ok(Some(resumed)),
+                _ => Err(err),
+            },
+        }
     }
 
     /// The session opened to resume the conversation of the record `lost_id`, if any.

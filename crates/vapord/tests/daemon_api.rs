@@ -4525,6 +4525,97 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Writes a transcript of Claude conversation `id` that ran in `cwd` under `profile`,
+/// last written at `secs`.
+fn claude_transcript(profile: &std::path::Path, cwd: &str, id: &str, secs: u64) {
+    let path = vapor_providers::claude::conversation_path(profile, cwd, id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"sessionId\":\"{id}\"}}\n"),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("resume-untracked", &mock);
+    let project = dir.join("home").join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
+    // Two Claude harnesses keep a copy; the second wrote to it last.
+    for (name, secs) in [("a", 100), ("b", 200)] {
+        let profile = dir.join(name);
+        claude_transcript(&profile, cwd, conversation, secs);
+        let mut account = make_account(&format!("claude:{name}"), ProviderKind::Claude);
+        account.config_dir = Some(profile.to_string_lossy().into_owned());
+        state.upsert_account(account).await.unwrap();
+    }
+
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{conversation}/resume");
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let resumed = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
+        .unwrap()
+        .task;
+    assert_eq!(resumed.id, format!("resume-{conversation}-200"));
+    assert_eq!(resumed.provider, ProviderKind::Claude);
+    assert_eq!(resumed.cwd, cwd, "the folder its transcript recorded");
+    assert!(resumed.rex_block.is_some(), "it opened in its own pane");
+    assert!(
+        mock.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.cwd.as_deref() == Some(cwd)),
+        "the pane opened in the recorded folder"
+    );
+    assert_eq!(
+        resumed.facets[vapor_proto::RESUME_FACET],
+        serde_json::json!({"from": conversation, "id": conversation, "account_id": "claude:b"})
+    );
+    assert_eq!(
+        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
+        state.get_task(&resumed.id)
+    );
+
+    // Asking again answers with the session already open for it.
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
+    assert_eq!(again.task.id, resumed.id);
+    assert_eq!(
+        state
+            .list_tasks()
+            .iter()
+            .filter(|t| t.id.starts_with("resume-"))
+            .count(),
+        1
+    );
+
+    // A conversation no profile keeps is not found, and the answer says where Vapor looked.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/tasks/0f8e6c1a-9999-4222-8333-444455556666/resume",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(body.contains("every Claude harness"), "{body}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// With `routing.scoped` on, the daemon seeds the global definition from the files and
 /// places every dispatch where the daemon with the switch off places it, records which
 /// settings it read, follows an edited file with a new version, and announces the

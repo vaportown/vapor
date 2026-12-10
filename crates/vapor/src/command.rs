@@ -581,7 +581,8 @@ where
     })
 }
 
-/// `vapor sessions resume [<session-id>... | --all]`; with neither, list what can be resumed.
+/// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
+/// list what can be resumed.
 fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -593,7 +594,7 @@ where
             "--all" => all = true,
             flag if flag.starts_with('-') => {
                 return Err(format!(
-                    "unknown flag `{flag}` (usage: vapor sessions resume [<session-id>... | --all])"
+                    "unknown flag `{flag}` (usage: vapor sessions resume [<session-id>... | <conversation-id>... | --all])"
                 ));
             }
             _ => ids.push(arg),
@@ -1028,9 +1029,12 @@ USAGE:
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
-  vapor sessions resume [<session-id>... | --all]
+  vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
       stopped. With no argument, list the sessions that can be resumed.
+      A Claude conversation id opens a conversation started outside Vapor in its own Rex
+      pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
+      its transcript last recorded. Exit any client that runs it first.
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls

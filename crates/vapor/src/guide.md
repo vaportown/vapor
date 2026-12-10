@@ -38,6 +38,11 @@ A draft or a pull request labelled `hold` is watched and never merged. `vapor la
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host.
 
+## Resume a Claude conversation
+
+- `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
+- `vapor sessions resume <conversation-id>` opens a Claude conversation started outside Vapor, such as one run with `claude --resume`, in its own Rex pane under Vapor. Vapor takes the newest copy from the profile of any Claude harness or from `~/.claude`, and opens it in the folder its transcript last recorded. Exit any client that runs the conversation first. Run it only when the person asks, because it starts a session on one of their harnesses.
+
 ## Trails and fuel
 
 A trail is the record of a session across every harness it ran on. Fuel is the cost of that work in one unit: 1 fuel is $0.01 at the provider's standard API prices. Vapor Trail records trails on this computer and keeps metadata only, never prompt text, unless the person asks for text.

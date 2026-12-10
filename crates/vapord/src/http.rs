@@ -793,6 +793,13 @@ async fn resume_task(
 ) -> Result<Json<vapor_proto::ResumeTaskResponse>, (StatusCode, String)> {
     match state.resume_task(&id).await {
         Ok(Some(task)) => Ok(Json(vapor_proto::ResumeTaskResponse { task })),
+        Ok(None) if vapor_proto::is_conversation_id(&id) => Err((
+            StatusCode::NOT_FOUND,
+            format!(
+                "no session or Claude conversation '{id}' was found: Vapor looked in the \
+                 profile of every Claude harness and in ~/.claude"
+            ),
+        )),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         Err(DispatchError::BadRequest(msg)) => Err((StatusCode::CONFLICT, msg)),
         Err(DispatchError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
