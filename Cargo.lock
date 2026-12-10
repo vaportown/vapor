@@ -4350,6 +4350,7 @@ name = "vapor-runtime"
 version = "0.7.10"
 dependencies = [
  "vapor",
+ "vapor-os",
  "vapord",
 ]
 

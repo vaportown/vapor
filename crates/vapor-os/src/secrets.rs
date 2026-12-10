@@ -20,6 +20,8 @@
 //!   before it asks the operating system anything.
 //! - [`read_hidden`] and [`read_stdin`] read a value the person types or pipes, without
 //!   echo and without a buffer this module does not zero.
+//! - [`protect_process`] keeps a process that holds secrets out of core dumps and away
+//!   from debuggers, where the platform allows it.
 //!
 //! Platform stores: the file store (one `0600` file per item in a
 //! `0700` folder) on Linux. The macOS keychain item, the Linux Secret Service, and the
@@ -27,6 +29,7 @@
 //! answers [`io::ErrorKind::Unsupported`].
 
 mod file;
+mod harden;
 #[cfg(any(test, feature = "test-store"))]
 mod memory;
 mod prompt;
@@ -38,7 +41,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 pub use zeroize::{Zeroize, Zeroizing};
 
-pub use prompt::{read_hidden, read_stdin};
+pub use harden::{Protection, protect_process};
+pub use prompt::{has_terminal, read_hidden, read_stdin};
 
 /// Whether this build is a test build: one where [`open_for_daemon`] returns only the
 /// in-memory store and a platform store cannot be opened.
@@ -112,16 +116,22 @@ impl SecretBytes {
     }
 
     /// Whether both hold the same bytes. Compares every byte whatever the first
-    /// difference; only the lengths are compared first.
+    /// difference, but the lengths first: for two entries the same person typed, not
+    /// for checking a guess against a stored secret (use [`Self::same_under`]).
     pub fn same_as(&self, other: &SecretBytes) -> bool {
         if self.0.len() != other.0.len() {
             return false;
         }
-        let mut diff = 0u8;
-        for (a, b) in self.0.iter().zip(other.0.iter()) {
-            diff |= a ^ b;
-        }
-        std::hint::black_box(diff) == 0
+        same_bytes(&self.0, &other.0)
+    }
+
+    /// Whether both hold the same bytes, decided by comparing their HMAC-SHA-256 under
+    /// `key` in constant time: two digests of fixed length, so neither the time taken
+    /// nor the answer's path depends on where the bytes differ or on their lengths.
+    pub fn same_under(&self, other: &SecretBytes, key: &SecretBytes) -> bool {
+        let mine = Zeroizing::new(hmac_sha256(key.expose(), &self.0));
+        let theirs = Zeroizing::new(hmac_sha256(key.expose(), &other.0));
+        same_bytes(&mine[..], &theirs[..])
     }
 
     /// The first 8 hex digits of HMAC-SHA-256 over these bytes under `key`: a keyed
@@ -133,6 +143,15 @@ impl SecretBytes {
             .map(|b| format!("{b:02x}"))
             .collect()
     }
+}
+
+/// Compares two slices of equal length without stopping at the first difference.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 /// HMAC-SHA-256 (RFC 2104), with every keyed buffer zeroed when dropped.
@@ -332,6 +351,16 @@ mod tests {
     }
 
     #[test]
+    fn same_under_compares_keyed_digests() {
+        let key = SecretBytes::copy_of(&[7u8; 32]);
+        let a = SecretBytes::copy_of(b"abcdefghijkl");
+        assert!(a.same_under(&SecretBytes::copy_of(b"abcdefghijkl"), &key));
+        assert!(!a.same_under(&SecretBytes::copy_of(b"abcdefghijkm"), &key));
+        assert!(!a.same_under(&SecretBytes::copy_of(b"abcdefghijk"), &key));
+        assert!(!a.same_under(&SecretBytes::copy_of(b""), &key));
+    }
+
+    #[test]
     fn the_fingerprint_is_keyed_and_short() {
         let value = SecretBytes::copy_of(b"vcanary_0123456789abcdef");
         let one = SecretBytes::copy_of(&[1u8; 32]);
@@ -414,18 +443,22 @@ mod tests {
         let mut files = Vec::new();
         rust_files(&root.join("crates"), &mut files);
         assert!(files.len() > 50, "the scan found the workspace's sources");
-        let mut named = Vec::new();
-        for path in files {
+        let check = |path: &std::path::PathBuf| {
+            let mut named = Vec::new();
             let rel = path
                 .strip_prefix(&root)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let text = std::fs::read_to_string(path).unwrap_or_default();
             let inside = rel.starts_with("crates/vapor-os/src/secrets");
             let secret = concat!("Secret", "Bytes");
             if text.contains(secret) && !MAY_NAME_SECRET_BYTES.iter().any(|p| rel.starts_with(p)) {
                 named.push(format!("{rel} names {secret}"));
+            }
+            if text.contains(concat!("secrets::", "*")) || text.contains(concat!("secrets::{", "*"))
+            {
+                named.push(format!("{rel} imports the secrets module whole"));
             }
             if text.contains(concat!("open_for", "_daemon"))
                 && !inside
@@ -442,7 +475,79 @@ mod tests {
                     named.push(format!("{rel} names {constructor}"));
                 }
             }
-        }
+            named
+        };
+        // The sources are read on a few threads, to keep this test well inside the
+        // timed run.
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+        let chunk = files.len().div_ceil(threads);
+        let named: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| scope.spawn(move || part.iter().flat_map(check).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
         assert!(named.is_empty(), "{named:#?}");
+    }
+
+    /// The text of one `[section]` of a manifest, up to the next section.
+    fn section<'a>(manifest: &'a str, name: &str) -> &'a str {
+        let header = format!("[{name}]");
+        let Some(start) = manifest.lines().position(|l| l.trim() == header) else {
+            return "";
+        };
+        let lines: Vec<&str> = manifest.lines().collect();
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with('['))
+            .map_or(lines.len(), |i| start + 1 + i);
+        let from = lines[..=start].iter().map(|l| l.len() + 1).sum::<usize>();
+        let to = lines[..end].iter().map(|l| l.len() + 1).sum::<usize>();
+        &manifest[from.min(manifest.len())..to.min(manifest.len())]
+    }
+
+    /// The scan rule for test builds: every crate that builds the daemon names the
+    /// test store in its dev-dependencies, so `cargo test -p <that crate>` builds the
+    /// daemon with only the in-memory store, as a workspace test build does.
+    #[test]
+    fn every_crate_that_builds_the_daemon_tests_with_the_test_store() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut missing = Vec::new();
+        let mut builders = 0;
+        for entry in std::fs::read_dir(root.join("crates")).unwrap().flatten() {
+            let Ok(manifest) = std::fs::read_to_string(entry.path().join("Cargo.toml")) else {
+                continue;
+            };
+            let crate_name = entry.file_name().to_string_lossy().into_owned();
+            let builds_daemon = crate_name == "vapord"
+                || ["dependencies", "build-dependencies"].iter().any(|s| {
+                    section(&manifest, s)
+                        .lines()
+                        .any(|l| l.trim_start().starts_with("vapord "))
+                });
+            if !builds_daemon {
+                continue;
+            }
+            builders += 1;
+            let dev = section(&manifest, "dev-dependencies");
+            let covered = dev
+                .lines()
+                .any(|l| l.trim_start().starts_with("vapor-os ") && l.contains("\"test-store\""));
+            if !covered {
+                missing.push(crate_name);
+            }
+        }
+        assert!(
+            builders >= 2,
+            "the scan found the daemon and a crate that builds it"
+        );
+        assert!(
+            missing.is_empty(),
+            "add vapor-os with the test-store feature to the dev-dependencies of {missing:?}"
+        );
     }
 }

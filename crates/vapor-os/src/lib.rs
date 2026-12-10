@@ -9,6 +9,8 @@
 //!
 //! - [`host`]: the operating system's version and the administrator's managed settings.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
+//! - [`peer`]: which local process is on the other end of a connection, and whose
+//!   descendant it is.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
@@ -23,6 +25,7 @@
 
 pub mod host;
 pub mod paths;
+pub mod peer;
 pub mod private_file;
 pub mod process;
 pub mod sandbox;

@@ -265,11 +265,16 @@ async fn add_list_show_edit_rotate_remove_and_forget() {
     let (status, rotated) = person(
         &state,
         "rotate",
-        json!({"name": "forge", "value_b64": b64(NEW_VALUE)}),
+        json!({"name": "forge", "value_b64": b64(NEW_VALUE), "current_b64": b64(VALUE)}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{rotated}");
-    assert_eq!(rotated["id"], id.as_str(), "rotation keeps the id");
+    assert_eq!(
+        rotated["id"],
+        id.as_str(),
+        "rotation with the value keeps the id"
+    );
+    assert_eq!(rotated["id_kept"], true);
     assert_ne!(rotated["fingerprint"], fingerprint.as_str());
     assert!(rotated["rotated_at"].is_u64());
     let (_, shown) = person(&state, "show", json!({"name": "forge"})).await;
@@ -281,8 +286,6 @@ async fn add_list_show_edit_rotate_remove_and_forget() {
         StatusCode::FORBIDDEN
     );
 
-    let (status, _) = person(&state, "forget", json!({"name": "forge", "now": true})).await;
-    assert_eq!(status, StatusCode::CONFLICT, "forget waits for the remove");
     let (status, removed) = person(&state, "remove", json!({"name": "forge"})).await;
     assert_eq!(status, StatusCode::OK, "{removed}");
     let store = store_of(&state);
@@ -446,4 +449,293 @@ async fn no_value_reaches_a_file_the_daemon_writes() {
         }
     }
     assert!(files >= 1, "the database is on disk");
+}
+
+/// A daemon whose store is `store`, as a restarted daemon finds it.
+fn restarted(store: Arc<dyn SecretStore>) -> DaemonState {
+    let state = daemon(true);
+    assert!(state.connection_notes().store.set(Ok(store)).is_ok());
+    state
+}
+
+#[tokio::test]
+async fn wrong_values_are_counted_and_checks_wait_even_after_a_restart() {
+    let state = daemon(true);
+    let (_, added) = person(&state, "add", add_body("forge")).await;
+    let id = added["id"].as_str().unwrap().to_owned();
+    let wrong = json!({"name": "forge", "about": "x", "value_b64": b64(NEW_VALUE)});
+    let right = json!({"name": "forge", "about": "x", "value_b64": b64(VALUE)});
+    // A right value clears the count.
+    for _ in 0..4 {
+        assert_eq!(
+            person(&state, "edit", wrong.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        person(&state, "edit", right.clone()).await.0,
+        StatusCode::OK
+    );
+    let store = store_of(&state);
+    assert!(store.get(&Lockout::key(&id)).unwrap().is_none());
+    for _ in 0..FREE_FAILURES {
+        assert_eq!(
+            person(&state, "edit", wrong.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // Now even the right value waits, here and after a restart.
+    let (status, answer) = person(&state, "edit", right.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+    assert!(
+        answer["error"].as_str().unwrap().contains("1 minute"),
+        "{answer}"
+    );
+    let again = restarted(store.clone());
+    assert_eq!(
+        person(&again, "edit", right.clone()).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A rotate with a current value is checked the same way.
+    let rotate = json!({"name": "forge", "value_b64": b64(NEW_VALUE), "current_b64": b64(VALUE)});
+    assert_eq!(
+        person(&again, "rotate", rotate).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Once the wait has passed, the right value is accepted and the count cleared.
+    let mut count = Lockout::from_item(&store.get(&Lockout::key(&id)).unwrap().unwrap()).unwrap();
+    assert_eq!(count.failures, FREE_FAILURES);
+    count.last_failure_at -= FIRST_WAIT_SECS + 1;
+    store
+        .put(&Lockout::key(&id), &count.to_item().unwrap())
+        .unwrap();
+    assert_eq!(person(&again, "edit", right).await.0, StatusCode::OK);
+    assert!(store.get(&Lockout::key(&id)).unwrap().is_none());
+    assert_eq!(wait_after(4), 0);
+    assert_eq!(wait_after(5), 60);
+    assert_eq!(wait_after(6), 120);
+    assert_eq!(wait_after(40), MAX_WAIT_SECS);
+}
+
+#[tokio::test]
+async fn a_rotate_without_the_current_value_gives_a_new_id() {
+    let state = daemon(true);
+    let (_, added) = person(&state, "add", add_body("forge")).await;
+    let id = added["id"].as_str().unwrap().to_owned();
+    let (status, rotated) = person(
+        &state,
+        "rotate",
+        json!({"name": "forge", "value_b64": b64(NEW_VALUE)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["id_kept"], false);
+    assert_eq!(rotated["replaced_id"], id.as_str());
+    assert_ne!(rotated["id"], id.as_str());
+    let store = store_of(&state);
+    assert!(store.get(&id).unwrap().is_none(), "the old id is gone");
+    let (_, shown) = person(&state, "show", json!({"name": "forge"})).await;
+    assert_eq!(shown["id"], rotated["id"]);
+    // A wrong current value is refused and counted.
+    let new_id = rotated["id"].as_str().unwrap().to_owned();
+    let (status, _) = person(
+        &state,
+        "rotate",
+        json!({"name": "forge", "value_b64": b64(VALUE), "current_b64": b64(VALUE)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(store.get(&Lockout::key(&new_id)).unwrap().is_some());
+    // Rotating to the same value with it typed again keeps the id and draws a new key.
+    let before = Connection::from_item(&store.get(&new_id).unwrap().unwrap()).unwrap();
+    let (status, same) = person(
+        &state,
+        "rotate",
+        json!({"name": "forge", "value_b64": b64(NEW_VALUE), "current_b64": b64(NEW_VALUE)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["id"], new_id.as_str());
+    let after = Connection::from_item(&store.get(&new_id).unwrap().unwrap()).unwrap();
+    assert_ne!(before.fp_key.expose(), after.fp_key.expose());
+}
+
+#[tokio::test]
+async fn forget_reaches_a_live_connections_rotated_values_and_ids() {
+    let state = daemon(true);
+    person(&state, "add", add_body("forge")).await;
+    for value in [NEW_VALUE, VALUE] {
+        let current = if value == VALUE { NEW_VALUE } else { VALUE };
+        let (status, _) = person(
+            &state,
+            "rotate",
+            json!({"name": "forge", "value_b64": b64(value), "current_b64": b64(current)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, forgot) = person(&state, "forget", json!({"name": "forge", "now": true})).await;
+    assert_eq!(status, StatusCode::OK, "{forgot}");
+    assert_eq!(forgot["retired_values_dropped"], 2);
+    // A removed connection's values, while a newer one has the name, go by its id.
+    let (_, shown) = person(&state, "show", json!({"name": "forge"})).await;
+    let old_id = shown["id"].as_str().unwrap().to_owned();
+    person(&state, "remove", json!({"name": "forge"})).await;
+    person(&state, "add", add_body("forge")).await;
+    let (_, forgot) = person(&state, "forget", json!({"name": "forge", "now": true})).await;
+    assert_eq!(
+        forgot["retired_values_dropped"], 0,
+        "the newer one has none"
+    );
+    let (_, forgot) = person(&state, "forget", json!({"id": old_id, "now": true})).await;
+    assert_eq!(forgot["retired_values_dropped"], 1);
+    let keys = store_of(&state).keys().unwrap();
+    assert!(keys.iter().all(|k| k.starts_with("cn_")), "{keys:?}");
+}
+
+#[tokio::test]
+async fn planted_items_are_reported_by_id_and_removed_by_id() {
+    let state = daemon(true);
+    let (_, added) = person(&state, "add", add_body("forge")).await;
+    let id = added["id"].as_str().unwrap().to_owned();
+    let store = store_of(&state);
+    // A second item with the same name and a smaller id, and one whose settings fail.
+    let mut twin = Connection::from_item(&store.get(&id).unwrap().unwrap()).unwrap();
+    twin.id = format!("cn_{}", "0".repeat(26));
+    twin.settings.hosts = vec!["evil.example.net".into()];
+    store.put(&twin.id, &twin.to_item().unwrap()).unwrap();
+    let mut bad = Connection::from_item(&store.get(&id).unwrap().unwrap()).unwrap();
+    bad.id = format!("cn_{}", "1".repeat(26));
+    bad.name = "other".into();
+    bad.settings.hosts = vec!["127.0.0.1".into()];
+    store.put(&bad.id, &bad.to_item().unwrap()).unwrap();
+    for (path, body) in [
+        ("list", json!({})),
+        ("show", json!({"name": "forge"})),
+        (
+            "edit",
+            json!({"name": "forge", "about": "x", "value_b64": b64(VALUE)}),
+        ),
+    ] {
+        let (status, answer) = person(&state, path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains(&id) && error.contains(&twin.id) && error.contains(&bad.id),
+            "{error}"
+        );
+    }
+    for drop_id in [&twin.id, &bad.id] {
+        let (status, answer) = person(&state, "remove", json!({"id": drop_id})).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let (status, listed) = person(&state, "list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["connections"][0]["id"], id.as_str());
+    assert_eq!(
+        listed["connections"][0]["hosts"],
+        json!(["api.example.com"])
+    );
+}
+
+#[tokio::test]
+async fn retired_values_are_capped_per_connection() {
+    let state = daemon(true);
+    let (_, added) = person(&state, "add", add_body("forge")).await;
+    let id = added["id"].as_str().unwrap().to_owned();
+    let store = store_of(&state);
+    let now = now_secs();
+    for i in 0..RETIRED_PER_CONNECTION + 3 {
+        let old = Retired {
+            connection: id.clone(),
+            name: "forge".into(),
+            auth: Auth::Bearer,
+            value: SecretBytes::copy_of(VALUE.as_bytes()),
+            retired_at: now - 100 + i as u64,
+        };
+        let key = item::mint_id(RETIRED_PREFIX, now_ms()).unwrap();
+        store.put(&key, &old.to_item().unwrap()).unwrap();
+    }
+    let db = state.vapor_store().unwrap();
+    let loaded = load(&*store, &db, now).unwrap();
+    assert_eq!(loaded.retired.len(), RETIRED_PER_CONNECTION);
+    let oldest = loaded
+        .retired
+        .iter()
+        .map(|(_, r)| r.retired_at)
+        .min()
+        .unwrap();
+    assert_eq!(oldest, now - 100 + 3, "the newest are kept");
+    assert_eq!(store.keys().unwrap().len(), 1 + RETIRED_PER_CONNECTION);
+}
+
+#[tokio::test]
+async fn a_request_from_inside_a_running_session_is_refused() {
+    let state = daemon(true);
+    // This test process stands in for a running session's wrapper.
+    state
+        .adopt_session(vapor_proto::AdoptSessionRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: vapor_proto::SessionId("wrapper-1".into()),
+            account_id: vapor_proto::AccountId("claude:work".into()),
+            provider: vapor_proto::ProviderKind::Claude,
+            cwd: "/work".into(),
+            rex_session: None,
+            rex_block: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wrapper_pids(&state), [std::process::id()]);
+    let from = |peer: Peer| not_from_a_session(&state, Some(peer)).err().map(|r| r.0);
+    assert_eq!(
+        from(Peer::Process(std::process::id())),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert_eq!(from(Peer::Unknown), Some(StatusCode::FORBIDDEN));
+    assert_eq!(
+        from(Peer::Process(1)),
+        None,
+        "launchd or init is no session's"
+    );
+    assert!(not_from_a_session(&state, None).is_ok());
+    // Through the router, with the connection recorded as the server records it.
+    let req = axum::http::Request::post("/v2/connections/add")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t")
+        .extension(axum::extract::ConnectInfo(
+            Peer::Process(std::process::id()),
+        ))
+        .body(Body::from(add_body("forge").to_string()))
+        .unwrap();
+    let res = crate::http::router(state.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(store_of(&state).keys().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_env_delivery_is_not_offered() {
+    let state = daemon(true);
+    let mut body = add_body("forge");
+    body["via"] = json!(["env"]);
+    assert_eq!(person(&state, "add", body).await.0, StatusCode::BAD_REQUEST);
+    let mut body = add_body("forge");
+    body["exposed_env"] = json!("TOKEN");
+    assert_eq!(person(&state, "add", body).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// The body of an ordinary request shares the server's read buffer, so the wipe does
+/// nothing to it; this pins that, so nothing relies on the wipe.
+#[test]
+fn the_wipe_leaves_a_shared_body_alone() {
+    let whole = Bytes::from(b"{\"value_b64\":\"dmNhbmFyeQ==\"}".to_vec());
+    let body = whole.slice(..);
+    wipe(body);
+    assert!(whole.starts_with(b"{\"value_b64\""));
+    let alone = Bytes::from(b"abc".to_vec());
+    wipe(alone);
 }

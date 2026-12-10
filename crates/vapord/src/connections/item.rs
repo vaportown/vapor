@@ -9,6 +9,16 @@
 //! Values travel as standard base64 inside the item and in request bodies. Base64
 //! needs no JSON escaping, so the parser hands back a slice of the buffer it was given
 //! instead of building an unescaped copy of its own that nothing would zero.
+//!
+//! Hosts are exact DNS names. There are no wildcard entries, so no public-suffix list
+//! is consulted here: an exact entry that is itself a public suffix is accepted. The
+//! version that adds wildcard entries brings the public-suffix list with them, and
+//! every version that delivers a value checks the item's hosts again at the moment of
+//! use, rather than trusting what was accepted when the item was written.
+//!
+//! An item read back is checked as one being written is: its name, its id, and its
+//! settings. One that fails, or two live items with one name, are reported to the
+//! person by id and used for nothing until one is removed by its id.
 
 use serde::{Deserialize, Serialize};
 use vapor_os::secrets::{SecretBytes, Zeroizing};
@@ -20,9 +30,14 @@ pub(crate) const FORMAT: u32 = 1;
 pub(crate) const LIVE_PREFIX: &str = "cn_";
 /// Store keys of retired values (rotated away or removed) start with this.
 pub(crate) const RETIRED_PREFIX: &str = "rt_";
+/// Store keys of a connection's count of wrong values typed start with this, and end
+/// with the connection's id.
+pub(crate) const LOCK_PREFIX: &str = "lk_";
 /// How long a retired value is kept, so the redaction a later version adds can still
 /// find old echoes of it.
 pub(crate) const RETIRED_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
+/// The most retired values kept per connection: the newest ones.
+pub(crate) const RETIRED_PER_CONNECTION: usize = 20;
 
 pub(crate) const MIN_VALUE_BYTES: usize = 12;
 pub(crate) const MAX_VALUE_BYTES: usize = 8 * 1024;
@@ -83,7 +98,6 @@ pub(crate) struct Settings {
     pub via: Vec<String>,
     pub sensitive: bool,
     pub private: bool,
-    pub exposed_env: Option<String>,
     pub daily_cap: Option<u32>,
     pub unsafe_get: Vec<String>,
 }
@@ -233,6 +247,28 @@ impl Connection {
         })
     }
 
+    /// Checks an item read back as one being written is checked. The refusal names
+    /// what failed, never a value.
+    pub(crate) fn check_read(&self) -> Result<(), String> {
+        let id_ok = self
+            .id
+            .strip_prefix(LIVE_PREFIX)
+            .is_some_and(|ulid| ulid.len() == 26 && vapor_os::secrets::valid_key(&self.id));
+        if !id_ok {
+            return Err("its id is not a connection id".into());
+        }
+        check_name(&self.name)?;
+        let mut checked = self.settings.clone();
+        check_settings(&mut checked)?;
+        if checked != self.settings {
+            return Err("its settings are not in the form this build writes".into());
+        }
+        if self.fp_key.len() != FP_KEY_BYTES {
+            return Err("its fingerprint key is not the size this build writes".into());
+        }
+        check_value(&self.value)
+    }
+
     /// A fresh key for the fingerprint.
     pub(crate) fn new_fp_key() -> Result<SecretBytes, String> {
         SecretBytes::random(FP_KEY_BYTES).map_err(|_| "the system's random source failed".into())
@@ -287,6 +323,30 @@ impl Retired {
             value,
             retired_at: doc.retired_at,
         })
+    }
+}
+
+/// How many wrong values were typed for one connection, and when the last was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lockout {
+    pub connection: String,
+    pub failures: u32,
+    pub last_failure_at: u64,
+}
+
+impl Lockout {
+    pub(crate) fn key(connection: &str) -> String {
+        format!("{LOCK_PREFIX}{connection}")
+    }
+
+    pub(crate) fn to_item(&self) -> Result<SecretBytes, String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "the count could not be written")?;
+        Ok(SecretBytes::copy_of(&bytes))
+    }
+
+    pub(crate) fn from_item(item: &SecretBytes) -> Result<Self, String> {
+        serde_json::from_slice(item.expose())
+            .map_err(|_| "a count of wrong values is not readable".into())
     }
 }
 
@@ -380,7 +440,7 @@ pub(crate) fn normalise_host(entry: &str) -> Result<String, String> {
             "{host}: IP addresses are not accepted; name the host"
         ));
     }
-    if labels.last() == Some(&"localhost") {
+    if labels.last() == Some(&"localhost") || host == "localhost.localdomain" {
         return Err(format!("{host}: local names are not accepted"));
     }
     Ok(host)
@@ -426,6 +486,11 @@ fn refused_header(lower: &str) -> bool {
         "content-length",
         "proxy-connection",
         "trailer",
+        "x-forwarded",
+        "x-real-ip",
+        "x-original-host",
+        "x-host",
+        "true-client-ip",
     ];
     REFUSED.contains(&lower) || lower.starts_with("x-forwarded-")
 }
@@ -477,11 +542,12 @@ fn check_auth(auth: &Auth) -> Result<(), String> {
     }
 }
 
-const DELIVERIES: &[&str] = &["request", "helper:git", "env"];
+/// How a later version may hand the value on. None of them hands the value itself to a
+/// session.
+const DELIVERIES: &[&str] = &["request", "helper:git"];
 
-/// Checks and normalises settings for an add or an edit. `confirm_exposed` is the
-/// person's second confirmation of the `env` delivery.
-pub(crate) fn check_settings(settings: &mut Settings, confirm_exposed: bool) -> Result<(), String> {
+/// Checks and normalises settings for an add or an edit.
+pub(crate) fn check_settings(settings: &mut Settings) -> Result<(), String> {
     if settings.about.chars().count() > MAX_ABOUT_CHARS
         || settings.about.chars().any(char::is_control)
     {
@@ -516,44 +582,26 @@ pub(crate) fn check_settings(settings: &mut Settings, confirm_exposed: bool) -> 
             return Err(format!("{} cannot be sent by a session", printable(name)));
         }
     }
+    let mut seen: Vec<String> = Vec::with_capacity(settings.extra_headers.len());
+    settings.extra_headers.retain(|name| {
+        let lower = name.to_ascii_lowercase();
+        let first = !seen.contains(&lower);
+        seen.push(lower);
+        first
+    });
     if settings.via.is_empty() {
         settings.via.push("request".into());
     }
     for via in &settings.via {
         if !DELIVERIES.contains(&via.as_str()) {
             return Err(format!(
-                "{} is not a delivery: use request, helper:git, or env",
+                "{} is not a delivery: use request or helper:git",
                 printable(via)
             ));
         }
     }
     settings.via.sort();
     settings.via.dedup();
-    let env = settings.via.iter().any(|v| v == "env");
-    match (&settings.exposed_env, env) {
-        (Some(name), true) => {
-            let ok = (1..=64).contains(&name.len())
-                && !name.as_bytes()[0].is_ascii_digit()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-            if !ok {
-                return Err(
-                    "the exposed variable's name is 1 to 64 uppercase letters, digits, and '_'"
-                        .into(),
-                );
-            }
-            if !confirm_exposed {
-                return Err(
-                    "the env delivery lets the session read the value; confirm it a second time"
-                        .into(),
-                );
-            }
-        }
-        (None, true) => return Err("the env delivery needs the variable's name".into()),
-        (Some(_), false) => return Err("an exposed variable needs the env delivery".into()),
-        (None, false) => {}
-    }
     if settings
         .daily_cap
         .is_some_and(|cap| cap == 0 || cap > 1_000_000)
@@ -591,7 +639,6 @@ mod tests {
             via: Vec::new(),
             sensitive: false,
             private: false,
-            exposed_env: None,
             daily_cap: None,
             unsafe_get: Vec::new(),
         }
@@ -602,7 +649,7 @@ mod tests {
     #[test]
     fn an_item_round_trips_and_debug_redacts() {
         let mut s = settings();
-        check_settings(&mut s, false).unwrap();
+        check_settings(&mut s).unwrap();
         assert_eq!(s.hosts, ["api.example.com"]);
         assert_eq!(s.via, ["request"]);
         let conn = Connection {
@@ -684,6 +731,7 @@ mod tests {
             "*.example.com",
             "localhost",
             "x.localhost",
+            "localhost.localdomain",
             "127.0.0.1",
             "[::1]",
             "com",
@@ -698,10 +746,10 @@ mod tests {
 
     #[test]
     fn settings_refuse_what_could_reroute_a_credential() {
-        let refuse = |edit: &dyn Fn(&mut Settings), confirm: bool| {
+        let refuse = |edit: &dyn Fn(&mut Settings)| {
             let mut s = settings();
             edit(&mut s);
-            check_settings(&mut s, confirm).unwrap_err()
+            check_settings(&mut s).unwrap_err()
         };
         for header in [
             "Host",
@@ -710,71 +758,53 @@ mod tests {
             "Cookie",
             "Range",
             "Transfer-Encoding",
+            "X-Real-IP",
+            "X-Forwarded",
+            "True-Client-IP",
+            "X-Original-Host",
             "bad name",
         ] {
             let h = header.to_owned();
-            refuse(
-                &move |s: &mut Settings| s.extra_headers = vec![h.clone()],
-                false,
-            );
+            refuse(&move |s: &mut Settings| s.extra_headers = vec![h.clone()]);
         }
-        refuse(
-            &|s| {
-                s.auth = Auth::Header {
-                    name: "X-Api-Key".into(),
-                    prefix: None,
-                };
-                s.extra_headers = vec!["x-api-key".into()];
-            },
-            false,
-        );
-        refuse(
-            &|s| {
-                s.auth = Auth::Header {
-                    name: "Host".into(),
-                    prefix: None,
-                }
-            },
-            false,
-        );
-        refuse(&|s| s.auth = Auth::Basic { user: "a:b".into() }, false);
-        refuse(
-            &|s| {
-                s.auth = Auth::Query {
-                    param: "a b".into(),
-                }
-            },
-            false,
-        );
-        refuse(&|s| s.hosts.clear(), false);
-        refuse(
-            &|s| s.hosts = (0..17).map(|i| format!("h{i}.example.com")).collect(),
-            false,
-        );
-        refuse(&|s| s.port = 0, false);
-        refuse(&|s| s.via = vec!["ssh".into()], false);
-        refuse(&|s| s.via = vec!["env".into()], true);
-        refuse(
-            &|s| {
-                s.via = vec!["env".into()];
-                s.exposed_env = Some("TOKEN".into());
-            },
-            false,
-        );
-        refuse(&|s| s.exposed_env = Some("TOKEN".into()), true);
-        refuse(&|s| s.daily_cap = Some(0), false);
-        refuse(&|s| s.unsafe_get = vec!["other.example.com".into()], false);
-        refuse(&|s| s.about = "two\nlines".into(), false);
+        refuse(&|s| {
+            s.auth = Auth::Header {
+                name: "X-Api-Key".into(),
+                prefix: None,
+            };
+            s.extra_headers = vec!["x-api-key".into()];
+        });
+        refuse(&|s| {
+            s.auth = Auth::Header {
+                name: "Host".into(),
+                prefix: None,
+            }
+        });
+        refuse(&|s| s.auth = Auth::Basic { user: "a:b".into() });
+        refuse(&|s| {
+            s.auth = Auth::Query {
+                param: "a b".into(),
+            }
+        });
+        refuse(&|s| s.hosts.clear());
+        refuse(&|s| s.hosts = (0..17).map(|i| format!("h{i}.example.com")).collect());
+        refuse(&|s| s.port = 0);
+        refuse(&|s| s.via = vec!["ssh".into()]);
+        refuse(&|s| s.via = vec!["env".into()]);
+        refuse(&|s| s.daily_cap = Some(0));
+        refuse(&|s| s.unsafe_get = vec!["other.example.com".into()]);
+        refuse(&|s| s.about = "two\nlines".into());
 
         let mut s = settings();
         s.auth = Auth::Header {
             name: "Authorization".into(),
             prefix: Some("token ".into()),
         };
-        s.via = vec!["env".into(), "request".into(), "request".into()];
-        s.exposed_env = Some("FORGE_TOKEN".into());
+        s.via = vec!["request".into(), "helper:git".into(), "request".into()];
+        s.extra_headers = vec!["X-Api-Version".into(), "x-api-version".into()];
         s.unsafe_get = vec!["api.example.com".into()];
-        check_settings(&mut s, true).unwrap();
-        assert_eq!(s.via, ["env", "request"]);
+        check_settings(&mut s).unwrap();
+        assert_eq!(s.via, ["helper:git", "request"]);
+        assert_eq!(s.extra_headers, ["X-Api-Version"], "repeats are dropped");
     }
 }

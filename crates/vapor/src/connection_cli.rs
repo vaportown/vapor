@@ -3,7 +3,10 @@
 
 //! `vapor connection`: register credentials with this computer's daemon, list them,
 //! and change or remove them. Only the person runs these, at the computer that holds
-//! the connection; the daemon refuses a session's token.
+//! the connection. The CLI refuses to run where the environment shows a session or an
+//! agent (several variables are checked), and the daemon refuses a session's token and
+//! a request from a process that descends from a running session's wrapper. Both are
+//! attribution, not proof that the person typed the command.
 //!
 //! A value is read from a hidden prompt on the terminal, or from standard input with
 //! `--value-stdin`; never from an argument or an environment variable. The CLI checks
@@ -26,25 +29,36 @@ computer's secret store with the hosts it may go to, and no command prints it ba
 
   vapor connection add <name> --kind bearer|header|basic|query --host <host>...
         [--header <name>] [--prefix <text>] [--user <user>] [--param <name>]
-        [--port <port>] [--via request,helper:git,env] [--exposed-env <VAR> --confirm-exposed]
+        [--port <port>] [--via request,helper:git]
         [--extra-header <name>]... [--idempotency-header <name>] [--daily-cap <n>]
         [--unsafe-get <host>]... [--sensitive] [--private] [--about <text>] [--value-stdin]
   vapor connection ls
   vapor connection show <name>
   vapor connection edit <name> [the options of add but --kind] [--not-sensitive] [--not-private] [--value-stdin]
-  vapor connection rotate <name> [--value-stdin]
-  vapor connection rm <name>
-  vapor connection forget <name> --now
+  vapor connection rotate <name> [--keep-id] [--value-stdin]
+  vapor connection rm <name> | --id <id>
+  vapor connection forget <name> | --id <id> --now
 
 The value is read from a hidden prompt, or from standard input with --value-stdin;
-it is at least 12 bytes. No command prints a value: ls and show print each
+it is 12 bytes to 8 KiB. No command prints a value: ls and show print each
 connection's hosts, settings, and a short fingerprint you can compare.
 
+Hosts are exact names: no wildcards, IP addresses, or local names.
+
 edit changes where a value may be sent and how, and asks for the value again.
-rotate replaces the value and keeps everything else. rm removes the connection;
-its value is kept for 90 days so echoes of it can still be found, and forget --now
-drops it at once. A connection added again under the same name is a new
-connection.
+After 5 wrong values in a row, checks of that connection wait, longer after each
+further wrong value; a right value clears the count.
+
+rotate replaces the value. With --keep-id it first asks for the current value at
+the terminal, and the connection keeps its id. Without it, the connection gets a
+new id, and nothing that named the old id applies to the new value. Either way the
+fingerprint changes.
+
+rm removes the connection; its value is kept for 90 days so echoes of it can still
+be found. forget --now drops a connection's kept values at once: those of the live
+connection with that name, or of a removed one when none has the name, or those of
+one id. rm --id removes one item by its id, for when two carry one name or one
+cannot be read. A connection added again under the same name is a new connection.
 
 Connections are added and changed only at the computer that holds them, never from
 inside a session. The daemon offers them only when started with VAPOR_CONNECTIONS=1.";
@@ -60,6 +74,8 @@ enum Ask {
     NewValue,
     /// The stored value, typed again.
     CurrentValue,
+    /// The stored value at the terminal, then a new value.
+    CurrentThenNew,
 }
 
 /// One request to the daemon.
@@ -85,8 +101,6 @@ const ADD_FLAGS: &[(&str, bool)] = &[
     ("--param", true),
     ("--port", true),
     ("--via", true),
-    ("--exposed-env", true),
-    ("--confirm-exposed", false),
     ("--extra-header", true),
     ("--idempotency-header", true),
     ("--daily-cap", true),
@@ -188,7 +202,6 @@ fn fields(flags: &Flags<'_>, body: &mut Map<String, Value>) -> Result<(), String
         ("--prefix", "prefix"),
         ("--user", "user"),
         ("--param", "param"),
-        ("--exposed-env", "exposed_env"),
         ("--idempotency-header", "idempotency_header"),
         ("--about", "about"),
     ] {
@@ -235,9 +248,6 @@ fn fields(flags: &Flags<'_>, body: &mut Map<String, Value>) -> Result<(), String
             (false, false) => {}
         }
     }
-    if has(flags, "--confirm-exposed") {
-        body.insert("confirm_exposed".into(), json!(true));
-    }
     Ok(())
 }
 
@@ -267,19 +277,22 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             }
             send("list", body, Ask::Nothing, false)
         }
-        "show" | "rm" | "remove" => {
+        "show" => {
             let (words, _) = split(rest, &[], verb)?;
             body.insert("name".into(), json!(name(&words)?));
-            let route = if verb == "show" { "show" } else { "remove" };
-            send(route, body, Ask::Nothing, false)
+            send("show", body, Ask::Nothing, false)
+        }
+        "rm" | "remove" => {
+            let (words, flags) = split(rest, &[("--id", true)], verb)?;
+            name_or_id(&words, &flags, &mut body)?;
+            send("remove", body, Ask::Nothing, false)
         }
         "forget" => {
-            let (words, flags) = split(rest, &[("--now", false)], "forget")?;
-            body.insert("name".into(), json!(name(&words)?));
+            let (words, flags) = split(rest, &[("--now", false), ("--id", true)], "forget")?;
+            name_or_id(&words, &flags, &mut body)?;
             if !has(&flags, "--now") {
                 return Err(
-                    "forget drops a removed connection's kept value at once; say so with --now."
-                        .into(),
+                    "forget drops a connection's kept values at once; say so with --now.".into(),
                 );
             }
             body.insert("now".into(), json!(true));
@@ -313,30 +326,66 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             )
         }
         "rotate" => {
-            let (words, flags) = split(rest, &[("--value-stdin", false)], "rotate")?;
+            let (words, flags) = split(
+                rest,
+                &[("--value-stdin", false), ("--keep-id", false)],
+                "rotate",
+            )?;
             body.insert("name".into(), json!(name(&words)?));
-            send("rotate", body, Ask::NewValue, has(&flags, "--value-stdin"))
+            let ask = if has(&flags, "--keep-id") {
+                Ask::CurrentThenNew
+            } else {
+                Ask::NewValue
+            };
+            send("rotate", body, ask, has(&flags, "--value-stdin"))
         }
         _ => Err(format!("Unknown connection command {verb}. {USE}")),
     }
 }
 
-/// The JSON body with the value's base64 as its first field, built in one buffer of
+/// `--id <id>` or one name, into `body`.
+fn name_or_id(
+    words: &[&str],
+    flags: &Flags<'_>,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
+    match (one(flags, "--id"), words.is_empty()) {
+        (Some(id), true) => {
+            body.insert("id".into(), json!(id));
+            Ok(())
+        }
+        (Some(_), false) => Err(format!("Name the connection or give --id, not both. {USE}")),
+        (None, _) => {
+            body.insert("name".into(), json!(name(words)?));
+            Ok(())
+        }
+    }
+}
+
+/// The JSON body with each value's base64 as its first fields, built in one buffer of
 /// exactly the size it needs, so no smaller copy is left behind by growth.
-fn body_with_value(
+fn body_with_values(
     rest: &Map<String, Value>,
-    value: &SecretBytes,
+    values: &[(&str, &SecretBytes)],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let rest = serde_json::to_vec(rest).map_err(|e| e.to_string())?;
-    let encoded = value.to_base64();
-    let head = b"{\"value_b64\":\"";
+    let encoded: Vec<(&str, Zeroizing<String>)> =
+        values.iter().map(|(k, v)| (*k, v.to_base64())).collect();
+    let fields: usize = encoded.iter().map(|(k, e)| k.len() + e.len() + 6).sum();
     let tail_len = if rest.len() > 2 { rest.len() } else { 1 };
-    let mut out = Zeroizing::new(Vec::with_capacity(
-        head.len() + encoded.len() + 1 + tail_len,
-    ));
-    out.extend_from_slice(head);
-    out.extend_from_slice(encoded.as_bytes());
-    out.push(b'"');
+    // Per field: its quotes, colon, and a comma or the opening brace.
+    let mut out = Zeroizing::new(Vec::with_capacity(fields + tail_len));
+    out.push(b'{');
+    for (i, (key, text)) in encoded.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\":\"");
+        out.extend_from_slice(text.as_bytes());
+        out.push(b'"');
+    }
     if rest.len() > 2 {
         // `rest` is `{...}`: continue after its opening brace.
         out.push(b',');
@@ -348,33 +397,78 @@ fn body_with_value(
     Ok(out)
 }
 
+fn read_failed(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::Interrupted {
+        "Cancelled; nothing was sent.".into()
+    } else {
+        format!("Could not read the value: {e}.")
+    }
+}
+
 fn read_value(ask: Ask, stdin: bool, name: &str) -> Result<SecretBytes, String> {
-    let fail = |e: std::io::Error| format!("Could not read the value: {e}.");
-    if stdin {
-        return vapor_os::secrets::read_stdin().map_err(fail);
-    }
-    let prompt = match ask {
-        Ask::CurrentValue => format!("Current value of {name} (hidden): "),
-        _ => format!("Value for {name} (hidden): "),
-    };
-    let value = vapor_os::secrets::read_hidden(&prompt).map_err(fail)?;
-    if ask == Ask::NewValue {
-        let again = vapor_os::secrets::read_hidden("Type it again: ").map_err(fail)?;
-        if !value.same_as(&again) {
-            return Err("The two entries differ; nothing was sent.".into());
+    let value = if stdin {
+        vapor_os::secrets::read_stdin().map_err(read_failed)?
+    } else {
+        let prompt = match ask {
+            Ask::CurrentValue => format!("Current value of {name} (hidden): "),
+            _ => format!("New value for {name} (hidden): "),
+        };
+        let value = vapor_os::secrets::read_hidden(&prompt).map_err(read_failed)?;
+        if matches!(ask, Ask::NewValue | Ask::CurrentThenNew) {
+            let again = vapor_os::secrets::read_hidden("Type it again: ").map_err(read_failed)?;
+            if !value.same_as(&again) {
+                return Err("The two entries differ; nothing was sent.".into());
+            }
         }
+        value
+    };
+    if value.is_empty() {
+        return Err("No value was given; nothing was sent.".into());
     }
+    Ok(value)
+}
+
+/// The current value, always from the terminal.
+fn read_current(name: &str) -> Result<SecretBytes, String> {
+    if !vapor_os::secrets::has_terminal() {
+        return Err("--keep-id asks for the current value at a terminal; there is none.".into());
+    }
+    let value = vapor_os::secrets::read_hidden(&format!("Current value of {name} (hidden): "))
+        .map_err(read_failed)?;
     if value.is_empty() {
         return Err("No value was typed; nothing was sent.".into());
     }
     Ok(value)
 }
 
+/// Variables whose presence shows the command runs inside a Vapor session or under a
+/// coding agent.
+const SESSION_MARKERS: &[&str] = &[
+    "VAPOR_SESSION_TOKEN",
+    "VAPOR_SESSION_ID",
+    "VAPOR_ACCOUNT_ID",
+    "VAPOR_SESSION_LINES",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+];
+
+/// The first marker `lookup` finds set and not empty.
+fn session_marker(lookup: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    SESSION_MARKERS
+        .iter()
+        .copied()
+        .find(|name| lookup(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
 /// Checks everything that can be checked before a value is read: not inside a
 /// session, a daemon on this computer, and one that offers connections.
 async fn ready(client: &VaporClient) -> Result<(), String> {
-    if crate::client::session_token_from_env().is_some() {
-        return Err("Connections are added and changed by the person at this computer, not from inside a session.".into());
+    if let Some(marker) = session_marker(|name| std::env::var(name).ok()) {
+        return Err(format!(
+            "Connections are added and changed by the person at this computer, not from inside a session or an agent ({marker} is set)."
+        ));
     }
     match client.endpoint() {
         Some(DaemonEndpoint::Tcp { tls: true, .. }) | None => {
@@ -423,9 +517,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let label = body["name"].as_str().unwrap_or_default().to_owned();
     let request: Zeroizing<Vec<u8>> = match ask {
         Ask::Nothing => Zeroizing::new(serde_json::to_vec(&body).map_err(|e| e.to_string())?),
+        Ask::CurrentThenNew => {
+            let current = read_current(&label)?;
+            let value = read_value(ask, stdin, &label)?;
+            body_with_values(&body, &[("value_b64", &value), ("current_b64", &current)])?
+        }
         ask => {
             let value = read_value(ask, stdin, &label)?;
-            body_with_value(&body, &value)?
+            body_with_values(&body, &[("value_b64", &value)])?
         }
     };
     let (status, reply) = client
@@ -500,6 +599,23 @@ mod tests {
             json!({"name": "forge", "hosts": ["a.example.com"], "private": false})
         );
         assert_eq!(sent("rotate forge").2, Ask::NewValue);
+        assert_eq!(sent("rotate forge --keep-id").2, Ask::CurrentThenNew);
+        assert_eq!(sent("rm --id cn_x").1, json!({"id": "cn_x"}));
+        assert_eq!(
+            sent("forget --id cn_x --now").1,
+            json!({"id": "cn_x", "now": true})
+        );
+    }
+
+    #[test]
+    fn a_session_or_an_agent_is_seen_by_more_than_one_variable() {
+        let only = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_owned());
+        for marker in SESSION_MARKERS {
+            assert_eq!(session_marker(only(marker)), Some(*marker));
+        }
+        assert!(SESSION_MARKERS.len() > 1);
+        assert_eq!(session_marker(|_| None), None);
+        assert_eq!(session_marker(|_| Some(" ".into())), None);
     }
 
     #[test]
@@ -531,6 +647,11 @@ mod tests {
                 "--port",
             ),
             ("edit forge --sensitive --not-sensitive", "not both"),
+            ("rm forge --id cn_x", "not both"),
+            (
+                "add forge --kind bearer --host a.example.com --via env --exposed-env X",
+                "does not go with",
+            ),
             ("frobnicate", "Unknown"),
         ] {
             let err = parse(&args(line)).unwrap_err();
@@ -543,15 +664,22 @@ mod tests {
         let value = SecretBytes::copy_of(b"vcanary_0123456789abcdef");
         let mut rest = Map::new();
         rest.insert("name".into(), json!("forge"));
-        let body = body_with_value(&rest, &value).unwrap();
+        let body = body_with_values(&rest, &[("value_b64", &value)]).unwrap();
         assert_eq!(body.len(), body.capacity());
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["name"], "forge");
         assert_eq!(parsed["value_b64"], value.to_base64().as_str());
         assert!(!String::from_utf8_lossy(&body).contains("vcanary"));
-        let alone = body_with_value(&Map::new(), &value).unwrap();
+        let alone = body_with_values(&Map::new(), &[("value_b64", &value)]).unwrap();
         assert_eq!(alone.len(), alone.capacity());
         let parsed: Value = serde_json::from_slice(&alone).unwrap();
         assert_eq!(parsed.as_object().unwrap().len(), 1);
+        let current = SecretBytes::copy_of(b"vcanary_current_0123456789");
+        let both =
+            body_with_values(&rest, &[("value_b64", &value), ("current_b64", &current)]).unwrap();
+        assert_eq!(both.len(), both.capacity());
+        let parsed: Value = serde_json::from_slice(&both).unwrap();
+        assert_eq!(parsed["current_b64"], current.to_base64().as_str());
+        assert_eq!(parsed["name"], "forge");
     }
 }
