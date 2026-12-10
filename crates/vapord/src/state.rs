@@ -2384,46 +2384,19 @@ impl DaemonState {
         let rex_for_spawn = Arc::clone(&self.inner.rex_client);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
-        let spawn_result = crate::blocking::run(move || match &plan_for_spawn.placement {
-            RoutePlacement::NewSession => rex_for_spawn.create_session(
-                &plan_for_spawn.session_label,
-                &plan_for_spawn.cwd,
-                &plan_for_spawn.window_label,
-                &plan_for_spawn.pane_label,
-                &task_id_for_spawn,
-                provider,
-            ),
-            RoutePlacement::NewWindow { session_id } => rex_for_spawn.create_window(
-                session_id,
-                &plan_for_spawn.cwd,
-                &plan_for_spawn.window_label,
-                &plan_for_spawn.pane_label,
-                &task_id_for_spawn,
-                provider,
-            ),
-            RoutePlacement::SplitBlock {
-                session_id,
-                window_id,
-                anchor_block_id,
-                direction,
-                replaces_anchor,
-            } => {
-                let spawned = rex_for_spawn.split_block(
-                    session_id,
-                    window_id,
-                    anchor_block_id,
-                    *direction,
-                    &plan_for_spawn.cwd,
-                    &plan_for_spawn.pane_label,
+        let native_resume = keyed
+            .and_then(|keyed| keyed.facets.get(vapor_proto::RESUME_FACET))
+            .is_some_and(|resume| resume.get("from") == resume.get("id"));
+        let spawn_result = crate::blocking::run(move || {
+            if native_resume {
+                rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
+            } else {
+                crate::rex_client::spawn_task(
+                    &*rex_for_spawn,
+                    &plan_for_spawn,
                     &task_id_for_spawn,
                     provider,
-                );
-                // The new pane took half of a finished one: close that one so the new pane
-                // has its whole place.
-                if *replaces_anchor && spawned.is_ok() {
-                    let _ = rex_for_spawn.close_block(session_id, anchor_block_id);
-                }
-                spawned
+                )
             }
         })
         .await

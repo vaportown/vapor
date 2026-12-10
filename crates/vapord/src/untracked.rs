@@ -237,7 +237,6 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn adoption_refuses_a_link_at_the_destination_project_directory() {
         let root = temp_dir("adopt-link");
@@ -251,7 +250,11 @@ mod tests {
         let destination = claude::conversation_path(&target, cwd, ID);
         let slug = destination.parent().unwrap();
         fs::create_dir_all(slug.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, slug).unwrap();
+        if let Err(error) = vapor_os::update::symlink(&outside, slug) {
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
         let accounts = [harness(
             "claude:target",
             ProviderKind::Claude,

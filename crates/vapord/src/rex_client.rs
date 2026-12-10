@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vapor_core::{RexBlockSlot, RexSessionInfo, RexWindowInfo, SplitDirection};
+use vapor_core::{
+    RexBlockSlot, RexSessionInfo, RexWindowInfo, RoutePlacement, RoutePlan, SplitDirection,
+};
 use vapor_proto::{FocusTaskResponse, ProviderKind};
 
 /// Default macOS Rex.app helper binary path.
@@ -72,6 +74,15 @@ pub trait RexClient: Send + Sync {
         provider: ProviderKind,
     ) -> Result<RexSpawnResult, String>;
 
+    /// Launches a native resume, whose task ID identifies a single launch attempt.
+    fn spawn_resumed_task(
+        &self,
+        plan: &RoutePlan,
+        task_id: &str,
+    ) -> Result<RexSpawnResult, String> {
+        spawn_task(self, plan, task_id, ProviderKind::Claude)
+    }
+
     /// Makes Rex show a task: its session's tab becomes the active one and its block takes
     /// the focus. Any of the three may be stale or missing (a session started by hand only
     /// knows its block); the answer carries what Rex has now.
@@ -110,6 +121,54 @@ pub trait RexClient: Send + Sync {
     /// Presses `key` (Rex key syntax, such as `escape`) in a block.
     fn send_key(&self, _session_id: &str, _block_id: &str, _key: &str) -> Result<(), String> {
         Err("this Rex client cannot send keys".into())
+    }
+}
+
+pub(crate) fn spawn_task(
+    rex: &(impl RexClient + ?Sized),
+    plan: &RoutePlan,
+    task_id: &str,
+    provider: ProviderKind,
+) -> Result<RexSpawnResult, String> {
+    match &plan.placement {
+        RoutePlacement::NewSession => rex.create_session(
+            &plan.session_label,
+            &plan.cwd,
+            &plan.window_label,
+            &plan.pane_label,
+            task_id,
+            provider,
+        ),
+        RoutePlacement::NewWindow { session_id } => rex.create_window(
+            session_id,
+            &plan.cwd,
+            &plan.window_label,
+            &plan.pane_label,
+            task_id,
+            provider,
+        ),
+        RoutePlacement::SplitBlock {
+            session_id,
+            window_id,
+            anchor_block_id,
+            direction,
+            replaces_anchor,
+        } => {
+            let launched = rex.split_block(
+                session_id,
+                window_id,
+                anchor_block_id,
+                *direction,
+                &plan.cwd,
+                &plan.pane_label,
+                task_id,
+                provider,
+            );
+            if *replaces_anchor && launched.is_ok() {
+                let _ = rex.close_block(session_id, anchor_block_id);
+            }
+            launched
+        }
     }
 }
 
@@ -167,7 +226,7 @@ const NO_ANSWER: &str = "did not answer in time";
 /// Whether a query failed because `rex` ran out of time. Rex may be up and may have
 /// acted: this is not Rex saying no, and not Rex being closed.
 pub fn rex_no_answer_error(err: &str) -> bool {
-    err.contains(NO_ANSWER)
+    err.contains(NO_ANSWER) || err.contains("request timed out after")
 }
 
 /// Whether `rex` said no server is running. With `--autostart=false` it starts none, so
@@ -179,6 +238,21 @@ pub fn rex_not_running_error(err: &str) -> bool {
 /// Shows a session in Rex in one `rex do` call: finds where its pane is now, focuses it,
 /// and asks the Rex app to show its session and tab. See the script for the steps.
 const FOCUS_SCRIPT: &str = include_str!("rex_focus.lua");
+
+// Check the server generation and replay over the same Rex connection.
+const REPLAY_RESUME_SCRIPT: &str = r#"
+local args = rex.args
+local status = rex.call("server.status")
+if not status or status.instance_id ~= args.instance then
+  return { error = "the Rex server changed" }
+end
+if args.request.session_id then
+  local attached, attach_error = rex.call("session.attach", { session_id = args.request.session_id })
+  if not attached then return { error = attach_error } end
+end
+local result, call_error = rex.call(args.method, args.request)
+return { result = result, error = call_error }
+"#;
 
 /// What [`FOCUS_SCRIPT`] prints.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -533,6 +607,151 @@ impl RexClient for CliRexClient {
         );
         let raw = self.run_rex(&args)?;
         Ok(parse_spawn_result(&raw, session_id, Some(window_id)))
+    }
+
+    fn spawn_resumed_task(
+        &self,
+        plan: &RoutePlan,
+        task_id: &str,
+    ) -> Result<RexSpawnResult, String> {
+        use serde_json::json;
+
+        let missing = |error: &str| {
+            rex_no_answer_error(error)
+                || [
+                    "connection closed",
+                    "connection reset",
+                    "decoding control frame",
+                    "unexpected EOF",
+                    "broken pipe",
+                ]
+                .iter()
+                .any(|message| error.contains(message))
+        };
+        let legacy = || {
+            let spawned =
+                spawn_task(self, plan, task_id, ProviderKind::Claude).map_err(|error| {
+                    if missing(&error) {
+                        format!("Rex {NO_ANSWER} confirming the original launch: {error}")
+                    } else {
+                        error
+                    }
+                })?;
+            if spawned.block_id.is_none() {
+                return Err(format!("Rex {NO_ANSWER} with a pane ID"));
+            }
+            Ok(spawned)
+        };
+        // Servers before revision 26 accept the request but ignore its key.
+        // The key registry is also lost when the server process restarts.
+        let generation = || -> Option<String> {
+            let reply = self.query_rex(&["api", "call", "server.status"]).ok()?;
+            let value: Value = serde_json::from_str(&reply).ok()?;
+            if value["api_revision"].as_u64()? < 26 {
+                return None;
+            }
+            Some(value["instance_id"].as_str()?.to_owned())
+        };
+        let Some(instance) = generation() else {
+            return legacy();
+        };
+        let command = pane_command(
+            task_id,
+            ProviderKind::Claude,
+            &resolve_vapor_binary(),
+            self.daemon_url.as_deref(),
+        );
+        let layout = json!({"block": {
+            "flavor": "com.superlogical.terminal.shell",
+            "label": plan.pane_label,
+            "options": {"cwd": plan.cwd, "command": &command[1..],
+                        "exit": {"on_completion": false}},
+        }});
+        let (method, mut request, session, window) = match &plan.placement {
+            RoutePlacement::NewSession => (
+                "session.create",
+                json!({"label": plan.session_label, "initial_windows": [{
+                    "window_label": plan.window_label, "layout": layout,
+                }]}),
+                plan.session_label.as_str(),
+                plan.window_label.as_str(),
+            ),
+            RoutePlacement::NewWindow { session_id } => (
+                "session.new_window",
+                json!({"session_id": session_id, "window_label": plan.window_label,
+                       "focus": false, "layout": layout}),
+                session_id.as_str(),
+                plan.window_label.as_str(),
+            ),
+            RoutePlacement::SplitBlock {
+                session_id,
+                window_id,
+                anchor_block_id,
+                direction,
+                ..
+            } => (
+                "session.new_split",
+                json!({"session_id": session_id, "anchor_id": anchor_block_id,
+                       "direction": match direction { SplitDirection::Right => "horizontal", SplitDirection::Below => "vertical" },
+                       "side": "after", "layout": layout}),
+                session_id.as_str(),
+                window_id.as_str(),
+            ),
+        };
+        request["idempotency_key"] = json!(task_id);
+        let parse_receipt = |raw: &str| {
+            let spawned = parse_spawn_result(raw, session, Some(window));
+            if spawned.block_id.is_none() {
+                return Err(format!("Rex {NO_ANSWER} with a pane ID"));
+            }
+            Ok(spawned)
+        };
+        let args = Self::query_args(&["api", "call", method, &request.to_string()]);
+        let spawned = match self.run_rex(&args).and_then(|raw| parse_receipt(&raw)) {
+            // Failure to obtain a result on replay leaves the original launch
+            // uncertain. Do not retry against a server that forgot the key.
+            Err(error) if missing(&error) => {
+                let args = json!({"instance": instance, "method": method, "request": request});
+                let answer = self
+                    .query_rex(&[
+                        "do",
+                        "-e",
+                        REPLAY_RESUME_SCRIPT,
+                        "--args",
+                        &args.to_string(),
+                        "--json",
+                    ])
+                    .map_err(|retry| {
+                        format!("Rex {NO_ANSWER} confirming the original launch: {retry}")
+                    })?;
+                let answer: Value = serde_json::from_str(&answer).map_err(|retry| {
+                    format!("Rex {NO_ANSWER} confirming the original launch: {retry}")
+                })?;
+                if let Some(error) = answer["error"].as_str() {
+                    return Err(format!(
+                        "Rex {NO_ANSWER} confirming the original launch: {error}"
+                    ));
+                }
+                parse_receipt(&answer["result"].to_string())?
+            }
+            Err(error)
+                if error.contains("idempotency_key")
+                    && (error.contains("unknown") || error.contains("additional propert")) =>
+            {
+                // A server that rejects the field before acting can use the older CLI.
+                return legacy();
+            }
+            answer => answer?,
+        };
+        if let RoutePlacement::SplitBlock {
+            anchor_block_id,
+            replaces_anchor: true,
+            ..
+        } = &plan.placement
+        {
+            let _ = self.close_block(session, anchor_block_id);
+        }
+        Ok(spawned)
     }
 
     fn focus_block(
@@ -2096,30 +2315,142 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `rex` that runs out of time is not Rex saying the session closed. The request
-    /// fails with that reason, and no further `rex` is started to run out of time too.
     #[cfg(unix)]
-    #[test]
-    fn focus_that_gets_no_answer_fails_and_starts_nothing_more() {
-        let (dir, bin) = fake_rex(
-            "focus-hung",
-            r#"#!/bin/sh
+    mod missing_replies {
+        use super::*;
+
+        /// A `rex` that runs out of time is not Rex saying the session closed. The request
+        /// fails with that reason, and no further `rex` is started to run out of time too.
+        #[test]
+        fn focus_that_gets_no_answer_fails_and_starts_nothing_more() {
+            let (dir, bin) = fake_rex(
+                "focus-hung",
+                r#"#!/bin/sh
 echo "$1 $2" >> "{dir}/calls"
 : > "{dir}/started"
 exec sleep 30
 "#,
-        );
-        let client = CliRexClient::with_binary(bin)
-            .with_query_deadline(QueryDeadline::WhenExists(dir.join("started")));
-        let err = client
-            .focus_block("session:1", None, Some("block:1"))
-            .expect_err("a hung focus fails");
-        assert_eq!(err, "Rex did not answer in time. Try again.");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("calls")).unwrap(),
-            "do -e\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+            );
+            let client = CliRexClient::with_binary(bin)
+                .with_query_deadline(QueryDeadline::WhenExists(dir.join("started")));
+            let err = client
+                .focus_block("session:1", None, Some("block:1"))
+                .expect_err("a hung focus fails");
+            assert_eq!(err, "Rex did not answer in time. Try again.");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls")).unwrap(),
+                "do -e\n"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_resume_retries_the_exact_rex_request_after_a_lost_acknowledgement() {
+            let (dir, bin) = fake_rex(
+                "resume-idempotent",
+                r#"#!/bin/sh
+if [ "$1 $2 $3" = "api call server.status" ]; then
+    echo '{"api_revision":31,"instance_id":"same-process"}'
+    exit 0
+fi
+if [ "$1 $2 $3" = "api call session.create" ]; then
+    case "$4" in *'"idempotency_key":"resume-abc"'*) ;; *) exit 4 ;; esac
+    printf '%s' "$4" > "{dir}/request"
+    echo 'session.create request timed out after 2s: deadline exceeded' >&2
+    exit 1
+fi
+[ "$1 $2" = "do -e" ] || exit 3
+case "$5" in
+    *'"instance":"same-process"'*'"request":'"$(cat "{dir}/request")"*) ;;
+    *) exit 5 ;;
+esac
+printf '%s\n' '{"result":{"session_id":"sess","initial_windows":[{"block_ids":["pane"],"window_id":"win"}]}}'
+"#,
+            );
+            let client = CliRexClient::with_binary(bin);
+            let plan = RoutePlan {
+                project: "proj".into(),
+                cwd: "/proj".into(),
+                session_label: "proj".into(),
+                window_label: "work".into(),
+                pane_label: "resume".into(),
+                placement: RoutePlacement::NewSession,
+            };
+            let result = client.spawn_resumed_task(&plan, "resume-abc").unwrap();
+            assert_eq!(result.block_id.as_deref(), Some("pane"));
+            assert_eq!(result.window_id.as_deref(), Some("win"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_post_send_disconnect_uses_the_guarded_replay() {
+            let (dir, bin) = fake_rex(
+                "resume-disconnected",
+                r#"#!/bin/sh
+if [ "$1 $2 $3" = "api call server.status" ]; then
+    echo '{"api_revision":31,"instance_id":"same-process"}'
+    exit 0
+fi
+if [ "$1 $2 $3" = "api call session.create" ]; then
+    echo 'decoding control frame: connection closed' >&2
+    exit 1
+fi
+[ "$1 $2" = "do -e" ] || exit 3
+printf '%s\n' '{"result":{"session_id":"sess","initial_windows":[{"block_ids":["pane"],"window_id":"win"}]}}'
+"#,
+            );
+            let client = CliRexClient::with_binary(bin);
+            let plan = RoutePlan {
+                project: "proj".into(),
+                cwd: "/proj".into(),
+                session_label: "proj".into(),
+                window_label: "work".into(),
+                pane_label: "resume".into(),
+                placement: RoutePlacement::NewSession,
+            };
+            let result = client
+                .spawn_resumed_task(&plan, "resume-disconnected")
+                .unwrap();
+            assert_eq!(result.block_id.as_deref(), Some("pane"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection() {
+            let (dir, bin) = fake_rex(
+                "resume-unknown",
+                r#"#!/bin/sh
+if [ "$1 $2 $3" = "api call server.status" ]; then
+    echo '{"api_revision":31,"instance_id":"same-process"}'
+    exit 0
+fi
+if [ ! -e "{dir}/called" ]; then
+    : > "{dir}/called"
+    printf '%s\n' '{}'
+    exit 0
+fi
+echo 'connection closed' >&2
+exit 1
+"#,
+            );
+            let client = CliRexClient::with_binary(bin);
+            let plan = RoutePlan {
+                project: "proj".into(),
+                cwd: "/proj".into(),
+                session_label: "proj".into(),
+                window_label: "work".into(),
+                pane_label: "resume".into(),
+                placement: RoutePlacement::NewSession,
+            };
+            let error = client
+                .spawn_resumed_task(&plan, "resume-unknown")
+                .unwrap_err();
+            assert!(
+                rex_no_answer_error(&error) && error.contains("connection closed"),
+                "{error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// The focus script against a Rex server of its own, with no app attached. CI has no
