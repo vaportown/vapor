@@ -53,9 +53,18 @@ fn main() -> Result<(), String> {
         return sync_worker::execute(&input);
     }
     let request: RenderRequest = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
-    if let RenderAction::Icon { seed } = &request.action {
+    if let RenderAction::Icon {
+        seed,
+        size_px,
+        accent_hex,
+    } = &request.action
+    {
         use base64::Engine;
-        let icon = vapor_app_core::generate_procedural_icon_png(seed, None, 128)?;
+        let icon = vapor_app_core::generate_procedural_icon_png(
+            seed,
+            accent_hex.as_deref(),
+            size_px.unwrap_or(128),
+        )?;
         let result = serde_json::json!({"png":base64::engine::general_purpose::STANDARD.encode(&icon.png_bytes),
             "accent_hex":icon.accent_hex,"fallback_glyph":icon.fallback_glyph,"generator":"procedural"});
         return serde_json::to_writer(io::stdout().lock(), &result).map_err(|e| e.to_string());

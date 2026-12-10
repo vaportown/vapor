@@ -1,15 +1,12 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Deterministic `128×128` Bonsai-inspired Swiss-grid procedural session icons and `Canvas2D`
+//! Deterministic block avatars for sessions and missions and `Canvas2D`
 //! `tiny-skia` rasterizer shared across `Vapor.app`, `VaporIOS`, `vapor-tui`, and `vapord`.
 
 use sha2::{Digest, Sha256};
-use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
-    SpreadMode, Stroke, Transform,
-};
-use vapor_proto::{DrawCmd, ThemeTokens};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use vapor_proto::DrawCmd;
 use vapor_store::hex_encode;
 
 /// `OpenMonoNerd` / Nerd Font geometric fallback glyphs paired with procedural session icons.
@@ -47,105 +44,72 @@ pub fn parse_hex_rgba(hex: &str) -> [u8; 4] {
     }
 }
 
-/// Generates a deterministic, crisp Swiss-grid / Bonsai geometric `size_px × size_px` (default `128×128`)
-/// PNG icon seeded from `seed_text`.
+/// Identity namespaces have separate hash inputs and distinct top rows, even in monochrome.
+#[derive(Clone, Copy)]
+pub enum AvatarKind {
+    Session,
+    Mission,
+}
+
+const AVATAR_PALETTE: [&str; 8] = [
+    "#71D4CB", "#F8A86A", "#B5A2FF", "#F689A4", "#91D382", "#8EBEFF", "#E8CF6C", "#DA9DE3",
+];
+
+/// The existing plugin and C interfaces render session avatars from an opaque seed.
 pub fn generate_procedural_icon_png(
     seed_text: &str,
     accent_override: Option<&str>,
     size_px: u32,
 ) -> Result<ProceduralIcon, String> {
-    let dim = size_px.clamp(16, 512);
-    let seed = Sha256::digest(seed_text.as_bytes());
-    let theme = ThemeTokens::obsidian_swiss_grid();
-    let palette_idx = (seed[0] as usize) % theme.provider_hexes.len();
+    generate_identity_icon_png(AvatarKind::Session, seed_text, accent_override, size_px)
+}
+
+/// Draws the same five-by-five mark as the native clients, without consulting
+/// the title, the project, a model, or any persisted image.
+pub fn generate_identity_icon_png(
+    kind: AvatarKind,
+    id: &str,
+    accent_override: Option<&str>,
+    size_px: u32,
+) -> Result<ProceduralIcon, String> {
+    let (namespace, top) = match kind {
+        AvatarKind::Session => ("session", 1),
+        AvatarKind::Mission => ("mission", 4),
+    };
+    let digest = Sha256::digest(format!("vapor.avatar.v1/{namespace}/{id}").as_bytes());
     let accent_hex = accent_override
         .filter(|s| s.starts_with('#') && (s.len() == 7 || s.len() == 9))
-        .map(str::to_string)
-        .unwrap_or_else(|| theme.provider_hexes[palette_idx].clone());
+        .unwrap_or(AVATAR_PALETTE[usize::from(digest[0]) % AVATAR_PALETTE.len()])
+        .to_owned();
     let fallback_glyph =
-        SESSION_FALLBACK_GLYPHS[(seed[1] as usize) % SESSION_FALLBACK_GLYPHS.len()].to_string();
-
-    let [ar, ag, ab, _] = parse_hex_rgba(&accent_hex);
-    let mut pixmap = Pixmap::new(dim, dim).ok_or_else(|| "invalid icon dimensions".to_string())?;
-    let s = dim as f32;
-    let radius = (s * 0.22).max(3.0);
-
-    // 1. Matte Obsidian rounded tile base (`#141414` -> `#1c1c1c`).
-    if let Some(bg) = rounded_rect_path(0.5, 0.5, s - 1.0, s - 1.0, radius) {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
+        SESSION_FALLBACK_GLYPHS[usize::from(digest[5]) % SESSION_FALLBACK_GLYPHS.len()].to_owned();
+    let [r, g, b, _] = parse_hex_rgba(&accent_hex);
+    let dim = size_px.clamp(16, 512);
+    let mut pixmap = Pixmap::new(dim, dim).ok_or("invalid icon dimensions")?;
+    pixmap.fill(Color::from_rgba8(0x18, 0x20, 0x2b, 255));
+    let mut paint = Paint {
+        anti_alias: false,
+        ..Paint::default()
+    };
+    paint.set_color_rgba8(r, g, b, 255);
+    let edge = |cell: u32| ((cell * dim + 3) / 7) as f32;
+    for y in 0..5 {
+        let bits = match y {
+            0 => top,
+            _ => match digest[y as usize] & 7 {
+                0 => 2,
+                row => row,
+            },
         };
-        if let Some(shader) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(s, s),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(0x1c, 0x1c, 0x1c, 255)),
-                GradientStop::new(1.0, Color::from_rgba8(0x10, 0x10, 0x10, 255)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            paint.shader = shader;
-        } else {
-            paint.set_color_rgba8(0x14, 0x14, 0x14, 255);
-        }
-        pixmap.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
-
-        // Subtle Swiss-grid accent rim.
-        let mut rim = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        rim.set_color_rgba8(ar, ag, ab, 110);
-        let stroke = Stroke {
-            width: (s * 0.02).max(1.0),
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&bg, &rim, &stroke, Transform::identity(), None);
-    }
-
-    // 2. Deterministic 3×3 symmetric Swiss-Bonsai motif inside inner grid.
-    let margin = s * 0.20;
-    let grid = s - margin * 2.0;
-    let cell = grid / 3.0;
-    let gap = cell * 0.14;
-    let bits = u16::from_le_bytes([seed[2], seed[3]]);
-
-    for row in 0..3usize {
-        for col in 0..3usize {
-            // Mirror horizontally (col 2 mirrors col 0) so every icon forms an iconic symmetric mark.
-            let sym_col = if col == 2 { 0 } else { col };
-            let bit_idx = row * 2 + sym_col;
-            let active = ((bits >> bit_idx) & 1) == 1 || (row == 1 && col == 1);
-            if !active {
-                continue;
-            }
-            let x = margin + (col as f32) * cell + gap * 0.5;
-            let y = margin + (row as f32) * cell + gap * 0.5;
-            let w = (cell - gap).max(2.0);
-            let is_center = row == 1 && col == 1;
-            let mut fill = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            if is_center {
-                fill.set_color_rgba8(0xf2, 0xf2, 0xf0, 245);
-            } else {
-                let alpha = 175 + (seed[4 + bit_idx] % 75);
-                fill.set_color_rgba8(ar, ag, ab, alpha);
-            }
-
-            if ((seed[8 + bit_idx] & 1) == 0) && !is_center {
-                if let Some(p) = rounded_rect_path(x, y, w, w, w * 0.28) {
-                    pixmap.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
-                }
-            } else if let Some(p) = circle_path(x + w * 0.5, y + w * 0.5, w * 0.46) {
-                pixmap.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
+        for x in 0..5 {
+            if bits & (1 << x.min(4 - x)) != 0 {
+                let rect =
+                    tiny_skia::Rect::from_ltrb(edge(x + 1), edge(y + 1), edge(x + 2), edge(y + 2))
+                        .ok_or("invalid avatar cell")?;
+                pixmap.fill_rect(rect, &paint, Transform::identity(), None);
             }
         }
     }
-
     let png_bytes = pixmap
         .encode_png()
         .map_err(|e| format!("failed encoding procedural icon PNG: {e}"))?;
@@ -311,4 +275,38 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path
     }
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+
+    #[test]
+    fn session_and_mission_match_the_native_reference_tiles() {
+        for (kind, rows) in [
+            (
+                AvatarKind::Session,
+                ["10001", "01110", "10001", "01010", "01110"],
+            ),
+            (
+                AvatarKind::Mission,
+                ["00100", "01110", "01010", "01110", "00100"],
+            ),
+        ] {
+            let icon = generate_identity_icon_png(kind, "example-42", None, 70).unwrap();
+            assert_eq!(icon.accent_hex, "#DA9DE3");
+            let png = Pixmap::decode_png(&icon.png_bytes).unwrap();
+            for (y, row) in rows.iter().enumerate() {
+                for (x, cell) in row.bytes().enumerate() {
+                    let color = png.pixel(15 + 10 * x as u32, 15 + 10 * y as u32).unwrap();
+                    let expected = if cell == b'1' {
+                        [0xda, 0x9d, 0xe3]
+                    } else {
+                        [0x18, 0x20, 0x2b]
+                    };
+                    assert_eq!([color.red(), color.green(), color.blue()], expected);
+                }
+            }
+        }
+    }
 }

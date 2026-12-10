@@ -762,11 +762,48 @@ pub async fn index_local_embeddings(
     }
 }
 /// Forward only supported JSON capabilities to the current user's fixed local service socket.
-async fn ml(Path(cap): Path<String>, body: Bytes) -> Result<Response, StatusCode> {
-    if !matches!(
-        cap.as_str(),
-        "embed" | "decide" | "transcribe" | "complete" | "icon"
-    ) {
+async fn ml(
+    State(state): State<DaemonState>,
+    Path(cap): Path<String>,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    // Released clients use this route for an avatar. Render on this host even if the
+    // companion still has an older image model installed. Ignore legacy prompt fields.
+    if cap == "icon" {
+        #[derive(Deserialize)]
+        struct IconRequest {
+            #[serde(alias = "seed_text")]
+            seed_key: String,
+            size_px: Option<i64>,
+            accent_hex: Option<String>,
+        }
+        let req: IconRequest =
+            serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let size = req.size_px.unwrap_or(128).clamp(32, 256) as u32;
+        let result = crate::blocking::run(move || {
+            use base64::Engine as _;
+            let db = state.vapor_store().map_err(|e| e.to_string())?;
+            let art = crate::plugin_host::generate_procedural_art(
+                &db,
+                req.seed_key,
+                size,
+                req.accent_hex,
+            )?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&art.data);
+            let facet = art.store(&db, None)?;
+            Ok::<_, String>(serde_json::json!({
+                "sha256": facet["icon_sha256"], "png_base64": encoded,
+                "width": size, "height": size, "generator": "vapor.avatar.v1",
+                "accent_hex": facet["accent_hex"], "fallback_glyph": facet["fallback_glyph"],
+                "model_id": "vapor.avatar.v1"
+            }))
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(Json(result).into_response());
+    }
+    if !matches!(cap.as_str(), "embed" | "decide" | "transcribe" | "complete") {
         return Err(StatusCode::NOT_FOUND);
     }
     #[cfg(unix)]
@@ -839,69 +876,6 @@ pub(crate) async fn ml_title(socket: &std::path::Path, prompt: &str) -> Option<S
 
 #[cfg(not(unix))]
 pub(crate) async fn ml_title(_: &std::path::Path, _: &str) -> Option<String> {
-    None
-}
-
-#[cfg(unix)]
-pub(crate) async fn ml_icon(
-    socket: &std::path::Path,
-    seed: &str,
-    title: &str,
-) -> Option<crate::plugin_host::GeneratedArt> {
-    static IMAGE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), IMAGE_CAPACITY.acquire())
-        .await
-        .ok()?
-        .ok()?;
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-    #[derive(Deserialize)]
-    struct Icon {
-        png_base64: String,
-        sha256: String,
-        width: u16,
-        height: u16,
-        generator: String,
-    }
-    let request =
-        serde_json::json!({"seed_key":seed,"prompt":title,"provider_slot":0,"size_px":128});
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ml_request(socket, "icon", serde_json::to_vec(&request).ok()?.into()),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
-        .await
-        .ok()?;
-    let icon: Icon = serde_json::from_slice(&bytes).ok()?;
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(icon.png_base64)
-        .ok()?;
-    if (icon.width, icon.height) != (128, 128)
-        || data.len() > 128 * 1024
-        || data.get(..8) != Some(b"\x89PNG\r\n\x1a\n")
-        || data.get(12..24) != Some(b"IHDR\0\0\0\x80\0\0\0\x80")
-        || format!("{:x}", Sha256::digest(&data)) != icon.sha256
-    {
-        return None;
-    }
-    Some(crate::plugin_host::GeneratedArt {
-        data,
-        facet: serde_json::json!({"icon_sha256":icon.sha256,"generator":icon.generator,"fallback_glyph":"◆","accent_hex":"#e85d2a"}),
-    })
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn ml_icon(
-    _: &std::path::Path,
-    _: &str,
-    _: &str,
-) -> Option<crate::plugin_host::GeneratedArt> {
     None
 }
 

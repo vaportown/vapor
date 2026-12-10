@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-// @vapor/bonsai-namer — session namer + 128x128 Bonsai/Swiss-grid icon lens.
+// @vapor/bonsai-namer — session namer + stable session avatar lens.
 // Eject with `vapor plugin eject bonsai-namer` to customize naming rules or leading visuals.
 
 interface NameTaskSignals {
@@ -111,12 +111,13 @@ export default definePlugin({
 
   nameTask(ctx: NameTaskContext) {
     const title = cleanSessionTitle(ctx);
-    const seed = `${ctx.task?.project ?? ""}:${title ?? ctx.task?.title ?? ctx.task?.id ?? "session"}`;
-    const art = Vapor.iconMeta(seed);
+    const use_local_title = Boolean(ctx.signals?.prompt?.trim());
+    const id = ctx.task?.id;
+    if (!id) return { title, use_local_title };
+    const art = Vapor.iconMeta(id);
     return {
       title,
-      use_local_title: Boolean(ctx.signals?.prompt?.trim()),
-      use_local_icon: true,
+      use_local_title,
       facets: {
         "session-art": {
           icon_sha256: art.icon_sha256,
@@ -132,7 +133,8 @@ export default definePlugin({
       mode: "around",
       render(task: SessionTask) {
         const existing = task?.facets?.["session-art"];
-        const art = existing ?? Vapor.iconMeta(`${task?.project ?? ""}:${task?.title ?? task?.id ?? ""}`);
+        if (!existing && !task?.id) return { kind: "default_slot" };
+        const art = existing ?? Vapor.iconMeta(task.id);
         return {
           kind: "icon_tile",
           icon_sha256: art.icon_sha256 ?? null,
