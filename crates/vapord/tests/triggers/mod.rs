@@ -288,7 +288,7 @@ async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
 }
 
 // spec[verify trigger.owner.from-token]
-// spec[verify trigger.owner.required]
+// spec[ref trigger.owner.required+2]
 #[tokio::test]
 async fn the_owner_comes_from_the_token_and_never_from_the_request() {
     let state = crate::refusing_state();
@@ -697,7 +697,7 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
 // folder, and can write its `data` folder; its output is kept up to the limit with
 // a mark; its exit status fails the firing; and its output never reaches an event.
 // The one test that starts a process: one helper and one shell, builtins only.
-// spec[verify plugin.isolation.sandbox]
+// spec[ref plugin.isolation.sandbox+2]
 // spec[ref trigger.external.no-authority]
 #[cfg(unix)]
 #[tokio::test]

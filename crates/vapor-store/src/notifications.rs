@@ -647,7 +647,7 @@ impl VaporStore {
 
     /// The needs-you count every surface shows: unresolved needs-you records that are
     /// not passive, snoozed or not. The one query for it.
-    // spec[impl notification.count.same-everywhere+2]
+    // spec[ref notification.count.same-everywhere+3]
     pub fn needs_you_count(&self) -> Result<u64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
@@ -1071,7 +1071,7 @@ mod tests {
         ));
     }
 
-    // spec[verify notification.count.same-everywhere+2]
+    // spec[ref notification.count.same-everywhere+3]
     #[test]
     fn the_count_holds_open_needs_that_are_not_passive() {
         let db = store();

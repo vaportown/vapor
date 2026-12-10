@@ -85,3 +85,6 @@ What is tested, and nothing more:
 - Not yet reached by any simulated seed, so caught only by the kernel's scenarios: the prompt rules (`PromptIsASubject`, `PromptBlocksContinue`), `LogicalChild`, `GenerationFloor`, `NoRestartOnUnknown`, `ReportFence` (no wrapper of an older generation reports late), `DecideGrant` (every simulated mission holds the grant its handlers use), `MoveFailsPlanned` (masked by the executor's own re-check), and `HeldGrants` and `RecheckOnApply` (no self-change is simulated).
 
 Not simulated: a real store or executor, the daemon's loop, the rule interpreter, programs, and managers (a fixed handler stands in for all three), and imports beyond the revision raise they make. Admission is not sealed: any crate can call `Admission::for_admitting_code` and make the person's issuer. When it is sealed, the test that shows this becomes a compile-fail test, and the seal leaves a test path the simulation can use on every run.
+
+The [mission lease model](../specs/README.md#6-one-running-host-for-a-kept-mission-missionclaimleasetla-missionclaimchaintla) checks that a kept mission runs unattended on one computer at a time under its stated clock and lease assumptions. A person's explicit “start now” overrides the wait.
+<!-- spec[verify claim.one-holder] -->

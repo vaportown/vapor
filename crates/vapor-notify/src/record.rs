@@ -344,7 +344,7 @@ pub struct Content {
 
 impl Content {
     /// Whether the record counts toward the needs-you count while it is open.
-    // spec[impl notification.count.same-everywhere+2]
+    // spec[ref notification.count.same-everywhere+3]
     pub fn counts(&self) -> bool {
         self.kind == Kind::NeedsYou && self.urgency != Urgency::Passive
     }

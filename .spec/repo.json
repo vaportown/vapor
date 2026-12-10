@@ -3,6 +3,9 @@
   "scan": {
     "exclude": ["STYLE.md", "WRITING.md"]
   },
+  "evidence": {
+    "claim.one-holder": [{"kind": "model", "file": "specs/MissionClaimLease.tla"}]
+  },
   "exceptions": [
     {"name": "account", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
     {"name": "task", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
