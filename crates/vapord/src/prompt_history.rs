@@ -1,0 +1,370 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use vapor_search::{
+    SearchIndex,
+    history::{self, Page},
+};
+
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/history/prompts", get(read))
+        .route("/v1/history/apply", post(apply))
+        .route("/v1/history/plan", post(plan))
+        .route("/v1/history/forget", post(forget))
+        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
+}
+
+type Origin = Option<Extension<ConnectInfo<Peer>>>;
+
+fn refusal(
+    state: &DaemonState,
+    guard: &Guard,
+    headers: &HeaderMap,
+    peer: Origin,
+) -> Option<Response> {
+    match guard.authenticated_writer(headers) {
+        Ok(Writer::Person) => {}
+        Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
+        Err((status, _)) => return Some(status.into_response()),
+    }
+    crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
+        .err()
+        .map(IntoResponse::into_response)
+}
+
+async fn read(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Query(mut query): Query<history::Query>,
+) -> Response {
+    if let Some(response) = refusal(&state, &guard, &headers, peer) {
+        return response;
+    }
+    if query.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let empty = || {
+        if query.cursor.is_some() {
+            StatusCode::BAD_REQUEST.into_response()
+        } else {
+            ([(header::CACHE_CONTROL, "no-store")], Json(Page::default())).into_response()
+        }
+    };
+    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
+        return empty();
+    };
+    match path.try_exists() {
+        Ok(false) => return empty(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(true) => {}
+    }
+    let host = state.host_id().0.clone();
+    query.q = match state.checked_name_text(history::scrub(&query.q)).await {
+        Ok(q) => q,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    // Corpus evaluation has not yet qualified a model for default ranking.
+    let page = crate::blocking::run(move || {
+        SearchIndex::open_history(&path, false)?.history_page(&host, &query)
+    })
+    .await;
+    match page {
+        Ok(Ok(mut page)) => {
+            // A protected value may have been registered after these rows were written.
+            if state.connections_on() {
+                for item in &mut page.items {
+                    let Ok(checked) = state
+                        .checked_name_text(std::mem::take(&mut item.excerpt))
+                        .await
+                    else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    item.excerpt = checked;
+                    if let Some(project) = &mut item.project {
+                        let Ok(checked) = state.checked_name_text(std::mem::take(project)).await
+                        else {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        };
+                        *project = checked;
+                    }
+                }
+                for project in &mut page.projects {
+                    let Ok(checked) = state.checked_name_text(std::mem::take(project)).await else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    *project = checked;
+                }
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
+        }
+        Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn apply(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Json(batch): Json<history::Batch>,
+) -> Response {
+    if let Some(response) = refusal(&state, &guard, &headers, peer) {
+        return response;
+    }
+    process(&state, batch, true).await
+}
+
+async fn plan(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Json(batch): Json<history::Batch>,
+) -> Response {
+    if let Some(response) = refusal(&state, &guard, &headers, peer) {
+        return response;
+    }
+    process(&state, batch, false).await
+}
+
+async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) -> Response {
+    if !history::valid_session(&batch.session_id) || batch.changes.len() > history::MAX_DOCS {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let texts = batch
+        .changes
+        .iter_mut()
+        .filter_map(|c| match c {
+            history::Change::Upsert { text, .. } => Some(text),
+            _ => None,
+        })
+        .chain(batch.project.iter_mut());
+    for text in texts {
+        if text.len() > history::MAX_TEXT {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        *text = match state.checked_name_text(std::mem::take(text)).await {
+            Ok(value) => value,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
+    let path = state.database_path().map(|p| history::path(&p));
+    let host = state.host_id().0.clone();
+    let result = crate::blocking::run(move || {
+        if persist {
+            let path = path.ok_or_else(|| {
+                vapor_search::SearchError::Index("History storage unavailable".into())
+            })?;
+            SearchIndex::open_history(&path, true)?.history_apply(&host, batch)
+        } else if let Some(path) = path
+            && path.try_exists().map_err(|_| {
+                vapor_search::SearchError::Index("History storage unavailable".into())
+            })?
+        {
+            SearchIndex::open_history(&path, false)?.history_plan(&host, batch)
+        } else {
+            SearchIndex::open_in_memory()?.history_plan(&host, batch)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(changed)) => Json(json!({"changed":changed})).into_response(),
+        Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forget {
+    session_id: String,
+}
+
+async fn forget(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Json(req): Json<Forget>,
+) -> Response {
+    if let Some(response) = refusal(&state, &guard, &headers, peer) {
+        return response;
+    }
+    if !history::valid_session(&req.session_id) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let host = state.host_id().0.clone();
+    match crate::blocking::run(move || {
+        SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
+    })
+    .await
+    {
+        Ok(Ok(removed)) => Json(json!({"removed":removed})).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    use vapor_core::RoutingPolicy;
+
+    #[tokio::test]
+    async fn planning_and_writes_use_the_same_person_boundary_and_forget_survives_reimport() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            RoutingPolicy::default(),
+            Some(dir.path().join("pool.json")),
+            None,
+        );
+        state.set_local_token("owner-fixture".into());
+        let session = "claude:000000000000000000000001";
+        let body = json!({"session_id":session,"project":"fixture","changes":[
+          {"action":"upsert","kind":"prompt","exchange_id":"e_000000000000000000000002","started_at_secs":8,"text":"searchable test phrase"}]});
+        let app = crate::http::router(state.clone());
+        let token = state
+            .tokens()
+            .issue("wrapped-fixture", "wake")
+            .unwrap()
+            .unwrap()
+            .1;
+        let send = |route: &'static str, token: &str, body: serde_json::Value| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(route)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let target = history::path(&state.database_path().unwrap());
+        assert_eq!(
+            send("/v1/history/apply", &token, body.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/v1/history/plan", "owner-fixture", body.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!target.exists());
+        assert_eq!(
+            send("/v1/history/apply", "owner-fixture", body.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let index = SearchIndex::open_history(&target, false).unwrap();
+        assert_eq!(
+            index
+                .history_page(&state.host_id().0, &history::Query::default())
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        let forget = json!({"session_id":session});
+        assert_eq!(
+            send("/v1/history/forget", &token, forget.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/v1/history/forget", "owner-fixture", forget)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("/v1/history/apply", "owner-fixture", body)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            index
+                .history_page(&state.host_id().0, &history::Query::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_authenticated_person_on_local_transport_can_read_prompt_history() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.set_local_token("local-test".into());
+        let (wrapper, session) = state
+            .tokens()
+            .issue("history-fixture", "wake")
+            .unwrap()
+            .unwrap();
+        for (app, token, status) in [
+            (
+                crate::http::router(state.clone()),
+                "",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                crate::http::router(state.clone()),
+                wrapper.as_str(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                crate::http::router(state.clone()),
+                session.as_str(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                crate::http::relay_router(state.clone()),
+                "local-test",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                crate::http::router(state.clone()),
+                "local-test",
+                StatusCode::OK,
+            ),
+        ] {
+            let mut req = Request::builder().uri("/v1/history/prompts");
+            if !token.is_empty() {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+    }
+}
