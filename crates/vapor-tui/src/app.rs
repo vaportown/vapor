@@ -62,6 +62,9 @@ pub struct TuiState {
     pub workspace: WorkspaceTab,
     pub editor: InputMode,
     pub draft: String,
+    pub(crate) composer: crate::compose::ComposerEdit,
+    pub(crate) external_editor_requested: bool,
+    pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
     pub forum: Option<ViewNode>,
     pub forum_thread: Option<String>,
@@ -116,6 +119,9 @@ impl TuiState {
             workspace: WorkspaceTab::Pool,
             editor: InputMode::Normal,
             draft: String::new(),
+            composer: Default::default(),
+            external_editor_requested: false,
+            composer_width: std::cell::Cell::new(70),
             detail_open: false,
             forum: None,
             forum_thread: None,
@@ -251,24 +257,16 @@ impl TuiState {
         if self.editor != InputMode::Composer {
             return;
         }
-        let mut chars = text.chars().peekable();
-        while let Some(mut ch) = chars.next() {
-            if ch == '\r' {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                ch = '\n';
-            }
-            if ch == '\t' {
-                ch = ' ';
-            }
-            if ch.is_control() && ch != '\n' {
-                continue;
-            }
-            if self.draft.len().saturating_add(ch.len_utf8()) > 64 * 1024 {
-                break;
-            }
-            self.draft.push(ch);
+        if !self.composer.paste(&mut self.draft, text) && !text.is_empty() {
+            self.status_message =
+                Some("Paste exceeds the draft limit or contains no usable text.".into());
+        }
+    }
+
+    pub(crate) fn replace_composer_text(&mut self, text: &str) {
+        if !self.composer.replace_body(&mut self.draft, text) && self.draft != text {
+            self.status_message =
+                Some("The editor returned an invalid draft or more than 1 MiB.".into());
         }
     }
 
@@ -309,17 +307,26 @@ impl TuiState {
             .draft
             .len()
             .saturating_add(lines.saturating_mul(prefix.len()))
-            > 256 * 1024
+            > crate::compose::MAX_BODY_BYTES
         {
             self.status_message = Some("Draft is too large for this transform".into());
             return;
         }
-        self.draft = self
+        let edited = self
             .draft
             .split('\n')
             .map(|line| format!("{prefix}{line}"))
             .collect::<Vec<_>>()
             .join("\n");
+        self.replace_composer_text(&edited);
+    }
+
+    pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
+        if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
+            self.status_message = Some(reason);
+            return None;
+        }
+        Some(TuiAction::Dispatch(self.draft.clone()))
     }
 
     pub fn handle_modified_key(
@@ -336,7 +343,10 @@ impl TuiState {
                 && crate::workspace::draft_action_label(self, action).is_some()
             {
                 match *action {
-                    "composer.trim" => self.draft = self.draft.trim().to_owned(),
+                    "composer.trim" => {
+                        let edited = self.draft.trim().to_owned();
+                        self.replace_composer_text(&edited);
+                    }
                     "composer.quote" => self.prefix_draft_lines("> "),
                     "composer.bullets" => self.prefix_draft_lines("- "),
                     _ => {}
@@ -374,6 +384,23 @@ impl TuiState {
                     });
                 }
                 _ => {}
+            }
+        }
+        if self.editor == InputMode::Composer {
+            if key == KeyCode::Char('g') && modifiers == KeyModifiers::CONTROL {
+                if self.voice.recording() {
+                    self.status_message =
+                        Some("Pause dictation before opening the external editor.".into());
+                    return None;
+                }
+                self.external_editor_requested = true;
+                return None;
+            }
+            if self
+                .composer
+                .key(&mut self.draft, key, modifiers, self.composer_width.get())
+            {
+                return None;
             }
         }
         let name = match key {
@@ -417,7 +444,7 @@ impl TuiState {
                         }
                     }
                     InputMode::Composer if !self.draft.trim().is_empty() => {
-                        return Some(TuiAction::Dispatch(self.draft.trim().to_owned()));
+                        return self.dispatch_draft();
                     }
                     InputMode::Rename => {
                         let (id, host) = self.editing_task.clone()?;
@@ -440,6 +467,7 @@ impl TuiState {
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
                                 self.draft = self.voice_reopen();
+                                self.composer.reset(&self.draft);
                             }
                             _ => {}
                         }
@@ -507,6 +535,7 @@ impl TuiState {
                 } else {
                     self.voice_reopen()
                 };
+                self.composer.reset(&self.draft);
                 return None;
             }
             _ => {}
