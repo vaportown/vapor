@@ -5,6 +5,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The connection store: SecretBytes, the store trait, and reading a value without echo.
+secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
+# Test builds only: the connection store is the in-memory one, and opening a platform
+# store panics. The daemon's dev-dependencies turn it on for every workspace test build.
+test-store = ["secrets"]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 rustix = { version = "1.1.6", features = ["fs"] }
@@ -13,3 +26,9 @@ sha2.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
 seccompiler = "0.5"
+
+[dev-dependencies]
+base64 = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
