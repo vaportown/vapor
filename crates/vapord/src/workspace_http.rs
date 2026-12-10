@@ -173,6 +173,10 @@ async fn patch_facet(
     Query(query): Query<FacetScope>,
     Json(update): Json<FacetUpdate>,
 ) -> Result<StatusCode, Error> {
+    // A session's facets are written with its record, which rebuilds its bag.
+    if kind == "session" {
+        return Err((StatusCode::BAD_REQUEST, "Invalid facet key".into()));
+    }
     vapor_store::facets::validate_key(&kind, &id, &query.namespace)
         .and_then(|()| vapor_store::facets::validate_value(&update.value))
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1120,7 +1124,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("vml-{id:x}.sock"));
+        // The process ID as well: two test processes started together can read the same
+        // clock value, where the clock counts in microseconds.
+        let path = std::env::temp_dir().join(format!("vml-{}-{id:x}.sock", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();

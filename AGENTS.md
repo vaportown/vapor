@@ -83,6 +83,7 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
+- `cargo test --workspace` does not run ignored tests, and the slow tests the timed CI run leaves out are ignored (or in the PTY harness's `LONG_RUN` list). After touching the daemon's plugins, probes, auto-claim, Rex client or HTTP API, PTY rotation, or the program engine, also run `bash scripts/long-tests.sh`, which runs every one of them. `scripts/verify-repo.sh` fails on an ignored test that no CI step runs, unless `scripts/check-ignored-tests.py` names it as run by hand, with its reason.
 - A budget in `budgets.json` that names a `"crate"` is for a crate the timed workspace run leaves out (`vapor-view-peers`). `scripts/verify-repo.sh` fails if such a crate is not a workspace member, is named by two budgets, or is not tested by a `cargo test` command in its runner's script, and if `scripts/check-budgets.sh` leaves out any crate that no budget names.
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
 - When touching `proofs/` or ranking and lease math, also run `cd proofs && lake build` (zero `sorry`).

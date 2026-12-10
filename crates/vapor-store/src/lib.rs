@@ -97,6 +97,13 @@ pub struct ApplySyncReport {
     pub applied_rows: usize,
     pub skipped_stale_fields: usize,
     pub head_watermark_seq: i64,
+    /// This host's session records whose facet bag was rebuilt from arriving rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuilt: Vec<String>,
+    /// This host's session records whose bag rebuild failed; they stay queued and are
+    /// tried again after the next applied page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuild_failed: Vec<String>,
 }
 
 /// Summary of a stepped `20ms` watermark garbage-collection pass.
@@ -305,6 +312,12 @@ CREATE TABLE IF NOT EXISTS core_record_facets (
     kind TEXT NOT NULL, entity_id TEXT NOT NULL, namespace TEXT NOT NULL,
     value_json TEXT, hlc TEXT NOT NULL,
     PRIMARY KEY(kind,entity_id,namespace)
+) WITHOUT ROWID;
+
+-- This host's session records whose facet bag must be rebuilt from their `session` rows.
+-- `restamp`: an incoming bag differed, so the rebuilt bag is sent again with a new stamp.
+CREATE TABLE IF NOT EXISTS _vapor_session_rebuild (
+    id TEXT PRIMARY KEY, restamp INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS core_tasks (
@@ -1069,7 +1082,11 @@ impl VaporStore {
                 Ok(())
             })();
             let _ = conn.execute("UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1", &[]);
-            apply_res
+            apply_res?;
+            let rebuilds = facets::rebuild_queued(conn, fts5_enabled, device, now_ms)?;
+            report.rebuilt = rebuilds.rebuilt;
+            report.rebuild_failed = rebuilds.failed;
+            Ok(())
         })?;
 
         Ok(report)
@@ -1881,16 +1898,51 @@ fn write_task(
     task: &TaskRecord,
     requested_fence: i64,
 ) -> Result<(), String> {
+    write_task_with(conn, fts_enabled, hlc, task, requested_fence, false)
+}
+
+/// [`write_task`]; `restamp_facets` stamps and sends the facet bag even when it is unchanged.
+fn write_task_with(
+    conn: &SqliteConn,
+    fts_enabled: bool,
+    hlc: HlcStamp,
+    task: &TaskRecord,
+    requested_fence: i64,
+    restamp_facets: bool,
+) -> Result<(), String> {
     let existing = conn.query(
         "SELECT record_json, field_hlcs_json, fence, deleted FROM core_tasks WHERE id = ?1",
         &[SqlVal::from(task.id.as_str())],
     )?;
 
-    let mut new_val = serde_json::to_value(task).map_err(|e| e.to_string())?;
     let mut field_hlcs: BTreeMap<String, HlcStamp> = existing
         .first()
         .and_then(|r| r.json(1).ok())
         .unwrap_or_default();
+    // On the host that ran the session, facets travel as `session` rows and the bag is
+    // rebuilt from them.
+    let stored = existing
+        .first()
+        .filter(|r| r.get_i64(3) == 0)
+        .and_then(|r| r.json::<Value>(0).ok());
+    let rebuilt;
+    let task = match facets::origin_bag(
+        conn,
+        &hlc,
+        task,
+        stored.as_ref().and_then(Value::as_object),
+        &field_hlcs,
+    )? {
+        Some(bag) => {
+            rebuilt = TaskRecord {
+                facets: bag,
+                ..task.clone()
+            };
+            &rebuilt
+        }
+        None => task,
+    };
+    let mut new_val = serde_json::to_value(task).map_err(|e| e.to_string())?;
     let prev_fence = existing.first().map(|r| r.get_i64(2)).unwrap_or(0);
     let fence = prev_fence.max(requested_fence);
 
@@ -1924,8 +1976,16 @@ fn write_task(
             }
         }
     }
-    if prev_obj.as_ref() == Some(&new_val) && prev_fence == fence && existing[0].get_i64(3) == 0 {
+    if prev_obj.as_ref() == Some(&new_val)
+        && prev_fence == fence
+        && existing[0].get_i64(3) == 0
+        && !restamp_facets
+    {
         return Ok(());
+    }
+    if restamp_facets {
+        changed_set.insert("facets".into());
+        field_hlcs.insert("facets".into(), hlc.clone());
     }
     if let (Some(previous), Some(next)) = (
         prev_obj.as_ref().and_then(Value::as_object),
@@ -2099,7 +2159,7 @@ fn apply_change(
         ch
     };
     if ch.namespace == "core" && ch.table == "core_record_facets" {
-        return facets::apply(conn, ch, report);
+        return facets::apply(conn, device, ch, report);
     }
     let known_forum = ch.namespace == "plugin:forum"
         && matches!(
@@ -2307,11 +2367,22 @@ fn apply_remote_core_task(
             } else {
                 field_stamp > cur_field_hlc
             };
+            if wins && col == "facets" && own && facets::session_rows_on(conn)? {
+                // The origin keeps its bag, rebuilt from its stored rows and bag-only
+                // values, and sends it again when the incoming one differed.
+                let differed = remote_obj.get("facets") != local_obj.get("facets");
+                facets::queue_rebuild(conn, &ch.pk, differed)?;
+                report.skipped_stale_fields += 1;
+                continue;
+            }
             if wins {
                 if let Some(rv) = remote_obj.get(&col).filter(|v| !v.is_null()) {
                     local_obj.insert(col.clone(), rv.clone());
                 } else {
                     local_obj.remove(&col);
+                }
+                if col == "facets" && !own {
+                    facets::ingest(conn, &ch.pk, remote_obj.get("facets"), field_stamp)?;
                 }
                 field_hlcs.insert(col, field_stamp.clone());
                 any_applied = true;
@@ -2401,6 +2472,14 @@ fn apply_remote_core_task(
                 remote_task =
                     serde_json::from_value(remote_record.clone()).map_err(|e| e.to_string())?;
             }
+        }
+        let revived_own = existing.first().is_some_and(|row| {
+            matches!(row.json::<Value>(0), Ok(Value::Object(local))
+                if own_record(&local, &row.json(1).unwrap_or_default(), device))
+        });
+        if remote_obj.contains_key("facets") && !revived_own {
+            let stamp = ch.col_hlcs.get("facets").unwrap_or(&ch.hlc);
+            facets::ingest(conn, &ch.pk, remote_obj.get("facets"), stamp)?;
         }
         let record_json = serde_json::to_string(&remote_record).map_err(|e| e.to_string())?;
         let facets_json = serde_json::to_string(&remote_task.facets).map_err(|e| e.to_string())?;
@@ -2947,6 +3026,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 
 #[cfg(test)]
 mod sent_text_tests;
+
+#[cfg(test)]
+mod session_facet_tests;
 
 #[cfg(test)]
 mod tests {
