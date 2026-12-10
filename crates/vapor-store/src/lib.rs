@@ -2170,11 +2170,13 @@ fn rewrite_queued_sent_forms(conn: &SqliteConn) -> Result<(), String> {
             )?;
             Ok(())
         })();
-        let _ = conn.execute(
+        // A failed reset fails the transaction, so suppress = 1 is never committed.
+        let reset = conn.execute(
             "UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1",
             &[],
         );
-        result
+        result?;
+        reset.map(|_| ())
     })
 }
 

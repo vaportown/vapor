@@ -362,41 +362,171 @@ fn stale_landing_from_another_device_keeps_the_origin_text() {
 }
 
 #[test]
-fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
-    let path =
-        std::env::temp_dir().join(format!("vapor-sent-form-{}-{}.db", std::process::id(), NOW));
-    let _ = std::fs::remove_file(&path);
-    {
-        let db = VaporStore::open(&path, "mac-a").unwrap();
-        db.upsert_task(&task("t", "mac-a", marked_bag())).unwrap();
-        // What an older build left: readable queued copies, and no record of the rewrite.
-        let readable = serde_json::to_string(&task("t", "mac-a", marked_bag())).unwrap();
-        let row = json!({"value": {"text": MARK}}).to_string();
-        meta_sql(&db, "UPDATE _vapor_outbox SET envelope_json=?1", &readable);
-        meta_sql(&db, "UPDATE core_tasks SET envelope_json=?1", &readable);
-        meta_sql(
-            &db,
-            "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,changed_cols_json,envelope_json)
-             VALUES('core','core_record_facets','[\"session\",\"t\",\"old/notes\"]','upsert','1',
-             '[\"value\"]',?1)",
-            &row,
+fn landing_for_another_pull_request_replaces_the_origin_text() {
+    // Rows off: the bag carries the landing. Each pair is (origin's pr, incoming pr).
+    for (own_pr, their_pr) in [(Some(42), Some(43)), (None, None), (Some(42), None)] {
+        let with_pr = |pr: Option<i64>, phase: &str| {
+            let mut value = landing(phase);
+            match pr {
+                Some(pr) => value["pr"] = json!(pr),
+                None => {
+                    value.as_object_mut().unwrap().remove("pr");
+                }
+            }
+            value
+        };
+        let origin = VaporStore::open_in_memory("mac-a").unwrap();
+        let other = VaporStore::open_in_memory("mac-b").unwrap();
+        origin
+            .upsert_task(&task(
+                "t",
+                "mac-a",
+                json!({"vapor.landing": with_pr(own_pr, "checking")}),
+            ))
+            .unwrap();
+        let mut seq = 0;
+        other
+            .apply_remote_changes(&drain(&origin, &mut seq), NOW)
+            .unwrap();
+        let mut copy = other.get_task("t").unwrap().unwrap();
+        copy.facets
+            .insert("vapor.landing".into(), with_pr(their_pr, "merged"));
+        other.upsert_task(&copy).unwrap();
+        let theirs: Vec<SyncChange> = drain(&other, &mut seq)
+            .into_iter()
+            .filter(|change| change.table == "core_tasks")
+            .collect();
+        origin
+            .apply_remote_changes(&sent_again(&theirs, &mut seq), NOW)
+            .unwrap();
+        let taken = &origin.get_task("t").unwrap().unwrap().facets["vapor.landing"];
+        let case = format!("{own_pr:?} then {their_pr:?}");
+        assert_eq!(taken["phase"], "merged", "{case}");
+        assert_eq!(
+            taken.get("pr"),
+            their_pr.map(|pr| json!(pr)).as_ref(),
+            "{case}"
         );
-        meta_sql(
-            &db,
-            "DELETE FROM _vapor_meta WHERE key=?1",
-            "sync.sent_form",
-        );
-        assert!(queued(&db).contains(MARK));
+        for key in ["repo", "url", "detail"] {
+            assert_eq!(taken[key], "", "{case}, {key}");
+        }
     }
-    let db = VaporStore::open(&path, "mac-a").unwrap();
-    assert!(!queued(&db).contains(MARK));
-    assert_eq!(db.outbox_len().unwrap(), 2);
-    assert_eq!(
-        serde_json::to_value(db.get_task("t").unwrap().unwrap().facets).unwrap(),
-        marked_bag()
+}
+
+/// What an older build left: readable queued copies of every record, and no record of
+/// the rewrite. Written as that build wrote them, without queueing anything.
+fn as_an_older_build_left_it(db: &VaporStore) {
+    let guard = db.inner.lock().unwrap();
+    let conn = &guard.conn;
+    conn.execute(
+        "UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1",
+        &[],
+    )
+    .unwrap();
+    for id in ["sent", "t"] {
+        let readable = serde_json::to_string(&task(id, "mac-a", marked_bag())).unwrap();
+        conn.execute(
+            "UPDATE core_tasks SET envelope_json=?2 WHERE id=?1",
+            &[id.into(), readable.as_str().into()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE _vapor_outbox SET envelope_json=?2 WHERE table_name='core_tasks' AND pk=?1",
+            &[id.into(), readable.as_str().into()],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1",
+        &[],
+    )
+    .unwrap();
+}
+
+/// The values this store keeps as its own: records, bags and stored facet rows.
+fn kept(db: &VaporStore) -> Vec<String> {
+    let mut rows = dump(
+        db,
+        "SELECT id, record_json, facets_json FROM core_tasks ORDER BY id",
     );
-    drop(db);
-    let _ = std::fs::remove_file(&path);
+    rows.extend(dump(
+        db,
+        "SELECT * FROM core_record_facets ORDER BY kind, entity_id, namespace",
+    ));
+    rows
+}
+
+#[test]
+fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
+    for rows_on in [false, true] {
+        let path = std::env::temp_dir().join(format!(
+            "vapor-sent-form-{}-{}-{rows_on}.db",
+            std::process::id(),
+            NOW
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (values, ops) = {
+            let db = VaporStore::open(&path, "mac-a").unwrap();
+            if rows_on {
+                db.session_facets_dry_run().unwrap();
+            }
+            // One record already sent and acknowledged, one still queued.
+            db.upsert_task(&task("sent", "mac-a", marked_bag()))
+                .unwrap();
+            drain(&db, &mut 0);
+            db.upsert_task(&task("t", "mac-a", marked_bag())).unwrap();
+            as_an_older_build_left_it(&db);
+            meta_sql(
+                &db,
+                "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,changed_cols_json,envelope_json)
+                 VALUES('core','core_record_facets','[\"session\",\"t\",\"old/notes\"]','upsert','1',
+                 '[\"value\"]',?1)",
+                &json!({"value": {"text": MARK}}).to_string(),
+            );
+            meta_sql(
+                &db,
+                "DELETE FROM _vapor_meta WHERE key=?1",
+                "sync.sent_form",
+            );
+            assert!(queued(&db).contains(MARK));
+            (kept(&db), db.outbox_len().unwrap())
+        };
+        let db = VaporStore::open(&path, "mac-a").unwrap();
+        assert!(!queued(&db).contains(MARK), "rows on: {rows_on}");
+        // The pass queues nothing: the acknowledged record stays sent.
+        assert_eq!(db.outbox_len().unwrap(), ops, "rows on: {rows_on}");
+        assert_eq!(kept(&db), values, "rows on: {rows_on}");
+        assert_eq!(
+            serde_json::to_value(db.get_task("t").unwrap().unwrap().facets).unwrap(),
+            marked_bag()
+        );
+        assert_eq!(
+            one(
+                &db,
+                "SELECT value FROM _vapor_meta WHERE key='sync.sent_form'"
+            ),
+            SENT_FORM_VERSION
+        );
+        assert_eq!(
+            one(
+                &db,
+                "SELECT CAST(suppress AS TEXT) FROM _vapor_sync_suppress"
+            ),
+            "0"
+        );
+        // Marked done: a later open leaves queued bytes as they are.
+        as_an_older_build_left_it(&db);
+        drop(db);
+        let db = VaporStore::open(&path, "mac-a").unwrap();
+        assert!(queued(&db).contains(MARK), "rows on: {rows_on}");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn one(db: &VaporStore, sql: &str) -> String {
+    let guard = db.inner.lock().unwrap();
+    guard.conn.query(sql, &[]).unwrap()[0].get_string(0)
 }
 
 fn meta_sql(db: &VaporStore, sql: &str, value: &str) {
