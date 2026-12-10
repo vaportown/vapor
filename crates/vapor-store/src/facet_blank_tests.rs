@@ -11,7 +11,7 @@ use serde_json::json;
 const MARK: &str = "CANARY-7f3e";
 const NOW: u64 = 1_765_000_000_000;
 
-/// The sent form the relay gives, generated from its own functions.
+/// The sent form, shared with the relay.
 fn fixture() -> Value {
     serde_json::from_str(include_str!("session_facet_blanking.json")).unwrap()
 }
@@ -25,7 +25,8 @@ fn allowed() -> Value {
         "vapor.mission": {"id": "m-1", "run": 7},
         "vapor.routing": {"work_class": "code"},
         "vapor.settings": {"config": {"global": 4}, "set_by": "person"},
-        "session-art": {"glyph": "leaf", "color": "#3a7"},
+        // Without a digest: the push would upload its image.
+        "session-art": {"fallback_glyph": "\u{f06a9}", "accent_hex": "#3a7bd5"},
     })
 }
 
@@ -47,26 +48,33 @@ fn marked_bag() -> Value {
 }
 
 #[test]
-fn sent_form_matches_the_relay_fixture() {
+fn sent_form_matches_the_shared_fixture() {
     let fixture = fixture();
-    let names =
-        |key: &str| -> Vec<String> { serde_json::from_value(fixture[key].clone()).unwrap() };
-    assert_eq!(names("pass"), scrub::SENT_SESSION_FACETS);
-    assert_eq!(names("landing_blank"), scrub::UNSENT_LANDING_FIELDS);
+    let names = |value: &Value| -> Vec<String> { serde_json::from_value(value.clone()).unwrap() };
+    assert_eq!(names(&fixture["pass"]), scrub::SENT_SESSION_FACETS);
+    assert_eq!(
+        names(&fixture["landing"]["blank"]),
+        scrub::UNSENT_LANDING_FIELDS
+    );
+    assert_eq!(names(&fixture["landing"]["phases"]), scrub::LANDING_PHASES);
+    assert_eq!(
+        fixture["session_art"]["fallback_glyph_max_chars"],
+        json!(scrub::MAX_ART_GLYPH_CHARS)
+    );
     for case in fixture["bags"].as_array().unwrap() {
         let mut bag = case["bag"].clone();
         blank_session_facets(&mut bag);
-        assert_eq!(bag, case["sent"], "{}", case["bag"]);
+        assert_eq!(bag, case["sent"], "{}", case["name"]);
         let mut envelope = json!({"id": "t", "facets": case["bag"]});
         blank_task_envelope(&mut envelope);
-        assert_eq!(envelope["facets"], case["sent"]);
+        assert_eq!(envelope["facets"], case["sent"], "{}", case["name"]);
     }
     for case in fixture["rows"].as_array().unwrap() {
         let namespace = case["namespace"].as_str().unwrap();
         let pk = serde_json::to_string(&["session", "t", namespace]).unwrap();
         let mut envelope = json!({"value": case["value"]});
         blank_sent_envelope("core", "core_record_facets", &pk, &mut envelope);
-        assert_eq!(envelope["value"], case["sent"], "{namespace}");
+        assert_eq!(envelope["value"], case["sent"], "{}", case["name"]);
         // Rows of other kinds leave as they are.
         let pk = serde_json::to_string(&["account", "t", namespace]).unwrap();
         let mut envelope = json!({"value": case["value"]});

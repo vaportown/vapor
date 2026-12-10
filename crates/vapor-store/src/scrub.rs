@@ -137,34 +137,115 @@ fn upload_reference(value: &Value) -> bool {
         .is_some_and(|fields| fields.len() == 1 && fields.contains_key("_vapor_blob"))
 }
 
-/// Blanks one session facet as it leaves the device, in place. A namespace in
-/// [`SENT_SESSION_FACETS`] is kept; the landing namespace keeps every field but
-/// [`UNSENT_LANDING_FIELDS`], which become `""` where present; every other namespace
-/// becomes `{}`, so released apps still decode its key. The relay applies the same rule.
-pub fn blank_session_facet(namespace: &str, value: &mut Value) {
-    if SENT_SESSION_FACETS.contains(&namespace) {
-        return;
-    }
-    if namespace == LANDING_NAMESPACE
-        && !upload_reference(value)
-        && let Some(fields) = value.as_object_mut()
-    {
-        for key in UNSENT_LANDING_FIELDS {
-            if let Some(field) = fields.get_mut(*key) {
-                *field = Value::String(String::new());
+/// The landing phases a landing leaves with; any other phase is dropped.
+pub const LANDING_PHASES: &[&str] = &[
+    "checking",
+    "failed",
+    "merging",
+    "merged",
+    "advisory",
+    "abandoned",
+];
+
+/// The longest `fallback_glyph` that leaves a device, in Unicode scalar values.
+pub const MAX_ART_GLYPH_CHARS: usize = 2;
+
+/// The largest integer a landing number or count leaves with: the largest integer every
+/// JSON reader holds exactly.
+const MAX_SENT_INTEGER: u64 = (1 << 53) - 1;
+
+fn empty() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+fn integer_at_most(value: &Value, max: u64) -> bool {
+    value.as_u64().is_some_and(|n| n <= max)
+}
+
+fn hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The landing as it leaves: only its known fields, each only with its known type.
+/// `repo`, `url`, and `detail` leave as `""` where present.
+fn sent_landing(fields: &serde_json::Map<String, Value>) -> Value {
+    let mut sent = serde_json::Map::new();
+    for (key, value) in fields {
+        let keep = match key.as_str() {
+            name if UNSENT_LANDING_FIELDS.contains(&name) => {
+                sent.insert(key.clone(), Value::String(String::new()));
+                continue;
             }
+            "pr" => integer_at_most(value, MAX_SENT_INTEGER),
+            "checks_passed" | "checks_total" => integer_at_most(value, u64::from(u32::MAX)),
+            "phase" => value.as_str().is_some_and(|p| LANDING_PHASES.contains(&p)),
+            "merge" | "merge_refused" => value.is_boolean(),
+            _ => false,
+        };
+        if keep {
+            sent.insert(key.clone(), value.clone());
         }
-        return;
     }
-    *value = Value::Object(serde_json::Map::new());
+    Value::Object(sent)
+}
+
+/// Session art as it leaves: the icon digest (64 lowercase hex digits), a fallback glyph
+/// of 1 to [`MAX_ART_GLYPH_CHARS`] non-ASCII, non-control characters, and the accent
+/// colour (`#` and 6 or 8 hex digits). Anything else is dropped.
+fn sent_art(fields: &serde_json::Map<String, Value>) -> Value {
+    let mut sent = serde_json::Map::new();
+    for (key, value) in fields {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        let keep = match key.as_str() {
+            "icon_sha256" => {
+                text.len() == 64
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }
+            "fallback_glyph" => {
+                let count = text.chars().count();
+                (1..=MAX_ART_GLYPH_CHARS).contains(&count)
+                    && text.chars().all(|c| !c.is_ascii() && !c.is_control())
+            }
+            "accent_hex" => text
+                .strip_prefix('#')
+                .is_some_and(|digits| matches!(digits.len(), 6 | 8) && hex(digits)),
+            _ => false,
+        };
+        if keep {
+            sent.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(sent)
+}
+
+/// Blanks one session facet as it leaves the device, in place. `vapor.landing` leaves by
+/// its typed allow-list, `session-art` by its own, the other [`SENT_SESSION_FACETS`] as
+/// they are, and every other namespace as `{}`, so released apps still decode its key. A
+/// landing or art value that is not an object, or is an upload reference, leaves as `{}`.
+/// The relay applies the same rule; both read `session_facet_blanking.json`.
+pub fn blank_session_facet(namespace: &str, value: &mut Value) {
+    let typed = match namespace {
+        LANDING_NAMESPACE => Some(sent_landing as fn(&serde_json::Map<String, Value>) -> Value),
+        "session-art" => Some(sent_art as fn(&serde_json::Map<String, Value>) -> Value),
+        _ if SENT_SESSION_FACETS.contains(&namespace) => return,
+        _ => None,
+    };
+    *value = match (typed, value.as_object()) {
+        (Some(send), Some(fields)) if !upload_reference(value) => send(fields),
+        _ => empty(),
+    };
 }
 
 /// Blanks a session record's facets bag as it leaves the device, in place: every key
-/// kept, each value by [`blank_session_facet`]. A bag carried as an upload reference
-/// becomes `{}`; a value that is not an object is left as it is.
+/// kept, each value by [`blank_session_facet`]. A bag that is not an object, or is an
+/// upload reference, leaves as `{}`.
 pub fn blank_session_facets(bag: &mut Value) {
-    if upload_reference(bag) {
-        *bag = Value::Object(serde_json::Map::new());
+    if upload_reference(bag) || !bag.is_object() {
+        *bag = empty();
         return;
     }
     if let Some(namespaces) = bag.as_object_mut() {

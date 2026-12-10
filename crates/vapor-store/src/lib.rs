@@ -3656,9 +3656,10 @@ mod tests {
         for step in 0..50 {
             let mut t = sample_task("task-000", &format!("Refined {step}"), 2000 + step);
             t.headline = format!("Using key sk-ant-api03-secretsecretsecret123456 on step {step}");
-            // Session text is sent empty; the scrub covers what is sent, such as facets.
+            // Session text is sent empty; the scrub covers what is sent, such as the
+            // facets that leave whole.
             t.facets.insert(
-                "session-art".into(),
+                "vapor.mission".into(),
                 serde_json::json!({"step": step, "note": t.headline, "dir": t.cwd}),
             );
             store.upsert_task(&t).unwrap();
@@ -3679,7 +3680,7 @@ mod tests {
         assert!(env_str.contains("[REDACTED]"));
         assert!(!env_str.contains("/Users/dev/"));
         assert_eq!(last.envelope["cwd"], "");
-        assert_eq!(last.envelope["facets"]["session-art"]["dir"], "~/src/vapor");
+        assert_eq!(last.envelope["facets"]["vapor.mission"]["dir"], "~/src/vapor");
         assert_eq!(
             store.get_task("task-000").unwrap().unwrap().cwd,
             "/Users/dev/src/vapor"
