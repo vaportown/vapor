@@ -36,12 +36,12 @@ const ALIGN: usize = 16;
 /// What one runtime has asked for, in requested bytes.
 #[derive(Debug, Default)]
 pub(crate) struct HeapMeter {
-    live: Cell<usize>,
     peak: Cell<usize>,
-    limit: Cell<usize>,
-    ceiling: Cell<usize>,
-    armed: Cell<bool>,
     refused: Cell<bool>,
+    armed: Cell<bool>,
+    ceiling: Cell<usize>,
+    limit: Cell<usize>,
+    live: Cell<usize>,
 }
 
 impl HeapMeter {

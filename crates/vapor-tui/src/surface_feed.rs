@@ -31,28 +31,28 @@ struct Frame {
 }
 
 struct Change {
+    host: Option<HostId>,
     sequence: u64,
     bytes: usize,
     event: PoolEvent,
-    host: Option<HostId>,
 }
 #[derive(Default)]
 pub struct SurfaceProjection {
-    changes: VecDeque<Change>,
-    bytes: usize,
     discarded_through: u64,
-    denied: bool,
     pending_request: Option<u64>,
+    denied: bool,
+    changes: VecDeque<Change>,
     generation_floor: u64,
+    bytes: usize,
 }
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum SurfaceUpdate {
-    Applied,
-    Snapshot,
-    Refresh,
-    Offline,
     Denied,
+    Snapshot,
+    Offline,
+    Refresh,
+    Applied,
 }
 
 impl SurfaceProjection {

@@ -77,15 +77,15 @@ pub fn two_pass(
 /// A legacy search document and its vector, as `/v1/forum/search` ranks it.
 #[derive(Debug, Clone)]
 pub struct IndexedDoc {
-    pub doc_id: String,
     pub kind: String,
-    pub project: String,
-    pub title: String,
     pub body: String,
+    pub project: String,
     pub is_kept_decision: bool,
-    pub query_space: bool,
-    pub vec_int8: [i8; 256],
+    pub doc_id: String,
     pub vec_bits: [u8; 32],
+    pub vec_int8: [i8; 256],
+    pub query_space: bool,
+    pub title: String,
 }
 
 /// Fuses the two-pass vector order with the `FTS5` BM25 order by reciprocal rank,

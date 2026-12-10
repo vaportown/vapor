@@ -600,11 +600,11 @@ where
 
 /// The flags `plugin eject` and `plugin new` share, plus `--capability` / `--events`.
 struct ScaffoldFlags {
-    positional: Vec<String>,
-    force: bool,
-    dir: Option<PathBuf>,
-    capability: Option<String>,
     events: Option<Vec<String>>,
+    capability: Option<String>,
+    force: bool,
+    positional: Vec<String>,
+    dir: Option<PathBuf>,
 }
 
 fn parse_scaffold_flags<I>(iter: I, command: &str) -> Result<ScaffoldFlags, String>

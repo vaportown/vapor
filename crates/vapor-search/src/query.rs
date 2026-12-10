@@ -147,12 +147,12 @@ fn filter_sql(query: &SearchQuery) -> (String, Vec<SqlVal>) {
 
 #[derive(Default)]
 struct Candidate {
-    lexical: Option<u32>,
-    facts: Option<u32>,
     vector: Option<u32>,
-    bm25: Option<f64>,
-    cosine: Option<f64>,
+    lexical: Option<u32>,
     why: Vec<String>,
+    facts: Option<u32>,
+    cosine: Option<f64>,
+    bm25: Option<f64>,
 }
 
 fn entry(found: &mut HashMap<String, Candidate>, doc: String) -> &mut Candidate {

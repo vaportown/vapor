@@ -106,12 +106,12 @@ impl Layer {
 /// document is the one already selected by the session's project.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Layers<'a> {
-    pub global: Option<&'a Value>,
-    pub project: Option<&'a Value>,
-    pub mission: Option<&'a Value>,
-    pub child: Option<&'a Value>,
-    pub start: Option<&'a Value>,
     pub session: Option<&'a Value>,
+    pub mission: Option<&'a Value>,
+    pub project: Option<&'a Value>,
+    pub child: Option<&'a Value>,
+    pub global: Option<&'a Value>,
+    pub start: Option<&'a Value>,
 }
 
 impl<'a> Layers<'a> {

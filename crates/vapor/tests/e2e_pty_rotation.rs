@@ -104,16 +104,16 @@ mod harness {
 
     #[derive(Default)]
     struct Args {
-        filters: Vec<String>,
         skips: Vec<String>,
         exact: bool,
         list: bool,
-        terse: bool,
-        help: bool,
-        ignored_only: bool,
-        include_ignored: bool,
-        report_time: bool,
         threads: Option<usize>,
+        terse: bool,
+        report_time: bool,
+        help: bool,
+        include_ignored: bool,
+        filters: Vec<String>,
+        ignored_only: bool,
     }
 
     fn parse_threads(value: &str, source: &str) -> Result<usize, String> {
@@ -2193,10 +2193,10 @@ mod unix_e2e {
     /// message, a turn, and a dialog the screen reader does not know, which Enter
     /// would answer.
     struct InboxFrames {
-        idle: String,
-        draft: String,
         working: String,
+        draft: String,
         draft_then_dialog: String,
+        idle: String,
     }
 
     fn inbox_frames(dir: &Path) -> InboxFrames {

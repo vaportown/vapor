@@ -677,10 +677,10 @@ impl CliRexClient {
 /// Where a task lives in Rex right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FocusTarget {
-    pub session_id: Option<String>,
     pub session_label: Option<String>,
-    pub window_id: Option<String>,
     pub block_id: Option<String>,
+    pub session_id: Option<String>,
+    pub window_id: Option<String>,
 }
 
 /// Finds a task in the live Rex sessions. The block is the most exact thing a task knows,

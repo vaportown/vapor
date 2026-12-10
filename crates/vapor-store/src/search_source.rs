@@ -361,15 +361,15 @@ impl VaporStore {
 /// A row of `_vapor_vec_index` as the search before `search.db` read it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoreSearchDoc {
-    pub doc_id: String,
-    pub kind: String,
     pub project: String,
+    pub kind: String,
+    pub kept: bool,
+    pub vec_bits: Vec<u8>,
+    pub doc_id: String,
+    pub model_id: String,
+    pub vec_int8: Vec<u8>,
     pub title: String,
     pub body: String,
-    pub kept: bool,
-    pub vec_int8: Vec<u8>,
-    pub vec_bits: Vec<u8>,
-    pub model_id: String,
 }
 
 impl VaporStore {

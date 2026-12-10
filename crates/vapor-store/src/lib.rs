@@ -83,11 +83,11 @@ pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
 /// Content-addressed binary blob loaded from `_vapor_blobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlob {
-    pub sha256: String,
-    pub bytes: usize,
-    pub mime: String,
-    pub data: Vec<u8>,
     pub ref_count: i64,
+    pub sha256: String,
+    pub data: Vec<u8>,
+    pub mime: String,
+    pub bytes: usize,
     pub created_at_secs: u64,
 }
 

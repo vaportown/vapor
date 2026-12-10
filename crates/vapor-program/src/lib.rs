@@ -276,11 +276,11 @@ pub const WORKER_MEMORY_FACTOR: u64 = 2;
 /// The limits for one run, validated by [`Limits::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    polls: u32,
     heap_bytes: usize,
-    stack_bytes: usize,
-    compile_ceiling_bytes: usize,
     cpu_backstop: Option<Duration>,
+    polls: u32,
+    compile_ceiling_bytes: usize,
+    stack_bytes: usize,
 }
 
 /// A limit outside the range [`Limits::new`] accepts.

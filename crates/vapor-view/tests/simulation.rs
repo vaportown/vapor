@@ -393,11 +393,11 @@ fn replayed_reordered_and_stale_signalling_is_refused() {
 // ---- The TURN client against the loopback stand-in ----------------------------------
 
 struct TurnRun {
+    echoed: Vec<u8>,
+    relay: Relay,
     net: Network,
     turn: TurnStandIn,
-    relay: Relay,
     wire: Wire,
-    echoed: Vec<u8>,
 }
 
 impl TurnRun {
