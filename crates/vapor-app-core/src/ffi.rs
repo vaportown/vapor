@@ -11,8 +11,12 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::ptr;
 
+#[cfg(feature = "plugins")]
 use serde_json::Value;
-use vapor_proto::{PoolSnapshot, TaskRecord, ViewNode, ViewportClass};
+use vapor_proto::{PoolSnapshot, TaskRecord, ViewportClass};
+
+#[cfg(feature = "plugins")]
+use vapor_proto::ViewNode;
 
 use crate::AppCoreStore;
 use crate::icons::generate_procedural_icon_png;
@@ -226,6 +230,7 @@ pub unsafe extern "C" fn vapor_core_project_sessions_json(
 ///
 /// # Safety
 /// Pointers must be valid NUL-terminated UTF-8 strings.
+#[cfg(feature = "plugins")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vapor_core_evaluate_slot_json(
     handle: *mut VaporCoreHandle,
@@ -252,6 +257,7 @@ pub unsafe extern "C" fn vapor_core_evaluate_slot_json(
 ///
 /// # Safety
 /// Pointers must be valid NUL-terminated UTF-8 strings.
+#[cfg(feature = "plugins")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vapor_core_evaluate_page_json(
     handle: *mut VaporCoreHandle,
@@ -294,6 +300,7 @@ pub unsafe extern "C" fn vapor_core_resolve_key_json(key_json: *const c_char) ->
 ///
 /// # Safety
 /// Pointers must be valid NUL-terminated UTF-8 strings.
+#[cfg(feature = "plugins")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vapor_core_register_ts_plugin(
     handle: *mut VaporCoreHandle,
