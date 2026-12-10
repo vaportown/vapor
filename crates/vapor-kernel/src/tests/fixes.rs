@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Scenarios for the commit's condition, names and generations, child ids, the
 //! issuer, stages, the two clocks, Decision identity, grants, moves, and the end.
 //! Each returns an error when the behaviour it names is missing.

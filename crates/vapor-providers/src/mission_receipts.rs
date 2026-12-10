@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Private host files join a wrapper's verified transcript identity to one Mission pass.
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};

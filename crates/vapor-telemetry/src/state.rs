@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! What telemetry remembers between runs on this machine, in
 //! `<state>/telemetry/state.json`: the last day each app counted as active, the user
 //! id already linked with `$identify`, and vapor.town's last `/t/config` answer.

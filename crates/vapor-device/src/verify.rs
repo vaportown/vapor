@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Verification steps 1 to 5 of a fetched group version, as pure functions of the version
 //! and the chain this device verified: extension, signer, state, epoch, and freeze.
 //!

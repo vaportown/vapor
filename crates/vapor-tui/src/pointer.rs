@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Mouse targets are registered by the widgets that actually drew the current frame.
 use crate::{TuiAction, TuiState};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};

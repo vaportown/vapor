@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Vapor's usage telemetry for the CLI and the daemon.
 //!
 //! Telemetry is on by default in official release builds and sends nothing until the

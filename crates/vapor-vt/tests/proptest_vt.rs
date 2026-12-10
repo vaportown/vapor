@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, ProgramStatus, ProviderKind, ScreenClassification, VtScreen,

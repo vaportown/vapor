@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Runs for every task_lifecycle event. VAPOR_TRANSITION says what changed:
 # created, state_changed, needs_you, idle, exited or renamed.
 

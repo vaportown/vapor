@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The event log on the daemon: recording each broadcast, reconciliation at start,
 //! retention, and the `/v2` routes that serve the log, behind the page guard.
 
@@ -860,6 +863,9 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             name: name.to_owned(),
             levels: Vec::new(),
         });
+    }
+    for spec in &mut meta.event_types {
+        spec.emitted = state.records_event_type(&spec.name);
     }
     // What a client gates on beside the event log: renaming sessions, discovering local
     // sign-ins, and self-update with its restart policy.

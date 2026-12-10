@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `RexClient` abstraction and `CliRexClient` implementation for driving Rex sessions/windows/blocks.
 
 use std::env;

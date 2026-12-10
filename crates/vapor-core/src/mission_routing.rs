@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Owner-defined family order and release selection for Mission passes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

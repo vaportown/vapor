@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Screen reading stays light: a session classifies its screen after every burst of output.
 //!
 //! Reading rows that are already in hand allocates nothing for the screens a session spends

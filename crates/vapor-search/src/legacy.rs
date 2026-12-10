@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `GET /v1/forum/search`, served from `search.db` with the bytes it always returned:
 //! the same documents, the same FTS5 table shape, the same vectors, and `ranking.v0`.
 use vapor_proto::HybridSearchHit;

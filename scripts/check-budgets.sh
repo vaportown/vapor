@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Code-enforced test-time and critical hot-path performance budget gate for vaportown/vapor.
 set -euo pipefail
 # Python run here must not leave __pycache__ folders in the checkout.

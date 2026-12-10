@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Observe agy's session-only status line before sending any input to the terminal."""
 import errno
 import fcntl

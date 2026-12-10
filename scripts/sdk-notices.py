@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Collect source notices for the locked normal dependency graph of the Apple SDK."""
 from collections import defaultdict
 import hashlib

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Synchronize a user's edits to the built-in TS lenses. The private author key remains beside
 //! the local database, outside every replicated table and plugin directory.
 use sha2::{Digest, Sha256};

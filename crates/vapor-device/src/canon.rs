@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The canonical text of a group version: the subset of RFC 8785 canonical JSON that the
 //! record needs, read strictly. Values are objects, arrays, strings, non-negative integers,
 //! and `null`. There is no whitespace, keys are in ascending byte order with no duplicates,

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Plugin starting points: `vapor plugin eject` writes an editable copy of a built-in, and
 //! `vapor plugin new` a small commented plugin to fill in.
 

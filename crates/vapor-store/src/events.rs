@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The daemon's event log in `vapor.db`: append, page by cursor, prune, and the
 //! latest state per subject that reconciliation compares with.
 
@@ -115,7 +118,7 @@ fn log_id(conn: &SqliteConn) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-fn pruned_through(conn: &SqliteConn) -> Result<u64, String> {
+pub(crate) fn pruned_through(conn: &SqliteConn) -> Result<u64, String> {
     Ok(conn
         .query(
             "SELECT value FROM _vapor_meta WHERE key=?1",

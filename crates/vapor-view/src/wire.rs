@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Signalling wire types of a remote view.
 //!
 //! A viewer and the host's browser exchange these bodies through sealed requests that

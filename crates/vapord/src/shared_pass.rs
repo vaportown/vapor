@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One pass of slow shared work at a time, for everyone who asks.
 //!
 //! A usage pass starts a process per harness and can take a minute on a busy machine.

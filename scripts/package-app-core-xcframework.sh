@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Builds SwiftPM's static binary dependency from this exact Rust checkout.
 set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo "Full Xcode on macOS is required." >&2; exit 1; }

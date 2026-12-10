@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Observe the native CLI's view of a local Claude profile. Its credential store
 //! may include environment tokens or the OS keychain.
 use serde_json::Value;

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Pull a Docker Hub image pinned by digest and print the reference that worked.
 # Tries Docker Hub three times, then two public mirrors of the same images. A digest names
 # exact bytes, so an image from a mirror is the same image. Fails if every source fails.

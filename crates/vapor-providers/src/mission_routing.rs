@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Select an enrolled account, a released model, and its highest advertised effort.
 use crate::{adapter_for, antigravity, claude_usage, codex_rpc, managed_codex, trail};
 use serde::{Deserialize, Serialize};

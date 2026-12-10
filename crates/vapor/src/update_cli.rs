@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor update` (also `vapor self-update`): checks for a newer release, verifies its
 //! signed manifest and archive, installs it beside the current one, and switches to it.
 //! Copies installed by a package manager are told the command that updates them.

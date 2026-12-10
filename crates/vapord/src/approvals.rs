@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The approval requests each session's wrapper reported, kept for timelines, and their
 //! copy in the session's trail.
 //!

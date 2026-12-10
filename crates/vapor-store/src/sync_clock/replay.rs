@@ -1,9 +1,14 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A recorded sequence of local writes, pushes, and pulls, and a text dump of everything a
 //! sync peer or the person can observe after each step: the ops a push would send, the
 //! replicated rows, the parked rows, the clock, the watermark, and each step's report or
-//! error. `released-replay.txt` holds the dump the released code produced for it: to
-//! regenerate it, run this module's `replay` with `apply_remote_changes` as the pull step on a
-//! checkout of the released code and write the returned text to that file.
+//! error. `released-replay.txt` holds the dump the released code produced for it, with one
+//! change since: the pushed session records carry their prompt, folder, automatic title,
+//! project, headline, and terminal session names empty (`scrub::blank_task_envelope`); every
+//! replicated row and report is as released. To regenerate it, run this module's `replay` with
+//! `apply_remote_changes` as the pull step and write the returned text to that file.
 use crate::tests::sample_task;
 use crate::{ApplySyncReport, VaporStore};
 use serde_json::json;

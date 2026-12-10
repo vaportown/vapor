@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Run host requests outside the terminal paint loop. One pending operation keeps
 //! repeated keypresses from submitting overlapping commands for a stale revision.
 use crate::VaporClient;

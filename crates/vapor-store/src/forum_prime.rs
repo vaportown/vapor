@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Read active Forum context independently of the display snapshot's recent history.
 use crate::{ForumPrimeContext, SqlVal, SqliteConn};
 use std::fmt::Write;

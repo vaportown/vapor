@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Who sent a `/v2` write, and the tokens the daemon issues besides the person's
 //! local token: for each wrapped session, a wrapper token that Vapor's wrapper holds
 //! in its memory and uses for that session's lifecycle reports, and a session token

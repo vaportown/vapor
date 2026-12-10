@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Monotonic Hybrid Logical Clock (`<ms:13><counter:4>-<device:16hex>`).
 
 use sha2::{Digest, Sha256};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The released client's `core_tasks` merge, run on each difference the fixture names in a
 //! `releasedClient` case, so the text there stays true. Each test states what the released
 //! path does and checks the fixture's cloud result for the same shape differs.

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The wrapper's report route over the daemon's own HTTP: a report sent with the
 //! local token is answered with the session's wrapper and session tokens; a session
 //! ending reported with the wrapper token fires a trigger, where the same ending

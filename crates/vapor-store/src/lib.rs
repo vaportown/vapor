@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Unified `~/.local/share/vapor/vapor.db` WAL SQLite store for Vapor:
 //! - Unlimited `core_tasks` + seamless `~/.config/vapor/tasks.json` migration,
 //! - Trigger-deduplicated `_vapor_outbox`, `HlcClock`, `scrub_secrets`, field-level HLC LWW + `max(fence)`,
@@ -10,6 +13,7 @@
 pub mod events;
 pub mod facets;
 mod forum_claims;
+pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
 pub mod hlc;
@@ -61,7 +65,7 @@ pub use plugins::{
     hex_decode, hex_encode, personal_lens_parent, publisher_from_key, sign_plugin_bundle,
     verify_plugin_bundle_ed25519,
 };
-pub use scrub::{scrub_secrets, scrub_text_secrets};
+pub use scrub::{blank_task_envelope, scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
@@ -114,6 +118,9 @@ struct StoreInner {
     conn: SqliteConn,
     clock: HlcClock,
     fts5_enabled: bool,
+    /// The host a Forum question's `forum.post.changed` event names, when this store
+    /// records them (the daemon's, with `forum.wake_by_event` on); `None` records none.
+    forum_events: Option<String>,
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
@@ -646,6 +653,7 @@ impl VaporStore {
                 conn,
                 clock: HlcClock::new(device_id),
                 fts5_enabled,
+                forum_events: None,
             })),
         }
     }
@@ -681,6 +689,7 @@ impl VaporStore {
             conn,
             clock,
             fts5_enabled,
+            ..
         } = &mut *guard;
         conn.with_tx(|conn| {
             if !conn
@@ -911,6 +920,10 @@ impl VaporStore {
             let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
             let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
             scrub_secrets(&mut envelope);
+            // Also covers rows queued by a build that sent these fields readable.
+            if row.get_string(1) == "core" && row.get_string(2) == "core_tasks" {
+                blank_task_envelope(&mut envelope);
+            }
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
                 namespace: row.get_string(1),
@@ -1028,6 +1041,7 @@ impl VaporStore {
         }
 
         let fts5_enabled = guard.fts5_enabled;
+        let device = guard.clock.device_hex16();
         guard.conn.with_tx(|conn| {
             conn.execute("UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1", &[])?;
             report.head_watermark_seq=conn.query("SELECT value FROM _vapor_meta WHERE key='sync_watermark_seq'",&[])?.first().and_then(|r|r.get_string(0).parse().ok()).unwrap_or(0);
@@ -1035,7 +1049,16 @@ impl VaporStore {
                 for ch in changes {
                     if ch.server_seq<=report.head_watermark_seq {continue;}
                     report.head_watermark_seq=ch.server_seq;
-                    apply_change(conn,fts5_enabled,ch,&mut report)?;
+                    let question = match &guard.forum_events {
+                        Some(host) if ch.namespace == "plugin:forum" && ch.table == "questions" => {
+                            Some((host, forum_events::Before::read(conn, &ch.pk)?))
+                        }
+                        _ => None,
+                    };
+                    apply_change(conn,fts5_enabled,device,ch,&mut report)?;
+                    if let Some((host, before)) = question {
+                        before.record_if_answered(conn, host, &ch.pk, now_ms)?;
+                    }
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO _vapor_meta (key, value) VALUES ('sync_watermark_seq', ?1)",
@@ -1541,6 +1564,16 @@ impl VaporStore {
                 &format!("{question_text}\n{clean_ans}"),
                 false,
             )?;
+            if let Some(host) = &guard.forum_events {
+                forum_events::record_change(
+                    &guard.conn,
+                    host,
+                    &updated,
+                    Some("open"),
+                    false,
+                    now_ms,
+                )?;
+            }
 
             Ok((updated, promoted))
         })
@@ -1934,6 +1967,8 @@ fn write_task(
                 serde_json::to_value(&field_hlcs).map_err(|e| e.to_string())?,
             );
         }
+        // Send time blanks again; this keeps the queued bytes free of the text too.
+        blank_task_envelope(&mut new_val);
         serde_json::to_string(&new_val).map_err(|e| e.to_string())?
     };
 
@@ -1978,9 +2013,54 @@ fn write_task(
     Ok(())
 }
 
+/// Fields a host keeps on a record it ran, whatever arrives from the relay: everything
+/// that leaves the host empty, and the title unless a person pinned another one.
+const OWN_FIELDS: &[&str] = &[
+    "prompt",
+    "cwd",
+    "project",
+    "headline",
+    "attention",
+    "rex_session",
+    "rex_window",
+    "rex_block",
+    "title",
+    "title_pinned",
+];
+
+/// This host ran the session. A legacy row without `host_id` is this host's when its `id`
+/// field clock carries this device (as `task_history_origins` decides).
+fn own_record(
+    local: &serde_json::Map<String, Value>,
+    field_hlcs: &BTreeMap<String, HlcStamp>,
+    device: &str,
+) -> bool {
+    match local.get("host_id").and_then(Value::as_str) {
+        Some(host) => normalize_device_hex16(host) == device,
+        None => field_hlcs
+            .get("id")
+            .is_some_and(|stamp| stamp.as_str().ends_with(&format!("-{device}"))),
+    }
+}
+
+/// Whether an own record keeps its value of `col` against the incoming record `remote`.
+/// A title is taken only when a person pinned one that is not the relay's neutral title;
+/// a pin comes with such a title, and an unpin is always taken.
+fn keeps_own_field(col: &str, remote: &serde_json::Map<String, Value>) -> bool {
+    let pinned = remote.get("title_pinned") == Some(&Value::Bool(true));
+    let typed_title =
+        pinned && remote.get("title").and_then(Value::as_str) != Some(scrub::UNKNOWN_HOST_TITLE);
+    match col {
+        "title" => !typed_title,
+        "title_pinned" => pinned && !typed_title,
+        _ => OWN_FIELDS.contains(&col),
+    }
+}
+
 fn apply_change(
     conn: &SqliteConn,
     fts5_enabled: bool,
+    device: &str,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
@@ -2115,7 +2195,7 @@ fn apply_change(
     };
     match (ch.namespace.as_str(), ch.table.as_str()) {
         ("core", "core_tasks") => {
-            apply_remote_core_task(conn, fts5_enabled, ch, report)?;
+            apply_remote_core_task(conn, fts5_enabled, device, ch, report)?;
         }
         ("plugin:forum", "threads") => {
             apply_remote_forum_thread(conn, fts5_enabled, ch, report)?;
@@ -2141,6 +2221,7 @@ fn apply_change(
 fn apply_remote_core_task(
     conn: &SqliteConn,
     fts5_enabled: bool,
+    device: &str,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
@@ -2186,6 +2267,7 @@ fn apply_remote_core_task(
         let mut field_hlcs: BTreeMap<String, HlcStamp> = row.json(1).unwrap_or_default();
         let row_hlc = HlcStamp(row.get_string(2));
         let local_fence = row.get_i64(3);
+        let own = own_record(local_obj, &field_hlcs, device);
 
         let candidate_cols: Vec<String> = if ch.changed_cols.is_empty() {
             remote_obj
@@ -2202,6 +2284,10 @@ fn apply_remote_core_task(
         let mut any_applied = false;
         for col in candidate_cols {
             if col == "pid" || col == "id" || col.starts_with('_') {
+                continue;
+            }
+            if own && keeps_own_field(&col, remote_obj) {
+                report.skipped_stale_fields += 1;
                 continue;
             }
             let field_stamp = ch.col_hlcs.get(&col).unwrap_or(&ch.hlc);
@@ -2291,6 +2377,28 @@ fn apply_remote_core_task(
         if let Some(raw) = remote_record.as_object_mut() {
             raw.retain(|key, _| !key.starts_with('_'));
             raw.insert("pid".into(), Value::Null);
+            // A record this host ran and deleted, written again elsewhere, keeps its text.
+            if let Some(row) = existing.first()
+                && let Ok(Value::Object(local)) = row.json::<Value>(0)
+                && let Ok(local_hlcs) = row.json::<BTreeMap<String, HlcStamp>>(1)
+                && own_record(&local, &local_hlcs, device)
+            {
+                for col in OWN_FIELDS.iter().chain(["id"].iter()) {
+                    if *col != "id" && !keeps_own_field(col, remote_obj) {
+                        continue;
+                    }
+                    match local.get(*col) {
+                        Some(value) => raw.insert((*col).to_owned(), value.clone()),
+                        None => raw.remove(*col),
+                    };
+                    match local_hlcs.get(*col) {
+                        Some(stamp) => field_hlcs.insert((*col).to_owned(), stamp.clone()),
+                        None => field_hlcs.remove(*col),
+                    };
+                }
+                remote_task =
+                    serde_json::from_value(remote_record.clone()).map_err(|e| e.to_string())?;
+            }
         }
         let record_json = serde_json::to_string(&remote_record).map_err(|e| e.to_string())?;
         let facets_json = serde_json::to_string(&remote_task.facets).map_err(|e| e.to_string())?;
@@ -2834,6 +2942,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod sent_text_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3390,7 +3501,8 @@ mod tests {
         assert_eq!(db.ack_pushed_ops(old.local_seq).unwrap(), 0);
         let new = second.pending_outbox_ops(1).unwrap().remove(0);
         assert!(new.hlc > old.hlc);
-        assert_eq!(new.changed_cols["title"], "new");
+        // The title is sent as the neutral title, at the newer stamp.
+        assert!(new.changed_cols.contains_key("title"));
         drop(second);
         drop(db);
         std::fs::remove_file(path).unwrap();
@@ -3412,8 +3524,11 @@ mod tests {
         for step in 0..50 {
             let mut t = sample_task("task-000", &format!("Refined {step}"), 2000 + step);
             t.headline = format!("Using key sk-ant-api03-secretsecretsecret123456 on step {step}");
-            t.facets
-                .insert("session-art".into(), serde_json::json!({"step": step}));
+            // Session text is sent empty; the scrub covers what is sent, such as facets.
+            t.facets.insert(
+                "session-art".into(),
+                serde_json::json!({"step": step, "note": t.headline, "dir": t.cwd}),
+            );
             store.upsert_task(&t).unwrap();
         }
 
@@ -3431,7 +3546,8 @@ mod tests {
         );
         assert!(env_str.contains("[REDACTED]"));
         assert!(!env_str.contains("/Users/dev/"));
-        assert_eq!(last.envelope["cwd"], "~/src/vapor");
+        assert_eq!(last.envelope["cwd"], "");
+        assert_eq!(last.envelope["facets"]["session-art"]["dir"], "~/src/vapor");
         assert_eq!(
             store.get_task("task-000").unwrap().unwrap().cwd,
             "/Users/dev/src/vapor"
@@ -3468,9 +3584,9 @@ mod tests {
         store_a.ack_pushed_ops(initial_ops[0].local_seq).unwrap();
         assert_eq!(store_a.outbox_len().unwrap(), 0);
 
-        // Remote device updates `headline` with newer HLC, while trying to overwrite `state` with stale fence=1.
+        // Remote device updates `model` with newer HLC, while trying to overwrite `state` with stale fence=1.
         let mut remote_env = serde_json::to_value(&base).unwrap();
-        remote_env["headline"] = serde_json::json!("Remote finished check");
+        remote_env["model"] = serde_json::json!("Remote finished check");
         remote_env["state"] = serde_json::json!("exited");
         let report = store_a
             .apply_remote_changes(
@@ -3482,7 +3598,7 @@ mod tests {
                     op: "upsert".into(),
                     hlc: HlcStamp::format(2_000_000, 0, "bbbb1111bbbb1111"),
                     fence: 1, // Stale fence (< 2) for fenced `state` column!
-                    changed_cols: vec!["headline".into(), "state".into()],
+                    changed_cols: vec!["model".into(), "state".into()],
                     col_hlcs: BTreeMap::new(),
                     envelope: remote_env,
                     device_id: Some("bbbb1111bbbb1111".into()),
@@ -3498,7 +3614,7 @@ mod tests {
         assert_eq!(store_a.outbox_len().unwrap(), 0);
 
         let merged = store_a.get_task("task-sync").unwrap().unwrap();
-        assert_eq!(merged.headline, "Remote finished check");
+        assert_eq!(merged.model.as_deref(), Some("Remote finished check"));
         assert_eq!(merged.state, TaskState::Working); // Protected by fence=2!
         assert_eq!(merged.title, "Initial title");
     }

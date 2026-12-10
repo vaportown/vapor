@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! JSON fields above the inline threshold travel as authenticated, immutable blobs.
 use crate::{VaporStore, hex_encode};
 use serde::{Deserialize, Serialize};

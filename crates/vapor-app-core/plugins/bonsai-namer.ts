@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 // @vapor/bonsai-namer — session namer + 128x128 Bonsai/Swiss-grid icon lens.
 // Eject with `vapor plugin eject bonsai-namer` to customize naming rules or leading visuals.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use vapor_core::PoolLedger;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 use vapor_providers::onboarding::{LocalAccountInventory, ManagedCandidate};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The view transport's loopback figure: transport-in to transport-out.
 //!
 //! The host hands an access unit to its transport; the figure is the time until the

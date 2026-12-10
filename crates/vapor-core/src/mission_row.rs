@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One row of the list of missions and sessions: its shape, its state word, its state
 //! sentence, and how many things in it wait on the person.
 //!

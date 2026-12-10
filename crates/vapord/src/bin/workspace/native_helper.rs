@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Enter a platform-enforced sandbox in the isolated child before executing native plugin code.
 use vapor_os::private_file;
 use vapor_os::sandbox::{Confinement, Profile, exec_confined};
