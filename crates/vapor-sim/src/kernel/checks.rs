@@ -20,7 +20,7 @@ use vapor_kernel::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
 use vapor_kernel::mailbox::{
     ChildChange, Control, DecisionEvent, Entry, EntryState, IssuerKind, Occurrence, Source,
 };
-use vapor_kernel::step::{Committed, StepInput};
+use vapor_kernel::step::{Committed, StepInput, TIMER_LOST};
 use vapor_kernel::tables::{
     ChildKind, ChildRow, ChildStatus, Clock, MissionRecord, Status, Tables, Timer,
 };
@@ -29,7 +29,7 @@ use vapor_kernel::{Config, Now};
 use super::{ReqState, Sim, Store, Tx, World};
 
 /// Every invariant a run can report, by name.
-pub const INVARIANTS: [&str; 41] = [
+pub const INVARIANTS: [&str; 43] = [
     "RevisionMonotonic",
     "OneParent",
     "ChildIdAlways",
@@ -67,10 +67,12 @@ pub const INVARIANTS: [&str; 41] = [
     "UnansweredStagePasses",
     "ControlLaneFirst",
     "EveryReportDelivered",
-    "MoveWritesNoEntry",
+    "LeftWhenRouted",
     "MoveFromNamedParent",
     "EphemeralEndsAtRest",
     "ExitReflected",
+    "MoveCarriesEntries",
+    "ChildTimersWithHolder",
 ];
 
 type Found = Result<(), (&'static str, String)>;
@@ -217,9 +219,24 @@ pub(crate) struct Seen {
     open_before_end: BTreeSet<DecisionId>,
     /// Root's rows seen `handed`, by name.
     handed: BTreeSet<ChildName>,
+    /// Mailbox sequences below this have been checked as new arrivals.
+    arrivals_seen: u64,
+    /// The child each kernel timer is about, by mission and key.
+    timer_child: BTreeMap<(MissionId, String), ChildRef>,
 }
 
 impl Seen {
+    /// A timer a move carried keeps the clock readings from when it was set.
+    pub(crate) fn carry_timer(&mut self, from: &MissionId, to: &MissionId, key: &str, due: u64) {
+        if let Some(set) = self
+            .timers
+            .get(&(from.clone(), key.to_owned(), due))
+            .copied()
+        {
+            self.timers.insert((to.clone(), key.to_owned(), due), set);
+        }
+    }
+
     pub(crate) fn observe_timers(&mut self, t: &Tables, now: Now) {
         for ((m, k), timer) in &t.timers {
             self.timers
@@ -389,10 +406,100 @@ pub(crate) fn after_tx(sim: &mut Sim, tx: Tx, before: &Snapshot, after: &Snapsho
     timers(sim, tx, before, after, now)?;
     decisions(sim, tx, before, after)?;
     fuel(sim, before, after)?;
+    moves(sim)?;
     if sim.store.lock.is_some() {
         return bad("RePrepareBound", "the lock outlived its step".to_owned());
     }
     sim.checks.observe_timers(&sim.store.t, now);
+    Ok(())
+}
+
+/// What reaches a mission after a child moves out of it. `child.left` and
+/// `child.joined` are written by the router, so neither exists before the router's
+/// cursor has passed the move's event; and once the child has moved, the only entry
+/// about it the old mission receives is `child.left`.
+fn moves(sim: &mut Sim) -> Found {
+    let t = &sim.store.t;
+    let from = sim.checks.arrivals_seen;
+    sim.checks.arrivals_seen = t.next_seq;
+    for e in t.mailbox.range(from..).map(|(_, e)| e) {
+        if let Occurrence::Moved { seq, joined } = e.occurrence
+            && t.cursor < seq
+        {
+            let word = if joined { "joined" } else { "left" };
+            return bad(
+                "LeftWhenRouted",
+                format!(
+                    "child.{word} of move {seq} reached {} before the router passed the move",
+                    e.mission
+                ),
+            );
+        }
+    }
+    // A kernel timer about a child, armed or fired and waiting, sits only in the
+    // mission that holds the child, so it is that mission that acts when it fires.
+    // Each timer is about the child its mission held when it was first seen; one
+    // about a child since handed to root or exited is stale and harmless.
+    let armed = t.timers.keys().map(|(m, k)| (m, k.as_str(), "armed"));
+    let fired = t.mailbox.values().filter_map(|e| match &e.occurrence {
+        Occurrence::Timer { key, .. }
+            if matches!(e.state, EntryState::Pending | EntryState::Held) =>
+        {
+            Some((&e.mission, key.as_str(), "fired"))
+        }
+        _ => None,
+    });
+    for (m, key, how) in armed.chain(fired) {
+        let Some(name) = key
+            .strip_prefix(TIMER_LOST)
+            .and_then(|rest| rest.rsplit_once("/g"))
+            .and_then(|(n, _)| ChildName::parse(n).ok())
+        else {
+            continue;
+        };
+        let slot = (m.clone(), key.to_owned());
+        if !sim.checks.timer_child.contains_key(&slot)
+            && let Some(row) = t.children.get(&(m.clone(), name.clone()))
+        {
+            sim.checks
+                .timer_child
+                .insert(slot.clone(), row.child.clone());
+        }
+        let Some(child) = sim.checks.timer_child.get(&slot) else {
+            continue;
+        };
+        if let Some(row) = t.parent_of(child)
+            && &row.mission != m
+            && !row.mission.is_root()
+        {
+            return bad(
+                "ChildTimersWithHolder",
+                format!(
+                    "{m} holds the {how} timer {key} about {child}, which {} holds",
+                    row.mission
+                ),
+            );
+        }
+    }
+    for (child, (old, name, move_seq, mark)) in &sim.moved {
+        // A name the old mission has since given to another child is that child's:
+        // entries about a child name the session they are about.
+        let subject = child.to_string();
+        let late = t.mailbox.range(*mark..).map(|(_, e)| e).find(|e| {
+            &e.mission == old
+                && e.subject == subject
+                && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
+        });
+        if let Some(e) = late {
+            return bad(
+                "MoveCarriesEntries",
+                format!(
+                    "{old} received {} about {child} after it moved out (move {move_seq})",
+                    e.key
+                ),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -831,6 +938,15 @@ fn timers(sim: &Sim, tx: Tx, before: &Snapshot, after: &Snapshot, now: Now) -> F
         if before.timers.get(&(m.clone(), key.clone())) == Some(&(*due, *clock)) {
             continue;
         }
+        // A move carries a timer as it was set, from the mission it left.
+        let carried = tx == Tx::Move
+            && before
+                .timers
+                .iter()
+                .any(|((mm, k), v)| mm != m && k == key && *v == (*due, *clock));
+        if carried {
+            continue;
+        }
         if let Some(length) = supervision_length(key)
             && (*clock != Clock::Awake || *due != now.awake + length)
         {
@@ -1017,6 +1133,17 @@ pub(crate) fn after_commit(
     let Committed::Step(n) = out else {
         return Ok(());
     };
+    // No entry about a child is consumed by a mission that does not hold it. Root
+    // holds handed children under its own names and is checked by its own rule.
+    if let Some(Occurrence::Child { name, .. }) = at_commit.entry.as_ref().map(|e| &e.occurrence)
+        && !m.is_root()
+        && !at_commit.children.iter().any(|r| &r.name == name)
+    {
+        return bad(
+            "MoveCarriesEntries",
+            format!("{m} stepped an entry about {name}, a child it does not hold"),
+        );
+    }
     let t = &sim.store.t;
     // A Decision the handlers were asked and did not answer passes to the person.
     if let Some(Occurrence::Decision {
@@ -1184,8 +1311,8 @@ pub(crate) fn at_rest(sim: &Sim) -> Found {
             );
         }
     }
-    // A live row of a session that exited and said so is the stated limit of a move
-    // today, and nothing else: the move overtook an event of the child.
+    // At rest, no live row stands for a session that exited and said so: its exit
+    // reaches whichever mission holds the child, also across a move.
     for row in t.children.values() {
         // A move takes only a running or paused child.
         if row.mission.is_root()
@@ -1205,7 +1332,7 @@ pub(crate) fn at_rest(sim: &Sim) -> Found {
                 && matches!(e.state, EntryState::Pending | EntryState::Held)
                 && matches!(&e.occurrence, Occurrence::Child { name, .. } if *name == row.name)
         });
-        if exited && !waits && !sim.overtaken.contains(&row.child) {
+        if exited && !waits {
             return bad(
                 "ExitReflected",
                 format!(

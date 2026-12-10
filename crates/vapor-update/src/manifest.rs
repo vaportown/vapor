@@ -8,6 +8,8 @@ use std::io::Read;
 use std::path::Path;
 
 use base64::Engine as _;
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +19,8 @@ use crate::version::Version;
 
 /// The product name this crate installs.
 pub const PRODUCT: &str = "vapor";
+/// Domain-separation context for FIPS 204 ML-DSA-65 release manifest signatures.
+pub const MLDSA65_CONTEXT: &[u8] = b"vapor-release-manifest-v1";
 /// The largest manifest or signature this client reads.
 pub const MANIFEST_LIMIT: u64 = 256 * 1024;
 
@@ -62,9 +66,46 @@ impl Manifest {
     }
 }
 
-/// Checks `signature` (base64 of a 64-byte Ed25519 signature, surrounding white space
-/// allowed) over the exact `manifest` bytes against every key in `keys`, then parses the
-/// manifest. Nothing in the manifest is read before a key accepts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigAlg {
+    Ed25519,
+    MlDsa65,
+}
+
+fn parse_tagged(raw: &str) -> Option<(SigAlg, Vec<u8>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (alg, b64) = match trimmed.split_once(':') {
+        Some(("ed25519", rest)) => (SigAlg::Ed25519, rest.trim()),
+        Some(("mldsa65", rest)) => (SigAlg::MlDsa65, rest.trim()),
+        Some(_) => return None,
+        None => (SigAlg::Ed25519, trimmed),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    Some((alg, bytes))
+}
+
+/// Validates a single release key ring entry (`<b64>`, `ed25519:<b64>`, or `mldsa65:<b64>`).
+pub fn is_valid_release_key(entry: &str) -> bool {
+    match parse_tagged(entry) {
+        Some((SigAlg::Ed25519, b)) => b.len() == 32,
+        Some((SigAlg::MlDsa65, b)) => <[u8; ml_dsa_65::PK_LEN]>::try_from(b.as_slice())
+            .ok()
+            .and_then(|arr| ml_dsa_65::PublicKey::try_from_bytes(arr).ok())
+            .is_some(),
+        None => false,
+    }
+}
+
+/// Checks `signature` over the exact `manifest` bytes against `keys`, then parses the
+/// manifest. Nothing in the manifest is read before the signature policy accepts it.
+///
+/// `signature` may be a legacy single base64 64-byte Ed25519 signature or one or more
+/// newline-separated algorithm-tagged signatures (`ed25519:<b64>`, `mldsa65:<b64>`).
+/// When `keys` contains both Ed25519 and ML-DSA-65 keys, **both** families must verify
+/// (hybrid post-quantum verification).
 pub fn verify_signed(
     manifest: &[u8],
     signature: &[u8],
@@ -73,23 +114,61 @@ pub fn verify_signed(
     if keys.is_empty() {
         return Err(UpdateError::NotProvisioned);
     }
-    let engine = base64::engine::general_purpose::STANDARD;
     let text = std::str::from_utf8(signature).map_err(|_| UpdateError::BadSignature)?;
-    let signature = engine
-        .decode(text.trim())
-        .map_err(|_| UpdateError::BadSignature)?;
-    if signature.len() != 64 {
+
+    let mut ed_keys = Vec::new();
+    let mut pq_keys = Vec::new();
+    for key in keys {
+        match parse_tagged(key) {
+            Some((SigAlg::Ed25519, b)) if b.len() == 32 => ed_keys.push(b),
+            Some((SigAlg::MlDsa65, b)) if b.len() == ml_dsa_65::PK_LEN => {
+                if let Ok(arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(b.as_slice())
+                    && let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(arr)
+                {
+                    pq_keys.push(pk);
+                }
+            }
+            _ => {}
+        }
+    }
+    if ed_keys.is_empty() && pq_keys.is_empty() {
         return Err(UpdateError::BadSignature);
     }
-    let accepted = keys.iter().any(|key| {
-        engine.decode(key.trim()).is_ok_and(|public| {
-            public.len() == 32
-                && UnparsedPublicKey::new(&ED25519, &public)
-                    .verify(manifest, &signature)
+
+    let mut ed_sigs = Vec::new();
+    let mut pq_sigs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_tagged(trimmed) {
+            Some((SigAlg::Ed25519, b)) if b.len() == 64 => ed_sigs.push(b),
+            Some((SigAlg::MlDsa65, b)) if b.len() == ml_dsa_65::SIG_LEN => {
+                if let Ok(arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(b.as_slice()) {
+                    pq_sigs.push(arr);
+                }
+            }
+            _ => return Err(UpdateError::BadSignature),
+        }
+    }
+
+    let ed_ok = ed_keys.is_empty()
+        || ed_sigs.iter().any(|sig| {
+            ed_keys.iter().any(|pk| {
+                UnparsedPublicKey::new(&ED25519, pk)
+                    .verify(manifest, sig)
                     .is_ok()
-        })
-    });
-    if !accepted {
+            })
+        });
+    let pq_ok = pq_keys.is_empty()
+        || pq_sigs.iter().any(|sig| {
+            pq_keys
+                .iter()
+                .any(|pk| pk.verify(manifest, sig, MLDSA65_CONTEXT))
+        });
+
+    if !ed_ok || !pq_ok {
         return Err(UpdateError::BadSignature);
     }
     let parsed: Manifest = serde_json::from_slice(manifest)
@@ -237,11 +316,57 @@ pub(crate) mod tests {
             verify_signed(&bytes, &sign(&pair, &bytes), &[]),
             Err(UpdateError::NotProvisioned)
         );
-        assert!(crate::keys::RELEASE_KEYS.iter().all(|k| {
-            base64::engine::general_purpose::STANDARD
-                .decode(k)
-                .is_ok_and(|b| b.len() == 32)
-        }));
+        assert!(
+            crate::keys::RELEASE_KEYS
+                .iter()
+                .all(|k| is_valid_release_key(k))
+        );
+    }
+
+    #[test]
+    fn hybrid_ed25519_and_mldsa65_manifest_verification_enforces_both_signatures() {
+        use fips204::traits::{KeyGen as _, Signer as _};
+        let (ed_pair, ed_pub_raw) = key(9);
+        let ed_key = format!("ed25519:{ed_pub_raw}");
+        let (pq_pk, pq_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x42u8; 32]);
+        let pq_pub_b64 = base64::engine::general_purpose::STANDARD.encode(pq_pk.into_bytes());
+        let pq_key = format!("mldsa65:{pq_pub_b64}");
+        assert!(is_valid_release_key(&ed_key));
+        assert!(is_valid_release_key(&pq_key));
+
+        let bytes = manifest_json("0.9.0", &[("aarch64-apple-darwin", b"archive")]);
+        let ed_sig_b64 = String::from_utf8(sign(&ed_pair, &bytes)).unwrap();
+        let pq_sig = pq_sk
+            .try_sign_with_seed(&[0x11u8; 32], &bytes, MLDSA65_CONTEXT)
+            .expect("ml-dsa-65 sign");
+        let pq_sig_b64 = base64::engine::general_purpose::STANDARD.encode(pq_sig);
+
+        let hybrid_sig = format!("ed25519:{ed_sig_b64}\nmldsa65:{pq_sig_b64}\n");
+        let parsed = verify_signed(&bytes, hybrid_sig.as_bytes(), &[&ed_key, &pq_key])
+            .expect("hybrid verification should pass");
+        assert_eq!(parsed.version, "0.9.0");
+
+        // PQ-only ring accepts PQ-only signature.
+        let pq_only_sig = format!("mldsa65:{pq_sig_b64}");
+        assert!(verify_signed(&bytes, pq_only_sig.as_bytes(), &[&pq_key]).is_ok());
+
+        // Hybrid ring rejects when either classical or PQ signature is missing.
+        assert_eq!(
+            verify_signed(&bytes, ed_sig_b64.as_bytes(), &[&ed_key, &pq_key]),
+            Err(UpdateError::BadSignature)
+        );
+        assert_eq!(
+            verify_signed(&bytes, pq_only_sig.as_bytes(), &[&ed_key, &pq_key]),
+            Err(UpdateError::BadSignature)
+        );
+
+        // One-byte manifest tamper breaks hybrid verification.
+        let mut tampered = bytes.clone();
+        tampered[10] ^= 1;
+        assert_eq!(
+            verify_signed(&tampered, hybrid_sig.as_bytes(), &[&ed_key, &pq_key]),
+            Err(UpdateError::BadSignature)
+        );
     }
 
     #[test]

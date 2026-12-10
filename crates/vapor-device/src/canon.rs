@@ -12,15 +12,17 @@
 use crate::DecodeError;
 use crate::check::{Check, on};
 
-/// The largest record accepted, in bytes.
-pub const MAX_RECORD_BYTES: usize = 512 * 1024;
+/// The largest record accepted, in bytes (2 MiB, sized for hybrid X-Wing box keys and
+/// 2,048-byte sealed epoch boxes across up to 256 group entries with ~50% headroom).
+pub const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 /// The most items one array or object holds: the longest lists a record has, its member
 /// entries and an `add`'s adopted trail ids. Each field's own bound is checked when the record is read.
 pub(crate) const MAX_ITEMS: usize = crate::record::MAX_MEMBERS;
 /// The deepest nesting a record uses is four; one level of slack.
 pub(crate) const MAX_DEPTH: usize = 5;
-/// The longest string value, in bytes.
-pub(crate) const MAX_STRING: usize = 1100;
+/// The longest string value, in bytes (holds 2,048-byte hex-encoded hybrid sealed boxes
+/// and 1,216-byte hex-encoded X-Wing public encapsulation keys).
+pub(crate) const MAX_STRING: usize = 4_160;
 /// The largest integer: JavaScript's largest safe integer, so the relay reads it exactly.
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 

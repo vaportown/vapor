@@ -51,15 +51,11 @@ impl Transport {
         {
             return Err("sync requires HTTPS or loopback HTTP".into());
         }
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         vapord::relay::install_tls_provider();
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = vapor_tls::client_config().map_err(|e| e.to_string())?;
         Ok(Self {
             uri,
-            tls: Arc::new(tls),
+            tls,
             token: token.into(),
         })
     }

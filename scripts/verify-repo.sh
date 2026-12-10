@@ -45,7 +45,7 @@ if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
   cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-core", "vapor-vt", "vapor-view", "vapor-device"}
+pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-core", "vapor-vt", "vapor-view", "vapor-device", "vapor-tls"}
 forbidden = {"tokio", "axum", "reqwest", "portable-pty"}
 errs = []
 for pkg in data["packages"]:
