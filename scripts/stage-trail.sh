@@ -14,7 +14,7 @@ if [ -z "$target" ]; then
     *) echo "No Vapor Trail release binary for $(uname -s)/$(uname -m); pass a target" >&2; exit 1 ;;
   esac
 fi
-version=0.3.1
+version=0.4.0
 name=vapor-trail-$version
 asset=trail-$target
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

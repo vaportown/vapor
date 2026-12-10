@@ -191,6 +191,7 @@ else:
                     return passes[0] if passes and passes[0]["actual_microfuel"] is not None else None
                 completed=eventually(settled, "terminal wrapper and complete receipts did not settle", 75)
                 assert completed["state"] == "measured" and completed["actual_microfuel"] > 0
+                assert completed["price_basis"] == "models.dev/2026-12-06/standard-text-v1", completed
                 assert completed["checkpoint"]["goals"][0]["done"]
                 assert completed["routes"][0]["requested_model"] == "claude-fable-5"
                 assert completed["routes"][0]["observed_model"] == "claude-fable-5"
@@ -391,6 +392,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 
     receipt = eventually(measured, "qualified spare-capacity pass did not launch and settle", 75)
     assert receipt["actual_microfuel"] > 0, receipt
+    assert receipt["price_basis"] == "models.dev/2026-12-06/standard-text-v1", receipt
     assert receipt["routes"][0]["requested_model"] == receipt["routes"][0]["observed_model"] == "claude-fable-5", receipt
     assert len((home / "wrappers").read_text().splitlines()) == 1
     print("Verified calibrated spare-capacity launch and measured settlement. Stale usage, a distant reset, "
