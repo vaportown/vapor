@@ -14,6 +14,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/platforms/build-android-surface.sh'
+      - 'scripts/platforms/start-android-emulator.sh'
+      - 'scripts/platforms/run-android-surface.sh'
       - '.github/workflows/android-surface.yml'
 permissions:
   contents: read
@@ -22,9 +24,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    name: Compile a Kotlin consumer of the Android arm64 library
+    name: Compile the ARM64 surface and exercise its Kotlin API in an Android x86-64 app
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
@@ -34,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, x86_64-linux-android
       - name: Install binding generator and compile-time JNA
         run: |
           sudo apt-get update -qq
@@ -52,3 +54,15 @@ jobs:
           path: ${{ steps.bindings.outputs.kotlin }}
           if-no-files-found: error
           retention-days: 1
+      - name: Link the emulator library and generate its own bindings
+        id: emulator
+        env:
+          VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
+        run: bash scripts/platforms/build-android-surface.sh x86_64-linux-android
+      - name: Build and run the app-private session and SQLite fixture
+        env:
+          VAPOR_BINDINGS: ${{ steps.emulator.outputs.kotlin }}
+          VAPOR_LIBRARY: ${{ steps.emulator.outputs.library }}
+        run: |
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          bash scripts/platforms/run-android-surface.sh

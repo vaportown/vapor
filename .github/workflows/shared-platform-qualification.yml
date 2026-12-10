@@ -8,6 +8,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/platforms/run-android-core.sh'
+      - 'scripts/platforms/start-android-emulator.sh'
       - '.github/workflows/shared-platform-qualification.yml'
 permissions:
   contents: read
