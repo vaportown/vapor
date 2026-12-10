@@ -41,6 +41,110 @@ pub(crate) fn routes() -> Router<DaemonState> {
 
 type Error = (StatusCode, String);
 
+pub(crate) fn forum_action(
+    state: DaemonState,
+    rule: crate::events_v2::HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let action = Router::new()
+        .route("/v1/forum/posts/{id}/dispatch", post(dispatch_post))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024));
+    if rule == crate::events_v2::HostRule::Relay {
+        // Only the host's authenticated device channel builds this router. The
+        // allowlist grants precisely this action and no other event-store writes.
+        action.layer(axum::Extension(rule))
+    } else {
+        crate::events_v2::guarded(action, state, rule, auth_token)
+    }
+}
+
+async fn dispatch_post(
+    State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<crate::events_v2::HostRule>,
+    writer: Option<axum::Extension<crate::tokens::Writer>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(confirmed): Json<vapor_proto::ForumDispatchRequest>,
+) -> Result<Json<vapor_proto::DispatchResponse>, Error> {
+    if rule == crate::events_v2::HostRule::Relay {
+        crate::events_v2::check_page_headers(rule, &axum::http::Method::POST, &headers)
+            .map_err(|(status, message)| (status, message.to_owned()))?;
+    } else if !matches!(writer, Some(axum::Extension(crate::tokens::Writer::Person))) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the person can start a Forum session.".into(),
+        ));
+    }
+    if !vapor_proto::valid_forum_post_id(&id) || confirmed.host_id != *state.host_id() {
+        return Err((StatusCode::NOT_FOUND, "Unknown post or host".into()));
+    }
+    let lookup = id.clone();
+    let post = stored(state.clone(), &Scope::default(), move |db| {
+        db.forum_post_by_id(&lookup)
+    })
+    .await?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "Post not found".into()))?;
+    if post.thread_id != confirmed.thread_id || post.project != confirmed.project {
+        return Err((
+            StatusCode::CONFLICT,
+            "The post's project or thread has changed.".into(),
+        ));
+    }
+    crate::spawn_background(async move { state.dispatch_forum(&id, confirmed).await })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not confirm the Forum session.".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|err| match err {
+            crate::state::DispatchError::BadRequest(msg) => (StatusCode::CONFLICT, msg),
+            crate::state::DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
+        })
+}
+
+pub(crate) fn forum_post_reader() -> Router<DaemonState> {
+    Router::new().route("/v1/forum/posts/{id}", get(post_by_id))
+}
+
+async fn post_by_id(
+    State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<crate::events_v2::HostRule>,
+    axum::Extension(guard): axum::Extension<std::sync::Arc<crate::events_v2::Guard>>,
+    headers: axum::http::HeaderMap,
+    Query(scope): Query<Scope>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, Error> {
+    // The paired relay supplies the person's authenticated host channel.
+    // Direct readers must present this daemon's person or session credential.
+    if rule != crate::events_v2::HostRule::Relay {
+        let writer = guard
+            .authenticated_writer(&headers)
+            .map_err(|(code, _)| (code, "Forum credential required".into()))?;
+        if matches!(writer, crate::tokens::Writer::Wrapper { .. }) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "A wrapper cannot read Forum posts".into(),
+            ));
+        }
+    }
+    let absent = || (StatusCode::NOT_FOUND, "post not found".to_string());
+    if !vapor_proto::valid_forum_post_id(&id) {
+        return Err(absent());
+    }
+    let host = state.host_id().0.clone();
+    let post = stored(state, &scope, move |db| db.forum_post_by_id(&id))
+        .await?
+        .filter(|p| {
+            (scope.project.is_empty() || p.project == scope.project)
+                && scope.thread.as_ref().is_none_or(|t| t == &p.thread_id)
+        })
+        .ok_or_else(absent)?;
+    Ok(Json(serde_json::json!({"host":host,"post":post})))
+}
+
 #[derive(Default, Deserialize)]
 struct Scope {
     #[serde(default)]
@@ -962,6 +1066,144 @@ mod tests {
                 .await
                 .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn forum_post_lookup_is_exact_attributed_and_authenticated() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.set_local_token("local-test".into());
+        let (wrapper, session) = state
+            .tokens()
+            .issue("forum-fixture", "wake")
+            .unwrap()
+            .unwrap();
+        let app = crate::http::router(state.clone());
+        let db = state.vapor_store().unwrap();
+        let (thread, post) = db
+            .forum_post("demo", None, "Design", "agent-a", "A stored post", 10)
+            .unwrap();
+        let path = format!("/v1/forum/posts/{}", post.id);
+        let (code, bytes) = call(&app, &path, None).await;
+        assert_eq!(code, StatusCode::OK);
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["host"], state.host_id().0);
+        assert_eq!(result["post"]["id"], post.id);
+        assert_eq!(result["post"]["thread_id"], thread.id);
+        assert_eq!(result["post"]["project"], "demo");
+        assert_eq!(result["post"]["author"], "agent-a");
+        assert_eq!(result["post"]["body"], "A stored post");
+        // Older peers imported post text before it passed today's local writer.
+        let imported = "imported_post";
+        let imported_body = "Use Bearer synthetic_fixture_only and keep this sentence.";
+        db.apply_remote_changes(&[vapor_proto::SyncChange {
+            server_seq: 1, namespace: "plugin:forum".into(), table: "posts".into(),
+            pk: imported.into(), op: "upsert".into(),
+            hlc: vapor_proto::HlcStamp::format(12, 0, "000000000000000b"),
+            fence: 0, changed_cols: Vec::new(), col_hlcs: Default::default(), device_id: None,
+            envelope: json!({"id":imported,"thread_id":thread.id,"project":"demo","author":"previous peer",
+                             "body":imported_body,"created_at_secs":12}),
+        }], 12).unwrap();
+        let (code, bytes) = call(&app, &format!("/v1/forum/posts/{imported}"), None).await;
+        assert_eq!(code, StatusCode::OK);
+        let imported_reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            imported_reply["post"]["body"],
+            "Use Bearer [REDACTED] and keep this sentence."
+        );
+        assert_eq!(
+            db.forum_snapshot("demo")
+                .unwrap()
+                .posts
+                .iter()
+                .find(|p| p.id == imported)
+                .unwrap()
+                .body,
+            imported_body
+        );
+        for (token, status) in [
+            (Some(session.as_str()), StatusCode::OK),
+            (Some(wrapper.as_str()), StatusCode::FORBIDDEN),
+            (Some("unknown-fixture"), StatusCode::UNAUTHORIZED),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut req = Request::builder().uri(&path);
+            if let Some(token) = token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let result = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result.status(), status);
+        }
+        assert_eq!(
+            call(&app, "/v1/forum/posts/missing", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, &format!("{path}?host_id=another-host"), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn forum_dispatch_refuses_stale_confirmation_without_creating_a_task() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.set_local_token("local-test".into());
+        let app = crate::http::router(state.clone());
+        let (thread, post) = state
+            .vapor_store()
+            .unwrap()
+            .forum_post("demo", None, "Planning", "author", "stored text", 10)
+            .unwrap();
+        let path = format!("/v1/forum/posts/{}/dispatch", post.id);
+        let mut confirmed =
+            json!({"host_id":state.host_id().0,"project":"demo","cwd":"/","thread_id":"stale"});
+        let (wrapper, session) = state
+            .tokens()
+            .issue("forum-start-fixture", "test")
+            .unwrap()
+            .unwrap();
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(wrapper), StatusCode::FORBIDDEN),
+            (Some(session), StatusCode::FORBIDDEN),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let reply = app
+                .clone()
+                .oneshot(request.body(Body::from(confirmed.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), expected);
+        }
+        let relay = crate::http::relay_router(state.clone());
+        assert_eq!(
+            crate::relay::execute_rpc(&relay, "POST", &path, Some(confirmed.clone()))
+                .await
+                .0,
+            409
+        );
+        assert_eq!(
+            call(&app, &path, Some(confirmed.clone())).await.0,
+            StatusCode::CONFLICT
+        );
+        confirmed["thread_id"] = json!(thread.id);
+        confirmed["prompt"] = json!("unexpected extra field");
+        assert_eq!(
+            call(&app, &path, Some(confirmed)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(state.list_tasks().is_empty());
     }
 
     #[tokio::test]

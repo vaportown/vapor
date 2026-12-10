@@ -682,6 +682,24 @@ pub(crate) fn refusal(
     auth_token: Option<&str>,
     issued: &dyn Fn(&str) -> Option<Writer>,
 ) -> Result<Option<Writer>, Refused> {
+    check_page_headers(rule, method, headers)?;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(None);
+    }
+    if rule == HostRule::Relay {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this route does not accept changes through Cloud Relay",
+        ));
+    }
+    bearer_writer(headers, token, auth_token, issued).map(Some)
+}
+
+pub(crate) fn check_page_headers(
+    rule: HostRule,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
     if headers.contains_key(ORIGIN) {
@@ -702,9 +720,6 @@ pub(crate) fn refusal(
     if !host_allowed(rule, host) {
         return Err(forbidden);
     }
-    if matches!(*method, Method::GET | Method::HEAD) {
-        return Ok(None);
-    }
     if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
         let json = header("content-type").is_some_and(|value| {
             value
@@ -716,13 +731,7 @@ pub(crate) fn refusal(
             return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
         }
     }
-    if rule == HostRule::Relay {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "this route does not accept changes through Cloud Relay",
-        ));
-    }
-    bearer_writer(headers, token, auth_token, issued).map(Some)
+    Ok(())
 }
 
 fn bearer_writer(
@@ -838,6 +847,20 @@ pub(crate) fn guarded(
 ) -> Router<DaemonState> {
     let guard = Guard::new(state, rule, auth_token);
     routes.layer(middleware::from_fn_with_state(guard, page_guard))
+}
+
+/// Runs the page and host checks and supplies the credential checker to
+/// read handlers that also require an authenticated principal.
+pub(crate) fn guarded_read(
+    routes: Router<DaemonState>,
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let guard = Guard::new(state, rule, auth_token);
+    routes
+        .layer(axum::Extension(guard.clone()))
+        .layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 async fn not_found() -> Response {

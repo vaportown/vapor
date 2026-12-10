@@ -11,7 +11,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "release"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "release", "apple_sdk"}
 
 
 def filter_step():
@@ -81,6 +81,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-providers/src/fixture.rs", "PR code")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release"})
 
+    def test_apple_dependency_change_qualifies_the_sdk_and_packages(self):
+        self.add("crates/vapor-store/Cargo.toml", "[package]")
+        self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
+
     def test_no_change_in_the_merged_tree_skips_pr_gates(self):
         self.add("crates/vapor-vt/src/base.rs", "base-only")
         self.add("specs/GroupChainOther.cfg", "base-only")
@@ -107,7 +111,7 @@ class IntegrationScopes(unittest.TestCase):
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
         self.assertEqual(self.scopes(base, head), ALL)
-        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy"})
+        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk"})
 
 if __name__ == "__main__":
     unittest.main()

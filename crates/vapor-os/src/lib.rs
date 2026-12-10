@@ -23,6 +23,10 @@
 //! A function that cannot answer on a platform says so (`None`, or an
 //! [`std::io::ErrorKind::Unsupported`] error); it never guesses.
 
+/// SQLite for this host, with the native library selected in this crate's manifest.
+#[cfg(feature = "sqlite")]
+pub use rusqlite;
+
 pub mod host;
 pub mod paths;
 pub mod peer;
