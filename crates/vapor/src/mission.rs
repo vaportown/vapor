@@ -23,6 +23,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission passes <id> [--after RUN_ID]
   vapor mission ask-question --text QUESTION
   vapor mission edit <id> --brief-stdin
+  vapor mission migrate --plan --implicit
   vapor mission wake|pause|resume|end <id>
   vapor mission signal <id> <event-key> <event-id>
   vapor mission grant <id> <fuel>
@@ -244,6 +245,24 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let cmd = args.first().map(String::as_str).unwrap_or("list");
     if matches!(cmd, "--help" | "-h" | "help") {
         println!("{HELP}");
+        return Ok(0);
+    }
+    if cmd == "migrate" {
+        let flags = &args[1..];
+        if flags.len() != 2
+            || !flags.iter().any(|s| s == "--plan")
+            || !flags.iter().any(|s| s == "--implicit")
+        {
+            return Err("usage: vapor mission migrate --plan --implicit".into());
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or("HOME is not set")?;
+        let plan = implicit_plan(&home)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+        );
         return Ok(0);
     }
     let client = VaporClient::from_env()?;
@@ -645,6 +664,19 @@ pub async fn routing(args: &[String]) -> Result<i32, String> {
         _ => return Err(ROUTING_HELP.into()),
     }
     Ok(0)
+}
+
+/// The local dry run never starts a daemon, creates a host identity or opens for writing.
+pub(crate) fn implicit_plan(
+    home: &std::path::Path,
+) -> Result<vapor_store::mission_shadow::ImplicitMissionPlan, String> {
+    let path = vapor_store::default_vapor_db_path(home);
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Default::default());
+    }
+    let host = vapor_providers::host_identity::load_host_id(home)
+        .ok_or("the local installation identity is unavailable")?;
+    vapor_store::mission_shadow::migration_plan(&path, &host.0)
 }
 
 #[cfg(test)]

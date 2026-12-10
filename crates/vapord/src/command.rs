@@ -450,6 +450,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     if let Err(err) = state.reconcile_event_log().await {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
+    let mission_shadow = crate::mission_shadow::start(&state)?;
     let retention = crate::events_v2::spawn_retention(state.clone());
     // With the `connections` switch on, the secret store opens and the display copy
     // is checked against it. Off, nothing happens.
@@ -560,6 +561,9 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     let _ = shutdown_tx.send(true);
     #[cfg(target_os = "macos")]
     embedding_index.abort();
+    if let Some(worker) = mission_shadow {
+        worker.abort();
+    }
     mission_supervisor.abort();
     landing_supervisor.abort();
     retention.abort();
