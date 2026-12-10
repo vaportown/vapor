@@ -130,24 +130,29 @@ def main():
     )
     args = p.parse_args()
     with args.trail.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    if digest != args.trail_sha256:
+        sha = hashlib.sha256()
+        for block in iter(lambda: binary.read(256 * 1024), b""):
+            sha.update(block)
+    if sha.hexdigest() != args.trail_sha256:
         p.error("Trail binary checksum mismatch")
     before = args.before if args.before is not None else int(time.time())
     if not 0 <= args.after < before:
         p.error("Invalid time interval")
     if (
         subprocess.check_output([args.trail, "--version"]).strip()
-        != b"vapor-trail 0.5.0"
+        != b"vapor-trail 0.6.0"
     ):
-        p.error("Trail 0.5.0 is required")
+        p.error("Trail 0.6.0 is required")
     if not args.source_counts_only:
         # Verify this exact host can authenticate the caller before replaying source
         # text. An empty plan is in-memory and cannot create a retained index.
-        run(
-            [args.vapor, "history", "plan", "--batch-stdin"],
-            dict(session_id="codex:" + "0" * 24, project=None, changes=[]),
-        )
+        try:
+            run(
+                [args.vapor, "history", "plan", "--batch-stdin"],
+                dict(session_id="codex:" + "0" * 24, project=None, changes=[]),
+            )
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            p.exit(1, "The running local daemon could not authorize History. Check its version and use the owner's local client.\n")
     targets = collections.defaultdict(set)
     with tempfile.TemporaryDirectory(prefix="vapor-history-metadata-") as scratch:
         snapshot = Path(scratch) / "trail.sqlite3"
