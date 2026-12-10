@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The query string of `GET /v2/events` and `GET /v2/events/stream`.
 //!
 //! The parser is strict: an unknown or repeated key, a malformed number, a bad

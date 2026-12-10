@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Landing: the decisions `vapord` takes while it watches a pushed pull request.
 //!
 //! [`step`] is a pure reducer. The daemon reads the forge, hands what it read to

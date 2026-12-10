@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Write vapor-release.json, the manifest `vapor update` verifies, for a folder of archives.
 
 Each `vapor-<tag>-<target>.tar.gz` in DIST becomes one artifact with its target, name,

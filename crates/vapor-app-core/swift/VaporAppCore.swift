@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 // VaporAppCore.swift — Zero-codegen Swift wrapper over `libvapor_app_core.a` (`vapor_app_core.h`)
 // Compatible with macOS (`VaporMacCore`, `VaporApp`), iOS (`VaporIOS`), and Linux (`swift:6.0-jammy`).
 

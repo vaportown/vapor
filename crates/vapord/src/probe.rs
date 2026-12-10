@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Local best-effort usage prober for `vapord` (`POST /v1/probe`).
 //!
 //! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 10-second timeout

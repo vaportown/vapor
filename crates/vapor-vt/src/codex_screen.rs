@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Codex screens, recognised by where their rows sit.
 //!
 //! Codex asks about a folder on a screen of its own. The heading is its first row, the key

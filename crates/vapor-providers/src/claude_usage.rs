@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Native zero-turn Claude Code `/usage` prober.
 //!
 //! Runs `claude` with strict zero-turn, zero-cost, tool-less, hook-less flags

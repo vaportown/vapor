@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Seeded fault injection configuration and deterministic RNG wrapper.
 
 use rand::{Rng, SeedableRng};

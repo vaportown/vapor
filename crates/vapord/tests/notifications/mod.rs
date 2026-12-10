@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Notification records over the daemon's own HTTP: an agent asks with its session
 //! token and cannot answer; the person answers once and a second answer is refused
 //! with the first; an answer from a page, through a name that resolved to loopback,

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Answering a client's request for permission on the person's behalf.
 //!
 //! [`Approver`] is a pure state machine, like the supervisors in [`crate::autopilot`]: the

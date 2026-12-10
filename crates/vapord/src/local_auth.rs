@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The person's local token: a random secret the daemon writes at start to a file
 //! only the person's user can read, beside its database. The person's own programs
 //! read the file and send the token on `/v2` requests that change state.

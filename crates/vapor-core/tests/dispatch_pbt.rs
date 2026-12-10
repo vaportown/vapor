@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use proptest::prelude::*;
 use vapor_core::{RexSessionInfo, RexWindowInfo, RoutePlacement, route_dispatch};
 use vapor_proto::ProjectInfo;

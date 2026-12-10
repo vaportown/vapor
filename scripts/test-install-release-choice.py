@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Run the whole installer for an x86-64 Linux system against stand-in releases; no network.
 
 Stand-in `uname`, `getconf`, `ldd`, `ldconfig`, and `curl` come first in PATH; `curl` serves a

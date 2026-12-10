@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use std::{fs::OpenOptions, io::Read, path::Path};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;

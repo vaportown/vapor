@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Packaged helper transport shared with the native clients. The terminal never loads TLS or UniFFI.
 use crate::client::{DaemonEndpoint, HttpResponse};
 use std::{io, path::PathBuf, process::Stdio, time::Duration};

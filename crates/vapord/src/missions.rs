@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The installation that owns a Mission admits and reconciles its passes.
 use crate::DaemonState;
 mod capacity;

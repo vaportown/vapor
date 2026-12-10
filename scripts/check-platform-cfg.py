@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Keep platform conditionals inside crates/vapor-os: the count anywhere else may only fall.
 
 A platform conditional is a `cfg(...)`, `cfg!(...)`, or `cfg_attr(...)` under crates/

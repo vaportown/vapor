@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! How each `PoolEvent` the daemon broadcasts becomes log events, and how a Forum
 //! question's change of state becomes one.
 //!

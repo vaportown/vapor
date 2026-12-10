@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Lifecycle plugin manifest loader, observer dispatcher, and capability action router.
 
 use serde::de::DeserializeOwned;

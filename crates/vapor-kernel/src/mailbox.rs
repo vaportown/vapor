@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The mailbox: one ordered inbox per mission. Every reason for a mission to act is
 //! an entry before anything acts on it. An entry's key names one occurrence, so a
 //! repeated delivery of the same occurrence changes nothing and a new occurrence is

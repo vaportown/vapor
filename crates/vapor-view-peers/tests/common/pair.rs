@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A host and a viewer joined by the seeded network, for the peer tests and the
 //! loopback measurement.
 

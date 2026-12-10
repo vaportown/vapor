@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Deterministic `128×128` Bonsai-inspired Swiss-grid procedural session icons and `Canvas2D`
 //! `tiny-skia` rasterizer shared across `Vapor.app`, `VaporIOS`, `vapor-tui`, and `vapord`.
 

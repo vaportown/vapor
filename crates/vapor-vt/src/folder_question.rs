@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The question a provider client asks at launch before it works in a folder.
 //!
 //! Claude Code, Codex and Antigravity each draw it differently, and each layout has its own

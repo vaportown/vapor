@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The Decision, as far as the step needs it: asking, the conditional answer, passing
 //! a stage, the deadline, and withdrawal when the asking mission ends.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Checking for, verifying, installing, and rolling back Vapor releases.
 //!
 //! A release is installed only from a `vapor-release.json` signed by a key in

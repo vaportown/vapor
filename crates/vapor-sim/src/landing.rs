@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Seeded simulation of one landing: a model forge with pushes, slow and flaky
 //! checks, refused merges, unreadable polls, and a daemon that restarts or crashes
 //! between carrying out a step's effects and storing its state.

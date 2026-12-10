@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Declarative routing configuration (`routing.toml` / `routing.json`) for Vapor dispatch.
 
 use std::collections::{BTreeMap, BTreeSet};

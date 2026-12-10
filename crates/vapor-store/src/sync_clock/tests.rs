@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use super::*;
 use crate::tests::sample_task;
 use serde_json::json;

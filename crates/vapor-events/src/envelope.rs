@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The event envelope: one JSON object per event, the same for every type.
 //!
 //! Decoding ignores fields it does not know, so a later daemon can add fields

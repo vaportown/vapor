@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 // Embedded in the provider adapter. The Diocles installation owns account configuration,
 // qualification, authentication, quota and process custody. Never read native auth files.
 import { spawn } from "node:child_process";

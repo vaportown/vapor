@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Stage the release programs in a fresh directory on a single filesystem.
 set -eu
 build=${1:?expected release binary directory}

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Receive-time holding and bounded adoption of remote stamps.
 //!
 //! Both act only when the relay's hello announces [`CLOCK_BOUND_FEATURE`]. The relay turns

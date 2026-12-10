@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Turns a panic into a scrubbed `$exception` event (C2). Frames name module and
 //! function where the build kept symbols, and the panic's source location always; no
 //! frame carries an absolute path.

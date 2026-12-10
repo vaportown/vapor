@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Asking a model, headless and without tools, whether Vapor approves a client's request.
 //!
 //! A judge runs on one of the person's pooled Claude harnesses, preferably not the one the

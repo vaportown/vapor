@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Outbound secret-scrubbing boundary preventing credentials or host-private paths from entering
 //! `_vapor_outbox` or leaving the host via D1/R2 sync.
 

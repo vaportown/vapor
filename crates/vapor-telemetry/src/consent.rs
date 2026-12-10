@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The consent file every Vapor app on the machine shares (C1):
 //! `~/.config/vapor/telemetry.json`, mode 0600, written atomically.
 

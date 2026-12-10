@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Generated native bindings share the same store and wire models as the Rust TUI.
 use crate::AppCoreStore;
 use std::sync::Arc;

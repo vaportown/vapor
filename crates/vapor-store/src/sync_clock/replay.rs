@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A recorded sequence of local writes, pushes, and pulls, and a text dump of everything a
 //! sync peer or the person can observe after each step: the ops a push would send, the
 //! replicated rows, the parked rows, the clock, the watermark, and each step's report or

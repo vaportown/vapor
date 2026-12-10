@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Triggers in `vapor.db`: the stored records with their revisions and owners, the
 //! idempotent commands that write them, the firings, and the evaluator's cursor.
 //!

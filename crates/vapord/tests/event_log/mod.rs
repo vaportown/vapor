@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The event log over the daemon's own routes: every broadcast is recorded while v1
 //! readers receive what they did before, the page guard holds on every `/v2` route,
 //! readers resume by cursor across a restart and learn of retention through a gap,

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The step: one mailbox entry and the mission's state in; a new state and a list of
 //! effects out, committed in one transaction with the consumed entry, one step row,
 //! and the effect rows.

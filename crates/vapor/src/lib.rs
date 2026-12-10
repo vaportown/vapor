@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! CLI and in-place PTY swap wrapper for `vapor`.
 
 mod command;
