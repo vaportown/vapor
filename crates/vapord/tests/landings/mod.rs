@@ -1857,7 +1857,7 @@ async fn pull_requests_that_merged_meanwhile_share_one_line() {
 }
 
 #[tokio::test]
-async fn a_failure_on_the_merged_commit_is_typed_beside_the_merge() {
+async fn a_failure_on_the_merged_commit_is_typed_with_the_merge_in_one_line() {
     let mut world = World::new("merged-failure").await;
     let record = world.session("w1").await;
     let id = world.land("w1").await;
@@ -1872,16 +1872,29 @@ async fn a_failure_on_the_merged_commit_is_typed_beside_the_merge() {
     assert_eq!(world.phase(&record).0, LandingPhase::Merged);
     assert_eq!(world.inbox(&record).len(), 2);
 
+    // One line says both, and does not ask for a push to a merged pull request.
     let (key, text) = world.claim("w1").await.unwrap();
     assert_eq!(key, format!("landing/{id}/failed/{SHA_A}"));
     assert!(
-        text.contains("vaportown/vapor#84 at commit aaaaaaa"),
+        text.starts_with(
+            "Pull request vaportown/vapor#84 merged, and the check Required failed on its merged commit aaaaaaa. "
+        ),
         "{text}"
     );
+    assert!(
+        !text.contains("push") && !text.contains("watches"),
+        "{text}"
+    );
+    assert_eq!(world.claim("w1").await, None);
     world.settle("w1", &key, "sent").await;
-    let (key, text) = world.claim("w1").await.unwrap();
-    assert_eq!(key, format!("landing/{id}/merged"));
-    assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+    assert_eq!(
+        settled(&world.inbox(&record)),
+        [
+            ("delivered".to_owned(), Some("sent".to_owned())),
+            ("delivered".to_owned(), Some("coalesced".to_owned())),
+        ]
+    );
+    assert_eq!(world.claim("w1").await, None);
 }
 
 #[tokio::test]
@@ -1897,8 +1910,20 @@ async fn a_failure_is_typed_after_its_landing_timed_out_on_that_commit() {
         world.phase(&record),
         (LandingPhase::Abandoned, "timed out after 24 hours".into())
     );
-    let (key, _) = world.claim("w1").await.unwrap();
+    let (key, text) = world.claim("w1").await.unwrap();
     assert_eq!(key, format!("landing/{id}/failed/{SHA_A}"));
+    assert!(
+        text.starts_with(
+            "The check Required failed on pull request vaportown/vapor#84 at commit aaaaaaa. "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            " Vapor stopped watching after 24 hours; run `vapor land` again after you push."
+        ),
+        "{text}"
+    );
 }
 
 #[tokio::test]
