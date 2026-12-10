@@ -641,7 +641,7 @@ fn session_lines(state: &TuiState) -> (Vec<ListItem<'_>>, Option<usize>) {
                 row_visual(state, row).0.to_owned(),
                 projected(state, id, S::SESSION_ROW_TITLE, &row.task.title),
                 projected(state, id, S::SESSION_ROW_BADGES, ""),
-                projected(state, id, S::SESSION_ROW_META, ""),
+                projected(state, id, S::SESSION_ROW_META, &row.project_label),
                 projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
             ];
             let hovered = state.hovered(&WidgetId::Session(row.task.id.clone()));

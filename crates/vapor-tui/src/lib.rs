@@ -259,7 +259,7 @@ where
         state.voice_stall(busy.elapsed());
         render_synchronized_frame(
             &mut terminal,
-            &state,
+            &mut state,
             &mut kitty_overlay,
             &mut previous_link,
         )?;
@@ -378,7 +378,7 @@ fn handle_event(
 
 fn render_synchronized_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    state: &TuiState,
+    state: &mut TuiState,
     previous: &mut Option<String>,
     previous_link: &mut Option<(u16, u16)>,
 ) -> io::Result<()> {
@@ -389,6 +389,7 @@ fn render_synchronized_frame(
     let mut frame_area = ratatui::layout::Rect::default();
     let finished = terminal.draw(|frame| {
         frame_area = frame.area();
+        state.set_terminal_width(frame_area.width);
         ui::draw_frame(frame, state);
     })?;
 

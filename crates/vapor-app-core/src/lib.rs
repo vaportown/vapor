@@ -21,6 +21,7 @@ pub mod mobile_replica;
 pub mod pool_projection;
 mod presentation_limits;
 pub mod presenter;
+pub mod project_labels;
 pub mod ts_runtime;
 pub mod ts_strip;
 /// The remote view transport for the Mac and iPhone viewers. Off by default: the

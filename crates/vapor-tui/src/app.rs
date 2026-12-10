@@ -202,7 +202,15 @@ impl TuiState {
     }
 
     pub(crate) fn present(&mut self) {
-        self.sessions = self.browser.present(&self.tasks, ViewportClass::Regular);
+        self.sessions = self.browser.present(&self.tasks, self.sessions.viewport);
+    }
+
+    /// Recompute row labels only when crossing the compact layout breakpoint.
+    pub fn set_terminal_width(&mut self, cols: u16) {
+        let viewport = ViewportClass::from_terminal_cols(cols);
+        if self.sessions.viewport != viewport {
+            self.sessions = self.browser.present(&self.tasks, viewport);
+        }
     }
 
     /// Check the content address and dimensions before forwarding an icon to the terminal.

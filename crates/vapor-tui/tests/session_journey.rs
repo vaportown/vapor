@@ -60,6 +60,42 @@ fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
     text
 }
 
+// spec[verify ui.chip.project-label]
+#[test]
+fn compact_project_chips_distinguish_siblings_and_full_names_remain_searchable() {
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    let mut north = task("a", "First", "working");
+    north.project = "Plan-Client-North-Work".into();
+    let mut south = task("b", "Second", "working");
+    south.project = "Plan-Client-South-Work".into();
+    state.update_tasks(vec![north, south]);
+    state.handle_key(KeyCode::Char('1'));
+    state.set_terminal_width(68);
+    let compact = checkpoint(&state, 68, "compact-projects.svg");
+    let rows = &state.sessions.sections[0].rows;
+    assert_ne!(rows[0].project_label, rows[1].project_label);
+    for row in rows {
+        assert!(compact.contains(&row.project_label));
+        assert_eq!(row.project_label, row.project_label.to_lowercase());
+    }
+    state.handle_key(KeyCode::Char('/'));
+    for c in "client-south".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.set_terminal_width(120);
+    assert_eq!(state.sessions.total_matching, 1);
+    assert_eq!(
+        state.selected_task().unwrap().project,
+        "Plan-Client-South-Work"
+    );
+}
+
 #[test]
 fn find_session_then_recover_from_empty_search() {
     let mut state = TuiState::new(
