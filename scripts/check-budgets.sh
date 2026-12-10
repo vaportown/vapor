@@ -61,6 +61,12 @@ for seconds, name in sorted(binaries, reverse=True)[:10]:
 sys.exit(code)
 PY
 }
+# The build above leaves its output in the page cache, not yet on disk (about 140 MB on a
+# hosted runner). Written back during the timed run, it stalls every test that syncs a
+# file, and the daemon's unit tests do so often: their binary took 2.2 to 2.8 s instead of
+# 0.6 to 1.0 s on runs that caught the write-back. Flush it first, so the run times the
+# tests and not the build's disk writes.
+sync
 RUN_FILE="$(mktemp)"
 trap 'rm -f "$RUN_FILE"' EXIT
 ELAPSED_MS=""
@@ -71,6 +77,10 @@ for _ in 1 2 3; do
   if [[ -z "$ELAPSED_MS" || "$RUN_MS" -lt "$ELAPSED_MS" ]]; then ELAPSED_MS="$RUN_MS"; fi
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
+# A warning, not a limit: past 85% of the budget, the next slow runner can fail the check.
+if [[ "$((ELAPSED_MS * 100))" -gt "$((MAX_MS * 85))" ]]; then
+  echo "::warning title=Timed run near its budget::The timed workspace run took $ELAPSED_MS ms, over 85% of its $MAX_MS ms budget. The slowest test binaries are listed above it."
+fi
 
 # The tests the timed run leaves out (ignored, or in the PTY harness's LONG_RUN list) run
 # here, in the same job, right after it. scripts/long-tests.sh holds their lists and the
