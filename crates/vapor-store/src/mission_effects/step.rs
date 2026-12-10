@@ -66,6 +66,19 @@ impl CommandStep<'_> {
             }
         }
         let (target, generation, subject) = match command {
+            Command::BrowserRead => {
+                if !super::browser::valid_request(args) {
+                    refusal = Some("invalid");
+                }
+                (
+                    None,
+                    None,
+                    request_digest(
+                        "browser.read.scope",
+                        &json!([args["profile"], args["origin"]]),
+                    )?,
+                )
+            }
             Command::SessionPrompt | Command::SessionStop => {
                 let session = args["session"].as_str().unwrap_or_default();
                 let id = session.strip_prefix("session/").filter(|v| !v.is_empty());

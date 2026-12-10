@@ -14,6 +14,56 @@
   "commands": [
     {
       "args": [
+        "function",
+        "profile",
+        "origin",
+        "pages",
+        "columns",
+        "equals"
+      ],
+      "class": "outside",
+      "grant": "browser.read",
+      "issue": {
+        "client": {
+          "allow": "no"
+        },
+        "manager": {
+          "allow": "no"
+        },
+        "person": {
+          "allow": "yes"
+        },
+        "program": {
+          "allow": "no"
+        },
+        "rules": {
+          "allow": "no"
+        },
+        "session": {
+          "allow": "no"
+        }
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "browser.read",
+      "reasons": [
+        "scope",
+        "contract",
+        "interrupted",
+        "browser_unavailable"
+      ],
+      "repeat_safe": false,
+      "status": {
+        "state": "built"
+      },
+      "subject": [
+        "profile",
+        "origin"
+      ],
+      "versioned": "browser.read@1"
+    },
+    {
+      "args": [
         "prompt",
         "project",
         "cwd",
@@ -2043,6 +2093,74 @@
   "vocabulary": 1,
   "wire_schema": {
     "$defs": {
+      "BrowserReadArgs": {
+        "properties": {
+          "columns": {
+            "$ref": "#/$defs/BrowserReadColumns"
+          },
+          "equals": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/$defs/BrowserReadPage"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "function",
+          "profile",
+          "origin",
+          "pages",
+          "columns",
+          "equals"
+        ],
+        "type": "object"
+      },
+      "BrowserReadColumns": {
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "filter": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "filter",
+          "amount"
+        ],
+        "type": "object"
+      },
+      "BrowserReadPage": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "path"
+        ],
+        "type": "object"
+      },
       "CheckReported": {
         "properties": {
           "at_ms": {
