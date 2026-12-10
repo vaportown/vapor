@@ -12,6 +12,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
+# Optimize the peer simulations and test-only crypto through Cargo's test profile.
+# Debug assertions and overflow checks stay enabled, and the build stays outside the timer.
+export CARGO_PROFILE_TEST_OPT_LEVEL=2
+
 TESTS=(--test peers --test turn_input)
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-view-peers "${TESTS[@]}" --no-run --quiet
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
