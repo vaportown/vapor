@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Isolated QuickJS-NG interpreters for user-authored TypeScript presentations.
 //!
 //! Every evaluation runs in a fresh runtime on the calling thread, under these limits:

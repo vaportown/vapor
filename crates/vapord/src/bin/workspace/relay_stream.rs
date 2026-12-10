@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The outbound relay's byte transport. WebSocket framing, authorization, RPC
 //! dispatch and lifecycle stay with vapord; this process only establishes TLS.
 use std::io::{BufRead, Read};

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Answers name_task. Print a name to rename the session; print nothing to keep its
 # current name.
 

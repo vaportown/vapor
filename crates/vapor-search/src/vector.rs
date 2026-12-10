@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Brute-force vector search in two passes: a `256-bit` Hamming scan keeps a
 //! candidate pool, and `256d int8` cosine rescoring orders it. `fuse_two_pass_and_fts`
 //! is the fusion `/v1/forum/search` has always used, with its parameters in

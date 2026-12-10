@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 

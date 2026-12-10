@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Run the packaged CLI, session helper and daemon with synthetic data in a real terminal."""
 import errno
 import fcntl

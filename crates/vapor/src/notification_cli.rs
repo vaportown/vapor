@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor notification`, `vapor ask`, and `vapor report`: read and act on this
 //! host's notification records, ask the person a question from a session, and
 //! leave a report.

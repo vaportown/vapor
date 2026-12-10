@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Cross-surface `SessionBrowser`, `ProjectCatalog` git-worktree folder, and modal `KeyIntent`
 //! resolver shared across `vapor-tui`, `Vapor.app`, and `VaporIOS`.
 

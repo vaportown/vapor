@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Claude Code's questions when it resumes a conversation another account started.
 //!
 //! Claude Code records which account started a conversation. Resumed on a profile signed in

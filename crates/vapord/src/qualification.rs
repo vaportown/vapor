@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Confirm a managed Codex work login through its local profile manager.
 use crate::DaemonState;
 use axum::{

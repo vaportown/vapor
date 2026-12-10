@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Fail when Rust code writes a file and makes it executable itself.
 
 A test that writes a script and runs it can fail with "Text file busy" (ETXTBSY on

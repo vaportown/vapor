@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use super::*;
 use std::sync::{Arc, Barrier};
 use vapor_proto::ForumQuestionAudience;

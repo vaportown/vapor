@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Triggers over the daemon's own routes: a trigger on a session ending emits an
 //! event and records its firing; a forged report through the v1 emit route fires
 //! nothing; a web page cannot create or fire a trigger; the owner comes from the

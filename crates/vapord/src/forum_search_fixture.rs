@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The bytes `GET /v1/forum/search` returned before Forum documents moved into
 //! `search.db`, and the scenario that produced them.
 //!

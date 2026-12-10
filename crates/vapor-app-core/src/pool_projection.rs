@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Stateless pool event projection for native clients and in-process Rust surfaces.
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, PoolEvent, PoolSnapshot};
 

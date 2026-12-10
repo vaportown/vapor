@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The shared fixture `crates/vapor-proto/fixtures/group-v1.json`: chains of valid versions
 //! and cases judged after them, each with its expected outcome. The relay's repository reads
 //! the same bytes. This module generates the file, checks the committed copy is exactly what

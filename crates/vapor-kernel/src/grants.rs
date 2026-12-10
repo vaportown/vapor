@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Grants: what a mission's rules, program, and manager may make Vapor do, and the
 //! containment that keeps a child within its parent.
 //!

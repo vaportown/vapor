@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Every ranking parameter, in versioned tables. A change to a value is a new
 //! version, reviewed with an evaluation result; hits name the version that ranked them.
 

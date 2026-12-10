@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Replay a Mission through the shipped daemon, Rex command, provider wrapper, and Trail."""
 import argparse
 from contextlib import closing

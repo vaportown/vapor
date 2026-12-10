@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! First-class Antigravity (`agy`) provider adapter for Vapor.
 //!
 //! Handles model catalog parsing, `agy usage --json` quota snapshots,

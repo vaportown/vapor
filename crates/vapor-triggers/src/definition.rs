@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A trigger's definition as a person writes it, and the checks it passes before the
 //! daemon stores it.
 //!

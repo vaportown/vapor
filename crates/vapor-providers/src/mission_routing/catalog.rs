@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Cache account catalogs for previews. A launch asks the account's own CLI again.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};

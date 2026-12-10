@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One scenario per rule and per defect. Each returns an error when the behaviour the
 //! rule exists for is missing, so the mutation check can run them with a rule off.
 

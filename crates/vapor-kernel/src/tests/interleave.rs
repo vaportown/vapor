@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Every transaction of the crate as an operation over two missions, an invariant
 //! check over the whole tables, the pairwise interleaving of a prepared step with
 //! every other operation, and random operation sequences.

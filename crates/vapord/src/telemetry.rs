@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! vapord's side of usage telemetry: the daemon records `session_started`,
 //! `rotation_performed`, its daily activity, and its panics, and it is the one process
 //! that sends. Every [`FLUSH_INTERVAL`] it rereads the consent file, asks vapor.town's

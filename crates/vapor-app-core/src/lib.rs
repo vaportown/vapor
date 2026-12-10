@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Shared client brain (`AppCoreStore`), Embedded TypeScript + pure-compute WASM sandbox,
 //! first-party `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`), procedural `128×128` icons,
 //! and C-ABI / Swift FFI surface for `vapor-tui`, `Vapor.app`, and `VaporIOS`.

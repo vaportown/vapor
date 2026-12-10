@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Turns that a provider dropped, and when to ask again.
 //!
 //! A turn that dies on a provider failure stays stopped until somebody asks again: the CLI

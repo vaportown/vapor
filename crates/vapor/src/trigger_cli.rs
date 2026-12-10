@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor trigger`: write, list, fire, and test triggers on this host's daemon.
 //!
 //! The daemon checks every definition and answers in JSON; the CLI builds one

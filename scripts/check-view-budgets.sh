@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Measure the remote view transport and hold it to the budgets marked `"runner": "macos"`.
 # Its WebRTC peer uses the system's crypto frameworks, so it builds and runs only on
 # Apple platforms; scripts/check-budgets.sh measures everything else on Linux.

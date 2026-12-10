@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Landings and the session inbox in `vapor.db`.
 //!
 //! A landing is one pull request `vapord` watches until it merges: the row keeps

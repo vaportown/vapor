@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor event`: read the daemon's event log.
 use crate::VaporClient;
 use std::time::Duration;

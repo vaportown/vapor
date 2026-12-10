@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Unified `~/.local/share/vapor/vapor.db` WAL SQLite store for Vapor:
 //! - Unlimited `core_tasks` + seamless `~/.config/vapor/tasks.json` migration,
 //! - Trigger-deduplicated `_vapor_outbox`, `HlcClock`, `scrub_secrets`, field-level HLC LWW + `max(fence)`,

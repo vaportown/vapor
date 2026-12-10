@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Local Diocles work seats. Keys select authority bindings, never executable paths.
 use serde::Deserialize;
 use std::ffi::OsStr;

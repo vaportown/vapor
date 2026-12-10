@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Interactive terminal dictation. The Mac app's helper owns the microphone and recognition;
 //! this side starts it, asks it to finish, and reads its words. Nothing here sends a prompt.
 use crate::TuiState;

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Frame headers, acknowledgements, and the sender's flow control.
 //!
 //! Every frame the host sends on the stills path or the data channel starts with a

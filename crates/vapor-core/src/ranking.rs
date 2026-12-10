@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Exact integer pool ranking and limit-handling routing decisions.
 
 use std::cmp::Reverse;

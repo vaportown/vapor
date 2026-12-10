@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! SQLite's memory allocator in the static (musl) builds.
 //!
 //! musl's allocator returns freed memory to the kernel at once, so SQLite's stream of

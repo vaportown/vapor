@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Spare capacity is an admission condition in addition to the Mission's fuel balance.
 use super::*;
 use vapor_proto::missions::SpareCapacity;

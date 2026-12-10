@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use crate::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
 use crate::cloud::{
     cloud_status, link_cloud_from_stdin, login_cloud, logout_cloud, unlink_cloud_from_stdin,

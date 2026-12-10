@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Run account discovery, qualification, and dispatch against a synthetic profile manager."""
 import json
 import os
