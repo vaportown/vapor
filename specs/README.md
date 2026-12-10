@@ -146,7 +146,7 @@ Further configurations:
 
 - `MissionClaimLeaseDeltaTwo.cfg` and `MissionClaimLeaseEpsTwo.cfg` set the act bound, and the servers' disagreement, at two ticks. Each must pass, and its liar shows the term is needed.
 - `MissionClaimLeaseTwoClockCorrected.cfg` stops both of A's clocks during a suspend with no notice, with the lease capped at the act bound. The calendar clock is corrected after the resume, before A acts. The two-clock check then voids the lease, so `OneHolder` holds. It runs at four ticks; its one-clock liar fails at three.
-- `MissionClaimLeaseAssumesA2b.cfg` is the same trace with no correction. It must fail `OneHolder`: no lease protects against every clock stopping without a notice, so that is an assumption (A2b). Its companions must pass `OverlapBound`: `MissionClaimLeaseAssumesA2bBound.cfg` with the lease capped, and `MissionClaimLeaseAssumesA2bBoundUncapped.cfg` with leases of one and three ticks, as on a host marked suspend-safe, at four ticks, where the liar for a late landing fails (five by hand). The overlap is the lease remaining after the resume plus the act bound. That counts the larger of the lease held at the resume and one from an answer that arrives after it, so it is up to twice the act bound on a host that is not suspend-safe.
+- `MissionClaimLeaseAssumesA2b.cfg` is the same trace with no correction. It must fail `OneHolder`: no lease protects against every clock stopping without a notice, so that is an assumption (A2b). Its companions must pass `OverlapBound`: `MissionClaimLeaseAssumesA2bBound.cfg` with the lease capped, and `MissionClaimLeaseAssumesA2bBoundUncapped.cfg` with leases of one and three ticks, as on a host marked suspend-safe. The overlap is the lease remaining after the resume plus the act bound. That counts the larger of the lease held at the resume and one from an answer that arrives after it, so it is up to twice the act bound on a host that is not suspend-safe.
 - `MissionClaimLeaseCalendarJumps.cfg` sets the calendar clock forward or back by up to two ticks, once, and `MissionClaimLeaseMarginsAtTwo.cfg` sets the act bound, the drift, and the servers' disagreement all at two ticks. Both must pass.
 
 The tolerance between the two clocks decides no run of this model. Either clock inside the lease, running within its rate bound, already bounds the lease in real time, so a loosened tolerance would pass. It detects a clock that breaks its rate bound, which A2b excludes.
@@ -238,46 +238,49 @@ Not modelled: an orderly move, a host's return, crashes (they are in the step mo
 
 ### 8. The late batch of a displaced holder (`MissionLateBatch.tla`)
 
-Host A holds a kept mission, and its newest carry holds two planned starts: an outside effect x, and the start of a child session named k. The person forces the mission to host B, and may force it again, to host C, while A's batch is incomplete. A is cut off. Until a relay route answers it with the notice, A may go on: it starts x, steps on x's result (which starts a dependent effect y), and starts the child, whose start is in flight until the session wrapper starts it or refuses.
+Host A holds a kept mission, and its newest carry holds two planned starts: an outside effect x, and the start of a child session named k. The person forces the mission to host B, and may force it again, to host C, while A's batch is incomplete. A is cut off. Until a relay route answers it with the notice, A may go on: it starts x, steps on x's result (which starts a dependent effect y), and starts the child, whose start is in flight until the session wrapper starts it or refuses. Before the force, A may also push x's result, and it may park.
 
-**The batch.** When A receives the notice, it stops stepping and builds its late batch in the same transaction. The batch has one item per effect A started whose result the relay lacks, and y's item names x as the result its step consumed. A sends the items in any order, may be cut off part-way and resume, and then sends the end mark with the count. The relay marks the batch complete only when the items it holds match the count. It serves the batch to the head's holder only then, and as a whole. A lone report at the stale claim is refused with the notice.
+**The batch.** When A receives the notice, it stops stepping and builds its late batch in the same transaction. The batch has one item per effect A started whose result the relay lacks, and y's item names x as the result its step consumed. An act in flight gets an item without a result. A sends the end mark, with the count, when the batch is built, and the items in any order; it may be cut off part-way and resume. The item set is fixed at the mark. An item sent without a result may get its result once afterwards, from the same device under the same claim; otherwise it is imported as unknown. The relay marks the batch complete only when the number of items it holds matches the count, and serves it to the head's holder only then, as a whole. A lone report at the stale claim is refused with the notice.
 
-**On the new holder.** It imports the carry, with x and the child start as unknown. It applies a complete batch in one transaction: each item resolves its row or, when the person resolved the row already, is listed in `claim_fork`. Its rule plans y on x's result. It starts the child k again only when no row for that name is unknown.
+**On the new holder.** It imports the carry, with x and the child start as unknown, or x as ok when A pushed its result. It applies a complete batch in one transaction: each item resolves its row or, when the person resolved the row already, is listed in `claim_fork`. A later result update does the same. On x's result its mission takes an outward step (it plans y) and an inward step (it changes only the mission's own state). The rules:
+- On a result that did not come in the batch (one reported before the force, or the person's `it_happened`), while the batch is incomplete, the outward step waits for the complete batch or asks the person; the inward step proceeds; a clean park by A releases the wait. If A never returns, the person is asked, so nothing waits for ever; that is liveness, which the model does not check.
+- What stops y being planned twice is the batch's record of the step that consumed x's result. y's own row is a second line of defence, as strong as the kernel's refusal, which holds only while the row is unknown.
+- The child k starts again only when no row for that name is unknown.
 
 **On the forced-away host.** Every relay route it can call answers it with the notice only: a sync pull or wake frame, a row, entry or blob fetch, an answer delivery, a lease renewal, a park, and an owned-row push.
 
 The model is tied to the carry model by assumption, not by composing the two state spaces. Each assumption is named in the header, with a liar that drops it:
-- the carry model's import rules;
-- the displaced holder steps nothing after it builds its batch;
-- the relay accepts a batch only from the device that held the claim.
+- the carry model's import rules, which the carry model checks;
+- the set of items is fixed when the batch is built, because the displaced holder steps nothing after it;
+- the relay accepts a batch, or a result update, only from the device that held the claim.
 
-The lease model's one-holder assumption is not needed here: every step the new holder takes on what the old holder may have done waits for its complete batch or for the person.
-
-The header marks two rules as proposed, because the design leaves them open:
-- A step of the new holder on the result of an effect started under an earlier claim waits for that claim's complete batch, or asks the person when the step is outward. This covers a result reported to the relay before the force, which is not in the batch, and one the person gave.
-- The end mark is sent only after every act in flight at the notice has landed or been abandoned, and its item carries the outcome.
+The lease model's one-holder assumption is not needed here: every outward step the new holder takes on what the old holder may have done waits for its complete batch, a clean park, or the person.
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
 | `BatchAtomic` | No step of the new holder sees part of a displaced holder's batch | a complete batch applied item by item; a lone report at the stale claim accepted |
-| `DependentNoDuplicate` | The new holder does not carry out y again without the person | a step on an imported or person-given result without the batch; the old holder stepping after it built its batch; another device's batch for the claim accepted |
+| `DependentNoDuplicate` | The new holder does not carry out y again without the person | an outward step on a result from outside the batch without waiting; any park releasing the wait; the consumed mark ignored; the old holder stepping after it built its batch; another device's batch for the claim accepted |
 | `IncompleteHeld` | No item of an incomplete batch resolves a row or reaches a step | a held, incomplete batch applied; a batch completed without checking the count |
-| `ResultNotLost` | An outcome the old holder observed stays with it until it is in its batch, or is at the relay; every item of an applied batch resolved its row or is listed in `claim_fork` | after a second force, only the forced claim's batch applied; an item for a row the person resolved dropped; the end mark sent with acts in flight |
+| `ResultNotLost` | An outcome the old holder observed stays with it until it is in its batch or its result update, or is at the relay; every item of an applied batch resolved its row or is listed in `claim_fork` | after a second force, only the forced claim's batch applied; an item for a row the person resolved dropped; an act abandoned with its item sent without a result, with no update, that lands anyway |
 | `ChildStartBlocked` | The child starts at most once, plus the person's `it_did_not`, and its name is not used again while a row for it is unknown | the child started while the old start is unknown; a start in flight reported failed |
 | `NoticeOnly` | A forced-away host gets only the notice, on every route | one liar for each route class: pull, fetch, answer delivery, lease renewal, park |
 | `NoAutoDuplicate` | The carry model's property, here for x | a carried planned row imported planned |
 
+Two guards are checked only by their ghosts in this shape, and the header says why: refusing a lone report, and the notice on each route. The two `IncompleteHeld` liars also fail `ResultNotLost`. The header also lists two surviving mutants with their reasons.
+
 Each `MissionLateBatchWitness*.cfg` names a run that must be reachable, so each must fail its witness:
 - a three-item batch applied at once;
 - a batch showing x not consumed, after which the new holder runs y;
-- a result reported before the force, where the person is asked and y runs on `apply_here`;
+- a result reported before the force, where the person is asked and y runs on `apply_here` before the batch;
+- an inward step on such a result proceeding before the batch;
+- a clean park releasing the outward step before the batch;
 - a batch cut off part-way, a second force, then completed and applied by C;
 - an item for a row the person resolved, listed in `claim_fork`;
-- a start in flight at the notice that lands and is reported;
+- a start in flight at the end mark that lands, with its result update resolving the row;
 - a refused start, after which the new holder starts the child;
 - the old holder learning of the force and its batch completing.
 
-Bounds: one dependent pair and one child. `MissionLateBatch.cfg` has one forced move; `MissionLateBatchSecondForce.cfg` has two. After a second force, B is forced away before it acts unattended, so its own batch is empty and is not modelled. The end mark's hash is not modelled, and resolving a row from a complete batch is liveness.
+Bounds: one dependent pair and one child. `MissionLateBatch.cfg` has one forced move; `MissionLateBatchSecondForce.cfg` has two, without the park and the inward step. After a second force, B is forced away before it acts unattended, so its own batch is empty and is not modelled. The end mark's hash, a prompt reference, and entries served but never consumed are not modelled, and resolving a row is liveness.
 
 ## Running locally
 
@@ -311,7 +314,6 @@ The same holds for these configurations, each run the same way with its module:
 | `MissionActorStepTwoCrashes.cfg` | `MissionActorStep.tla` | two crashes instead of one |
 | `MissionClaimLeaseSixTicks.cfg` | `MissionClaimLease.tla` | the base at six ticks with two requests (about 3 minutes on a runner) |
 | `MissionClaimLeaseTwoClockCorrectedTwoRequests.cfg` | `MissionClaimLease.tla` | the corrected calendar with two requests (about 8 minutes on a runner) |
-| `MissionClaimLeaseAssumesA2bBoundUncappedFiveTicks.cfg` | `MissionClaimLease.tla` | the uncapped overlap bound at five ticks |
 | `MissionCarrySecondForcePush.cfg` | `MissionCarry.tla` | two forces with one carry pushed, every invariant (about 2 minutes on a runner); in CI its park liar runs at the same bounds |
 | `MissionClaimChainFourVersions.cfg` | `MissionClaimChain.tla` | four versions instead of three |
 
