@@ -74,8 +74,23 @@
  * Result not lost: ResultNotLost checks that a result a host observed stays
  * at the relay or in some host's outbox until the relay holds it. That the
  * holder then resolves its unknown row from it is liveness, shown here only
- * by the witness WitnessResolvedLate. Removing rule R5's "under any claim"
- * passes every configuration, as a known survivor.
+ * by the witness WitnessResolvedLate.
+ *
+ * Known surviving mutants, each passing every configuration:
+ *   - Rule R5 without "under any claim": resolving is liveness (above).
+ *   - The relay accepting the old holder's late carry when its revision is
+ *     higher, with the stale-write ghost removed: in this shape the force
+ *     has fixed the fence, so that carry is never imported, and only
+ *     NoStaleWrite checks the relay rule.
+ *   - A newer carry leaving the park record standing: a parked host is
+ *     stopped and pushes nothing, and a later holder's carry leaves the
+ *     record naming the parked host, which the import's own-tenure check
+ *     already limits.
+ *   - A forced-away host applying the answer after it stopped: equivalent,
+ *     because stopping turns its open question into moved_away.
+ *   - The new holder asking about an answer despite a clean park: it only
+ *     asks too often, which no safety property forbids; the witness
+ *     WitnessCleanPark catches it.
  *
  * The timer and the answer are checked in separate configurations. They
  * share no guard except a clean park, so their state spaces multiply when
@@ -86,7 +101,7 @@
  * person at the old host's keyboard may act there after its lease (attended
  * acts are not blocked): that is the person's own double act, and the model
  * blocks it. A displaced holder's late reports applied as one batch, and a
- * child's start in flight, are left to the next module.
+ * child's start in flight, are in MissionLateBatch.tla.
  *
  * `Flaw` selects a configuration:
  *   "none"                    the design
@@ -125,6 +140,8 @@
  *   "window_last_only"        the timer window ends at the last holder's
  *                             lease end, not every holder's
  *   "overlap_beyond_lease"    a forced-away host acts after its lease end
+ *   "park_speaks_for_all"     a clean park speaks for every holder's tenure,
+ *                             not only the parked host's
  *)
 
 EXTENDS Integers, FiniteSets, Sequences
@@ -416,7 +433,8 @@ ImportKey(c, k, h) ==
                     \/ KeyClaim(k, h) = ClaimOf[Last]
         seen == IF readable THEN it ELSE None
         \* The park speaks for the parked host's own tenure only.
-        clean == park.rec /\ park.clean /\ park.by = Last
+        clean == park.rec /\ park.clean
+                 /\ (park.by = Last \/ Flaw = "park_speaks_for_all")
     IN CASE seen = "ok" -> "ok"
          [] seen = "open" -> "unknown"
          [] cs = "planned" -> IF clean \/ Flaw = "planned_stays" THEN "planned"
@@ -503,9 +521,10 @@ Answer ==
                    applied, aallow, obs, bad>>
 
 \* The relay serves the answer to the head's holder (its pull cursor passes
-\* it). A forced-away host's pull gets the force, and no new entry (rule R4).
+\* it). A forced-away host's pull gets the force, and no new entry (rule R4);
+\* a parked host pulls nothing.
 Serve(h) ==
-    /\ ansRow /\ served[h] = -1 /\ h \in Running
+    /\ ansRow /\ served[h] = -1 /\ h \in Running /\ ~stopped[h]
     /\ h = head \/ Flaw = "serve_after_force"
     /\ served' = [served EXCEPT ![h] = pushes]
     /\ UNCHANGED <<head, prev, role, stopped, ended, fseq, tm, due, dueRisk, fx, lint,
@@ -644,4 +663,11 @@ WitnessCutOffAsksNothing ==
 WitnessInwardAsksNothing ==
     ~(head = "B" /\ q["B"] = "answered" /\ ~ansOut /\ "answer" \notin ok2["B"]
       /\ served["A"] # -1 /\ ~ended["A"])
+\* The old holder was served the answer and parked clean; the fenced carry
+\* shows the question open; the new holder applies the outward answer
+\* without asking, inside the old holder's lease.
+WitnessCleanPark ==
+    ~(head = "B" /\ q["B"] = "answered" /\ ansOut /\ "answer" \notin ok2["B"]
+      /\ served["A"] # -1 /\ ~ended["A"] /\ fenced.q = "open"
+      /\ park.rec /\ park.clean /\ park.by = "A")
 =============================================================================

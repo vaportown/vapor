@@ -1124,7 +1124,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("vml-{id:x}.sock"));
+        // The process ID as well: two test processes started together can read the same
+        // clock value, where the clock counts in microseconds.
+        let path = std::env::temp_dir().join(format!("vml-{}-{id:x}.sock", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
