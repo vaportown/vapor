@@ -214,6 +214,9 @@ struct Trouble {
     until: Instant,
     /// Failed attempts so far, kept across claims until the firing settles.
     attempts: u32,
+    /// Whether the firing waits this trouble out, never given up (a passing store
+    /// error with nothing in flight), rather than failing after [`MAX_ATTEMPTS`].
+    waits: bool,
 }
 
 /// What the daemon keeps about running commands.
@@ -358,7 +361,7 @@ impl RunNotes {
     fn note_waiting_reason(&self, id: &str, reason: String) -> Duration {
         let first = self.first_retry();
         let mut live = self.live();
-        let attempts = attempts_after(&live, id, &reason);
+        let attempts = attempts_after(&live, id, true);
         let wait = admission_wait(first, attempts);
         live.troubled.insert(
             id.to_owned(),
@@ -366,6 +369,7 @@ impl RunNotes {
                 reason,
                 until: Instant::now() + wait,
                 attempts,
+                waits: true,
             },
         );
         wait
@@ -400,12 +404,14 @@ impl RunNotes {
     }
 }
 
-/// The count of failed attempts at a firing's store work once one more fails for
-/// `reason`. The count starts again when the reason changes, so one disk error after
-/// many busy ones is the first of its kind, not the last of [`MAX_ATTEMPTS`].
-fn attempts_after(live: &Live, id: &str, reason: &str) -> u32 {
+/// The count of failed attempts at a firing's store work once one more fails, of
+/// the class `waits` (see [`Trouble::waits`]). The count starts again only when the
+/// class changes, so one disk error after many busy waits is the first that can
+/// fail the firing, not the last of [`MAX_ATTEMPTS`]; kinds that alternate within a
+/// class (a disk error, then a failed constraint) keep counting, and give up.
+fn attempts_after(live: &Live, id: &str, waits: bool) -> u32 {
     match live.troubled.get(id) {
-        Some(t) if t.reason == reason => t.attempts + 1,
+        Some(t) if t.waits == waits => t.attempts + 1,
         _ => 1,
     }
 }
@@ -415,7 +421,7 @@ fn attempts_after(live: &Live, id: &str, reason: &str) -> u32 {
 /// [`MAX_ATTEMPTS`] failures waits for nothing, since the next admission settles
 /// the firing; a firing that cannot be settled waits [`RETRY_MAX`] each time.
 fn note_trouble_in(live: &mut Live, first: Duration, id: &str, reason: String) -> Duration {
-    let attempts = attempts_after(live, id, &reason);
+    let attempts = attempts_after(live, id, false);
     let wait = match attempts.cmp(&MAX_ATTEMPTS) {
         std::cmp::Ordering::Greater => RETRY_MAX,
         std::cmp::Ordering::Equal => Duration::ZERO,
@@ -429,6 +435,7 @@ fn note_trouble_in(live: &mut Live, first: Duration, id: &str, reason: String) -
             reason,
             until: Instant::now() + wait,
             attempts,
+            waits: false,
         },
     );
     wait
@@ -2654,31 +2661,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // The count of a firing's failed attempts starts again when the kind of failure
-    // changes: one disk error after many busy ones is the first of its kind.
+    // The count of a firing's failed attempts starts again only when its trouble
+    // changes class: one disk error after many busy waits is the first that can
+    // fail the firing, not the last of MAX_ATTEMPTS.
     #[test]
-    fn a_change_in_the_kind_of_trouble_starts_the_count_again() {
+    fn a_change_in_the_class_of_trouble_starts_the_count_again() {
+        use vapor_store::sqlite_ffi::{Fault, error_for_tests};
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let notes = &state.triggers().runs;
-        let busy = "the daemon could not record the firing (the database was busy)";
         for _ in 0..10 {
-            notes.note_waiting_reason("f", busy.to_owned());
+            notes.note_waiting("f", &error_for_tests(Fault::Busy));
         }
         assert_eq!(notes.live().troubled["f"].attempts, 10);
-        notes.note_trouble_reason(
-            "f",
-            "the daemon could not record the firing (a disk error)".into(),
-        );
+        notes.note_trouble("f", &error_for_tests(Fault::Io));
         assert_eq!(
             notes.live().troubled["f"].attempts,
             1,
             "the first disk error"
         );
-        notes.note_trouble_reason(
-            "f",
-            "the daemon could not record the firing (a disk error)".into(),
-        );
+        notes.note_trouble("f", &error_for_tests(Fault::Io));
         assert_eq!(notes.live().troubled["f"].attempts, 2);
+    }
+
+    // Kinds of trouble that alternate within a class keep counting: a disk error
+    // and a failed constraint in turn give up after MAX_ATTEMPTS, with the waits
+    // doubling, and so do busy and disk errors for a firing in flight, whose every
+    // failure goes to the count that gives up.
+    #[test]
+    fn alternating_kinds_of_trouble_in_one_class_still_give_up() {
+        use vapor_store::sqlite_ffi::{Fault, error_for_tests};
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let notes = &state.triggers().runs;
+        *notes.retry.lock().unwrap() = Some(Duration::from_millis(1));
+        for (id, kinds) in [
+            ("unstarted", [Fault::Io, Fault::Constraint]),
+            ("in flight", [Fault::Busy, Fault::Io]),
+        ] {
+            let waits: Vec<Duration> = (0..MAX_ATTEMPTS as usize)
+                .map(|i| notes.note_trouble(id, &error_for_tests(kinds[i % 2])))
+                .collect();
+            let ms = Duration::from_millis;
+            assert_eq!(waits, [ms(1), ms(2), ms(4), ms(8), ms(0)], "{id}");
+            assert_eq!(notes.live().troubled[id].attempts, MAX_ATTEMPTS, "{id}");
+        }
     }
 
     // Admissions after one that met a store error are at least the floor apart,

@@ -239,7 +239,16 @@ impl Fault {
     }
 }
 
-/// How many recent SQLite errors [`fault_of`] can name.
+std::thread_local! {
+    /// The text and fault of the last SQLite error made on this thread. A caller
+    /// classifies an error on the thread that made it, so this names it however
+    /// many errors other threads made since, and whatever their text.
+    static LAST: std::cell::RefCell<Option<(String, Fault)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How many recent SQLite errors [`fault_of`] can name when they were made on
+/// another thread.
 const RECENT_FAULTS: usize = 32;
 
 /// The text of each recent SQLite error, with its fault, newest last.
@@ -250,19 +259,32 @@ static RECENT: std::sync::Mutex<std::collections::VecDeque<(String, Fault)>> =
 fn text(e: rusqlite::Error) -> String {
     let message = e.to_string();
     if let Some(code) = e.sqlite_error_code() {
+        let fault = Fault::of(code);
+        LAST.with(|last| *last.borrow_mut() = Some((message.clone(), fault)));
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
         if recent.len() == RECENT_FAULTS {
             recent.pop_front();
         }
-        recent.push_back((message.clone(), Fault::of(code)));
+        recent.push_back((message.clone(), fault));
     }
     message
 }
 
 /// The fault of `err`, a store error just received, by the result code SQLite gave
-/// for exactly that text; `None` when it did not come from SQLite (a store's own
+/// for exactly that text: the last error made on this thread first, then the recent
+/// ones of any thread; `None` when it did not come from SQLite (a store's own
 /// refusal, or an error too old to be remembered). The message itself is never read.
+///
+/// Store errors are text, so the code is looked up rather than carried; a typed
+/// store error that carries it is the lasting fix.
 pub fn fault_of(err: &str) -> Option<Fault> {
+    let mine = LAST.with(|last| match &*last.borrow() {
+        Some((message, fault)) if message == err => Some(*fault),
+        _ => None,
+    });
+    if mine.is_some() {
+        return mine;
+    }
     let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     recent
         .iter()
@@ -474,5 +496,32 @@ mod fault_tests {
         for fault in [Fault::Busy, Fault::Locked, Fault::Full, Fault::ReadOnly] {
             assert_eq!(fault_of(&error_for_tests(fault)), Some(fault));
         }
+    }
+
+    // An error is named by the thread that made it, however many errors other
+    // threads make meanwhile and whatever their text: a storm of them, and one with
+    // the same text but another code, leave a busy error busy.
+    #[test]
+    fn a_fault_made_here_outlasts_errors_made_on_other_threads() {
+        let busy = error_for_tests(Fault::Busy);
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                scope.spawn(move || {
+                    for i in 0..RECENT_FAULTS {
+                        let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+                        text(rusqlite::Error::SqliteFailure(
+                            e,
+                            Some(format!("other {t} {i}")),
+                        ));
+                    }
+                });
+            }
+            let busy = busy.clone();
+            scope.spawn(move || {
+                let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT);
+                text(rusqlite::Error::SqliteFailure(e, Some(busy)));
+            });
+        });
+        assert_eq!(fault_of(&busy), Some(Fault::Busy));
     }
 }
