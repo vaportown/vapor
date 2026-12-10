@@ -225,6 +225,9 @@ fn child_pointer(pointer: &str, segment: &str) -> String {
 
 /// Resolves every key through the layers. Never panics; problems are returned as data.
 #[must_use]
+// spec[impl definition.scopes]
+// spec[impl settings.resolve.layers]
+// spec[impl settings.resolve.set-by]
 pub fn resolve(layers: &Layers<'_>) -> Resolved {
     let mut problems = Vec::new();
     // Per key, the valid value of each supplied layer, farthest first.

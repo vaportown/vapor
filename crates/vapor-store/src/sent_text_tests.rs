@@ -111,6 +111,7 @@ fn row_hlc(db: &VaporStore, id: &str) -> HlcStamp {
     HlcStamp(rows[0].get_string(0))
 }
 
+// spec[verify sync.compat.released-apps]
 #[test]
 fn released_task_record_decodes_blanked_envelope() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -149,6 +150,7 @@ fn released_task_record_decodes_blanked_envelope() {
     }
 }
 
+// spec[verify sync.never.prompt]
 #[test]
 fn wire_capture_sends_no_prompt_folder_or_question() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
@@ -319,6 +321,7 @@ fn unpinned_title_is_sent_as_session_on_another_computer() {
     assert_eq!(ops[1].envelope["title"], "Typed");
 }
 
+// spec[verify sync.own-record.kept]
 #[test]
 fn own_record_ignores_relay_blank_at_any_stamp() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
