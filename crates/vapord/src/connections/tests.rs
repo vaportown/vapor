@@ -541,15 +541,16 @@ async fn wrong_values_are_counted_and_checks_wait_even_after_a_restart() {
 /// same protected items without inheriting this daemon's database or memory.
 struct StopAfterWrites {
     inner: Arc<dyn SecretStore>,
-    remaining: std::sync::atomic::AtomicUsize,
+    remaining: StdMutex<usize>,
 }
 
 impl StopAfterWrites {
     fn write(&self) -> std::io::Result<()> {
-        self.remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .map(|_| ())
-            .map_err(|_| std::io::Error::other("simulated interruption"))
+        let mut remaining = self.remaining.lock().unwrap();
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| std::io::Error::other("simulated interruption"))?;
+        Ok(())
     }
 }
 
