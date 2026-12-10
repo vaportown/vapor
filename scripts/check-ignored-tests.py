@@ -9,7 +9,10 @@ whose long-run guard checks that CI runs its ignored tests (GUARDED), or be name
 BY_HAND with the reason it is run by hand. A BY_HAND entry that names no ignored test
 fails too. An ignore written inside a `macro_rules!` body cannot be tied to the tests the
 macro makes, so it fails unless BY_HAND names the macro, as `macro_rules! name`.
-Comments and string literals are blanked before the search, so text in them is not read.
+Comments and string literals (plain, raw, byte and C strings) are blanked before the search,
+so text in them is not read. A file with no ignore or cfg_attr attribute is not read at all. A test
+framework's own ignore attribute, such as `#[some_framework::test(ignore)]`, is not read:
+the workspace uses no such framework today, so add it here before adopting one.
 
 The ignored tests of the guarded binaries run in the required job only while
 scripts/check-budgets.sh calls scripts/long-tests.sh and that script's default runs every
@@ -59,25 +62,36 @@ WIRING = {
 }
 
 
+MAY_IGNORE = re.compile(r"#\s*\[\s*(?:ignore\b|cfg_attr\b)")
+
+
+# Where a comment, a string or a char literal may begin.
+TOKEN = re.compile(r"""//|/\*|(?<![\w])(?:br|cr|r)#*"|(?<![\w])[bc]?"|'""")
+
+
 def blank(text):
     """The text with comments and the contents of string and char literals replaced by
     spaces, keeping every newline, so offsets and line numbers still match."""
     out = list(text)
-    i, n = 0, len(text)
+    n = len(text)
 
     def wipe(start, end):
-        for k in range(start, end):
+        for k in range(start, min(end, n)):
             if out[k] != "\n":
                 out[k] = " "
 
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
+    i = 0
+    while True:
+        m = TOKEN.search(text, i)
+        if not m:
+            break
+        i, tok = m.start(), m.group()
+        if tok == "//":
             end = text.find("\n", i)
             end = n if end < 0 else end
             wipe(i, end)
             i = end
-        elif text.startswith("/*", i):
+        elif tok == "/*":
             depth, j = 1, i + 2
             while j < n and depth:
                 if text.startswith("/*", j):
@@ -88,26 +102,20 @@ def blank(text):
                     j += 1
             wipe(i, j)
             i = j
-        elif c in "rb" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            m = re.match(r'(?:br|r)(#*)"', text[i:])
-            if m:
-                close = '"' + m.group(1)
-                start = i + m.end()
-                end = text.find(close, start)
-                end = n if end < 0 else end
-                wipe(start, end)
-                i = end + len(close)
-            elif text.startswith('b"', i):
-                i += 1
-            else:
-                i += 1
-        elif c == '"':
-            j = i + 1
+        elif tok.endswith('"') and "r" in tok:
+            close = '"' + tok[tok.index("r") + 1:-1]
+            start = m.end()
+            end = text.find(close, start)
+            end = n if end < 0 else end
+            wipe(start, end)
+            i = end + len(close)
+        elif tok.endswith('"'):
+            j = m.end()
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
-            wipe(i + 1, min(j, n))
+            wipe(m.end(), j)
             i = j + 1
-        elif c == "'":
+        else:
             # A char literal, or a lifetime or label, which is left alone.
             if text.startswith("\\", i + 1):
                 end = text.find("'", i + 3)
@@ -119,8 +127,6 @@ def blank(text):
                 i += 3
             else:
                 i += 1
-        else:
-            i += 1
     return "".join(out)
 
 
@@ -143,6 +149,10 @@ def ignored(files):
     """(file, function or `macro_rules! name`) for every test marked ignored."""
     found = []
     for path, raw in files.items():
+        # Only an ignore attribute or a cfg_attr can mark a test ignored; most files
+        # have neither and are not blanked.
+        if not MAY_IGNORE.search(raw):
+            continue
         text = blank(raw)
         macros = []
         for m in re.finditer(r"\bmacro_rules!\s*(\w+)\s*([({\[])", text):
@@ -234,15 +244,16 @@ def self_check(files, scripts):
     """Each planted case must be judged as stated; returns what was judged wrongly."""
     wrong = []
 
+    # Judged on the planted file alone (with the real scripts), not the whole tree.
     def caught(extra, needle, new_scripts=None):
-        planted = dict(files)
-        planted.update(extra)
-        return any(needle in e for e in problems(planted, new_scripts or scripts))
+        return any(needle in e for e in problems(dict(extra), new_scripts or scripts))
 
     cases = {
         "a plain ignore": "#[test]\n" + IGNORE + ' = "planted"]\nfn planted_plain() {}\n',
         "a cfg_attr ignore": "#[test]\n#[cfg_attr(unix, " + 'ignore = "planted")]\nfn planted_cfg_attr() {}\n',
         "a multi-line cfg_attr ignore": "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore\n)]\nfn planted_split() {}\n",
+        "an ignore after C strings": 'const P: &CStr = cr"C:\\";\nconst Q: &CStr = cr#"a"b"#;\n'
+        'const R: &CStr = c"x\\"";\n#[test]\n' + IGNORE + ']\nfn planted_after_c() {}\n',
         "an ignore in a macro": "macro_rules! planted_macro {\n    ($n:ident) => {\n        #[test]\n        "
         + IGNORE + "]\n        fn $n() {}\n    };\n}\nplanted_macro!(made);\n",
     }
@@ -250,6 +261,7 @@ def self_check(files, scripts):
         "a plain ignore": "planted_plain",
         "a cfg_attr ignore": "planted_cfg_attr",
         "a multi-line cfg_attr ignore": "planted_split",
+        "an ignore after C strings": "planted_after_c",
         "an ignore in a macro": "macro_rules! planted_macro",
     }
     for label, text in cases.items():
@@ -259,11 +271,11 @@ def self_check(files, scripts):
         "// " + IGNORE + "]\n/* " + IGNORE + "]\n/* nested */ fn in_block() {} */\n"
         'const A: &str = r#"' + IGNORE + ']\nfn in_raw() {}"#;\n'
         'const B: &str = "' + IGNORE + ']\\" fn in_string() {}";\n'
+        'const C: &CStr = cr#"' + IGNORE + '] a"b"#;\n'
+        'const D: &CStr = c"' + IGNORE + '] fn in_c() {}";\n'
         "#[test]\nfn plain<'a>() { let _c = '#'; }\n"
     )
-    planted = dict(files)
-    planted[PLANT] = quiet
-    noise = [e for e in problems(planted, scripts) if PLANT in e]
+    noise = [e for e in problems({PLANT: quiet}, scripts) if PLANT in e]
     if noise:
         wrong.append(f"read ignore text in comments or strings: {noise}")
     for path, line in WIRING.items():
