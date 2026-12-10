@@ -773,7 +773,7 @@ impl Sim {
 
     fn act(&mut self) {
         type Action = fn(&mut Sim);
-        const ACTIONS: [(u32, Action); 25] = [
+        const ACTIONS: [(u32, Action); 26] = [
             (10, Sim::admit_message),
             (2, Sim::admit_command),
             (2, Sim::admit_control),
@@ -791,6 +791,7 @@ impl Sim {
             (1, Sim::lose_one),
             (2, Sim::reconcile_some),
             (3, Sim::move_one),
+            (2, Sim::move_lost),
             (3, Sim::person_answer),
             (1, Sim::ask_one),
             (2, Sim::time),
@@ -1934,6 +1935,64 @@ impl Sim {
     /// event the router has not passed, or an entry its parent has not stepped), and
     /// sometimes its session reports a burst of changes just before the move.
     fn move_one(&mut self) {
+        self.move_from(false);
+    }
+
+    /// Moves a lost child, whose mission armed its hand-over timer, if there is one.
+    /// Moves a lost child. With none, a running child's wrapper first loses its
+    /// connection, and the child is reported lost and stepped, so its mission arms
+    /// the hand-over timer before the move.
+    fn move_lost(&mut self) {
+        let t = &self.store.t;
+        let any_lost = t
+            .children
+            .values()
+            .any(|r| !r.mission.is_root() && r.status == ChildStatus::Lost);
+        if !any_lost {
+            let running: Vec<(MissionId, ChildName)> = t
+                .children
+                .values()
+                .filter(|r| {
+                    !r.mission.is_root()
+                        && r.kind == ChildKind::Session
+                        && matches!(r.status, ChildStatus::Running | ChildStatus::Paused)
+                        && self.world.procs.get(&r.child).is_some_and(|p| p.alive)
+                })
+                .map(|r| (r.mission.clone(), r.name.clone()))
+                .collect();
+            let Some((m, name)) = self.pick(&running) else {
+                return;
+            };
+            // Its wrapper loses the connection; the session keeps running.
+            if let Some(child) = self
+                .store
+                .t
+                .children
+                .get(&(m.clone(), name.clone()))
+                .map(|r| r.child.clone())
+                && let Some(p) = self.world.procs.get_mut(&child)
+            {
+                p.connected = false;
+            }
+            self.reconcile_one(&m, &name);
+            for _ in 0..16 {
+                let lost = self
+                    .store
+                    .t
+                    .children
+                    .get(&(m.clone(), name.clone()))
+                    .is_none_or(|r| {
+                        r.status != ChildStatus::Running && r.status != ChildStatus::Paused
+                    });
+                if lost || self.violation.is_some() || !self.step_now(&m) {
+                    break;
+                }
+            }
+        }
+        self.move_from(true);
+    }
+
+    fn move_from(&mut self, lost_only: bool) {
         let t = &self.store.t;
         let rows: Vec<(ChildRef, MissionId, bool)> = t
             .children
@@ -1951,7 +2010,20 @@ impl Sim {
             })
             .collect();
         let busy: Vec<_> = rows.iter().filter(|r| r.2).cloned().collect();
-        let pool = if !busy.is_empty() && self.rng.random_bool(0.5) {
+        let lost: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                t.parent_of(&r.0)
+                    .is_some_and(|row| row.status == ChildStatus::Lost)
+            })
+            .cloned()
+            .collect();
+        let pool = if lost_only {
+            if lost.is_empty() {
+                return;
+            }
+            lost
+        } else if !busy.is_empty() && self.rng.random_bool(0.5) {
             busy
         } else {
             rows
@@ -1992,6 +2064,9 @@ impl Sim {
                 .map(|(pm, pn)| Self::waiting_about(t, pm, pn))
                 .unwrap_or_default();
             let overtakes = unrouted_of(t, &child);
+            let was_lost = t
+                .parent_of(&child)
+                .is_some_and(|r| r.status == ChildStatus::Lost);
             let out = txs::move_child(&mut s.store.t, &child, &from, &to, s.now, &s.config);
             let mut carried: Vec<Value> = Vec::new();
             if let (Ok(seq), Some((pm, pn))) = (&out, &parent) {
@@ -2007,6 +2082,9 @@ impl Sim {
                 }
                 if !waiting.is_empty() {
                     s.reach("move_carried_entries");
+                }
+                if was_lost {
+                    s.reach("moved_lost");
                 }
                 if let Err(detail) = s.carried(&waiting, pm, pn, &to) {
                     s.fail(
@@ -2026,6 +2104,17 @@ impl Sim {
                     .into_iter()
                     .map(|(_, seq, key)| json!({"seq": seq, "key": key}))
                     .collect();
+                let carried_timers: Vec<(String, u64)> = s
+                    .store
+                    .t
+                    .timers
+                    .iter()
+                    .filter(|((m, k), _)| *m == to && vapor_kernel::step::timer_about(k, pn))
+                    .map(|((_, k), timer)| (k.clone(), timer.due))
+                    .collect();
+                for (key, due) in carried_timers {
+                    s.checks.carry_timer(pm, &to, &key, due);
+                }
                 let mark = s.store.t.next_seq;
                 s.moved
                     .insert(child.clone(), (pm.clone(), pn.clone(), *seq, mark));

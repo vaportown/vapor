@@ -35,6 +35,7 @@
  *   "direct_left"    `child.left` and `child.joined` are written by the move's
  *                    own transaction, ahead of earlier events the router has
  *                    not reached
+ *   "reversed_carry" the move carries the waiting events in reverse order
  *   "no_carry"       the move carries nothing and the new stay opens at the
  *                    move's own event: what the old mission had not acted on
  *                    stays with it
@@ -116,6 +117,8 @@ Spend ==
 
 Enter(mb, m, e) == [mb EXCEPT ![m] = Append(@, e)]
 
+Reverse(sq) == [i \in 1..Len(sq) |-> sq[Len(sq) - i + 1]]
+
 \* The router takes the next log event.
 Route ==
     /\ cursor < Len(log)
@@ -187,7 +190,10 @@ Move(seen, to) ==
            \* not passed, or the move's own.
            b == IF Flaw = "no_carry" THEN q ELSE cursor + 1
            IsEvent(e) == e[1] = "s"
-           carried == IF Flaw = "no_carry" THEN <<>> ELSE SelectSeq(mailbox[seen], IsEvent)
+           waiting == SelectSeq(mailbox[seen], IsEvent)
+           carried == CASE Flaw = "no_carry" -> <<>>
+                        [] Flaw = "reversed_carry" -> Reverse(waiting)
+                        [] OTHER -> waiting
            IsOther(e) == ~IsEvent(e)
            kept == IF Flaw = "no_carry" THEN mailbox[seen] ELSE SelectSeq(mailbox[seen], IsOther)
            carry == [mailbox EXCEPT ![seen] = kept, ![to] = @ \o carried]

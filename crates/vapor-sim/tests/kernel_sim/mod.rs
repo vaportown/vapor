@@ -35,7 +35,7 @@ const OPS: usize = 300;
 
 /// The timed crash seeds: each crashes once at each crash point it passes, at the
 /// point's `nth` boundary. Between them they reach all forty.
-const CRASH_RUNS: [(u64, u32); 5] = [(389, 0), (343, 0), (396, 2), (396, 0), (351, 0)];
+const CRASH_RUNS: [(u64, u32); 4] = [(389, 0), (346, 0), (367, 0), (391, 0)];
 
 /// The review's surviving mutants, each a rule a kernel variant turns off, with the
 /// seed that catches it, whether that seed crashes at each point's first boundary,
@@ -43,31 +43,31 @@ const CRASH_RUNS: [(u64, u32); 5] = [(389, 0), (343, 0), (396, 2), (396, 0), (35
 const LIARS: [(Rule, u64, bool, &str); 14] = [
     (Rule::ConditionalCommit, 0, false, "CommitConditional"),
     (Rule::RevisionChecked, 0, false, "CommitConditional"),
-    (Rule::EntryCountChecked, 4, false, "CommitConditional"),
-    (Rule::MoveRaisesSource, 88, true, "CommitConditional"),
-    (Rule::MoveRaisesTarget, 2, false, "CommitConditional"),
-    (Rule::DispatchRaises, 13, false, "CommitConditional"),
-    (Rule::StartRaises, 1, false, "CommitConditional"),
-    (Rule::SettleRaises, 1, false, "CommitConditional"),
-    (Rule::TimerRaises, 5, false, "CommitConditional"),
-    (Rule::AnswerRaises, 6, false, "CommitConditional"),
-    (Rule::LostTimerFromAwake, 23, false, "SupervisionAwake"),
-    (Rule::WindowClosesAtEdge, 447, false, "RestartBound"),
+    (Rule::EntryCountChecked, 13, false, "CommitConditional"),
+    (Rule::MoveRaisesSource, 262, true, "CommitConditional"),
+    (Rule::MoveRaisesTarget, 8, false, "CommitConditional"),
+    (Rule::DispatchRaises, 4, false, "CommitConditional"),
+    (Rule::StartRaises, 8, false, "CommitConditional"),
+    (Rule::SettleRaises, 0, false, "CommitConditional"),
+    (Rule::TimerRaises, 2, false, "CommitConditional"),
+    (Rule::AnswerRaises, 1, false, "CommitConditional"),
+    (Rule::LostTimerFromAwake, 13, false, "SupervisionAwake"),
+    (Rule::WindowClosesAtEdge, 155, false, "RestartBound"),
     (
         Rule::EndWaitsForChildEntries,
-        597,
+        743,
         false,
         "NoPendingAfterEnd",
     ),
-    (Rule::MoveChecksLiveName, 2266, false, "OneStartInFlight"),
+    (Rule::MoveChecksLiveName, 133, false, "ExitAccounted"),
 ];
 
 /// Liars pinned in the wide run only, so the timed run stays as it is: the review's
 /// further rules, each with the seed that catches it, the same way.
-const WIDE_LIARS: [(Rule, u64, bool, &str); 10] = [
-    (Rule::RestartLimit, 856, false, "RestartBound"),
-    (Rule::LostNeedsObservation, 650, true, "ExitAccounted"),
-    (Rule::EphemeralEnds, 4, true, "EphemeralEndsAtRest"),
+const WIDE_LIARS: [(Rule, u64, bool, &str); 11] = [
+    (Rule::RestartLimit, 2872, false, "RestartBound"),
+    (Rule::LostNeedsObservation, 253, true, "ExitAccounted"),
+    (Rule::EphemeralEnds, 24, true, "EphemeralEndsAtRest"),
     (Rule::StagesPass, 0, false, "UnansweredStagePasses"),
     (Rule::ControlFirst, 0, false, "ControlLaneFirst"),
     (
@@ -76,10 +76,11 @@ const WIDE_LIARS: [(Rule, u64, bool, &str); 10] = [
         false,
         "EveryReportDelivered",
     ),
-    (Rule::LeftByRouter, 0, false, "LeftWhenRouted"),
-    (Rule::MoveNamesParent, 0, false, "MoveFromNamedParent"),
-    (Rule::ReportSettlesStart, 212, false, "OneStartInFlight"),
-    (Rule::MoveCarriesEntries, 0, false, "MoveCarriesEntries"),
+    (Rule::LeftByRouter, 1, false, "LeftWhenRouted"),
+    (Rule::MoveNamesParent, 18, false, "MoveFromNamedParent"),
+    (Rule::ReportSettlesStart, 166, false, "OneStartInFlight"),
+    (Rule::MoveCarriesEntries, 1, false, "MoveCarriesEntries"),
+    (Rule::MoveCarriesTimers, 13, false, "ChildTimersWithHolder"),
 ];
 
 /// Runs one pinned liar and checks that its invariant names the failure.
@@ -150,7 +151,7 @@ fn kernel_liars_are_each_caught_by_their_invariant() {
 }
 
 /// The rules the simulation must catch when turned off.
-const NAMED_LIARS: [Rule; 24] = [
+const NAMED_LIARS: [Rule; 25] = [
     Rule::ConditionalCommit,
     Rule::RevisionChecked,
     Rule::EntryCountChecked,
@@ -175,6 +176,7 @@ const NAMED_LIARS: [Rule; 24] = [
     Rule::MoveNamesParent,
     Rule::ReportSettlesStart,
     Rule::MoveCarriesEntries,
+    Rule::MoveCarriesTimers,
 ];
 
 #[test]
@@ -596,7 +598,7 @@ fn validate_traces() {
     let liar = run(0, Config::without(Rule::RevisionChecked), Crashes::Never);
     let liar_file = dir.join("liar.jsonl");
     std::fs::write(&liar_file, liar.jsonl()).expect("write trace");
-    let mover = run(0, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
+    let mover = run(1, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
     let mover_file = dir.join("mover.jsonl");
     std::fs::write(&mover_file, mover.jsonl()).expect("write trace");
     let output = Command::new("python3")

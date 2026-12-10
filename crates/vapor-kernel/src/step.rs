@@ -54,6 +54,14 @@ pub const TIMER_HANDOVER: &str = "kernel.end.handover";
 /// Prefix of a lost child's hand-over timer, `kernel.lost/<name>/g<generation>`.
 pub const TIMER_LOST: &str = "kernel.lost/";
 
+/// Whether a kernel timer's key names child `name` (today, its lost hand-over).
+#[must_use]
+pub fn timer_about(key: &str, name: &ChildName) -> bool {
+    key.strip_prefix(TIMER_LOST)
+        .and_then(|rest| rest.rsplit_once("/g"))
+        .is_some_and(|(n, _)| n == name.as_str())
+}
+
 /// A child as a step sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildView {

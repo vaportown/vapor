@@ -939,6 +939,34 @@ pub fn move_child(
     if live_name || floor_taken {
         return Err(MoveRefused::NameTaken);
     }
+    // What the move carries, decided before anything is written: a key the target
+    // already holds is refused, never overwritten.
+    let carried = if config.on(Rule::MoveCarriesEntries) {
+        waiting_about(tables, &row.name, &from, config.on(Rule::MoveCarriesTimers))
+    } else {
+        Vec::new()
+    };
+    let armed: Vec<String> = if config.on(Rule::MoveCarriesTimers) {
+        tables
+            .timers
+            .keys()
+            .filter(|(m, k)| m == &from && crate::step::timer_about(k, &row.name))
+            .map(|(_, k)| k.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let collides = carried.iter().any(|seq| {
+        tables
+            .mailbox
+            .get(seq)
+            .is_some_and(|e| tables.keys.contains_key(&(to.clone(), e.key.clone())))
+    }) || armed
+        .iter()
+        .any(|k| tables.timers.contains_key(&(to.clone(), k.clone())));
+    if collides {
+        return Err(MoveRefused::NameTaken);
+    }
     let seq = tables.append_log(
         LogKind::Moved {
             child: child.clone(),
@@ -971,8 +999,11 @@ pub fn move_child(
         name: row.name.clone(),
         from_seq,
     });
-    if carries {
-        carry_entries(tables, &row.name, &from, to);
+    carry_entries(tables, carried, &from, to);
+    for key in armed {
+        if let Some(timer) = tables.timers.remove(&(from.clone(), key.clone())) {
+            tables.timers.insert((to.clone(), key), timer);
+        }
     }
     if config.on(Rule::MoveRaisesSource) {
         tables.touch(&from);
@@ -1034,35 +1065,44 @@ fn first_unrouted(tables: &Tables, child: &ChildRef) -> Option<u64> {
         .map(|e| e.seq)
 }
 
-/// Moves the child's pending and held entries from the old mission to the target,
-/// as the hand-over to root does. Each keeps its key, generation, and log sequence.
-/// The router writes entries in log order, so arrival order is log order; the
-/// carried entries are laid over their own consumption slots in that order, and the
-/// target steps them before anything about the child that arrives after the move.
-fn carry_entries(tables: &mut Tables, name: &ChildName, from: &MissionId, to: &MissionId) {
-    let carried: Vec<u64> = tables
+/// The child's pending and held entries in `from`: those about it by name, and,
+/// with `timers`, the kernel timers about it that fired and wait. In arrival order,
+/// which is log order for what the router wrote.
+fn waiting_about(tables: &Tables, name: &ChildName, from: &MissionId, timers: bool) -> Vec<u64> {
+    tables
         .mailbox
         .values()
         .filter(|e| {
             &e.mission == from
                 && matches!(e.state, EntryState::Pending | EntryState::Held)
                 && (matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
-                    || e.held_by.as_ref() == Some(name))
+                    || e.held_by.as_ref() == Some(name)
+                    || (timers
+                        && matches!(&e.occurrence, Occurrence::Timer { key, .. }
+                            if crate::step::timer_about(key, name))))
         })
         .map(|e| e.seq)
-        .collect();
+        .collect()
+}
+
+/// Moves the child's pending and held entries from the old mission to the target,
+/// as the hand-over to root does. Each keeps its key, generation, and log sequence.
+/// The router writes entries in log order, so arrival order is log order; the
+/// carried entries are laid over their own consumption slots in that order, and the
+/// target steps them before anything about the child that arrives after the move.
+fn carry_entries(tables: &mut Tables, carried: Vec<u64>, from: &MissionId, to: &MissionId) {
     let mut slots: Vec<u64> = carried
         .iter()
         .filter_map(|seq| tables.mailbox.get(seq).map(|e| e.ready))
         .collect();
     slots.sort_unstable();
-    // The mailbox is ordered by `seq`, so `carried` is already in arrival order.
     for (seq, ready) in carried.into_iter().zip(slots) {
         if let Some(e) = tables.mailbox.get_mut(&seq) {
             tables.keys.remove(&(from.clone(), e.key.clone()));
             e.mission = to.clone();
             e.ready = ready;
-            tables.keys.insert((to.clone(), e.key.clone()), seq);
+            let taken = tables.keys.insert((to.clone(), e.key.clone()), seq);
+            debug_assert!(taken.is_none(), "a carried key replaced one in the target");
         }
     }
 }

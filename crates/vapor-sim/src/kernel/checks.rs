@@ -20,7 +20,7 @@ use vapor_kernel::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
 use vapor_kernel::mailbox::{
     ChildChange, Control, DecisionEvent, Entry, EntryState, IssuerKind, Occurrence, Source,
 };
-use vapor_kernel::step::{Committed, StepInput};
+use vapor_kernel::step::{Committed, StepInput, TIMER_LOST};
 use vapor_kernel::tables::{
     ChildKind, ChildRow, ChildStatus, Clock, MissionRecord, Status, Tables, Timer,
 };
@@ -29,7 +29,7 @@ use vapor_kernel::{Config, Now};
 use super::{ReqState, Sim, Store, Tx, World};
 
 /// Every invariant a run can report, by name.
-pub const INVARIANTS: [&str; 42] = [
+pub const INVARIANTS: [&str; 43] = [
     "RevisionMonotonic",
     "OneParent",
     "ChildIdAlways",
@@ -72,6 +72,7 @@ pub const INVARIANTS: [&str; 42] = [
     "EphemeralEndsAtRest",
     "ExitReflected",
     "MoveCarriesEntries",
+    "ChildTimersWithHolder",
 ];
 
 type Found = Result<(), (&'static str, String)>;
@@ -220,9 +221,22 @@ pub(crate) struct Seen {
     handed: BTreeSet<ChildName>,
     /// Mailbox sequences below this have been checked as new arrivals.
     arrivals_seen: u64,
+    /// The child each kernel timer is about, by mission and key.
+    timer_child: BTreeMap<(MissionId, String), ChildRef>,
 }
 
 impl Seen {
+    /// A timer a move carried keeps the clock readings from when it was set.
+    pub(crate) fn carry_timer(&mut self, from: &MissionId, to: &MissionId, key: &str, due: u64) {
+        if let Some(set) = self
+            .timers
+            .get(&(from.clone(), key.to_owned(), due))
+            .copied()
+        {
+            self.timers.insert((to.clone(), key.to_owned(), due), set);
+        }
+    }
+
     pub(crate) fn observe_timers(&mut self, t: &Tables, now: Now) {
         for ((m, k), timer) in &t.timers {
             self.timers
@@ -418,6 +432,51 @@ fn moves(sim: &mut Sim) -> Found {
                 format!(
                     "child.{word} of move {seq} reached {} before the router passed the move",
                     e.mission
+                ),
+            );
+        }
+    }
+    // A kernel timer about a child, armed or fired and waiting, sits only in the
+    // mission that holds the child, so it is that mission that acts when it fires.
+    // Each timer is about the child its mission held when it was first seen; one
+    // about a child since handed to root or exited is stale and harmless.
+    let armed = t.timers.keys().map(|(m, k)| (m, k.as_str(), "armed"));
+    let fired = t.mailbox.values().filter_map(|e| match &e.occurrence {
+        Occurrence::Timer { key, .. }
+            if matches!(e.state, EntryState::Pending | EntryState::Held) =>
+        {
+            Some((&e.mission, key.as_str(), "fired"))
+        }
+        _ => None,
+    });
+    for (m, key, how) in armed.chain(fired) {
+        let Some(name) = key
+            .strip_prefix(TIMER_LOST)
+            .and_then(|rest| rest.rsplit_once("/g"))
+            .and_then(|(n, _)| ChildName::parse(n).ok())
+        else {
+            continue;
+        };
+        let slot = (m.clone(), key.to_owned());
+        if !sim.checks.timer_child.contains_key(&slot)
+            && let Some(row) = t.children.get(&(m.clone(), name.clone()))
+        {
+            sim.checks
+                .timer_child
+                .insert(slot.clone(), row.child.clone());
+        }
+        let Some(child) = sim.checks.timer_child.get(&slot) else {
+            continue;
+        };
+        if let Some(row) = t.parent_of(child)
+            && &row.mission != m
+            && !row.mission.is_root()
+        {
+            return bad(
+                "ChildTimersWithHolder",
+                format!(
+                    "{m} holds the {how} timer {key} about {child}, which {} holds",
+                    row.mission
                 ),
             );
         }
@@ -877,6 +936,15 @@ fn timers(sim: &Sim, tx: Tx, before: &Snapshot, after: &Snapshot, now: Now) -> F
     // A supervision timer is set on awake time, its length from now.
     for ((m, key), (due, clock)) in &after.timers {
         if before.timers.get(&(m.clone(), key.clone())) == Some(&(*due, *clock)) {
+            continue;
+        }
+        // A move carries a timer as it was set, from the mission it left.
+        let carried = tx == Tx::Move
+            && before
+                .timers
+                .iter()
+                .any(|((mm, k), v)| mm != m && k == key && *v == (*due, *clock));
+        if carried {
             continue;
         }
         if let Some(length) = supervision_length(key)

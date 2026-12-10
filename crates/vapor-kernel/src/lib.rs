@@ -185,11 +185,14 @@ pub enum Rule {
     /// A move carries the child's waiting entries to the target in log order, and
     /// the child's stay there begins at its first event the router has not passed.
     MoveCarriesEntries,
+    /// A move also carries the kernel timers about the child, armed or fired and
+    /// waiting, so the mission that now holds a lost child hands it over on time.
+    MoveCarriesTimers,
 }
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 50] = [
+    pub const ALL: [Rule; 51] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -240,6 +243,7 @@ impl Rule {
         Rule::MoveChecksLiveName,
         Rule::ReportSettlesStart,
         Rule::MoveCarriesEntries,
+        Rule::MoveCarriesTimers,
     ];
 }
 
