@@ -571,11 +571,40 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
     })
 }
 
-/// Claude's model-limit choices are distinguished by the two wait actions. The third action
-/// varies with the subscription. Only the final numbered menu is read, so quoted refusal
-/// text and the wording of a payment offer cannot trigger it.
+/// Claude's limit choices are distinguished by the two wait actions, numbered first and
+/// second. The choices after them vary with the plan (switching models, adding funds,
+/// upgrading), and there may be none. Only the final numbered menu is read, so quoted
+/// refusal text and the wording of a payment offer cannot trigger it.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
-    model_limit_heading(lines).is_some()
+    model_limit_parts(lines).is_some()
+}
+
+/// Where the pointer is in Claude's limit menu, and where its choice to wait here is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitMenu {
+    /// The choice the pointer is on, counted from zero.
+    pub selected: usize,
+    /// The choice to wait here and continue on its own at the reset, counted from zero.
+    pub wait: usize,
+}
+
+impl LimitMenu {
+    /// The key that brings the pointer one row closer to the choice to wait here, or
+    /// Enter once it is on it. Never a key that picks another choice.
+    #[must_use]
+    pub fn step_to_wait(&self) -> crate::FolderStep {
+        use std::cmp::Ordering;
+        match self.selected.cmp(&self.wait) {
+            Ordering::Equal => crate::FolderStep::Confirm,
+            Ordering::Less => crate::FolderStep::MoveDown,
+            Ordering::Greater => crate::FolderStep::MoveUp,
+        }
+    }
+}
+
+/// Claude's limit menu at the foot of the screen, read as [`LimitMenu`].
+pub(crate) fn limit_menu(lines: &[String]) -> Option<LimitMenu> {
+    model_limit_parts(lines).map(|(_, selected)| LimitMenu { selected, wait: 1 })
 }
 
 /// The model a limit stopped, as Claude's model-limit menu names it.
@@ -597,7 +626,7 @@ const MODEL_NAME_CHARS: usize = 24;
 /// the block right above its choices. `None` when the screen does not end in that menu,
 /// or when its heading, if in view, does not say the limit is on one model.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
-    let heading = model_limit_heading(lines)?;
+    let (heading, _) = model_limit_parts(lines)?;
     let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
     let text = rows
         .iter()
@@ -617,12 +646,11 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     .then(|| LimitedModel::Named(name.to_string()))
 }
 
-/// The block of rows right above Claude's model-limit choices (empty when there is none),
-/// when the screen ends in that menu.
-fn model_limit_heading(lines: &[String]) -> Option<&[String]> {
+/// The block of rows right above Claude's model-limit choices (empty when there is none)
+/// and the choice the pointer is on, when the screen ends in that menu.
+fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
     const HINT: &str = "Enter to confirm · Esc to cancel";
     const STOP: &str = "Stop and wait for limit to reset";
-    const WAIT: &str = "Wait here, then continue automatically at";
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     if !HINT.ends_with(lines[last].trim()) {
         return None;
@@ -637,11 +665,11 @@ fn model_limit_heading(lines: &[String]) -> Option<&[String]> {
         return None;
     }
     let block = blocks.next()?;
-    let mut choices: Vec<LimitChoice> = Vec::with_capacity(3);
+    let mut choices: Vec<LimitChoice> = Vec::with_capacity(LIMIT_CHOICES);
     for line in block {
         let (row, number) = limit_choice(line)?;
         if let Some(number) = number {
-            if number != choices.len() + 1 || number > 3 {
+            if number != choices.len() + 1 || number > LIMIT_CHOICES {
                 return None;
             }
             choices.push(row);
@@ -656,17 +684,37 @@ fn model_limit_heading(lines: &[String]) -> Option<&[String]> {
             previous.label.push_str(&row.label);
         }
     }
-    let [first, second, third] = choices.as_slice() else {
+    let [first, second, ..] = choices.as_slice() else {
         return None;
     };
-    (first.column == second.column
-        && second.column == third.column
+    let selected = choices.iter().position(|choice| choice.selected)?;
+    (choices.iter().all(|choice| choice.column == first.column)
         && compact(&first.label) == compact(STOP)
-        && compact(&second.label)
-            .strip_prefix(&compact(WAIT))
-            .is_some_and(|time| !time.is_empty())
+        && waits_here(&second.label)
         && choices.iter().filter(|choice| choice.selected).count() == 1)
-        .then(|| blocks.next().unwrap_or(&[]))
+        .then(|| (blocks.next().unwrap_or(&[]), selected))
+}
+
+/// The most choices Claude's limit menu offers: the two waits and up to three offers.
+const LIMIT_CHOICES: usize = 5;
+
+/// Claude's choice to wait at the limit and continue on its own, in each of the client's
+/// wordings: at a time it names, shortly, or when the limit resets.
+fn waits_here(label: &str) -> bool {
+    const WAIT: &str = "Wait here, then continue automatically";
+    const WHEN: [&str; 3] = [
+        "shortly",
+        "when the limit resets",
+        "when your usage limit resets",
+    ];
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(rest) = label.strip_prefix(WAIT).and_then(|r| r.strip_prefix(' ')) else {
+        return false;
+    };
+    WHEN.contains(&rest)
+        || rest
+            .strip_prefix("at ")
+            .is_some_and(|time| !time.trim().is_empty())
 }
 
 /// Rows of the screen's tail the older limit menu is looked for in.
@@ -1434,6 +1482,117 @@ mod tests {
         quoted.extend_from_slice(&["", RULE, "❯ ", RULE]);
         assert!(!model_limit_menu(&screen(&quoted)));
         assert!(!model_limit_menu(&[]));
+    }
+
+    #[test]
+    fn every_wording_of_the_wait_choice_is_the_limit_menu() {
+        // Regression: Claude Code 2.1.341 words the wait choice four ways, and a weekly limit
+        // with no known reset time drew one the reader did not know, so the session sat on
+        // the menu instead of moving to another harness.
+        let menu = |wait: &str, rest: &[&str]| {
+            let mut rows = vec![
+                "  You've hit your weekly limit · What do you want to do?".to_string(),
+                String::new(),
+                " ❯ 1. Stop and wait for limit to reset".to_string(),
+                format!("   2. {wait}"),
+            ];
+            rows.extend(rest.iter().map(|row| (*row).to_string()));
+            rows.extend([
+                String::new(),
+                " Enter to confirm · Esc to cancel".to_string(),
+            ]);
+            model_limit_menu(&rows)
+        };
+        let funds = ["   3. Add funds to continue with usage credits"];
+        for wait in [
+            "Wait here, then continue automatically at 10pm",
+            "Wait here, then continue automatically at Dec 14, 11pm when your usage limit resets",
+            "Wait here, then continue automatically shortly",
+            "Wait here, then continue automatically when the limit resets",
+            "Wait here, then continue automatically when your usage limit resets",
+        ] {
+            assert!(menu(wait, &funds), "{wait}");
+        }
+        // The other choices depend on the plan: none, or as many as three.
+        let w = "Wait here, then continue automatically when the limit resets";
+        assert!(menu(w, &[]));
+        assert!(menu(
+            w,
+            &[
+                "   3. Switch to Opus",
+                "   4. Add funds to continue with usage credits",
+                "   5. Upgrade your plan",
+            ]
+        ));
+        assert!(!menu(
+            w,
+            &[
+                "   3. Switch to Opus",
+                "   4. Add funds",
+                "   5. Upgrade your plan",
+                "   6. Something else",
+            ]
+        ));
+        // Cut-off or unknown wait wordings are not the menu.
+        for wait in [
+            "Wait here, then continue automatically",
+            "Wait here, then continue automatically at",
+            "Wait here, then continue automatically sometime",
+            "Wait here",
+        ] {
+            assert!(!menu(wait, &funds), "{wait}");
+        }
+        // A wrapped wait choice is read whole.
+        let wrapped = [
+            " ❯ 1. Stop and wait for limit to reset",
+            "   2. Wait here, then continue",
+            "      automatically when the limit",
+            "      resets",
+            "   3. Add funds to continue with",
+            "      usage credits",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ];
+        assert!(model_limit_menu(&screen(&wrapped)));
+    }
+
+    #[test]
+    fn the_limit_menu_says_how_to_reach_the_choice_to_wait() {
+        let menu = |pointer: usize| {
+            let rows = [
+                "Stop and wait for limit to reset",
+                "Wait here, then continue automatically when the limit resets",
+                "Add funds to continue with usage credits",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let mark = if i == pointer { "❯" } else { " " };
+                format!(" {mark} {}. {label}", i + 1)
+            })
+            .chain([
+                String::new(),
+                " Enter to confirm · Esc to cancel".to_string(),
+            ])
+            .collect::<Vec<_>>();
+            limit_menu(&rows)
+        };
+        use crate::FolderStep::{Confirm, MoveDown, MoveUp};
+        assert_eq!(menu(0).map(|m| m.step_to_wait()), Some(MoveDown));
+        assert_eq!(menu(1).map(|m| m.step_to_wait()), Some(Confirm));
+        // From the paid choice the pointer moves up, away from it, and Enter waits.
+        assert_eq!(menu(2).map(|m| m.step_to_wait()), Some(MoveUp));
+        assert_eq!(
+            menu(2),
+            Some(LimitMenu {
+                selected: 2,
+                wait: 1
+            })
+        );
+        assert_eq!(
+            limit_menu(&screen(&[" ❯ 1. Stop and wait", "   2. Upgrade plan"])),
+            None
+        );
     }
 
     #[test]
