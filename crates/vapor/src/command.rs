@@ -35,6 +35,7 @@ use crate::mission_panel;
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    History(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -184,6 +185,7 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "history" => Ok(Command::History(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "files" => Ok(Command::Files(iter.collect())),
@@ -1128,6 +1130,7 @@ USAGE:
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
+  vapor history prompts --query-stdin     Search private prompts on this host
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -1248,6 +1251,7 @@ pub async fn run_from_env() -> ExitCode {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::History(args) => crate::history_cli::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Files(args) => crate::file_cli::run(&args).await,

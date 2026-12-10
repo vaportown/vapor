@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vapor-os.workspace = true
 vapor-proto = { workspace = true }
 vapor-store = { workspace = true }
+vapor-telemetry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+tempfile = "3"
 
 [dev-dependencies]
-serde_json = { workspace = true }
-tempfile = "3"
 proptest = { workspace = true }

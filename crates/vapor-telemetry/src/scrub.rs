@@ -25,6 +25,13 @@ pub fn scrub(input: &str) -> String {
     truncate(text, MAX_MESSAGE_BYTES)
 }
 
+/// Scrub a bounded, explicitly retained local search document using the same
+/// rules as crash text, without shortening it to a crash-message excerpt.
+pub fn scrub_search_text(input: &str) -> String {
+    let input = truncate(input.to_owned(), 64 * 1024);
+    words(&home_paths(&urls(&input)))
+}
+
 /// A source path with no home folder or other absolute prefix: `crates/...` for
 /// workspace files, the part after `src/` of a registry crate, else the file name.
 pub fn relative_path(path: &str) -> String {

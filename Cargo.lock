@@ -4280,6 +4280,7 @@ dependencies = [
  "vapor-os",
  "vapor-proto",
  "vapor-providers",
+ "vapor-search",
  "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
@@ -4478,10 +4479,14 @@ name = "vapor-search"
 version = "0.7.13"
 dependencies = [
  "proptest",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "vapor-os",
  "vapor-proto",
  "vapor-store",
+ "vapor-telemetry",
 ]
 
 [[package]]
