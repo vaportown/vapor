@@ -50,8 +50,9 @@ pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
             vapor_test_support::copy_executable(source, target);
         }
     }
+    // Those tests are ignored, so the copy names ignored tests too.
     let output = std::process::Command::new(installed)
-        .arg("--exact")
+        .args(["--exact", "--include-ignored"])
         .args(tests)
         .output()
         .unwrap();
