@@ -340,11 +340,13 @@ fn put(
     let pk = serde_json::to_string(&[kind, id, ns]).map_err(|e| e.to_string())?;
     write(conn, kind, id, ns, value, stamp.as_str())?;
     conn.execute("DELETE FROM _vapor_outbox WHERE namespace='core' AND table_name='core_record_facets' AND pk=?1",&[pk.as_str().into()])?;
-    let (op, envelope, columns) = if value.is_null() {
+    let (op, mut envelope, columns) = if value.is_null() {
         ("delete", json!({}), "[]")
     } else {
         ("upsert", json!({"value":value}), "[\"value\"]")
     };
+    // Send time blanks again; this keeps the queued bytes free of readable values too.
+    crate::scrub::blank_sent_envelope("core", "core_record_facets", &pk, &mut envelope);
     conn.execute(
         "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,changed_cols_json,envelope_json)
         VALUES('core','core_record_facets',?1,?2,?3,?4,?5)",
