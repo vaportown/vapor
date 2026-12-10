@@ -532,7 +532,7 @@ impl Sim {
             rng,
             faults,
             config,
-            admission: Admission::for_admitting_code(),
+            admission: Admission::for_simulation(),
             now: start,
             store: Store {
                 t,

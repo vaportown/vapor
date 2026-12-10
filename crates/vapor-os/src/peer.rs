@@ -246,14 +246,16 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_loopback_client_in_this_process_is_found() {
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let client = std::net::TcpStream::connect(server_addr).unwrap();
-        let (_accepted, client_addr) = server.accept().unwrap();
-        assert_eq!(client.local_addr().unwrap(), client_addr);
-        assert_eq!(
-            loopback_client_pid(server_addr, client_addr),
-            Some(std::process::id())
-        );
+        crate::isolated_ownership_test(|| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(server_addr).unwrap();
+            let (_accepted, client_addr) = server.accept().unwrap();
+            assert_eq!(client.local_addr().unwrap(), client_addr);
+            assert_eq!(
+                loopback_client_pid(server_addr, client_addr),
+                Some(std::process::id())
+            );
+        });
     }
 }

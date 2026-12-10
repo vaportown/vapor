@@ -4,7 +4,7 @@
 //! Redact registered values on the computer that holds the protected items.
 use super::item::MIN_VALUE_BYTES;
 use super::*;
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
+use aho_corasick::{Input, automaton::Automaton, nfa::contiguous::NFA};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -155,7 +155,7 @@ fn redact_request(
 // The automaton contains patterns derived from protected bytes. It has no Debug
 // or serialization implementation here, and never crosses the daemon boundary.
 struct Matcher {
-    search: AhoCorasick,
+    search: NFA,
     owners: Vec<usize>,
     names: Vec<String>,
 }
@@ -210,8 +210,7 @@ impl Matcher {
                 owners.push(owner);
             }
         }
-        let search = AhoCorasickBuilder::new()
-            .kind(Some(AhoCorasickKind::ContiguousNFA))
+        let search = NFA::builder()
             .prefilter(false)
             .build(patterns.iter())
             .map_err(|_| unavailable())?;
@@ -228,7 +227,11 @@ impl Matcher {
         hits: &mut Vec<Hit>,
         source: impl Fn(usize, usize) -> Range<usize>,
     ) -> Result<(), Refused> {
-        for m in self.search.find_overlapping_iter(bytes) {
+        let matches = self
+            .search
+            .try_find_overlapping_iter(Input::new(bytes))
+            .map_err(|_| unavailable())?;
+        for m in matches {
             if hits.len() >= MAX_MATCHES {
                 return Err(unavailable());
             }

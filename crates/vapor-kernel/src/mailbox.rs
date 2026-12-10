@@ -173,13 +173,26 @@ impl Issuer {
 
 /// The admitting code's handle: the daemon's routes hold one and make an [`Issuer`]
 /// from the path a request came by. A step's handlers never receive one.
+///
+/// ```compile_fail
+/// use vapor_kernel::mailbox::Admission;
+/// let _person = Admission::for_admitting_code().person();
+/// ```
 #[derive(Debug)]
 pub struct Admission(());
 
 impl Admission {
     /// For the code that admits arrivals, once, at start-up.
     #[must_use]
-    pub fn for_admitting_code() -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_admitting_code() -> Self {
+        Self(())
+    }
+
+    /// A synthetic admission context for the dedicated deterministic simulator.
+    #[cfg(feature = "simulation")]
+    #[must_use]
+    pub fn for_simulation() -> Self {
         Self(())
     }
 
