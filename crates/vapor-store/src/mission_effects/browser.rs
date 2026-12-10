@@ -72,7 +72,7 @@ fn valid_origin(raw: &str) -> bool {
 }
 
 pub(super) fn valid_request(value: &Value) -> bool {
-    let Ok(r) = serde_json::from_value::<Request>(value.clone()) else {
+    let Ok(r) = Request::deserialize(value) else {
         return false;
     };
     let p = &r.profile;
@@ -132,7 +132,7 @@ struct Evidence {
 }
 
 fn verified(args: &Value, result: &Value) -> bool {
-    let Ok(e) = serde_json::from_value::<Evidence>(result.clone()) else {
+    let Ok(e) = Evidence::deserialize(result) else {
         return false;
     };
     e.function == "table.sum@1"
