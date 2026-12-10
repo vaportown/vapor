@@ -1,6 +1,6 @@
 # Search local prompt history
 
-The History reader finds human prompts and retained turn or chapter summaries on the computer that ran their sessions. Each result identifies its session and source exchange. Search indexes the whole admitted prompt in overlapping passages and shows an excerpt from the best match. A blank query returns the newest entries first. The current reader uses SQLite full-text search.
+The History reader finds human prompts and retained turn or chapter summaries on the computer that ran their sessions. Each result identifies its session and source exchange. Search indexes the whole admitted prompt in overlapping passages and shows an excerpt from the best match. A blank query returns the newest entries first. SQLite full-text search is the default. To also search by meaning, request `"hybrid":true` on a machine with the verified local embedding model. A result page reports whether it used vectors.
 
 ## Read a page
 
@@ -11,6 +11,16 @@ echo '{"q":"release notes","limit":25}' | vapor history prompts --query-stdin
 ```
 
 The optional fields are `project`, `after` (inclusive Unix seconds), `before` (exclusive Unix seconds), and `cursor`. Pages include `items`, `projects`, `next_cursor` and `used_vectors`. An item has `id`, `kind`, `session_id`, `project`, `started_at_secs` and `excerpt`. The project may be null. To continue, send the same query with the returned cursor. If the index or query changed, request the first page again.
+
+## Search by meaning
+
+After importing, run `vapor history embed --next-batch` as the person who owns the host. Each call checks up to eight passages against the registered-secret rules and sends eligible text to the machine's local model service. The reply distinguishes completed work, unavailable models, and deferred power. Repeat until it reports `current`. Backfill requires external power and a recognized normal power profile. A foreground query can use battery power in a normal profile.
+
+```sh
+echo '{"q":"restore damaged data","hybrid":true}' | vapor history prompts --query-stdin
+```
+
+The query uses vectors when every passage matching its filters has an embedding from the same verified model generation. The generation identifies the revision, tokenizer, inference library, input formats, dimensions and quantization. A changed source, a larger-than-supported corpus, unavailable inference, or incomplete coverage falls back to lexical results. Search waits for explicit local backfill when a model changes. The host stores the vectors in the private history index and removes them with their source.
 
 ## Import native prompts
 
