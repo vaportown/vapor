@@ -1181,7 +1181,7 @@ pub struct NameTaskOutput {
     /// Requests a local text model title when the invoking device grants llm.local.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_local_title: bool,
-    /// Requests a stored 128px icon from the device's image.icon provider.
+    /// Legacy plugin request for session art. Built-in avatars are drawn from the session ID.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_local_icon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2781,7 +2781,8 @@ mod unix_e2e {
     /// signed in to another account, so Claude Code asks whether to copy the conversation
     /// and then to confirm it. Vapor walks both questions to the copy with arrows and Enter,
     /// past the credits offer in the conversation above them, tracks the copy's new id, and
-    /// the next switch resumes the copy rather than the original.
+    /// the next switch resumes the copy rather than the original. The conversation's
+    /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
         let dir = unique_temp_dir("account-copy");
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
@@ -2801,6 +2802,12 @@ mod unix_e2e {
             "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n",
         )
         .unwrap();
+        let beside_a = projects_a.join(original);
+        fs::create_dir_all(beside_a.join("subagents")).unwrap();
+        fs::create_dir_all(beside_a.join("tool-results")).unwrap();
+        fs::write(beside_a.join("subagents/agent-a1.jsonl"), "agent\n").unwrap();
+        fs::write(beside_a.join("tool-results/toolu_1.txt"), "output\n").unwrap();
+        let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
@@ -2831,6 +2838,7 @@ mod unix_e2e {
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}/{agent}\" ] || {{ printf 'B_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -icanon -echo\n\
                  cat '{f0}'\nk1={k3}\ncat '{f1}'\nk2={k3}\ncat '{f2}'\nk3={k1}\n\
                  cat '{f3}'\nk4={k3}\ncat '{f4}'\nk5={k1}\n\
@@ -2839,6 +2847,7 @@ mod unix_e2e {
                  stty icanon\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
                  cat '{working}'\n\
                  n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
@@ -2862,6 +2871,7 @@ mod unix_e2e {
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {copy} \"*) ;; *) printf 'C_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" ] || {{ printf 'C_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'C_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
@@ -2948,6 +2958,17 @@ mod unix_e2e {
         );
         // The original stays where it was.
         assert!(projects_a.join(format!("{original}.jsonl")).is_file());
+        // Its agents and kept tool outputs reached B under both ids, and C under the copy's.
+        for (cfg, id) in [(&cfg_b, original), (&cfg_b, copy), (&cfg_c, copy)] {
+            let beside = cfg.join("projects").join(&slug).join(id);
+            assert_eq!(
+                fs::read_to_string(beside.join("tool-results/toolu_1.txt")).unwrap(),
+                "output\n",
+                "{}",
+                beside.display()
+            );
+        }
+        assert!(beside_a.join(agent).is_file());
         // The copy is recorded for the session's activity and the event log.
         let copies: Vec<_> = events
             .lock()
@@ -3071,6 +3092,10 @@ mod unix_e2e {
             "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n{\"type\":\"user\",\"uuid\":\"m-1\"}\n",
         )
         .unwrap();
+        let auxiliary = Path::new(original).join("subagents/agent-test.jsonl");
+        let source_aux = projects_a.join(&auxiliary);
+        fs::create_dir_all(source_aux.parent().unwrap()).unwrap();
+        fs::write(&source_aux, "agent transcript\n").unwrap();
         // B holds an older copy of the conversation, which the placement moves aside.
         let older = projects_b.join(format!("{original}.jsonl"));
         fs::write(&older, "older\n").unwrap();
@@ -3155,6 +3180,11 @@ mod unix_e2e {
         left.sort();
         assert_eq!(left, [format!("{original}.jsonl")]);
         assert_eq!(fs::read_to_string(&older).unwrap(), "older\n");
+        // Only C, the admitted replacement, receives the conversation's other files.
+        assert_eq!(
+            fs::read_to_string(cfg_c.join("projects").join(&slug).join(&auxiliary)).unwrap(),
+            "agent transcript\n"
+        );
         // The original stays where it was.
         assert!(projects_a.join(format!("{original}.jsonl")).is_file());
         let copies: Vec<_> = events
@@ -3497,6 +3527,10 @@ mod unix_e2e {
         fs::create_dir_all(&projects_b).unwrap();
         fs::create_dir_all(&cfg_a).unwrap();
         fs::write(projects_b.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        // Its kept tool outputs follow the fork to its new id and to each harness.
+        let kept = "tool-results/toolu_1.txt";
+        fs::create_dir_all(projects_b.join(original).join("tool-results")).unwrap();
+        fs::write(projects_b.join(original).join(kept), "output\n").unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let fork_file = dir.join("fork-id");
         // A forks the original, placed in its profile, under the id it is given.
@@ -3509,6 +3543,7 @@ mod unix_e2e {
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'A_NOT_PLACED\\r\\n'; exit 8; }}\n\
                  fork=$(for a in \"$@\"; do [ -n \"$next\" ] && {{ echo \"$a\"; break; }}; [ \"$a\" = --session-id ] && next=1; done)\n\
                  printf '%s' \"$fork\" > '{fork_file}'\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork/{kept}\" ] || {{ printf 'A_NO_TOOL_RESULTS\\r\\n'; exit 10; }}\n\
                  printf '{{}}\\n' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
                  cat '{limit}'\nsleep 30\n",
                 fork_file = fork_file.display(),
@@ -3535,6 +3570,7 @@ mod unix_e2e {
                  case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  case \" $* \" in *\" --fork-session \"*|*\" --session-id \"*) printf 'B_FORKED\\r\\n'; exit 6;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork/{kept}\" ] || {{ printf 'B_NO_TOOL_RESULTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
@@ -3974,12 +4010,8 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
@@ -4027,5 +4059,11 @@ mod unix_e2e {
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
+        // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
+        // pacing waits, moved when the timed run neared its budget again.
+        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
     ];
 }

@@ -684,6 +684,68 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
     Some(note)
 }
 
+/// The folders beside a conversation's transcript that the conversation refers to by
+/// name: its background agents' transcripts and the large tool outputs Claude Code kept
+/// out of the transcript.
+const CONVERSATION_FOLDERS: [&str; 2] = ["subagents", "tool-results"];
+
+/// How deep [`carry_conversation_files`] follows folders inside one of
+/// [`CONVERSATION_FOLDERS`].
+const CARRY_DEPTH: usize = 16;
+
+/// What [`carry_conversation_files`] did, counted in files.
+pub use vapor_os::private_file::{StagedTreeCopy, TreeCopy as Carried};
+
+/// Copies the files conversation `src_id` keeps beside its transcript under `src_profile`
+/// (an account's config dir) to conversation `dst_id` under `dst_profile`, for a session in
+/// `cwd`. A conversation resumed on another account, or copied by Claude Code to a new id,
+/// gets only its transcript; without these files the resumed client cannot reach its
+/// earlier background agents (`subagents/`) or the tool outputs it kept aside
+/// (`tool-results/`).
+///
+/// Never overwrites or removes anything: a file the destination already has stays as it
+/// is. Symlinks and special files are not followed or copied. Each file is written whole
+/// under a private temporary name and then linked into place, so a reader never sees half
+/// of one and a file that appears meanwhile is not replaced.
+pub fn carry_conversation_files(
+    src_profile: &Path,
+    dst_profile: &Path,
+    cwd: &str,
+    src_id: &str,
+    dst_id: &str,
+) -> Result<Carried, String> {
+    stage_conversation_files(src_profile, dst_profile, cwd, src_id, dst_id)
+        .map(StagedTreeCopy::keep)
+}
+
+/// Copies auxiliary files until the caller accepts the launch or drops the copy.
+pub fn stage_conversation_files(
+    src_profile: &Path,
+    dst_profile: &Path,
+    cwd: &str,
+    src_id: &str,
+    dst_id: &str,
+) -> Result<StagedTreeCopy, String> {
+    for id in [src_id, dst_id] {
+        if !is_conversation_id(id) {
+            return Err(format!("`{id}` is not a Claude conversation id"));
+        }
+    }
+    if src_profile == dst_profile && src_id == dst_id {
+        return Ok(StagedTreeCopy::default());
+    }
+    let slug = slug_for_cwd(cwd);
+    vapor_os::private_file::copy_subtrees(
+        src_profile,
+        dst_profile,
+        &["projects", &slug, src_id],
+        &["projects", &slug, dst_id],
+        &CONVERSATION_FOLDERS,
+        CARRY_DEPTH,
+    )
+    .map_err(|err| format!("could not carry conversation files: {err}"))
+}
+
 /// Extracts recent public user/assistant text turns from a Claude JSONL transcript.
 pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     if max_turns == 0 {
@@ -1524,6 +1586,258 @@ mod tests {
         let missing = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
         assert!(place_conversation(&src, &dst, "/w/p", missing, 1).is_err());
         assert!(place_conversation(&src, &dst, "/w/p", "../x", 1).is_err());
+        assert!(!dst.exists());
+    }
+
+    /// The folder conversation `id` keeps beside its transcript under `profile`.
+    fn beside(profile: &Path, cwd: &str, id: &str) -> PathBuf {
+        profile.join("projects").join(slug_for_cwd(cwd)).join(id)
+    }
+
+    fn put(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_on_another_account_gets_its_agents_and_tool_results() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let from = beside(&src, cwd, id);
+        put(&from.join("subagents/agent-a1.jsonl"), "agent\n");
+        put(&from.join("subagents/deep/agent-a2.meta.json"), "{}\n");
+        put(&from.join("tool-results/toolu_1.txt"), "output\n");
+        // Only the folders the conversation refers to come along.
+        put(&from.join("other/x.txt"), "x\n");
+        let carried = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        assert_eq!(
+            carried,
+            Carried {
+                copied: 3,
+                kept: 0,
+                skipped: 0
+            }
+        );
+        let to = beside(&dst, cwd, id);
+        let read = |rel: &str| fs::read_to_string(to.join(rel)).unwrap();
+        assert_eq!(read("subagents/agent-a1.jsonl"), "agent\n");
+        assert_eq!(read("subagents/deep/agent-a2.meta.json"), "{}\n");
+        assert_eq!(read("tool-results/toolu_1.txt"), "output\n");
+        assert!(!to.join("other").exists());
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(to.join("tool-results"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["toolu_1.txt"]);
+        // The source stays as it was.
+        assert_eq!(
+            fs::read_to_string(from.join("subagents/agent-a1.jsonl")).unwrap(),
+            "agent\n"
+        );
+    }
+
+    #[test]
+    fn a_copy_under_a_new_id_gets_the_originals_files_in_the_same_profile() {
+        let root = test_dir();
+        let (profile, cwd) = (root.join("a"), "/w/p");
+        let (original, copy) = (
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+            "1f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        put(
+            &beside(&profile, cwd, original).join("subagents/agent-a1.jsonl"),
+            "agent\n",
+        );
+        let carried = carry_conversation_files(&profile, &profile, cwd, original, copy).unwrap();
+        assert_eq!(carried.copied, 1);
+        assert_eq!(
+            fs::read_to_string(beside(&profile, cwd, copy).join("subagents/agent-a1.jsonl"))
+                .unwrap(),
+            "agent\n"
+        );
+        // The same folder is not copied onto itself.
+        assert_eq!(
+            carry_conversation_files(&profile, &profile, cwd, copy, copy).unwrap(),
+            Carried::default()
+        );
+    }
+
+    #[test]
+    fn carrying_files_never_replaces_what_the_destination_has() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let (from, to) = (beside(&src, cwd, id), beside(&dst, cwd, id));
+        put(&from.join("subagents/agent-a1.jsonl"), "theirs\n");
+        put(&from.join("subagents/agent-a2.jsonl"), "same\n");
+        put(&from.join("tool-results/toolu_1.txt"), "output\n");
+        put(&to.join("subagents/agent-a1.jsonl"), "ours\n");
+        put(&to.join("subagents/agent-a2.jsonl"), "same\n");
+        let carried = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        assert_eq!(
+            carried,
+            Carried {
+                copied: 1,
+                kept: 2,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("subagents/agent-a1.jsonl")).unwrap(),
+            "ours\n"
+        );
+        // A second run finds everything in place and writes nothing.
+        let again = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        assert_eq!(
+            again,
+            Carried {
+                copied: 0,
+                kept: 3,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("tool-results/toolu_1.txt")).unwrap(),
+            "output\n"
+        );
+    }
+
+    #[test]
+    fn carrying_files_skips_symlinks_on_either_side() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let (from, to) = (beside(&src, cwd, id), beside(&dst, cwd, id));
+        let secret = root.join("outside/secret.txt");
+        put(&secret, "secret\n");
+        put(&from.join("subagents/agent-a1.jsonl"), "agent\n");
+        let linked = vapor_os::update::symlink(&secret, &from.join("subagents/link.jsonl"));
+        if linked.is_err() {
+            // A platform without symbolic links has none to skip.
+            return;
+        }
+        vapor_os::update::symlink(&root.join("outside"), &from.join("tool-results")).unwrap();
+        let carried = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        assert_eq!(
+            carried,
+            Carried {
+                copied: 1,
+                kept: 0,
+                skipped: 1
+            }
+        );
+        assert!(fs::symlink_metadata(to.join("subagents/link.jsonl")).is_err());
+        assert!(!to.join("tool-results").exists());
+        // A destination folder that is a symlink is not written through.
+        let other = "1f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(beside(&dst, cwd, other)).unwrap();
+        vapor_os::update::symlink(&elsewhere, &beside(&dst, cwd, other).join("subagents")).unwrap();
+        let carried = carry_conversation_files(&src, &dst, cwd, id, other).unwrap();
+        assert_eq!(carried.copied, 0);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn carrying_files_refuses_symlinked_conversations_and_project_folders() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("source"),
+            root.join("destination"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let from = beside(&src, cwd, id);
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        let outside = root.join("outside");
+        put(&outside.join("subagents/agent.jsonl"), "example");
+        if vapor_os::update::symlink(&outside, &from).is_err() {
+            return;
+        }
+        let result = carry_conversation_files(&src, &dst, cwd, id, id);
+        assert!(result.is_err() || result.unwrap().copied == 0);
+        assert!(!dst.exists());
+
+        fs::remove_file(&from).unwrap();
+        put(&from.join("subagents/agent.jsonl"), "example");
+        fs::create_dir_all(dst.join("projects")).unwrap();
+        let redirected = root.join("redirected");
+        fs::create_dir(&redirected).unwrap();
+        vapor_os::update::symlink(&redirected, &dst.join("projects").join(slug_for_cwd(cwd)))
+            .unwrap();
+        let result = carry_conversation_files(&src, &dst, cwd, id, id);
+        assert!(result.is_err() || result.unwrap().copied == 0);
+        assert_eq!(fs::read_dir(&redirected).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn abandoning_a_staged_copy_preserves_existing_and_changed_files() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("source"),
+            root.join("destination"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let from = beside(&src, cwd, id);
+        let to = beside(&dst, cwd, id);
+        for name in ["added", "changed", "existing"] {
+            put(&from.join("subagents").join(name), "source");
+        }
+        put(&to.join("subagents/existing"), "destination");
+        let staged = stage_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        let changed = to.join("subagents/changed");
+        let modified = fs::metadata(&changed).unwrap().modified().unwrap();
+        put(&changed, "edited");
+        fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        drop(staged);
+        assert!(!to.join("subagents/added").exists());
+        assert_eq!(
+            fs::read_to_string(to.join("subagents/changed")).unwrap(),
+            "edited"
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("subagents/existing")).unwrap(),
+            "destination"
+        );
+    }
+
+    #[test]
+    fn carrying_files_refuses_unsafe_ids_and_needs_no_source() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        assert!(carry_conversation_files(&src, &dst, cwd, "../x", id).is_err());
+        assert!(carry_conversation_files(&src, &dst, cwd, id, "../x").is_err());
+        // A conversation with nothing beside it carries nothing and creates nothing.
+        assert_eq!(
+            carry_conversation_files(&src, &dst, cwd, id, id).unwrap(),
+            Carried::default()
+        );
         assert!(!dst.exists());
     }
 

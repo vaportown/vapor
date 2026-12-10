@@ -4301,7 +4301,9 @@ version = "0.7.10"
 dependencies = [
  "landlock",
  "libc",
+ "rustix 1.1.6",
  "seccompiler",
+ "sha2 0.10.9",
 ]
 
 [[package]]

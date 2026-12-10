@@ -501,6 +501,7 @@ pub struct MissionRow {
 // ---------------------------------------------------------------------------
 
 /// The row for `input` at `clock`.
+// spec[impl mission.status.one-vocabulary]
 // spec[impl mission.status.needs-you-first]
 #[must_use]
 pub fn row(input: &MissionRowInput, clock: Clock) -> MissionRow {

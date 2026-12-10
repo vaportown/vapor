@@ -477,7 +477,7 @@ fn query_pairs(raw: Option<&str>) -> Result<Vec<(&str, &str)>, Refused> {
 /// `GET /v2/notifications`: the records and the needs-you count, or with
 /// `count_only` the count alone.
 // spec[impl notification.inbox.always]
-// spec[impl notification.count.same-everywhere+2]
+// spec[ref notification.count.same-everywhere+3]
 async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let mut query = ListQuery {
         limit: 100,
