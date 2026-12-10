@@ -116,7 +116,7 @@ async fn with_the_switch_off_nothing_is_opened_read_or_written() {
         0,
         "the store was never constructed"
     );
-    assert!(state.connection_notes().store.get().is_none());
+    assert!(state.connection_notes().store.lock().unwrap().is_none());
     assert!(state.connection_store().is_err());
     assert_eq!(state.connection_store_opened(), 0);
     assert_eq!(tables(&state), before, "no table was created");
@@ -141,6 +141,26 @@ async fn with_the_switch_off_nothing_is_opened_read_or_written() {
             .iter()
             .any(|f| f["name"] == CONNECTIONS_FEATURE)
     );
+}
+
+#[test]
+fn store_open_retries_after_contention_and_shares_the_success() {
+    let state = daemon(true);
+    let busy = state
+        .connection_notes()
+        .open_store(|| Err(std::io::ErrorKind::WouldBlock.into()));
+    assert!(busy.is_err());
+    std::thread::scope(|scope| {
+        let mut callers = Vec::new();
+        for _ in 0..4 {
+            callers.push(scope.spawn(|| state.connection_store().unwrap()));
+        }
+        let stores: Vec<_> = callers.into_iter().map(|t| t.join().unwrap()).collect();
+        for store in &stores[1..] {
+            assert!(Arc::ptr_eq(&stores[0], store));
+        }
+    });
+    assert_eq!(state.connection_store_opened(), 1);
 }
 
 #[tokio::test]
@@ -454,7 +474,7 @@ async fn no_value_reaches_a_file_the_daemon_writes() {
 /// A daemon whose store is `store`, as a restarted daemon finds it.
 fn restarted(store: Arc<dyn SecretStore>) -> DaemonState {
     let state = daemon(true);
-    assert!(state.connection_notes().store.set(Ok(store)).is_ok());
+    *state.connection_notes().store.lock().unwrap() = Some(store);
     state
 }
 
@@ -515,6 +535,115 @@ async fn wrong_values_are_counted_and_checks_wait_even_after_a_restart() {
     assert_eq!(wait_after(5), 60);
     assert_eq!(wait_after(6), 120);
     assert_eq!(wait_after(40), MAX_WAIT_SECS);
+}
+
+/// Simulate a store stopping at a write boundary. A fresh daemon can open the
+/// same protected items without inheriting this daemon's database or memory.
+struct StopAfterWrites {
+    inner: Arc<dyn SecretStore>,
+    remaining: std::sync::atomic::AtomicUsize,
+}
+
+impl StopAfterWrites {
+    fn write(&self) -> std::io::Result<()> {
+        self.remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(|_| ())
+            .map_err(|_| std::io::Error::other("simulated interruption"))
+    }
+}
+
+impl SecretStore for StopAfterWrites {
+    fn backend(&self) -> vapor_os::secrets::Backend {
+        self.inner.backend()
+    }
+    fn keys(&self) -> std::io::Result<Vec<String>> {
+        self.inner.keys()
+    }
+    fn get(&self, key: &str) -> std::io::Result<Option<SecretBytes>> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, item: &SecretBytes) -> std::io::Result<()> {
+        self.write()?;
+        self.inner.put(key, item)
+    }
+    fn delete(&self, key: &str) -> std::io::Result<bool> {
+        self.write()?;
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_keeps_one_live_identity_across_every_store_interruption() {
+    for allowed in 0..=6 {
+        let setup = daemon(true);
+        let (_, added) = person(&setup, "add", add_body("forge")).await;
+        let old_id = added["id"].as_str().unwrap();
+        let store = store_of(&setup);
+        let count = Lockout {
+            connection: old_id.to_owned(),
+            failures: 2,
+            last_failure_at: now_secs(),
+        };
+        let lock = Lockout::key(old_id);
+        store.put(&lock, &count.to_item().unwrap()).unwrap();
+        let interrupted = restarted(Arc::new(StopAfterWrites {
+            inner: store.clone(),
+            remaining: allowed.into(),
+        }));
+        let _ = person(
+            &interrupted,
+            "rotate",
+            json!({"name":"forge", "value_b64":b64(NEW_VALUE)}),
+        )
+        .await;
+
+        // Lose the first restart during its replay as well.
+        let partial = restarted(Arc::new(StopAfterWrites {
+            inner: store.clone(),
+            remaining: 1.into(),
+        }));
+        let _ = person(&partial, "show", json!({"name":"forge"})).await;
+        let mut first_id = None;
+        for _ in 0..2 {
+            let again = restarted(store.clone());
+            let (status, shown) = person(&again, "show", json!({"name":"forge"})).await;
+            assert_eq!(status, StatusCode::OK, "after {allowed} writes: {shown}");
+            let id = shown["id"].as_str().unwrap();
+            assert_eq!(first_id.get_or_insert_with(|| id.to_owned()), id);
+            let live = Connection::from_item(&store.get(id).unwrap().unwrap()).unwrap();
+            let keys = store.keys().unwrap();
+            assert_eq!(
+                keys.iter().filter(|k| k.starts_with(LIVE_PREFIX)).count(),
+                1
+            );
+            if allowed == 0 {
+                assert_eq!(id, old_id);
+                assert!(keys.contains(&lock));
+                assert!(live.value.same_as(&SecretBytes::copy_of(VALUE.as_bytes())));
+            } else {
+                assert_ne!(
+                    id, old_id,
+                    "durable rotation must finish after {allowed} writes"
+                );
+                assert!(
+                    live.value
+                        .same_as(&SecretBytes::copy_of(NEW_VALUE.as_bytes()))
+                );
+                assert!(!keys.iter().any(|k| k == old_id));
+                assert!(!keys.contains(&lock));
+                let retired: Vec<_> = keys
+                    .iter()
+                    .filter(|k| k.starts_with(RETIRED_PREFIX))
+                    .collect();
+                assert_eq!(retired.len(), 1);
+                let old = Retired::from_item(&store.get(retired[0]).unwrap().unwrap()).unwrap();
+                assert_eq!(old.connection, old_id);
+                assert!(old.value.same_as(&SecretBytes::copy_of(VALUE.as_bytes())));
+                assert_eq!(keys.len(), 2);
+            }
+        }
+    }
 }
 
 #[tokio::test]

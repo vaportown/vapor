@@ -28,6 +28,7 @@
 //! Windows DPAPI file are not built yet; on those platforms [`open_for_daemon`]
 //! answers [`io::ErrorKind::Unsupported`].
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod file;
 mod harden;
 #[cfg(any(test, feature = "test-store"))]
@@ -297,7 +298,7 @@ fn platform_store(data_folder: Option<&Path>) -> io::Result<Arc<dyn SecretStore>
     })?;
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(file::FileStore::at(folder.join("connections"))))
+        Ok(Arc::new(file::FileStore::at(folder.join("connections"))?))
     }
     #[cfg(not(target_os = "linux"))]
     {

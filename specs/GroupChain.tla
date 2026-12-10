@@ -107,6 +107,7 @@
  *                     keeps the displaced key as the held one (Scenario "H")
  *   "refound_from_seen" a re-founding is built from the state the person
  *                     saw, and no device compares it (Scenario "C")
+ *   "no_stop_check"   a device showing the split still accepts plain versions
  *   "no_path"         a device does not verify, in order, the versions of a
  *                     re-founding's chain after its head (Scenario "H")
  *   "compare_seen"    built from the state the person saw, and compared with
@@ -178,12 +179,14 @@ VARIABLES
     hold,      \* devices each uncompromised device holds back after a refound
     answered,  \* removals whose target the person answered for, on each of them
     compared,  \* <<d, e>>: e received d's head since either moved
-    granted    \* a device accepted a re-founding giving a listed entry more
+    granted,   \* a device accepted a re-founding giving a listed entry more
                \* capabilities than the newest state it held (ruling 119)
+    stopMoved  \* a device showing the split accepted a version that is not a
+               \* re-founding
 
 vars == <<pool, rhead, app, head, acc, keys, stopped, sealedE, pend, posted,
           ghostPre, hremv, refused, rolled, replayed, missed, hold, answered,
-          compared, owe, leaked, heldSealed, granted>>
+          compared, owe, leaked, heldSealed, granted, stopMoved>>
 
 Ids == 1..Len(pool)
 V(i) == pool[i]
@@ -291,7 +294,7 @@ Accepts(d, i) ==
          /\ ValidFor(d, i, St(h))
          /\ EntriesNoMore(d, i)
          /\ InOrder(d, i)
-    ELSE /\ ~stopped[d]
+    ELSE /\ (~stopped[d] \/ Mutant = "no_stop_check")
          /\ V(i).par = h
          /\ V(i).v = V(h).v + 1
          /\ ValidFor(d, i, St(h))
@@ -365,6 +368,7 @@ Accept(d, i) ==
     /\ UNCHANGED heldSealed
     /\ granted' = (granted \/ (isRef /\ \E t \in x.st.mem \cap St(head[d]).ever :
                                      ~(x.st.caps[t] \subseteq St(head[d]).caps[t])))
+    /\ stopMoved' = (stopMoved \/ (stopped[d] /\ ~isRef))
     /\ ghostPre' = IF named THEN ghostPre \cup {<<i, e, d>> : e \in keys[d]}
                    ELSE ghostPre
     /\ hremv' = [hremv EXCEPT ![d] =
@@ -420,7 +424,7 @@ Room == Len(pool) < MaxV
 
 Untouched == UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv,
                          rolled, replayed, hold, answered, compared, owe,
-                         leaked, heldSealed, granted>>
+                         leaked, heldSealed, granted, stopMoved>>
 
 \* ------------------------------------------------------------------------
 \* Honest devices.
@@ -469,7 +473,7 @@ Seal(d) ==
     /\ heldSealed' = (heldSealed \/ hold[d] # {})
     /\ UNCHANGED <<pool, rhead, app, pend, refused, missed>>
     /\ UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv, rolled,
-                   replayed, hold, answered, compared, owe, leaked, granted>>
+                   replayed, hold, answered, compared, owe, leaked, granted, stopMoved>>
 
 \* Fetching from the rule-following relay: the next version on its chain
 \* after the device's head.
@@ -486,7 +490,7 @@ FetchHonest(d) ==
                     THEN /\ stopped' = [stopped EXCEPT ![d] = TRUE]
                          /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv,
                                         rolled, replayed, hold, answered, compared,
-                                        owe, leaked, heldSealed, granted>>
+                                        owe, leaked, heldSealed, granted, stopMoved>>
                     ELSE Untouched
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, missed>>
 
@@ -500,7 +504,7 @@ FetchLiar(d) ==
             /\ stopped' = [stopped EXCEPT ![d] = TRUE]
             /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv, rolled,
                            replayed, hold, answered, compared, owe, leaked,
-                           heldSealed, granted>>
+                           heldSealed, granted, stopMoved>>
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, refused, missed>>
 
 \* The person answers a held device on d. Keep: d posts the keys it held
@@ -524,7 +528,7 @@ PersonAnswers(d) ==
                IN /\ Post(x)
                   /\ posted' = posted \cup {<<Len(pool) + 1, q[2], d>> : q \in owe[d]}
     /\ UNCHANGED <<head, acc, keys, stopped, sealedE, pend, ghostPre, hremv,
-                   refused, rolled, replayed, missed, compared, leaked, heldSealed, granted>>
+                   refused, rolled, replayed, missed, compared, leaked, heldSealed, granted, stopMoved>>
 
 \* The relay carries a signed message with d's verified head to e, one way:
 \* only e compares, and d learns nothing (the relay may drop the other
@@ -546,7 +550,7 @@ Deliver(d, e) ==
     /\ compared' = IF Compare THEN compared \cup {<<d, e>>} ELSE compared
     /\ UNCHANGED <<pool, rhead, app, head, acc, keys, sealedE, pend, posted,
                    ghostPre, hremv, refused, rolled, replayed, hold, answered,
-                   owe, leaked, heldSealed, granted>>
+                   owe, leaked, heldSealed, granted, stopMoved>>
 
 \* ------------------------------------------------------------------------
 \* The person's refound: fetched and prepared on device d, then posted.
@@ -736,6 +740,7 @@ Init ==
     /\ leaked = FALSE
     /\ heldSealed = FALSE
     /\ granted = FALSE
+    /\ stopMoved = FALSE
 
 Next ==
     \/ \E d \in HonestDevs :
@@ -837,6 +842,10 @@ RemovedGetsNoLaterKey == ~leaked
 \* Ruling 119: no device accepts a re-founding that gives a listed entry
 \* more capabilities than the newest state it held.
 RefoundGrantsNothing == ~granted
+
+\* A device showing "different device lists" takes only a re-founding: its
+\* head never moves by any other version while it shows the split.
+StoppedTakesOnlyRefound == ~stopMoved
 
 \* Witness (reach): a device accepts a re-founding whose person saw a state
 \* with more capabilities for a listed device than its parent has. Must fail.

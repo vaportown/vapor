@@ -48,7 +48,7 @@
 mod item;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -76,6 +76,10 @@ pub const CONNECTIONS_ENV: &str = "VAPOR_CONNECTIONS";
 /// The switch's name, listed in `GET /v2/meta` while it is on.
 pub const CONNECTIONS_FEATURE: &str = "connections";
 
+/// A durable ID-changing rotation. The key names the old connection and the item
+/// contains the complete replacement, including its freshly minted ID.
+const ROTATION_PREFIX: &str = "rotate_";
+
 const NOT_AVAILABLE: &str = "connections are not available on this daemon";
 
 /// The largest request body a connection route reads.
@@ -91,7 +95,7 @@ const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// The switch, the store once opened, and the lock every change holds.
 pub(crate) struct ConnectionNotes {
     on: AtomicBool,
-    store: OnceLock<Result<Arc<dyn SecretStore>, String>>,
+    store: StdMutex<Option<Arc<dyn SecretStore>>>,
     /// How many times a store was opened: at most once per daemon.
     opened: AtomicU64,
     /// Held while a change reads and writes items, so names stay unique.
@@ -108,10 +112,25 @@ impl ConnectionNotes {
     fn new(on: bool) -> Self {
         Self {
             on: AtomicBool::new(on),
-            store: OnceLock::new(),
+            store: StdMutex::new(None),
             opened: AtomicU64::new(0),
             writes: StdMutex::new(()),
         }
+    }
+
+    fn open_store(
+        &self,
+        open: impl FnOnce() -> std::io::Result<Arc<dyn SecretStore>>,
+    ) -> Result<Arc<dyn SecretStore>, String> {
+        let mut cached = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = &*cached {
+            return Ok(Arc::clone(store));
+        }
+        let store = open()
+            .map_err(|e| format!("{NOT_AVAILABLE}: the secret store could not be opened: {e}"))?;
+        *cached = Some(Arc::clone(&store));
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(store)
     }
 }
 
@@ -142,19 +161,12 @@ impl DaemonState {
         if !self.connections_on() {
             return Err(NOT_AVAILABLE.into());
         }
-        let notes = self.connection_notes();
-        notes
-            .store
-            .get_or_init(|| {
-                notes.opened.fetch_add(1, Ordering::Relaxed);
-                let folder = self
-                    .database_path()
-                    .and_then(|db| db.parent().map(std::path::Path::to_path_buf));
-                vapor_os::secrets::open_for_daemon(folder.as_deref()).map_err(|err| {
-                    format!("{NOT_AVAILABLE}: the secret store could not be opened: {err}")
-                })
-            })
-            .clone()
+        self.connection_notes().open_store(|| {
+            let folder = self
+                .database_path()
+                .and_then(|db| db.parent().map(std::path::Path::to_path_buf));
+            vapor_os::secrets::open_for_daemon(folder.as_deref())
+        })
     }
 }
 
@@ -429,10 +441,7 @@ fn load(store: &dyn SecretStore, db: &vapor_store::VaporStore, now: u64) -> Resu
     let mut blocked = false;
     let mut held_ids = Vec::new();
     let changed = |e: std::io::Error| format!("the secret store could not be changed: {e}");
-    for key in store
-        .keys()
-        .map_err(|e| format!("the secret store could not be listed: {e}"))?
-    {
+    for key in finish_rotations(store).map_err(|e| e.to_string())? {
         if key.starts_with(LOCK_PREFIX) {
             locks.push(key);
             continue;
@@ -1063,17 +1072,79 @@ async fn edit(
     .await
 }
 
-/// Files the connection's value as a retired value of its id.
-fn retire(store: &dyn SecretStore, conn: &Connection, now: u64) -> Result<(), Refused> {
-    let retired = Retired {
+fn retired_item(conn: &Connection, now: u64) -> Result<SecretBytes, String> {
+    Retired {
         connection: conn.id.clone(),
         name: conn.name.clone(),
         auth: conn.settings.auth.clone(),
         value: SecretBytes::copy_of(conn.value.expose()),
         retired_at: now,
-    };
+    }
+    .to_item()
+}
+
+/// Files the connection's value as a retired value of its id.
+fn retire(store: &dyn SecretStore, conn: &Connection, now: u64) -> Result<(), Refused> {
     let key = item::mint_id(RETIRED_PREFIX, now_ms()).map_err(internal)?;
-    put(store, &key, &retired.to_item().map_err(internal)?)
+    put(store, &key, &retired_item(conn, now).map_err(internal)?)
+}
+
+/// Resolve committed rotations before inspecting or changing individual items. When
+/// the store has no pending rotation the caller can use the same enumeration.
+fn finish_rotations(store: &dyn SecretStore) -> std::io::Result<Vec<String>> {
+    let keys = store.keys()?;
+    let mut finished = false;
+    for key in &keys {
+        if let Some(old_id) = key.strip_prefix(ROTATION_PREFIX) {
+            finish_rotation(store, key, old_id)?;
+            finished = true;
+        }
+    }
+    if finished { store.keys() } else { Ok(keys) }
+}
+
+/// Under the change lock, each write can be repeated after an interruption. Use the
+/// replacement's minted suffix for the retired key, so replay cannot retire twice.
+/// A grant naming the old ID never addresses the new value.
+fn finish_rotation(store: &dyn SecretStore, key: &str, old_id: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    let invalid = || Error::other("the protected rotation disagrees with the connection items");
+    let pending = store.get(key)?.ok_or_else(invalid)?;
+    let new = Connection::from_item(&pending).map_err(|_| invalid())?;
+    new.check_read().map_err(|_| invalid())?;
+    let now = new.rotated_at.ok_or_else(invalid)?;
+    if new.id == old_id || !old_id.starts_with(LIVE_PREFIX) {
+        return Err(invalid());
+    }
+    let installed = store.get(&new.id)?;
+    if installed
+        .as_ref()
+        .is_some_and(|item| !item.same_as(&pending))
+    {
+        return Err(invalid());
+    }
+    if let Some(item) = store.get(old_id)? {
+        let old = Connection::from_item(&item).map_err(|_| invalid())?;
+        old.check_read().map_err(|_| invalid())?;
+        if old.id != old_id || old.name != new.name {
+            return Err(invalid());
+        }
+        let retired_key = format!("{RETIRED_PREFIX}{}", &new.id[LIVE_PREFIX.len()..]);
+        let retired = retired_item(&old, now).map_err(Error::other)?;
+        match store.get(&retired_key)? {
+            Some(stored) if !stored.same_as(&retired) => return Err(invalid()),
+            Some(_) => {}
+            None => store.put(&retired_key, &retired)?,
+        }
+        if installed.is_none() {
+            store.put(&new.id, &pending)?;
+        }
+        store.delete(old_id)?;
+    } else if installed.is_none() {
+        return Err(invalid());
+    }
+    store.delete(key)?;
+    Ok(())
 }
 
 fn delete(store: &dyn SecretStore, key: &str) -> Result<bool, Refused> {
@@ -1130,12 +1201,15 @@ async fn rotate(
                 created_at: if keep_id { old.created_at } else { now },
                 rotated_at: Some(now),
             };
-            retire(store, old, now)?;
-            if !keep_id {
-                delete(store, &old.id)?;
-                delete(store, &Lockout::key(&old.id))?;
+            let replacement = conn.to_item().map_err(internal)?;
+            if keep_id {
+                retire(store, old, now)?;
+                put(store, &conn.id, &replacement)?;
+            } else {
+                // Committing this item makes the rotation recoverable. load_for finishes
+                // it before publishing the new display row and clears the old lockout.
+                put(store, &format!("{ROTATION_PREFIX}{}", old.id), &replacement)?;
             }
-            put(store, &conn.id, &conn.to_item().map_err(internal)?)?;
             load_for(store, db)?;
             let mut out = describe(&conn, db);
             out["id_kept"] = json!(keep_id);
@@ -1199,6 +1273,9 @@ async fn remove(
                             "an --id is a connection's cn_ id or a retired value's rt_ id",
                         ));
                     }
+                    // Removing by ID also works for unreadable items; finish an outstanding
+                    // rotation before deciding what this ID names.
+                    finish_rotations(store).map_err(|e| internal(e.to_string()))?;
                     let item = store
                         .get(&id)
                         .map_err(|e| internal(format!("the secret store could not be read: {e}")))?

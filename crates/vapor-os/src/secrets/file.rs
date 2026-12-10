@@ -15,8 +15,9 @@
 //!   its key is deleted.
 //! - The folder is synced after every rename and removal, so an answered change
 //!   survives a power loss.
-//! - A delete overwrites the item with zeros before removing it. The file system may
-//!   still keep old blocks until it reuses them.
+//! - A delete moves the whole item to a temporary name and syncs the folder before wiping
+//!   it. A crash leaves a whole item or a committed deletion. A second link keeps its bytes.
+//!   The file system may keep old blocks until it reuses them.
 //! - A read opens the file without following a link, checks the open file (regular,
 //!   private, at most 64 KiB), and reads exactly its length into one zeroing buffer.
 //! - An existing folder that others could read is made private (`0700`) first.
@@ -26,8 +27,10 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use zeroize::Zeroizing;
 
@@ -38,47 +41,118 @@ const SUFFIX: &str = ".item";
 const LEFTOVER_SUFFIX: &str = ".new";
 
 pub(crate) struct FileStore {
-    folder: PathBuf,
-    /// Held by every change and listing, so a sweep never takes a file a write of this
-    /// process is still filling.
-    busy: Mutex<()>,
+    directory: Mutex<LockedFolder>,
+}
+
+/// The directory flock lasts for the daemon's entire use of the store. Multi-item rotations
+/// and guess counters in a second daemon must never interleave with the first daemon's work.
+/// Linux resolves item paths through the open directory even if its name changes.
+struct LockedFolder {
+    _directory: fs::File,
+    path: PathBuf,
 }
 
 impl FileStore {
-    /// The store in `folder`. Leftovers of an earlier crash are swept at once.
-    pub(crate) fn at(folder: PathBuf) -> Self {
-        let store = Self {
-            folder,
-            busy: Mutex::new(()),
+    pub(crate) fn at(folder: PathBuf) -> io::Result<Self> {
+        private_file::create_dir(&folder, true)?;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&folder)?;
+        loop {
+            // SAFETY: the descriptor stays open for the lifetime of the store.
+            if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        let meta = directory.metadata()?;
+        // SAFETY: geteuid takes no arguments.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(refused("the connection folder has another owner"));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        // Outside Linux the file store is only built for tests in private temporary folders.
+        #[cfg(not(target_os = "linux"))]
+        let path = folder;
+        let folder = LockedFolder {
+            _directory: directory,
+            path,
         };
-        let _ = store.sweep(None);
-        store
+        folder.sweep(None)?;
+        Ok(Self {
+            directory: Mutex::new(folder),
+        })
     }
 
+    fn folder(&self) -> MutexGuard<'_, LockedFolder> {
+        self.directory.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(test)]
     fn path(&self, key: &str) -> PathBuf {
-        self.folder.join(format!("{key}{SUFFIX}"))
+        self.folder().item(key)
     }
 
-    fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(test)]
+    fn leftover_path(&self, key: &str, nonce: &str) -> PathBuf {
+        self.folder()
+            .path
+            .join(format!(".{key}.{nonce}{LEFTOVER_SUFFIX}"))
+    }
+}
+
+impl LockedFolder {
+    fn item(&self, key: &str) -> PathBuf {
+        self.path.join(format!("{key}{SUFFIX}"))
     }
 
-    /// Creates the folder, or makes an existing one private.
-    fn ready_folder(&self) -> io::Result<()> {
-        private_file::create_dir(&self.folder, true)?;
-        let meta = fs::symlink_metadata(&self.folder)?;
-        if !meta.file_type().is_dir() {
-            return Err(refused("the connection folder is not a folder"));
+    fn temporary_path(&self, key: &str) -> io::Result<PathBuf> {
+        let mut nonce = [0u8; 8];
+        super::fill_random(&mut nonce)?;
+        let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(self.path.join(format!(".{key}.{nonce}{LEFTOVER_SUFFIX}")))
+    }
+
+    /// Commit the disappearance of the item's name before its bytes can be changed.
+    /// If the process stops here, the next sweep finishes the wipe.
+    fn stage_delete(&self, key: &str) -> io::Result<Option<PathBuf>> {
+        let path = self.item(key);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() || meta.is_symlink() => {}
+            Ok(_) => return Err(refused("a connection item is not a regular file")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         }
-        if private_file::is_private(&meta) == Some(false) {
-            make_private_folder(&self.folder)?;
+        let temp = self.temporary_path(key)?;
+        // Reserve the destination so even a nonce collision cannot replace another item.
+        private_file::open(&temp, Create::New)?;
+        if let Err(err) = fs::rename(&path, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
         }
-        Ok(())
+        sync_folder(&self.path)?;
+        Ok(Some(temp))
     }
 
     /// Overwrites and removes leftover write files: every one, or only `key`'s.
     fn sweep(&self, key: Option<&str>) -> io::Result<usize> {
-        let entries = match fs::read_dir(&self.folder) {
+        self.sweep_with_sync(key, sync_folder)
+    }
+
+    fn sweep_with_sync(
+        &self,
+        key: Option<&str>,
+        sync: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let entries = match fs::read_dir(&self.path) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
@@ -94,11 +168,22 @@ impl FileStore {
             else {
                 continue;
             };
-            let Some((leftover_key, _nonce)) = rest.rsplit_once('.') else {
+            let Some((leftover_key, nonce)) = rest.rsplit_once('.') else {
                 continue;
             };
-            if key.is_some_and(|k| k != leftover_key) || !super::valid_key(leftover_key) {
+            if key.is_some_and(|k| k != leftover_key)
+                || !super::valid_key(leftover_key)
+                || nonce.len() != 16
+                || !nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 continue;
+            }
+            // A prior process may have stopped after renaming a live item but before
+            // syncing the directory. Commit that rename before changing its bytes.
+            if swept == 0 {
+                sync(&self.path)?;
             }
             let path = entry.path();
             let _ = overwrite(&path);
@@ -109,30 +194,14 @@ impl FileStore {
             }
         }
         if swept > 0 {
-            sync_folder(&self.folder)?;
+            sync(&self.path)?;
         }
         Ok(swept)
-    }
-
-    #[cfg(test)]
-    fn leftover_path(&self, key: &str, nonce: &str) -> PathBuf {
-        self.folder.join(format!(".{key}.{nonce}{LEFTOVER_SUFFIX}"))
     }
 }
 
 fn refused(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
-}
-
-#[cfg(unix)]
-fn make_private_folder(folder: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn make_private_folder(_folder: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 /// Syncs a folder, so the names in it survive a power loss.
@@ -153,7 +222,7 @@ fn open_no_follow(path: &Path, write: bool) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
 }
@@ -162,7 +231,15 @@ fn open_no_follow(path: &Path, write: bool) -> io::Result<fs::File> {
 fn overwrite(path: &Path) -> io::Result<()> {
     let mut file = open_no_follow(path, true)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    // A second name may be outside the store. Only overwrite a private, bounded item
+    // solely owned by this name; unlinking the store name still releases its reference.
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > MAX_ITEM_BYTES as u64
+        || private_file::is_private(&meta) != Some(true)
+        // SAFETY: geteuid takes no arguments.
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
         return Ok(());
     }
     let zeros = [0u8; 4096];
@@ -190,8 +267,14 @@ fn read_item(path: &Path) -> io::Result<Option<SecretBytes>> {
     if !meta.file_type().is_file() {
         return Err(refused("a connection item is not a regular file"));
     }
-    if private_file::is_private(&meta) == Some(false) {
-        return Err(refused("a connection item is readable by other users"));
+    // SAFETY: geteuid takes no arguments.
+    if private_file::is_private(&meta) != Some(true)
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(refused(
+            "a connection item must be private and have one owner and one name",
+        ));
     }
     let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     if len > MAX_ITEM_BYTES {
@@ -270,8 +353,12 @@ fn write_unnamed(_folder: &Path, _temp: &Path, _bytes: &[u8]) -> io::Result<bool
 
 fn write_named(temp: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = private_file::open(temp, Create::New)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = overwrite(temp);
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl SecretStore for FileStore {
@@ -282,62 +369,43 @@ impl SecretStore for FileStore {
     fn put(&self, key: &str, item: &SecretBytes) -> io::Result<()> {
         check_key(key)?;
         check_item(item)?;
-        let _held = self.hold();
-        self.ready_folder()?;
-        let mut nonce = [0u8; 8];
-        super::fill_random(&mut nonce)?;
-        let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let temp = self.folder.join(format!(".{key}.{nonce}{LEFTOVER_SUFFIX}"));
-        let written = (|| {
-            if !write_unnamed(&self.folder, &temp, item.expose())? {
-                write_named(&temp, item.expose())?;
-            }
-            fs::rename(&temp, self.path(key))?;
-            sync_folder(&self.folder)
-        })();
-        if written.is_err() {
+        let folder = self.folder();
+        let temp = folder.temporary_path(key)?;
+        if !write_unnamed(&folder.path, &temp, item.expose())? {
+            write_named(&temp, item.expose())?;
+        }
+        if let Err(err) = fs::rename(&temp, folder.item(key)) {
+            // The temporary name belongs to this write only after creation succeeded.
             let _ = overwrite(&temp);
             let _ = fs::remove_file(&temp);
+            return Err(err);
         }
-        written
+        sync_folder(&folder.path)
     }
 
     fn get(&self, key: &str) -> io::Result<Option<SecretBytes>> {
         check_key(key)?;
-        read_item(&self.path(key))
+        let folder = self.folder();
+        read_item(&folder.item(key))
     }
 
     fn delete(&self, key: &str) -> io::Result<bool> {
         check_key(key)?;
-        let _held = self.hold();
-        self.sweep(Some(key))?;
-        let path = self.path(key);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {
-                let _ = overwrite(&path);
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err),
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                sync_folder(&self.folder)?;
-                Ok(true)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err),
-        }
+        let folder = self.folder();
+        folder.sweep(Some(key))?;
+        let Some(temp) = folder.stage_delete(key)? else {
+            return Ok(false);
+        };
+        let _ = overwrite(&temp);
+        fs::remove_file(temp)?;
+        sync_folder(&folder.path)?;
+        Ok(true)
     }
 
     fn keys(&self) -> io::Result<Vec<String>> {
-        let _held = self.hold();
-        self.sweep(None)?;
-        let entries = match fs::read_dir(&self.folder) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        };
+        let folder = self.folder();
+        folder.sweep(None)?;
+        let entries = fs::read_dir(&folder.path)?;
         let mut keys = Vec::new();
         for entry in entries {
             let name = entry?.file_name();
@@ -371,7 +439,7 @@ mod tests {
     #[test]
     fn items_are_private_files_replaced_whole() {
         let root = temp_folder("file");
-        let store = FileStore::at(root.join("connections"));
+        let store = FileStore::at(root.join("connections")).unwrap();
         assert!(store.keys().unwrap().is_empty());
         assert!(store.get("cn_a").unwrap().is_none());
         store.put("cn_a", &SecretBytes::copy_of(b"one")).unwrap();
@@ -392,7 +460,7 @@ mod tests {
     #[test]
     fn a_readable_file_or_a_link_is_refused() {
         let root = temp_folder("perm");
-        let store = FileStore::at(root.clone());
+        let store = FileStore::at(root.clone()).unwrap();
         store.put("cn_a", &SecretBytes::copy_of(b"one")).unwrap();
         fs::set_permissions(store.path("cn_a"), fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
@@ -411,28 +479,106 @@ mod tests {
     fn leftovers_of_a_crashed_write_are_swept() {
         let root = temp_folder("sweep");
         let folder = root.join("connections");
-        let store = FileStore::at(folder.clone());
+        let store = FileStore::at(folder.clone()).unwrap();
         store.put("cn_a", &SecretBytes::copy_of(b"kept")).unwrap();
         // What a crash between naming and renaming leaves, for two keys.
-        for (key, nonce) in [("cn_a", "00aa"), ("rt_b", "11bb")] {
+        for (key, nonce) in [("cn_a", "00000000000000aa"), ("rt_b", "00000000000011bb")] {
             write_named(&store.leftover_path(key, nonce), b"vcanary_value").unwrap();
         }
         // Another file starting with a dot is not the store's, and stays.
         write_named(&folder.join(".other"), b"x").unwrap();
+        let other = folder.join(".cn_a.backup.new");
+        write_named(&other, b"unfinished note").unwrap();
         // Deleting a key takes its own leftovers.
         assert!(!store.delete("rt_b").unwrap());
-        assert!(!store.leftover_path("rt_b", "11bb").exists());
-        assert!(store.leftover_path("cn_a", "00aa").exists());
+        assert!(!store.leftover_path("rt_b", "00000000000011bb").exists());
+        assert!(store.leftover_path("cn_a", "00000000000000aa").exists());
         // Listing takes the rest.
         assert_eq!(store.keys().unwrap(), ["cn_a"]);
-        assert!(!store.leftover_path("cn_a", "00aa").exists());
+        assert!(!store.leftover_path("cn_a", "00000000000000aa").exists());
         assert!(folder.join(".other").exists());
+        assert_eq!(fs::read(other).unwrap(), b"unfinished note");
         // So does opening the store.
-        write_named(&store.leftover_path("cn_a", "22cc"), b"vcanary_value").unwrap();
-        let reopened = FileStore::at(folder.clone());
-        assert!(!reopened.leftover_path("cn_a", "22cc").exists());
+        write_named(
+            &store.leftover_path("cn_a", "00000000000022cc"),
+            b"vcanary_value",
+        )
+        .unwrap();
+        drop(store);
+        let reopened = FileStore::at(folder.clone()).unwrap();
+        assert!(!reopened.leftover_path("cn_a", "00000000000022cc").exists());
         assert_eq!(reopened.get("cn_a").unwrap().unwrap().expose(), b"kept");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reopening_finishes_an_interrupted_deletion_without_reading_a_partial_item() {
+        let root = temp_folder("interrupted-delete");
+        let store = FileStore::at(root.clone()).unwrap();
+        store
+            .put("cn_a", &SecretBytes::copy_of(b"fixture"))
+            .unwrap();
+        let mut handle = fs::File::open(store.path("cn_a")).unwrap();
+        let folder = store.folder();
+        let pending = folder.stage_delete("cn_a").unwrap().unwrap();
+        assert_eq!(fs::read(&pending).unwrap(), b"fixture");
+        drop(folder);
+        drop(store);
+        let reopened = FileStore::at(root.clone()).unwrap();
+        assert!(reopened.get("cn_a").unwrap().is_none());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0; 7]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_recovery_sync_preserves_the_entire_staged_item_for_retry() {
+        let root = temp_folder("delete-sync");
+        let store = FileStore::at(root.clone()).unwrap();
+        store
+            .put("cn_a", &SecretBytes::copy_of(b"fixture"))
+            .unwrap();
+        let pending = store.leftover_path("cn_a", "000000000000001a");
+        // A previous process stopped between the rename and the directory sync.
+        fs::rename(store.path("cn_a"), &pending).unwrap();
+        let folder = store.folder();
+        let result =
+            folder.sweep_with_sync(None, |_| Err(io::Error::other("injected sync failure")));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"fixture");
+        assert_eq!(folder.sweep(None).unwrap(), 1);
+        assert!(!pending.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_daemon_owns_the_store_until_its_last_handle_closes() {
+        let root = temp_folder("exclusive");
+        let first = FileStore::at(root.clone()).unwrap();
+        assert!(
+            matches!(FileStore::at(root.clone()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(first);
+        let next = FileStore::at(root.clone()).unwrap();
+        assert!(next.keys().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleting_one_name_preserves_a_linked_backup() {
+        let root = temp_folder("backup");
+        let store = FileStore::at(root.clone()).unwrap();
+        store
+            .put("cn_a", &SecretBytes::copy_of(b"fixture"))
+            .unwrap();
+        let backup = root.join("backup");
+        fs::hard_link(store.path("cn_a"), &backup).unwrap();
+        assert!(store.get("cn_a").is_err());
+        assert!(store.delete("cn_a").unwrap());
+        assert_eq!(fs::read(backup).unwrap(), b"fixture");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -440,16 +586,17 @@ mod tests {
         let root = temp_folder("open");
         fs::create_dir_all(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let store = FileStore::at(root.clone());
+        let store = FileStore::at(root.clone()).unwrap();
         store
             .put("cn_a", &SecretBytes::copy_of(b"vcanary_value"))
             .unwrap();
         assert_eq!(mode(&root), 0o700);
-        // A second name for the item shows what the delete left in its blocks.
-        let other = root.join("hard-link");
-        fs::hard_link(store.path("cn_a"), &other).unwrap();
+        // The open handle observes the erased bytes after the only name is gone.
+        let mut handle = fs::File::open(store.path("cn_a")).unwrap();
         assert!(store.delete("cn_a").unwrap());
-        assert_eq!(fs::read(&other).unwrap(), [0u8; 13]);
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0u8; 13]);
         fs::remove_dir_all(&root).unwrap();
     }
 }
