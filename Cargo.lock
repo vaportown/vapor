@@ -4511,6 +4511,7 @@ version = "0.7.12"
 dependencies = [
  "base64 0.22.1",
  "fips204",
+ "http",
  "libmimalloc-sys",
  "proptest",
  "ring",

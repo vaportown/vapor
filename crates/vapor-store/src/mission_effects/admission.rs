@@ -77,7 +77,8 @@ fn valid_key(key: &str) -> bool {
 fn implemented(command: &str) -> bool {
     matches!(
         command,
-        "session.start"
+        "browser.read"
+            | "session.start"
             | "session.stop"
             | "session.prompt"
             | "mission.start"
@@ -124,6 +125,7 @@ impl VaporStore {
             if !valid_key(&request.request_id)
                 || !request.args.is_object()
                 || !implemented(command)
+                || (command == "browser.read" && !super::browser::valid_request(&request.args))
                 || serde_json::to_vec(&request.args)
                     .map_err(|e| e.to_string())?
                     .len()
