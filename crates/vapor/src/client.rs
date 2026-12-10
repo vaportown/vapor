@@ -2420,6 +2420,134 @@ impl PoolTransport for VaporClient {
     }
 }
 
+/// Wrapped sessions may read as themselves. Starting a session requires the person.
+fn forum_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), String> {
+    let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
+    let endpoint = DaemonEndpoint::parse(&url)?;
+    if !endpoint.is_local() {
+        return Err("Run this command on the host that owns the Forum post.".into());
+    }
+    let inside = [
+        crate::swap::SESSION_ID_ENV,
+        "VAPOR_SESSION_TOKEN",
+        "VAPOR_ACCOUNT_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some());
+    let token = if inside {
+        if person_required {
+            return Err("Starting a Forum session requires the person's confirmation.".into());
+        }
+        session_token_from_env()
+            .ok_or("The session credential is unavailable. Resume the session to refresh it.")?
+    } else {
+        crate::trigger_cli::write_token(
+            true,
+            None,
+            std::env::var(AUTH_TOKEN_ENV).ok(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+        )?
+    };
+    Ok((endpoint, token))
+}
+
+pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
+    use std::io::Read;
+    let (endpoint, token) = forum_endpoint(true)?;
+    let mut body = Vec::new();
+    const LIMIT: usize = 16 * 1024;
+    io::stdin()
+        .lock()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() > LIMIT {
+        return Err("Forum confirmation is too large.".into());
+    }
+    let confirmed: vapor_proto::ForumDispatchRequest =
+        serde_json::from_slice(&body).map_err(|_| "Invalid Forum project confirmation.")?;
+    let path = format!("/v1/forum/posts/{}/dispatch", encode_path_segment(id));
+    let response = http_request_async_with_auth(
+        &endpoint,
+        "POST",
+        &path,
+        Some(&body),
+        Some(&token),
+        CONNECT_TIMEOUT,
+        Duration::from_secs(60),
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(format!(
+            "The host did not confirm the Forum start (HTTP {}).",
+            response.status
+        ));
+    }
+    let reply: DispatchResponse =
+        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum start receipt.")?;
+    if reply.task.host_id.as_ref() != Some(&confirmed.host_id)
+        || reply.task.project != confirmed.project
+        || reply.task.cwd != confirmed.cwd
+    {
+        return Err("The session receipt did not match the confirmed project.".into());
+    }
+    Ok(reply)
+}
+
+pub(crate) async fn read_forum_post(
+    id: &str,
+    location_only: bool,
+) -> Result<serde_json::Value, String> {
+    let (endpoint, token) = forum_endpoint(false)?;
+    let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
+    let host = std::env::var_os("VAPOR_HOST_ID")
+        .map(|id| id.into_string().map_err(|_| "Invalid selected host."))
+        .transpose()?;
+    if let Some(host) = &host {
+        path.push_str("?host_id=");
+        path.push_str(&encode_path_segment(host));
+    }
+    let response = http_request_async_with_auth(
+        &endpoint,
+        "GET",
+        &path,
+        None,
+        Some(&token),
+        CONNECT_TIMEOUT,
+        IO_TIMEOUT,
+    )
+    .await?;
+    match response.status {
+        200 => {}
+        401 | 403 => return Err("The daemon refused this Forum credential.".into()),
+        404 => return Err(
+            "The post is unavailable on this host. A daemon with Forum post lookup is required."
+                .into(),
+        ),
+        code => return Err(format!("The Forum read failed (HTTP {code}).")),
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        host: String,
+        post: vapor_proto::ForumPost,
+    }
+    let answer: Answer =
+        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum post answer.")?;
+    if answer.post.id != id
+        || answer.host.is_empty()
+        || host.as_ref().is_some_and(|id| id != &answer.host)
+    {
+        return Err("The daemon returned a different Forum post or host.".into());
+    }
+    let post = answer.post;
+    let record = if location_only {
+        serde_json::json!({"id":post.id,"thread_id":post.thread_id,"project":post.project})
+    } else {
+        serde_json::to_value(post).map_err(|e| e.to_string())?
+    };
+    Ok(serde_json::json!({"host":answer.host,"post":record}))
+}
+
 fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
     for key in [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV] {
         if let Ok(val) = std::env::var(key) {

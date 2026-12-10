@@ -146,6 +146,17 @@ fn scoped_router(
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
+        .merge(crate::workspace_http::forum_action(
+            state.clone(),
+            rule,
+            auth_token.clone(),
+        ))
+        .merge(crate::events_v2::guarded_read(
+            crate::workspace_http::forum_post_reader(),
+            state.clone(),
+            rule,
+            auth_token.clone(),
+        ))
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
