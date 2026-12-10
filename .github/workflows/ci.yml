@@ -39,6 +39,7 @@ jobs:
       vocab: ${{ steps.filter.outputs.vocab }}
       client: ${{ steps.filter.outputs.client }}
       release: ${{ steps.filter.outputs.release }}
+      apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -62,6 +63,7 @@ jobs:
             exit 0
           fi
           DIFF="$(git diff --name-only "$PR_BASE" "$PR_HEAD")"
+          echo "$DIFF" | grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Evq '^docs/' && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
@@ -76,7 +78,7 @@ jobs:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
           RELEASE="$RELEASE"'|scripts/(install\.sh|stage-[^/]*\.sh|trail-release\.sha256|runtime-sizes\.py)$'
-          RELEASE="$RELEASE"'|scripts/(check-linux-gnu-abi\.py|test-release-archive\.py|test-install[^/]*\.py)$'
+          RELEASE="$RELEASE"'|scripts/(check-(linux-gnu|apple-sqlite)-abi\.py|package-app-core-xcframework\.sh|test-release-archive\.py|test-install[^/]*\.py)$'
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
@@ -354,6 +356,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.release == 'true'
     uses: ./.github/workflows/release-build.yml
+    with:
+      check_apple_sdk: ${{ needs.changes.outputs.apple_sdk == 'true' }}
 
   required:
     name: Required

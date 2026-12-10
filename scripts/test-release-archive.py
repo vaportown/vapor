@@ -38,6 +38,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         package.extractall(root, filter="data")
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
+    if target == "aarch64-apple-darwin":
+        subprocess.run([
+            sys.executable, "scripts/check-apple-sqlite-abi.py", target,
+            extracted / "vapor", extracted / "vapor-plugin-host", extracted / "vapor-trail-0.3.1",
+        ], check=True, timeout=45)
     executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.3.1")]
     if target == "x86_64-unknown-linux-gnu":
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)

@@ -4317,6 +4317,7 @@ dependencies = [
  "landlock",
  "libc",
  "rand 0.9.5",
+ "rusqlite",
  "rustix 1.1.6",
  "seccompiler",
  "sha2 0.10.9",
@@ -4409,12 +4410,12 @@ dependencies = [
  "libmimalloc-sys",
  "proptest",
  "ring",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "vapor-events",
  "vapor-notify",
+ "vapor-os",
  "vapor-proto",
 ]
 
