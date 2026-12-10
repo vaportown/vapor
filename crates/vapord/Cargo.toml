@@ -56,3 +56,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [[test]]
 name = "native_helper"
 harness = false
+
+[[example]]
+name = "qualify_session_reader"
+path = "tests/fixtures/qualify_session_reader.rs"
