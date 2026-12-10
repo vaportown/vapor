@@ -3534,7 +3534,7 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     use axum::{Json, Router, routing::post};
-    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let root = std::path::Path::new("/tmp").join(format!("vapor-name-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     struct Cleanup(PathBuf);
@@ -3547,8 +3547,8 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
     let socket_dir = root.join(".local/state/vapor");
     std::fs::create_dir_all(&socket_dir).unwrap();
     std::fs::create_dir_all(root.join("src/vapor/.git")).unwrap();
-    let image = vapor_app_core::generate_procedural_icon_png("model fixture", None, 128).unwrap();
-    let reply = serde_json::json!({"width":128,"height":128,"sha256":image.sha256,"png_base64":base64::engine::general_purpose::STANDARD.encode(&image.png_bytes),"generator":"model-fixture"});
+    let icon_requests = Arc::new(AtomicUsize::new(0));
+    let count = icon_requests.clone();
     let app = Router::new()
         .route(
             "/v1/ml/complete",
@@ -3559,9 +3559,9 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
         )
         .route(
             "/v1/ml/icon",
-            post(move |Json(req): Json<serde_json::Value>| async move {
-                assert_eq!(req["prompt"], "Parser repair");
-                Json(reply)
+            post(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::GONE
             }),
         );
     let socket = tokio::net::UnixListener::bind(socket_dir.join("ml.sock")).unwrap();
@@ -3575,6 +3575,7 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
         .await
         .unwrap()
         .task;
+    let image = vapor_app_core::generate_procedural_icon_png(&task.id, None, 128).unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let current = state.get_task(&task.id).unwrap();
@@ -3593,7 +3594,7 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
     .unwrap_or_else(|_| {
         let current = state.get_task(&task.id).unwrap();
         panic!(
-            "live session receives local model title and art: the title is {:?} and the art {:?}",
+            "live session receives its title and procedural avatar: the title is {:?} and the art {:?}",
             current.title,
             current.facets.get("session-art")
         )
@@ -3605,6 +3606,58 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
         .unwrap()
         .unwrap();
     assert_eq!(blob.data, image.png_bytes);
+    // Older clients may explicitly ask for PNG bytes using the former model route.
+    // Its renderer uses only the seed and size, even if an old ML service is present.
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let req = serde_json::json!({
+        "seed_key": task.id, "size_px": 100, "prompt": "ignored title", "provider_slot": 4,
+    });
+    let (status, body) = http_request(addr, "POST", "/v1/ml/icon", Some(&req.to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    let legacy: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let expected = vapor_app_core::generate_procedural_icon_png(&task.id, None, 100).unwrap();
+    assert_eq!(legacy["sha256"], expected.sha256);
+    assert_eq!(legacy["width"], 100);
+    assert_eq!(legacy["height"], 100);
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .get_blob(&expected.sha256)
+            .unwrap()
+            .unwrap()
+            .data,
+        expected.png_bytes
+    );
+    let req = serde_json::json!({"seed_text": task.id, "accent_hex": "#112233"});
+    let (status, body) = http_request(addr, "POST", "/v1/ml/icon", Some(&req.to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    let reply: vapor_proto::MlIconResponse = serde_json::from_str(&body).unwrap();
+    let expected =
+        vapor_app_core::generate_procedural_icon_png(&task.id, Some("#112233"), 128).unwrap();
+    assert_eq!(reply.sha256, expected.sha256);
+    assert_eq!(reply.accent_hex, "#112233");
+    assert_eq!(reply.fallback_glyph, expected.fallback_glyph);
+    assert_eq!(reply.model_id, "vapor.avatar.v1");
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::get(format!("/v1/blobs/{}", reply.sha256))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let blob = vapord::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(blob.status(), axum::http::StatusCode::OK);
+    assert_eq!(blob.headers()["content-type"], "image/png");
+    assert_eq!(
+        axum::body::to_bytes(blob.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .as_ref(),
+        expected.png_bytes
+    );
+    server.abort();
+    assert_eq!(icon_requests.load(Ordering::SeqCst), 0);
     service.abort();
 }
 

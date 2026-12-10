@@ -15,7 +15,7 @@ flowchart TD
     Spec["Declarative View & Token Spec (specs/ui/workspace.spec.yaml + theme.toml)"]
     Core["vapor-app-core (Rust: Store, SQLite Sync, Search, KeyIntents, QuickJS-NG Slot Engine)"]
     DB[("Local WAL SQLite (~/.local/share/vapor/vapor.db)")]
-    ML["VaporML Service (ANE Parakeet + MLX Gemma/Inkling/Cerebellum/Clef/Bonsai)"]
+    ML["VaporML Service (ANE Parakeet + MLX Gemma/Inkling/Cerebellum/Clef)"]
 
     TUI["vapor-tui (Rust Native: Immediate Layout + Kitty Graphics + DEC 2026)"]
     Mac["VaporApp (macOS: AppKit 120 Hz Layer-Backed + VaporUI)"]
@@ -51,7 +51,7 @@ flowchart TD
 
 ## 2. On-device ML infrastructure (`VaporML`)
 
-`VaporML` scopes hardware-accelerated local inference across macOS (`vapord` `/v1/ml/*` loopback for CLI, TUI, and plugins) and iOS (in-process), isolating **Apple Neural Engine (ANE)** workloads from **Metal GPU (MLX)** workloads so voice dictation does not contend with LLM or icon generation. Candidate models use permissive open licenses (`Apache-2.0` across `FluidAudio`, `EmbeddingGemma 2`, `Gemma 4`, `Inkling 2 Mini`, `Cerebellum-2B`, `Cloudflare/clef-flash`, and `Bonsai Image 4B`, plus `CC-BY-4.0` with NVIDIA attribution for `parakeet-ultra-coreml`):
+`VaporML` scopes hardware-accelerated local inference across macOS (`vapord` `/v1/ml/*` loopback for CLI, TUI, and plugins) and iOS (in-process), isolating **Apple Neural Engine (ANE)** workloads from **Metal GPU (MLX)** workloads so voice dictation does not contend with language model inference. Candidate models use permissive open licenses (`Apache-2.0` across `FluidAudio`, `EmbeddingGemma 2`, `Gemma 4`, `Inkling 2 Mini`, `Cerebellum-2B` and `Cloudflare/clef-flash`, plus `CC-BY-4.0` with NVIDIA attribution for `parakeet-ultra-coreml`):
 
 | Capability | Candidate models and tiering | Quantized size | Hardware and runtime | Role and target latency budget |
 | :--- | :--- | :--- | :--- | :--- |
@@ -59,7 +59,6 @@ flowchart TD
 | **Multimodal embeddings** | **`EmbeddingGemma 2`** (`Apache-2.0`, Gemma 4 base; MRL 256d `int8` + 256-bit binary) | **~400 MB** | **MLX / Core ML** | Unified text, code, screenshot, and audio semantic search (`<= 1 ms` target Hamming scan budget -> `int8` + `FTS5` RRF; computed locally, never synced). |
 | **Local LLM** | **32 GB+ Mac:** **`Inkling 2 Mini`** (`Apache-2.0`, 26.4B / 3.4B active looped MoE) or **`Gemma 4 26B-A4B`**<br>**16–24 GB Mac:** **`Gemma 4 E4B`**<br>**iOS & 8 GB Mac:** **`Gemma 4 E2B`** | `18 GB` / `2.5 GB` / `1.3 GB` | **MLX Swift** (+ DSpark drafter) | Offline summarization, session naming, prompt refinement, and Forum compaction. |
 | **Single-pass decision router** | **iOS & 8–16 GB Mac:** **`Cerebellum-2B`** (`Apache-2.0`)<br>**24 GB+ Mac:** **`Cloudflare/clef-flash`** (`Apache-2.0`, 9B) | `1.2 GB` / `5.5 GB` | **MLX / `/v1/ml/decide`** (prefill-only, 0 output tokens) | Single-pass (`10 to 35 ms` target prefill budget) calibrated probability scoring over schemas for `route_dispatch`, attention triage, and safety checks. |
-| **Session micro-icons** | **PrismML `Bonsai Image 4B`** (`Apache-2.0`, 1-bit / 1.58-bit distilled FLUX.2 Klein 4B) | **`0.93 GB`** (1-bit) | **MLX Swift** (Mac, iPhone, and iPad) | Stylized `128×128` session and project icons (`<= 500 ms` target generation budget; `~4 KB` content-addressed PNG/WebP). |
 
 ---
 
@@ -70,7 +69,7 @@ Drawing on **Symbolics CLIM Presentation Types**, **Smalltalk Morphic**, and **E
 1. **Open `facets` map:** Core entities (`TaskRecord`, `AccountRecord`, `Project`, and `ForumPost`) carry `facets: Map<Namespace, JsonValue>` persisted in SQLite and synced via D1.
 2. **Named semantic slots and `:around` / `:after` / `:replace` advice:**
    - Core views expose stable slots: `session.row.{leading_visual, title, badges, meta, trailing_actions, context_menu}`, `session.detail.{header_visual, attention_card, body_cards, footer}`, `composer.{chips, tools, text_transforms}`, and `workspace.pages`.
-   - Example (`@vapor/bonsai-namer`): hooks `name_task`, generates a concise session title and `128×128` Bonsai icon stored in `_vapor_blobs` (`sha256:...`), writes `facets["session-art"]`, and wraps `session.row.leading_visual` with an `:around` `IconTile` lens that renders natively in macOS (`18×18pt` `CALayer`), iOS (`18×18pt` `UIImage`), and Kitty TUI (`2×1` cell PNG with `OpenMono Nerd` fallback on standard terminals).
+   - Example (`@vapor/bonsai-namer`): hooks `name_task`, generates a concise session title and draws a stable block avatar from the session ID. It stores the `128×128` PNG in `_vapor_blobs` (`sha256:...`), writes `facets["session-art"]`, and wraps `session.row.leading_visual` with an `:around` `IconTile` lens that renders natively in macOS (`18×18pt` `CALayer`), iOS (`18×18pt` `UIImage`), and Kitty TUI (`2×1` cell PNG with `OpenMono Nerd` fallback on standard terminals).
 3. **Embedded QuickJS-NG TypeScript sandbox (with optional in-isolate `wasmi` compute):**
    - **`rquickjs` (QuickJS-NG) + Rust TypeScript type-stripping** runs inside `vapor-app-core` and `vapor-plugin-host`.
    - Plugins are zero-build `.ts` files (`64 MB` heap limit; per evaluation, 40,000 interpreter steps and `50 ms` of the evaluating thread's CPU time, checked every 10,000 steps, with wall time counted instead when that CPU time cannot be read, and a `1 s` wall-clock backstop; both time limits are read with the step count, so an evaluation can pass one by a stretch of up to 10,000 steps, bounded in work rather than time; they apply to each plugin evaluation, and a call into the app core that evaluates several plugins holds the `CoreInner` lock for all of them, at worst the number of plugins times (`1 s` plus that stretch); in `vapord` each evaluation also runs in the `vapor-plugin-host` helper, stopped after `3 s`; zero ambient I/O globals, pure bytecode interpretation compatible with iOS App Store rules) targeting a `<= 2 ms` hot-reload budget and syncing across devices via D1.
