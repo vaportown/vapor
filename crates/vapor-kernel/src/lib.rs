@@ -175,11 +175,15 @@ pub enum Rule {
     /// A move is refused when the target has a live child of the same name, at any
     /// generation.
     MoveChecksLiveName,
+    /// A session's own report (started or exited) of its generation is its start's
+    /// result: the step that consumes it writes the start `ok`, so a start is in
+    /// flight only while planned, or started and not yet reported.
+    ReportSettlesStart,
 }
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 48] = [
+    pub const ALL: [Rule; 49] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -228,6 +232,7 @@ impl Rule {
         Rule::WindowClosesAtEdge,
         Rule::EndWaitsForChildEntries,
         Rule::MoveChecksLiveName,
+        Rule::ReportSettlesStart,
     ];
 }
 

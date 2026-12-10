@@ -29,9 +29,11 @@ use vapor_kernel::effects::{
     judge,
 };
 use vapor_kernel::ids::{ChildRef, EffectKey, MissionId};
-use vapor_kernel::mailbox::{Admission, Arrival, Control, DecisionEvent, Issuer, Occurrence};
+use vapor_kernel::mailbox::{
+    Admission, Arrival, Control, DecisionEvent, EntryState, Issuer, Lane, Occurrence,
+};
 use vapor_kernel::step::{Committed, Prepared, RecordOnly, commit, prepare};
-use vapor_kernel::tables::{ChildKind, ChildStatus, Status, Tables};
+use vapor_kernel::tables::{ChildKind, ChildStatus, LogKind, Status, Tables};
 use vapor_kernel::txs::{self, Reconciled, Report};
 pub use vapor_kernel::{Config, Now, Rule};
 
@@ -445,6 +447,9 @@ struct Sim {
     reached: BTreeMap<&'static str, usize>,
     /// Decisions the person answered, by the person's own route.
     person_answers: BTreeSet<vapor_kernel::ids::DecisionId>,
+    /// Sessions moved while an earlier event of theirs was not yet routed or not yet
+    /// stepped by their parent: the stated limit a move has today.
+    overtaken: BTreeSet<ChildRef>,
 }
 
 /// Runs one seed for `ops` scheduler actions, then brings everything to rest and
@@ -536,6 +541,7 @@ impl Sim {
             violation: None,
             reached: BTreeMap::new(),
             person_answers: BTreeSet::new(),
+            overtaken: BTreeSet::new(),
         };
         sim.checks.observe_timers(&sim.store.t, sim.now);
         let missions: Vec<Value> = sim
@@ -1026,10 +1032,45 @@ impl Sim {
             Tx::Route,
             json!({"model": "MissionActorMove", "action": "Route"}),
             |s| {
+                let from = usize::try_from(s.store.t.cursor).unwrap_or(usize::MAX);
                 let n = txs::route(&mut s.store.t, &s.config);
+                s.every_report_delivered(from);
                 ((), json!({ "routed": n }))
             },
         );
+    }
+
+    /// Every `needs_you` report routed to a mission that is not ended becomes an
+    /// entry of its own, keyed by its log sequence: a second report in one generation
+    /// is never taken for the first.
+    fn every_report_delivered(&mut self, from: usize) {
+        let t = &self.store.t;
+        let to = usize::try_from(t.cursor).unwrap_or(usize::MAX);
+        for event in t.log.iter().take(to).skip(from) {
+            if !matches!(event.kind, LogKind::NeedsYou { .. }) {
+                continue;
+            }
+            let Some(stay) = event
+                .session
+                .as_ref()
+                .and_then(|c| t.stay_at(c, event.seq))
+                .filter(|s| !s.mission.is_root())
+            else {
+                continue;
+            };
+            let open = t
+                .missions
+                .get(&stay.mission)
+                .is_some_and(|r| r.status != Status::Ended);
+            let overflowed = t.mailbox.values().any(|e| {
+                e.mission == stay.mission && matches!(e.occurrence, Occurrence::Overflow { .. })
+            });
+            if open && !overflowed && !t.mailbox.values().any(|e| e.log_seq == Some(event.seq)) {
+                let detail = format!("report {} for {} became no entry", event.seq, stay.mission);
+                self.fail("EveryReportDelivered", detail);
+                return;
+            }
+        }
     }
 
     // ---- steps -------------------------------------------------------------------------
@@ -1039,6 +1080,18 @@ impl Sim {
             return false;
         };
         let read = ReadSet::of(&self.store.t, m, p.input()).with_now(self.now);
+        // A control entry is stepped before any normal one.
+        let stepped = self.store.t.mailbox.get(&read.entry_seq());
+        if stepped.is_some_and(|e| e.occurrence.lane() != Lane::Control)
+            && let Some(control) = self.store.t.mailbox.values().find(|e| {
+                &e.mission == m
+                    && e.state == EntryState::Pending
+                    && e.occurrence.lane() == Lane::Control
+            })
+        {
+            let detail = format!("{m} stepped a normal entry while {} waits", control.key);
+            self.fail("ControlLaneFirst", detail);
+        }
         if let Some(ghost) = self.ghosts.remove(m)
             && ghost.entry == read.entry_seq()
             && ghost.revision == read.revision()
@@ -1877,12 +1930,48 @@ impl Sim {
         let event = json!({"model": "MissionActorMove", "action": "Move", "session": child.as_str(),
             "from": from.as_str(), "to": to.as_str()});
         self.tx(Tx::Move, event, |s| {
+            let t = &s.store.t;
+            let parent = t
+                .parent_of(&child)
+                .map(|r| (r.mission.clone(), r.name.clone()));
+            let unrouted = t
+                .log
+                .iter()
+                .skip(usize::try_from(t.cursor).unwrap_or(usize::MAX))
+                .any(|e| e.session.as_ref() == Some(&child));
+            let unstepped = parent.as_ref().is_some_and(|(pm, pn)| {
+                t.mailbox.values().any(|e| {
+                    &e.mission == pm
+                        && matches!(e.state, EntryState::Pending | EntryState::Held)
+                        && matches!(&e.occurrence, Occurrence::Child { name, .. } if name == pn)
+                })
+            });
+            let joins = |t: &Tables| {
+                t.mailbox
+                    .values()
+                    .filter(|e| matches!(e.occurrence, Occurrence::Moved { .. }))
+                    .count()
+            };
+            let joins_before = joins(t);
             let out = txs::move_child(&mut s.store.t, &child, &from, &to, s.now, &s.config);
             if out.is_ok() {
-                s.reached
-                    .entry("moved")
-                    .and_modify(|n| *n += 1)
-                    .or_insert(1);
+                s.reach("moved");
+                if parent.as_ref().is_none_or(|(pm, _)| *pm != from) {
+                    s.fail(
+                        "MoveFromNamedParent",
+                        format!("{child} moved from {from}, which was not its parent"),
+                    );
+                }
+                if joins(&s.store.t) != joins_before {
+                    s.fail(
+                        "MoveWritesNoEntry",
+                        format!("the move of {child} wrote child.left or child.joined itself"),
+                    );
+                }
+                if unrouted || unstepped {
+                    s.reach("move_overtook_events");
+                    s.overtaken.insert(child.clone());
+                }
             }
             ((), json!({"out": format!("{out:?}")}))
         });

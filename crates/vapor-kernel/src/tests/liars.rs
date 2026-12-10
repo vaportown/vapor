@@ -1,8 +1,10 @@
 //! Scenarios for the rules the simulation turns off as named liars: each write that
 //! raises a revision a step reads, the commit's entry count, the lost hand-over's
-//! clock, the restart window's edge, the end waiting for child entries, and a move
-//! into a live name of a lower generation. Each returns an error when the behaviour
-//! it names is missing.
+//! clock, the restart window's edge, the end waiting for child entries, a move into
+//! a live name of a lower generation, and a session's report settling its start; and
+//! for the behaviour the simulation found: the end closing an exited child's waiting
+//! entries, and an outcome question opened after the end. Each returns an error when
+//! the behaviour it names is missing.
 
 use serde_json::json;
 
@@ -12,12 +14,13 @@ use super::{
     AT, Check, NOW, NoScript, Script, decision, ensure, last_key, mid, name, rule, run,
     start_intent, world, writing,
 };
-use crate::effects::{Intent, Restart, Settle};
+use crate::decisions::{DecisionState, Stage};
+use crate::effects::{EffectState, Intent, Reason, Restart, Settle};
 use crate::ids::{ChildRef, MissionId};
 use crate::mailbox::{Arrival, ChildChange, EntryState, Occurrence};
 use crate::step::{Committed, Prepared, RecordOnly, StepInput, commit, prepare};
 use crate::tables::{ChildStatus, Status, Tables};
-use crate::txs::{self, MoveRefused, Reconciled};
+use crate::txs::{self, MoveRefused, Reconciled, Report};
 use crate::{Config, Now};
 
 type Scenario = fn(&Config) -> Check;
@@ -49,8 +52,10 @@ scenarios!(
     the_restart_window_holds_exactly_three_and_closes_at_its_edge,
     the_lost_handover_counts_awake_time_from_when_it_was_set,
     a_move_refuses_a_live_name_of_a_lower_generation,
-    the_handover_takes_an_exited_childs_waiting_entries,
+    the_end_closes_an_exited_childs_waiting_entries,
     an_ephemeral_end_waits_for_child_entries,
+    the_sessions_report_is_its_starts_result,
+    an_outcome_question_after_the_end_offers_no_retry,
 );
 
 /// A message step that changes no child row (it starts a new child, `other`), so
@@ -381,8 +386,10 @@ fn no_child_entry_dropped(t: &Tables) -> Check {
 }
 
 /// Found by the kernel simulation: at the hand-over, a child that had exited but
-/// still had an entry waiting stayed behind, and the end dropped its entry.
-fn the_handover_takes_an_exited_childs_waiting_entries(config: &Config) -> Check {
+/// still had an entry waiting stayed behind, and the end dropped its entry. The end
+/// closes such an entry as done, reason ended, and root (which never steps) is not
+/// given it.
+fn the_end_closes_an_exited_childs_waiting_entries(config: &Config) -> Check {
     let mut t = world(true, config);
     let m = mid(1);
     launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
@@ -425,13 +432,21 @@ fn the_handover_takes_an_exited_childs_waiting_entries(config: &Config) -> Check
         "ended at the hand-over",
     )?;
     no_child_entry_dropped(&t)?;
+    let about_fix = |e: &crate::mailbox::Entry| matches!(&e.occurrence, Occurrence::Child { name: n, .. } if *n == name("fix"));
     ensure(
         t.mailbox.values().any(|e| {
-            e.mission.is_root()
-                && e.state == EntryState::Pending
-                && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if *n == name("fix"))
+            e.mission == m
+                && about_fix(e)
+                && e.state == EntryState::Done
+                && e.reason.as_deref() == Some("ended")
         }),
-        "the exited child's waiting entry went to root",
+        "the exited child's waiting entry is closed as done, reason ended",
+    )?;
+    ensure(
+        !t.mailbox
+            .values()
+            .any(|e| e.mission.is_root() && about_fix(e)),
+        "root is not given the exited child's entry",
     )
 }
 
@@ -471,4 +486,77 @@ fn an_ephemeral_end_waits_for_child_entries(config: &Config) -> Check {
         "it ends once the entry is consumed",
     )?;
     no_child_entry_dropped(&t)
+}
+
+/// A session's own report is its start's result: once the step that consumes the
+/// report commits, the start is no longer in flight, whatever the executor has
+/// written so far, and the executor's later answer finds the result written.
+fn the_sessions_report_is_its_starts_result(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    act(
+        &mut t,
+        &m,
+        vec![rule(start_intent("fix", writing("w1"), Restart::Transient))],
+        config,
+    );
+    let key = last_key(&t, &m);
+    let s = ChildRef::minted_session(&m, key);
+    txs::start(&mut t, &m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
+    txs::dispatched(&mut t, &m, key, &s, 1, config);
+    txs::report(&mut t, &s, 1, Report::Started, NOW, config).map_err(|e| format!("{e:?}"))?;
+    txs::route(&mut t, config);
+    run(&mut t, &m, &NoScript, config);
+    ensure(
+        t.effects.get(&(m.clone(), key)).map(|fx| fx.state) == Some(EffectState::Ok),
+        "the step that consumed the session's report wrote its start ok",
+    )?;
+    ensure(
+        txs::settle(&mut t, &m, key, Settle::Ok(json!({})), NOW, config).is_err(),
+        "the executor's later answer finds the result written",
+    )
+}
+
+/// An outcome question opened after its mission ended is the person's and a record
+/// only: nothing can start again for an ended mission, so it offers no retry.
+fn an_outcome_question_after_the_end_offers_no_retry(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    let (_, s) = launch(&mut t, &m, "fix", writing("w1"), Restart::Temporary, config)?;
+    act(&mut t, &m, vec![rule(prompt_to(&s, "go on"))], config);
+    let key = last_key(&t, &m);
+    txs::start(&mut t, &m, key, NOW, config).map_err(|e| format!("{e:?}"))?;
+    end_by_person(&mut t, &m, config);
+    let due = t
+        .timers
+        .get(&(m.clone(), crate::step::TIMER_HANDOVER.to_owned()))
+        .map_or(0, |t| t.due);
+    txs::fire_timers(&mut t, Now::at(due), config);
+    run(&mut t, &m, &NoScript, config);
+    ensure(
+        t.missions.get(&m).map(|r| r.status) == Some(Status::Ended),
+        "the mission ended",
+    )?;
+    txs::settle(
+        &mut t,
+        &m,
+        key,
+        Settle::Unknown(Reason::Unclear),
+        NOW,
+        config,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let d = t
+        .decisions
+        .get(&decision(&t, &key.address(&m)))
+        .cloned()
+        .ok_or("no outcome question")?;
+    ensure(
+        d.state == DecisionState::Open && d.stage == Stage::Person,
+        "the question is open, with the person",
+    )?;
+    ensure(
+        !d.choices.iter().any(|c| c.id == "retry"),
+        "it offers no retry",
+    )
 }

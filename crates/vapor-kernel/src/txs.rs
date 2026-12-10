@@ -405,8 +405,17 @@ pub fn settle(
     }
     if state == EffectState::Unknown {
         let about = key.address(mission);
-        let ask =
+        let mut ask =
             Ask::uncertain_outcome(about.clone(), command.repeat_safe(), now.calendar, config);
+        // Asked after its mission ended, the question is the person's and a record
+        // only: nothing can be started again for an ended mission.
+        if tables
+            .missions
+            .get(mission)
+            .is_none_or(|r| r.status == Status::Ended)
+        {
+            ask.choices.retain(|c| c.id != "retry");
+        }
         let (grants, active) = tables.missions.get(mission).map_or_else(
             || (crate::grants::GrantSet::default(), false),
             |r| (r.held.clone(), r.status == Status::Active),

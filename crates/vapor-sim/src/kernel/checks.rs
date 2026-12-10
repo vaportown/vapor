@@ -15,7 +15,7 @@ use vapor_kernel::effects::{
 use vapor_kernel::grants::GrantSet;
 use vapor_kernel::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
 use vapor_kernel::mailbox::{
-    ChildChange, Control, Entry, EntryState, IssuerKind, Occurrence, Source,
+    ChildChange, Control, DecisionEvent, Entry, EntryState, IssuerKind, Occurrence, Source,
 };
 use vapor_kernel::step::{Committed, StepInput};
 use vapor_kernel::tables::{
@@ -26,7 +26,7 @@ use vapor_kernel::{Config, Now};
 use super::{ReqState, Sim, Store, Tx, World};
 
 /// Every invariant a run can report, by name.
-pub const INVARIANTS: [&str; 33] = [
+pub const INVARIANTS: [&str; 41] = [
     "RevisionMonotonic",
     "OneParent",
     "ChildIdAlways",
@@ -60,6 +60,14 @@ pub const INVARIANTS: [&str; 33] = [
     "RePrepareBound",
     "KeyStable",
     "EffectsSettled",
+    "RootHoldsOnlyHanded",
+    "UnansweredStagePasses",
+    "ControlLaneFirst",
+    "EveryReportDelivered",
+    "MoveWritesNoEntry",
+    "MoveFromNamedParent",
+    "EphemeralEndsAtRest",
+    "ExitReflected",
 ];
 
 type Found = Result<(), (&'static str, String)>;
@@ -202,6 +210,10 @@ pub(crate) struct Seen {
     generations: BTreeMap<(MissionId, ChildName), u32>,
     /// Each timer by mission, key, and due time: the clock readings when it was set.
     timers: BTreeMap<(MissionId, String, u64), Now>,
+    /// Decisions seen open while the mission they concern had not ended.
+    open_before_end: BTreeSet<DecisionId>,
+    /// Root's rows seen `handed`, by name.
+    handed: BTreeSet<ChildName>,
 }
 
 impl Seen {
@@ -381,22 +393,16 @@ pub(crate) fn after_tx(sim: &mut Sim, tx: Tx, before: &Snapshot, after: &Snapsho
     Ok(())
 }
 
-/// At most one start of a name is in flight. A start whose session has reported
-/// (started or exited) has landed, whether or not the executor has written its
-/// result yet: the doc's wording, "in flight", is read that way here.
+/// At most one start of a name is in flight: planned, or started and not yet
+/// reported by its session (the step that consumes the session's report writes the
+/// start's result).
 fn starts_in_flight(sim: &Sim) -> Found {
     let mut in_flight: BTreeMap<(&MissionId, &ChildName), usize> = BTreeMap::new();
     for fx in sim.store.t.effects.values() {
         let Intent::SessionStart { child, .. } = &fx.intent else {
             continue;
         };
-        let landed = fx.state == EffectState::Started
-            && sim
-                .world
-                .procs
-                .get(&ChildRef::minted_session(&fx.mission, fx.key))
-                .is_some_and(|p| p.started_reported || p.exit_reported);
-        if matches!(fx.state, EffectState::Planned | EffectState::Started) && !landed {
+        if matches!(fx.state, EffectState::Planned | EffectState::Started) {
             *in_flight.entry((&fx.mission, &child.name)).or_default() += 1;
         }
     }
@@ -501,18 +507,33 @@ fn tables(t: &Tables, seen: &mut Seen) -> Found {
             continue;
         }
         *open.entry(d.request.as_str()).or_default() += 1;
-        // An outcome question can open after the end, for an effect the ended
-        // mission started before it; the kernel keeps it open for the person.
-        if !d.concerns.is_root()
-            && d.kind != DecisionKind::UncertainOutcome
-            && t.missions
-                .get(&d.concerns)
-                .is_some_and(|r| r.status == Status::Ended)
-        {
-            return bad(
-                "WithdrawnNeverApplies",
-                format!("{} open after the end", d.request),
-            );
+        let ended = t
+            .missions
+            .get(&d.concerns)
+            .is_some_and(|r| r.status == Status::Ended);
+        if !ended {
+            seen.open_before_end.insert(d.id.clone());
+        } else if !d.concerns.is_root() {
+            // The one exemption: an outcome question opened after its mission ended
+            // (an effect it started is observed later). It is the person's and a
+            // record only, so it offers no retry.
+            let after_end =
+                d.kind == DecisionKind::UncertainOutcome && !seen.open_before_end.contains(&d.id);
+            if !after_end {
+                return bad(
+                    "WithdrawnNeverApplies",
+                    format!("{} open after the end", d.request),
+                );
+            }
+            if d.stage != Stage::Person || d.choices.iter().any(|c| c.id == "retry") {
+                return bad(
+                    "WithdrawnNeverApplies",
+                    format!(
+                        "{} opened after the end is not the person's record",
+                        d.request
+                    ),
+                );
+            }
         }
         let status = t.missions.get(&d.mission).map(|r| r.status);
         if d.stage != Stage::Person && d.stage != Stage::Deadline && status != Some(Status::Active)
@@ -542,6 +563,31 @@ fn tables(t: &Tables, seen: &mut Seen) -> Found {
         return bad(
             "NoLostEntry",
             format!("{} waits in ended {}", e.key, e.mission),
+        );
+    }
+    // Root never steps: the only entries about children it holds are those of the
+    // children handed to it (which wait for the person), never an exited child's.
+    for r in t.children.values() {
+        if r.mission.is_root() && r.status == ChildStatus::Handed {
+            seen.handed.insert(r.name.clone());
+        }
+    }
+    // A handed entry keeps its child's name; its key names the mission it came from.
+    let handed_here = |e: &Entry, name: &ChildName| {
+        e.key
+            .strip_prefix("handed/")
+            .and_then(|rest| rest.split_once('/'))
+            .and_then(|(from, _)| MissionId::parse(from).ok())
+            .is_some_and(|from| seen.handed.contains(&ChildName::handed(&from, name)))
+    };
+    if let Some(e) = t.mailbox.values().find(|e| {
+        e.mission.is_root()
+            && matches!(e.state, EntryState::Pending | EntryState::Held)
+            && matches!(&e.occurrence, Occurrence::Child { name, .. } if !handed_here(e, name))
+    }) {
+        return bad(
+            "RootHoldsOnlyHanded",
+            format!("root holds {} about a child it was not handed", e.key),
         );
     }
     Ok(())
@@ -969,6 +1015,20 @@ pub(crate) fn after_commit(
         return Ok(());
     };
     let t = &sim.store.t;
+    // A Decision the handlers were asked and did not answer passes to the person.
+    if let Some(Occurrence::Decision {
+        id,
+        event: DecisionEvent::Asked,
+    }) = at_prepare.entry.as_ref().map(|e| &e.occurrence)
+        && let Some(d) = t.decisions.get(id)
+        && d.state == DecisionState::Open
+        && d.stage != Stage::Person
+    {
+        return bad(
+            "UnansweredStagePasses",
+            format!("{id} stays at {:?} after its handlers were asked", d.stage),
+        );
+    }
     let claim = at_prepare.record.as_ref().map_or(1, |r| r.claim);
     let effects: Vec<&EffectRow> = t
         .steps
@@ -1087,6 +1147,69 @@ pub(crate) fn at_rest(sim: &Sim) -> Found {
             && !failed_outside(row)
         {
             return bad("FailedIsFinal", format!("{address} ran and is failed"));
+        }
+    }
+    for r in t.missions.values() {
+        if r.id.is_root() || r.kept || r.status != Status::Active {
+            continue;
+        }
+        let m = &r.id;
+        let rows: Vec<&ChildRow> = t.children.values().filter(|c| &c.mission == m).collect();
+        let supervision_open = t.decisions.values().any(|d| {
+            d.state == DecisionState::Open
+                && d.kind == DecisionKind::Supervision
+                && (&d.concerns == m || &d.mission == m)
+        });
+        let waiting = t
+            .mailbox
+            .values()
+            .any(|e| &e.mission == m && matches!(e.state, EntryState::Pending | EntryState::Held));
+        let starting = t.effects.values().any(|fx| {
+            &fx.mission == m
+                && fx.command.start_bearing()
+                && matches!(fx.state, EffectState::Planned | EffectState::Started)
+        });
+        if !rows.is_empty()
+            && rows.iter().all(|c| !c.status.live())
+            && !supervision_open
+            && !waiting
+            && !starting
+        {
+            return bad(
+                "EphemeralEndsAtRest",
+                format!("{m} is not kept, has nothing left, and has not ended"),
+            );
+        }
+    }
+    // A live row of a session that exited and said so is the stated limit of a move
+    // today, and nothing else: the move overtook an event of the child.
+    for row in t.children.values() {
+        // A move takes only a running or paused child.
+        if row.mission.is_root()
+            || !matches!(row.status, ChildStatus::Running | ChildStatus::Paused)
+            || row.kind != ChildKind::Session
+        {
+            continue;
+        }
+        let exited = sim
+            .world
+            .procs
+            .get(&row.child)
+            .is_some_and(|p| !p.alive && p.exit_reported && p.generation == row.generation);
+        // A paused mission steps no normal entry: its exit entry still waits.
+        let waits = t.mailbox.values().any(|e| {
+            e.mission == row.mission
+                && matches!(e.state, EntryState::Pending | EntryState::Held)
+                && matches!(&e.occurrence, Occurrence::Child { name, .. } if *name == row.name)
+        });
+        if exited && !waits && !sim.overtaken.contains(&row.child) {
+            return bad(
+                "ExitReflected",
+                format!(
+                    "{}/{} is {:?} for a session that exited",
+                    row.mission, row.name, row.status
+                ),
+            );
         }
     }
     let _ = Outcome::Failed;

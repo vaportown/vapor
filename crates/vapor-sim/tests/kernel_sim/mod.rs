@@ -54,6 +54,45 @@ const LIARS: [(Rule, u64, bool, &str); 14] = [
     (Rule::MoveChecksLiveName, 801, false, "ExitAccounted"),
 ];
 
+/// Liars pinned in the wide run only, so the timed run stays as it is: the review's
+/// further rules, each with the seed that catches it, the same way.
+const WIDE_LIARS: [(Rule, u64, bool, &str); 9] = [
+    (Rule::RestartLimit, 539, false, "RestartBound"),
+    (Rule::LostNeedsObservation, 650, true, "ExitAccounted"),
+    (Rule::EphemeralEnds, 4, true, "EphemeralEndsAtRest"),
+    (Rule::StagesPass, 0, false, "UnansweredStagePasses"),
+    (Rule::ControlFirst, 0, false, "ControlLaneFirst"),
+    (
+        Rule::RepeatableKeysBySequence,
+        0,
+        false,
+        "EveryReportDelivered",
+    ),
+    (Rule::LeftByRouter, 0, false, "MoveWritesNoEntry"),
+    (Rule::MoveNamesParent, 20, false, "MoveFromNamedParent"),
+    (Rule::ReportSettlesStart, 212, false, "OneStartInFlight"),
+];
+
+/// Runs one pinned liar and checks that its invariant names the failure.
+fn caught_by(rule: Rule, seed: u64, crash: bool, invariant: &str) -> Result<(), String> {
+    if !INVARIANTS.contains(&invariant) {
+        return Err(format!("{invariant} is not an invariant"));
+    }
+    let crashes = if crash {
+        Crashes::EachPoint { nth: 0 }
+    } else {
+        Crashes::Never
+    };
+    match run(seed, Config::without(rule), crashes).violation {
+        None => Err(format!("{rule:?} turned off: seed {seed:#x} found nothing")),
+        Some(v) if v.invariant != invariant => Err(format!(
+            "{rule:?} turned off: seed {seed:#x} broke {} instead: {}",
+            v.invariant, v.detail
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 fn run(seed: u64, config: Config, crashes: Crashes) -> KernelReport {
     run_kernel_seed(seed, OPS, &KernelFaults::aggressive(), config, crashes)
 }
@@ -91,32 +130,18 @@ fn kernel_same_seed_gives_the_same_trace_byte_for_byte() {
 
 #[test]
 fn kernel_liars_are_each_caught_by_their_invariant() {
-    let mut caught = BTreeMap::new();
     for (rule, seed, crash, invariant) in LIARS {
-        assert!(INVARIANTS.contains(&invariant));
-        let crashes = if crash {
-            Crashes::EachPoint { nth: 0 }
-        } else {
-            Crashes::Never
-        };
-        let report = run(seed, Config::without(rule), crashes);
-        let violation = report
-            .violation
-            .unwrap_or_else(|| panic!("{rule:?} turned off: seed {seed:#x} found nothing"));
-        assert_eq!(
-            violation.invariant, invariant,
-            "{rule:?} turned off: seed {seed:#x} broke {} instead: {}",
-            violation.invariant, violation.detail
-        );
-        caught.insert(rule, invariant);
+        if let Err(e) = caught_by(rule, seed, crash, invariant) {
+            panic!("{e}");
+        }
     }
     let named: BTreeSet<Rule> = NAMED_LIARS.into_iter().collect();
-    let found: BTreeSet<Rule> = caught.keys().copied().collect();
-    assert_eq!(named, found, "every named liar has its seed");
+    let pinned: BTreeSet<Rule> = LIARS.iter().chain(WIDE_LIARS.iter()).map(|l| l.0).collect();
+    assert_eq!(named, pinned, "every named liar has its seed");
 }
 
 /// The rules the simulation must catch when turned off.
-const NAMED_LIARS: [Rule; 14] = [
+const NAMED_LIARS: [Rule; 23] = [
     Rule::ConditionalCommit,
     Rule::RevisionChecked,
     Rule::EntryCountChecked,
@@ -131,6 +156,15 @@ const NAMED_LIARS: [Rule; 14] = [
     Rule::WindowClosesAtEdge,
     Rule::EndWaitsForChildEntries,
     Rule::MoveChecksLiveName,
+    Rule::RestartLimit,
+    Rule::LostNeedsObservation,
+    Rule::EphemeralEnds,
+    Rule::StagesPass,
+    Rule::ControlFirst,
+    Rule::RepeatableKeysBySequence,
+    Rule::LeftByRouter,
+    Rule::MoveNamesParent,
+    Rule::ReportSettlesStart,
 ];
 
 #[test]
@@ -362,7 +396,10 @@ fn kernel_admission_fixes_the_issuer_and_only_the_person_answers_for_the_person(
 /// What the admission seal, a later slice, must close: any crate can make the
 /// admitting code's capability and with it the person's issuer. The simulation does
 /// not do so to forge an entry (its checks compare every answer's path with the
-/// transaction that wrote it), but nothing in the type stops it.
+/// transaction that wrote it), but nothing in the type stops it. When admission is
+/// sealed this test stops compiling: it becomes a compile-fail test that calls the
+/// constructor from outside, and the seal leaves a test path (built by the harness,
+/// usable many times in one process) that the simulation uses on every run.
 #[test]
 fn kernel_admission_is_not_sealed_yet() {
     let forged = Admission::for_admitting_code().person();
@@ -505,17 +542,20 @@ fn kernel_wide_run() {
     if !wide {
         return;
     }
-    // Every rule turned off: the named liars must be caught; the others are reported.
+    // Every named liar at its pinned seed; every other rule turned off is reported.
+    let mut jobs: Vec<Job<Result<(), String>>> = Vec::new();
+    for (rule, seed, crash, invariant) in LIARS.into_iter().chain(WIDE_LIARS) {
+        jobs.push(Box::new(move || caught_by(rule, seed, crash, invariant)));
+    }
+    let failures: Vec<String> = parallel(jobs).into_iter().filter_map(Result::err).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     let mut jobs: Vec<Job<(Rule, Caught)>> = Vec::new();
     for rule in Rule::ALL {
+        if NAMED_LIARS.contains(&rule) {
+            continue;
+        }
         jobs.push(Box::new(move || {
-            // The named liars' pinned seeds lie below 1,000.
-            let seeds = if NAMED_LIARS.contains(&rule) {
-                1_000
-            } else {
-                300
-            };
-            let caught = (0..seeds).find_map(|seed| {
+            let caught = (0..300).find_map(|seed| {
                 [Crashes::Never, Crashes::EachPoint { nth: 0 }]
                     .into_iter()
                     .find_map(|c| run(seed, Config::without(rule), c).violation)
@@ -526,9 +566,6 @@ fn kernel_wide_run() {
     }
     for (rule, caught) in parallel(jobs) {
         println!("kernel simulation, {rule:?} turned off: {caught:?}");
-        if NAMED_LIARS.contains(&rule) {
-            assert!(caught.is_some(), "{rule:?} turned off: no seed failed");
-        }
     }
     validate_traces();
 }

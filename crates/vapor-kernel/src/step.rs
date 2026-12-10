@@ -264,6 +264,8 @@ struct Builtin {
     lost_handover: Option<ChildName>,
     /// The reason of a failed start this entry reports.
     failed_start: Option<String>,
+    /// The start whose session reported: its result is written `ok`.
+    settles_start: Option<EffectKey>,
 }
 
 /// A step computed outside the transaction. Its fields are private, so nothing but
@@ -573,6 +575,17 @@ fn builtins(
                 return b;
             };
             let mut row = before.clone();
+            if let ChildChange::Started { generation } | ChildChange::Exited { generation } = change
+                && *generation == row.generation
+                && config.on(Rule::ReportSettlesStart)
+            {
+                b.settles_start = row.start_fx.filter(|k| {
+                    tables
+                        .effects
+                        .get(&(mission.clone(), *k))
+                        .is_some_and(|fx| fx.state == EffectState::Started)
+                });
+            }
             match change {
                 ChildChange::Started { generation } if *generation == row.generation => {
                     if let Some(child) = entry
@@ -859,6 +872,14 @@ pub fn commit(
     for change in &builtin.rows {
         tables.put_child(change.after.clone());
     }
+    // The session's own report is its start's result.
+    if let Some(key) = builtin.settles_start
+        && let Some(fx) = tables.effects.get_mut(&(mission.clone(), key))
+        && fx.state == EffectState::Started
+    {
+        fx.state = EffectState::Ok;
+        fx.result = Some(serde_json::json!({ "reported": true }));
+    }
     match &builtin.status {
         Some(StatusChange::Pause(reason)) => {
             if let Some(r) = tables.missions.get_mut(&mission) {
@@ -1035,23 +1056,11 @@ pub fn commit(
             end(tables, &mission, outcome, config);
         } else if builtin.handover {
             if config.on(Rule::HandToRootAtTimeout) {
-                // Children that have not exited go to root, and so does an exited
-                // child with entries still waiting, with its entries.
-                let waiting_for = |name: &ChildName| {
-                    tables.mailbox.values().any(|e| {
-                        e.mission == mission
-                            && e.seq != prepared.entry_seq
-                            && matches!(e.state, EntryState::Pending | EntryState::Held)
-                            && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
-                    })
-                };
-                let handed: Vec<ChildRow> = tables
-                    .children
-                    .values()
-                    .filter(|r| r.mission == mission && (r.status.live() || waiting_for(&r.name)))
-                    .cloned()
-                    .collect();
-                hand_to_root(tables, &mission, handed, now, prepared.claim, prepared.step);
+                let live: Vec<ChildRow> = tables.live_children(&mission).cloned().collect();
+                hand_to_root(tables, &mission, live, now, prepared.claim, prepared.step);
+                // What still waits is about children that already exited: the end
+                // closes it as done, reason ended, instead of dropping it.
+                close_exited_childrens_entries(tables, &mission, prepared.entry_seq, prepared.step);
             }
             let outcome = ending_outcome(tables, &mission);
             end(tables, &mission, outcome, config);
@@ -1126,6 +1135,27 @@ fn child_entries_waiting(tables: &Tables, mission: &MissionId, except: u64) -> b
             && e.source == Source::Child
             && matches!(e.state, EntryState::Pending | EntryState::Held)
     })
+}
+
+/// Closes the entries still waiting about `mission`'s children (all of them exited,
+/// once the live ones are handed to root) as done by this step, reason ended.
+fn close_exited_childrens_entries(
+    tables: &mut Tables,
+    mission: &MissionId,
+    except: u64,
+    step: u64,
+) {
+    for e in tables.mailbox.values_mut() {
+        if &e.mission == mission
+            && e.seq != except
+            && e.source == Source::Child
+            && matches!(e.state, EntryState::Pending | EntryState::Held)
+        {
+            e.state = EntryState::Done;
+            e.step = Some(step);
+            e.reason = Some("ended".to_owned());
+        }
+    }
 }
 
 /// Whether every child row `mission` ever had (none counts) came from a start that
@@ -1840,7 +1870,6 @@ fn hand_to_root(
             from_seq: next_seq,
         });
         let request = format!("{}#handed@{mission}:{claim}:{step}", row.child);
-        let live = row.status.live();
         let d = Decision::open(
             &request,
             0,
@@ -1856,9 +1885,7 @@ fn hand_to_root(
             &crate::grants::GrantSet::default(),
             false,
         );
-        if live {
-            tables.decisions.insert(d.id.clone(), d);
-        }
+        tables.decisions.insert(d.id.clone(), d);
         let waiting: Vec<u64> = tables
             .mailbox
             .values()
@@ -1880,11 +1907,7 @@ fn hand_to_root(
         tables.put_child(ChildRow {
             mission: root.clone(),
             name,
-            status: if live {
-                ChildStatus::Handed
-            } else {
-                row.status
-            },
+            status: ChildStatus::Handed,
             ..row
         });
     }

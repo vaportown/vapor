@@ -6,8 +6,9 @@ Trace checks for the mission actor kernel, against the five mission models
 `validate_trace.py` hands a trace here when its first line is the header
 `{"trace": "mission-actor", ...}` that `vapor-sim`'s kernel simulation writes.
 Every later line is one transaction (or a crash, a restart, or time passing) with
-the rows it changed. The checks restate, action by action, the models' guards and
-safety invariants over what the trace shows:
+the rows it changed. The checks restate in Python, action by action, the models'
+guards and safety invariants over what the trace shows; TLC does not run on the
+traces, so "checked against the models" means against this restatement:
 
   - Continuity: each line's `from` values are the state the trace left.
   - NoStaleWriteBack: a stale commit writes nothing; a commit writes only
