@@ -701,6 +701,7 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
 // spec[ref trigger.external.no-authority]
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs in a copy of this binary laid out as installed (see long_run)"]
 async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() {
     /// Arguments that would open the sandbox were they read as its options.
     const WIDEN: [&str; 6] = [
