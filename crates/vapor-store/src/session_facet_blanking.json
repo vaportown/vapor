@@ -365,6 +365,20 @@
       }
     },
     {
+      "name": "short hex digest",
+      "bag": {
+        "session-art": {
+          "icon_sha256": "abc123",
+          "fallback_glyph": "󰚩"
+        }
+      },
+      "sent": {
+        "session-art": {
+          "fallback_glyph": "󰚩"
+        }
+      }
+    },
+    {
       "bag": {
         "session-art": "CANARY-7f3e"
       },

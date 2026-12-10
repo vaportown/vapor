@@ -302,3 +302,104 @@ fn origin_keeps_its_values_against_its_blank_sent_back() {
         );
     }
 }
+
+fn landing(phase: &str) -> Value {
+    json!({
+        "repo": "acme/ledger-app", "pr": 42, "url": "https://example.test/acme/ledger-app/pull/42",
+        "phase": phase, "checks_passed": 5, "checks_total": 5, "detail": "draft", "merge": true,
+    })
+}
+
+#[test]
+fn stale_landing_from_another_device_keeps_the_origin_text() {
+    for rows_on in [false, true] {
+        let origin = VaporStore::open_in_memory("mac-a").unwrap();
+        let other = VaporStore::open_in_memory("mac-b").unwrap();
+        if rows_on {
+            origin.session_facets_dry_run().unwrap();
+            other.session_facets_dry_run().unwrap();
+        }
+        origin
+            .upsert_task(&task(
+                "t",
+                "mac-a",
+                json!({"vapor.landing": landing("checking")}),
+            ))
+            .unwrap();
+        let mut seq = 0;
+        other
+            .apply_remote_changes(&drain(&origin, &mut seq), NOW)
+            .unwrap();
+        // The origin moves on; the other device has not pulled that yet.
+        origin
+            .upsert_task(&task(
+                "t",
+                "mac-a",
+                json!({"vapor.landing": landing("merged")}),
+            ))
+            .unwrap();
+        // The other device writes its copy of the bag for another reason.
+        let mut copy = other.get_task("t").unwrap().unwrap();
+        copy.facets.insert("vapor.lost".into(), json!({"at": 1}));
+        other.upsert_task(&copy).unwrap();
+        let theirs: Vec<SyncChange> = drain(&other, &mut seq)
+            .into_iter()
+            .filter(|change| change.table == "core_tasks")
+            .collect();
+        // Newer than anything the origin wrote.
+        origin
+            .apply_remote_changes(&sent_again(&theirs, &mut seq), NOW)
+            .unwrap();
+        let kept = &origin.get_task("t").unwrap().unwrap().facets["vapor.landing"];
+        for key in ["repo", "url", "detail"] {
+            assert_eq!(
+                kept[key],
+                landing("merged")[key],
+                "rows on: {rows_on}, {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
+    let path =
+        std::env::temp_dir().join(format!("vapor-sent-form-{}-{}.db", std::process::id(), NOW));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = VaporStore::open(&path, "mac-a").unwrap();
+        db.upsert_task(&task("t", "mac-a", marked_bag())).unwrap();
+        // What an older build left: readable queued copies, and no record of the rewrite.
+        let readable = serde_json::to_string(&task("t", "mac-a", marked_bag())).unwrap();
+        let row = json!({"value": {"text": MARK}}).to_string();
+        meta_sql(&db, "UPDATE _vapor_outbox SET envelope_json=?1", &readable);
+        meta_sql(&db, "UPDATE core_tasks SET envelope_json=?1", &readable);
+        meta_sql(
+            &db,
+            "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,changed_cols_json,envelope_json)
+             VALUES('core','core_record_facets','[\"session\",\"t\",\"old/notes\"]','upsert','1',
+             '[\"value\"]',?1)",
+            &row,
+        );
+        meta_sql(
+            &db,
+            "DELETE FROM _vapor_meta WHERE key=?1",
+            "sync.sent_form",
+        );
+        assert!(queued(&db).contains(MARK));
+    }
+    let db = VaporStore::open(&path, "mac-a").unwrap();
+    assert!(!queued(&db).contains(MARK));
+    assert_eq!(db.outbox_len().unwrap(), 2);
+    assert_eq!(
+        serde_json::to_value(db.get_task("t").unwrap().unwrap().facets).unwrap(),
+        marked_bag()
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn meta_sql(db: &VaporStore, sql: &str, value: &str) {
+    let guard = db.inner.lock().unwrap();
+    guard.conn.execute(sql, &[value.into()]).unwrap();
+}

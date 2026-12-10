@@ -147,6 +147,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("notifications.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     facets::restore_older_client_records(conn)?;
+    rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
     search_source::repair(conn);
     Ok(fts5_enabled)
@@ -2098,6 +2099,85 @@ const OWN_FIELDS: &[&str] = &[
     "title_pinned",
 ];
 
+/// The version of the sent form whose rewrite of queued bytes has run on this store.
+const SENT_FORM_VERSION: &str = "1";
+
+/// Rewrites, once per sent form, the queued bytes an older build wrote readable: session
+/// record and session facet row envelopes in the outbox, and the queued copy of each
+/// session record, so no readable copy waits on disk to be sent. Send time blanks them
+/// in any case. Stored records and rows are not touched.
+fn rewrite_queued_sent_forms(conn: &SqliteConn) -> Result<(), String> {
+    let done = conn
+        .query(
+            "SELECT value FROM _vapor_meta WHERE key='sync.sent_form'",
+            &[],
+        )?
+        .first()
+        .is_some_and(|row| row.get_string(0) == SENT_FORM_VERSION);
+    if done {
+        return Ok(());
+    }
+    conn.with_tx(|conn| {
+        conn.execute(
+            "UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1",
+            &[],
+        )?;
+        let result = (|| -> Result<(), String> {
+            for row in conn.query(
+                "SELECT local_seq, table_name, pk, envelope_json FROM _vapor_outbox
+                 WHERE namespace='core' AND table_name IN ('core_tasks','core_record_facets')",
+                &[],
+            )? {
+                let Ok(mut envelope) = row.json::<Value>(3) else {
+                    continue;
+                };
+                let before = envelope.clone();
+                blank_sent_envelope(
+                    "core",
+                    &row.get_string(1),
+                    &row.get_string(2),
+                    &mut envelope,
+                );
+                if envelope != before {
+                    conn.execute(
+                        "UPDATE _vapor_outbox SET envelope_json=?2 WHERE local_seq=?1",
+                        &[
+                            SqlVal::from(row.get_i64(0)),
+                            SqlVal::from(envelope.to_string()),
+                        ],
+                    )?;
+                }
+            }
+            for row in conn.query("SELECT id, envelope_json FROM core_tasks", &[])? {
+                let Ok(mut envelope) = row.json::<Value>(1) else {
+                    continue;
+                };
+                let before = envelope.clone();
+                blank_task_envelope(&mut envelope);
+                if envelope != before {
+                    conn.execute(
+                        "UPDATE core_tasks SET envelope_json=?2 WHERE id=?1",
+                        &[
+                            SqlVal::from(row.get_string(0)),
+                            SqlVal::from(envelope.to_string()),
+                        ],
+                    )?;
+                }
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('sync.sent_form',?1)",
+                &[SqlVal::from(SENT_FORM_VERSION)],
+            )?;
+            Ok(())
+        })();
+        let _ = conn.execute(
+            "UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1",
+            &[],
+        );
+        result
+    })
+}
+
 /// The bag an own record takes from `incoming`: each namespace as it arrives, except one
 /// whose incoming value is the sent blank of this host's differing value, which keeps
 /// this host's value. A namespace the incoming bag lacks is removed.
@@ -2116,10 +2196,30 @@ fn keep_own_facets(local: Option<&Value>, incoming: Option<&Value>) -> Option<Va
             blank_session_facet(namespace, &mut sent);
             if sent == *value {
                 *value = own.clone();
+            } else if namespace == scrub::LANDING_NAMESPACE {
+                keep_own_landing_text(own, value);
             }
         }
     }
     Some(Value::Object(bag))
+}
+
+/// A landing for the same pull request never takes a blank repository, URL, or detail
+/// over this host's value, whatever its stamp.
+fn keep_own_landing_text(own: &Value, incoming: &mut Value) {
+    let (Some(own), Some(fields)) = (own.as_object(), incoming.as_object_mut()) else {
+        return;
+    };
+    if own.get("pr").is_none() || own.get("pr") != fields.get("pr") {
+        return;
+    }
+    for key in scrub::UNSENT_LANDING_FIELDS {
+        if fields.get(*key).is_some_and(|value| value == "")
+            && let Some(text) = own.get(*key)
+        {
+            fields.insert((*key).to_owned(), text.clone());
+        }
+    }
 }
 
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
@@ -3680,7 +3780,10 @@ mod tests {
         assert!(env_str.contains("[REDACTED]"));
         assert!(!env_str.contains("/Users/dev/"));
         assert_eq!(last.envelope["cwd"], "");
-        assert_eq!(last.envelope["facets"]["vapor.mission"]["dir"], "~/src/vapor");
+        assert_eq!(
+            last.envelope["facets"]["vapor.mission"]["dir"],
+            "~/src/vapor"
+        );
         assert_eq!(
             store.get_task("task-000").unwrap().unwrap().cwd,
             "/Users/dev/src/vapor"
