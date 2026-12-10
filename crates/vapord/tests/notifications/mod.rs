@@ -489,3 +489,90 @@ async fn built_in_triggers_cannot_be_edited_renamed_or_removed() {
         200
     );
 }
+
+#[tokio::test]
+async fn archive_and_actionable_question_admission_have_one_order() {
+    let rex = std::sync::Arc::new(crate::MockRexClient::new());
+    let state = DaemonState::new(Default::default(), None, None).with_rex_client(rex.clone());
+    let session = SessionId("archive-admission".into());
+    let task = state
+        .adopt_session(AdoptSessionRequest {
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: session.clone(),
+            account_id: AccountId("claude:fixture".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work".into(),
+            rex_session: Some("rex".into()),
+            rex_block: Some("block".into()),
+            native_session_id: None,
+        })
+        .await
+        .unwrap();
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: session,
+        activity: vapor_proto::SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let task = state.get_task(&task.id).unwrap();
+    let addr = serve(state.clone()).await;
+    let path = format!("/v1/tasks/{}/archive", task.id);
+    let selection = json!({"action": "archive", "host_id": task.host_id, "session_id": task.session_id, "pid":task.pid,
+        "created_at_secs": task.created_at_secs, "updated_at_secs":task.updated_at_secs,
+        "rex_session":task.rex_session, "rex_window":task.rex_window, "rex_block":task.rex_block});
+    let ask = |key: &str, kind: &str| {
+        post_as(
+            addr,
+            TOKEN,
+            "/v2/notifications",
+            json!({"request_id":key, "session":task.id, "title":"fixture", "kind":kind}),
+        )
+    };
+    let (status, question) = ask("before", "needs_you").await;
+    assert_eq!(status, 200, "{question}");
+    assert_eq!(post_as(addr, TOKEN, &path, selection.clone()).await.0, 409);
+    let record = question["notification"]["id"].as_str().unwrap();
+    let (status, resolved) = post_as(
+        addr,
+        TOKEN,
+        &format!("/v2/notifications/{record}/answer"),
+        json!({"request_id":"answer-fixture", "action":"reply", "text":"done"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{resolved}");
+    assert_eq!(ask("report", "report").await.0, 200);
+
+    let (started, begun) = tokio::sync::oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    {
+        let mut mock = rex.inner.lock().unwrap();
+        mock.block_pid = task.pid;
+        mock.live_blocks = Some(vec!["block".into()]);
+        mock.close_receipt = Some((started, finish));
+    }
+    let (live_path, live_selection) = (path.clone(), selection.clone());
+    let closing =
+        tokio::spawn(async move { post_as(addr, TOKEN, &live_path, live_selection).await });
+    begun.await.unwrap();
+    let (status, response) = ask("during", "needs_you").await;
+    release.send(()).unwrap();
+    let (closed, receipt) = closing.await.unwrap();
+    assert_eq!(status, 409, "{response}");
+    assert_eq!(closed, 200, "{receipt}");
+    assert_eq!(receipt["outcome"], "closed");
+
+    // An ended record can still receive a session comment or question while its
+    // client is awaiting confirmation that the original pane is gone.
+    let (started, begun) = tokio::sync::oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    rex.inner.lock().unwrap().inspect_receipt = Some((started, finish));
+    let mut historical = selection;
+    historical["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
+    let history = tokio::spawn(async move { post_as(addr, TOKEN, &path, historical).await });
+    begun.await.unwrap();
+    let (status, response) = ask("during-history", "needs_you").await;
+    release.send(()).unwrap();
+    assert_eq!(status, 409, "{response}");
+    assert_eq!(history.await.unwrap().0, 200);
+}

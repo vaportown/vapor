@@ -1240,6 +1240,12 @@ struct MockRexState {
     /// Each relabel as (block, label).
     renames: Vec<(String, String)>,
     closed: Vec<String>,
+    block_pid: Option<u32>,
+    hold_after_close: bool,
+    inspect_receipt: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     close_receipt: Option<(
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
@@ -1771,7 +1777,15 @@ impl RexClient for MockRexClient {
         Ok(())
     }
 
+    fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
+        Ok(self.inner.lock().unwrap().block_pid)
+    }
     fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
+        let pause = self.inner.lock().unwrap().inspect_receipt.take();
+        if let Some((started, finish)) = pause {
+            started.send(()).unwrap();
+            finish.recv().unwrap();
+        }
         let st = self.inner.lock().unwrap();
         Ok(st
             .live_blocks
@@ -1802,6 +1816,9 @@ impl RexClient for MockRexClient {
         }
         let mut st = self.inner.lock().unwrap();
         st.closed.push(block_id.to_string());
+        if st.hold_after_close {
+            return Ok(());
+        }
         if let Some(live) = st.live_blocks.as_mut() {
             live.retain(|b| b != block_id);
         }
@@ -1843,7 +1860,12 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     // 2. First dispatch creates a new Rex session in window "ci".
     let req1 = DispatchRequest {
         host_id: None,
-        prompt: "@vapor fix ci lint errors".to_string(),
+        prompt: {
+            let prefix = "    @vapor fix ci lint errors\n";
+            let padding =
+                "\\".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
+            format!("{prefix}{padding}\n")
+        },
         project: None,
         cwd: None,
         provider: Some(ProviderKind::Claude),
@@ -1937,7 +1959,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
     assert_eq!(status, 200);
     let fetched: TaskRecord = serde_json::from_str(&body).expect("parse task 1");
-    assert_eq!(fetched.prompt, "@vapor fix ci lint errors");
+    assert_eq!(fetched.prompt, req1.prompt);
 
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {
@@ -2466,6 +2488,144 @@ async fn a_late_rex_close_cannot_settle_a_session_reattached_to_a_new_pane() {
     let now = state.get_task("session-moving").unwrap();
     assert_eq!(now.rex_block.as_deref(), Some("new-block"));
     assert_eq!(now.state, TaskState::Idle);
+}
+
+// spec[verify session.archive.stop-before-close] spec[verify session.archive.close-owned-pane]
+#[tokio::test]
+async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matching_pane_closure() {
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(rex.clone());
+    let task = state
+        .adopt_session(AdoptSessionRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId("archive-fixture".into()),
+            account_id: AccountId("claude:fixture".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/fixture".into(),
+            rex_session: Some("test-rex".into()),
+            rex_block: Some("test-block".into()),
+        })
+        .await
+        .unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let target = serde_json::json!({"action":"archive", "host_id":task.host_id,"session_id":task.session_id, "pid":task.pid,
+            "created_at_secs":task.created_at_secs,"updated_at_secs":task.updated_at_secs,"rex_session":task.rex_session,
+            "rex_window":task.rex_window,"rex_block":task.rex_block});
+    let path = format!("/v1/tasks/{}/archive", task.id);
+    let (status, raw) = http_request(addr, "GET", "/v2/meta", None).await;
+    assert_eq!(status, 200);
+    let meta: vapor_events::Meta = serde_json::from_str(&raw).unwrap();
+    assert!(
+        meta.features
+            .iter()
+            .any(|feature| feature.name == "confirmed-session-archive")
+    );
+    let app = vapord::http::router(state.clone());
+    let mut unbound = target.clone();
+    unbound.as_object_mut().unwrap().remove("host_id");
+    assert_eq!(
+        vapord::relay::execute_rpc(&app, "POST", &path, Some(unbound))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        vapord::relay::execute_rpc(&app, "POST", &path, Some(target.clone()))
+            .await
+            .0,
+        200
+    );
+    let (status, body) = http_request(addr, "POST", &path, Some(&target.to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
+        "working"
+    );
+    assert!(rex.inner.lock().unwrap().keys.is_empty());
+    assert!(rex.inner.lock().unwrap().closed.is_empty());
+    rex.inner.lock().unwrap().live_blocks = Some(vec!["test-block".into()]);
+    let mut stop = target.clone();
+    stop["action"] = "stop".into();
+    // A shell or an unknown process is insufficient proof at effect time.
+    let (status, _) = http_request(addr, "POST", &path, Some(&stop.to_string())).await;
+    assert_eq!(status, 409);
+    assert!(rex.inner.lock().unwrap().keys.is_empty());
+    rex.inner.lock().unwrap().block_pid = Some(std::process::id());
+    let mut wrong = stop.clone();
+    wrong["rex_block"] = "other-block".into();
+    assert_eq!(
+        http_request(addr, "POST", &path, Some(&wrong.to_string()))
+            .await
+            .0,
+        409
+    );
+    let (status, body) = http_request(addr, "POST", &path, Some(&stop.to_string())).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
+        "stop_requested"
+    );
+    assert_eq!(
+        rex.inner.lock().unwrap().keys,
+        [("test-block".into(), "escape".into())]
+    );
+    assert!(rex.inner.lock().unwrap().closed.is_empty());
+    assert_eq!(state.get_task(&task.id).unwrap().state, TaskState::Working);
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: task.session_id.clone().unwrap(),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let mut idle = target.clone();
+    idle["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
+    rex.inner.lock().unwrap().hold_after_close = true;
+    assert_eq!(
+        http_request(addr, "POST", &path, Some(&idle.to_string()))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(state.get_task(&task.id).unwrap().state, TaskState::Idle);
+    rex.inner.lock().unwrap().hold_after_close = false;
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: task.session_id.clone().unwrap(),
+        activity: SessionActivity::NeedsYou,
+        attention: Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Question,
+            message: "Choose a fixture".into(),
+            since_secs: 1,
+        }),
+        detail: None,
+    });
+    assert_eq!(
+        http_request(addr, "POST", &path, Some(&idle.to_string()))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(rex.inner.lock().unwrap().closed.len(), 1);
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: task.session_id.clone().unwrap(),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    idle["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
+    let (status, body) = http_request(addr, "POST", &path, Some(&idle.to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
+        "closed"
+    );
+    assert_eq!(
+        rex.inner.lock().unwrap().closed,
+        ["test-block", "test-block"]
+    );
+    assert_eq!(state.get_task(&task.id).unwrap().state, TaskState::Exited);
+    server.abort();
 }
 
 #[tokio::test]

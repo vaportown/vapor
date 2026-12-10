@@ -3,6 +3,8 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+pub(crate) mod archive;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
@@ -51,13 +53,19 @@ pub enum TaskControlError {
 /// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
 struct PaneControl {
     store: Arc<StdRwLock<TaskStore>>,
-    block: String,
+    block: Option<String>,
+    archive_task: Option<String>,
 }
 
 impl Drop for PaneControl {
     fn drop(&mut self) {
         if let Ok(mut store) = self.store.write() {
-            store.controlling_panes.remove(&self.block);
+            if let Some(block) = &self.block {
+                store.controlling_panes.remove(block);
+            }
+            if let Some(task) = &self.archive_task {
+                store.archiving_sessions.remove(task);
+            }
         }
     }
 }
@@ -2287,8 +2295,10 @@ impl DaemonState {
                 "dispatch targets a different host".to_string(),
             ));
         }
-        let prompt = req.prompt.trim().to_string();
-        let (_at_project, prompt_body) = extract_at_project(&prompt);
+        vapor_core::dispatch::check_direct_prompt(&req.prompt)
+            .map_err(DispatchError::BadRequest)?;
+        let prompt = req.prompt.trim();
+        let (_at_project, prompt_body) = extract_at_project(prompt);
         if prompt.is_empty() || prompt_body.trim().is_empty() {
             return Err(DispatchError::BadRequest(
                 "prompt must not be empty".to_string(),
@@ -2388,7 +2398,7 @@ impl DaemonState {
             }
         }
         let mut resolved = resolve_dispatch_with_config(
-            &prompt,
+            prompt,
             req.project.as_deref(),
             validated_cwd,
             req.provider,
@@ -2410,7 +2420,7 @@ impl DaemonState {
                 .await
         {
             resolved = resolve_dispatch_with_config(
-                &prompt,
+                prompt,
                 req.project.as_deref(),
                 validated_cwd,
                 req.provider,
@@ -2445,7 +2455,7 @@ impl DaemonState {
             let accounts = self.snapshot().await.accounts;
             let plugin_req = RouteDispatchPluginRequest {
                 action: "route_dispatch",
-                prompt: &prompt,
+                prompt,
                 explicit_project: req.project.as_deref(),
                 explicit_cwd: validated_cwd,
                 provider,
@@ -2578,7 +2588,7 @@ impl DaemonState {
         }
 
         if mission.is_none() && (!provider_pinned || selection.is_some()) {
-            let work_class = vapor_core::mission_routing::classify(&prompt);
+            let work_class = vapor_core::mission_routing::classify(prompt);
             let mut routing = serde_json::json!({"work_class":work_class});
             if let Some(choice) = selection {
                 let (order, initial_provider) = crate::model_dispatch::admit(
@@ -3187,6 +3197,7 @@ impl DaemonState {
     fn reserve_pane_control(
         &self,
         expected: &TaskRecord,
+        archive: bool,
         allow: impl FnOnce(&TaskRecord) -> bool,
     ) -> Result<PaneControl, TaskControlError> {
         let mut tasks =
@@ -3197,13 +3208,19 @@ impl DaemonState {
         if !tasks
             .current_pane_owner(expected, self.host_id())
             .is_some_and(allow)
+            || (archive && tasks.archiving_sessions.contains(&expected.id))
             || !tasks.controlling_panes.insert(block.clone())
         {
             return Err(changed_pane());
         }
+        let archive_task = archive.then(|| expected.id.clone());
+        if let Some(id) = &archive_task {
+            tasks.archiving_sessions.insert(id.clone());
+        }
         Ok(PaneControl {
+            archive_task,
             store: self.inner.tasks.clone(),
-            block: block.clone(),
+            block: Some(block.clone()),
         })
     }
 
@@ -3222,6 +3239,16 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.close_selected(task, expected_updated_at, false).await
+    }
+
+    async fn close_selected(
+        &self,
+        task: TaskRecord,
+        expected_updated_at: Option<u64>,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
+        let id = task.id.as_str();
         if expected_updated_at.is_some_and(|seen| seen != task.updated_at_secs) {
             return Err(TaskControlError::Conflict(
                 "this session changed since it was shown: look again before closing it".into(),
@@ -3255,15 +3282,34 @@ impl DaemonState {
         let state = self.clone();
         let expected = task.clone();
         let _control = crate::blocking::run(move || {
-            let control = state.reserve_pane_control(&expected, |now| {
+            let control = state.reserve_pane_control(&expected, verify_archive, |now| {
                 now.updated_at_secs == expected.updated_at_secs
                     && matches!(now.state, TaskState::Idle | TaskState::Waiting)
             })?;
+            if verify_archive {
+                state.check_archive_questions(&expected)?;
+                // A previous close may have reached Rex before the wire broke.
+                // A definite absence is enough to finish without a second close.
+                if state.archive_pane_gone(&block)? {
+                    return Ok(control);
+                }
+                state.check_archive_owner(&expected, &block, |now| {
+                    matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                        && now.updated_at_secs == expected.updated_at_secs
+                        && now.attention.is_none()
+                })?;
+            }
             // Block ids are unique across Rex, including when its session was renamed.
             match state.inner.rex_client.close_block("", &block) {
                 Err(err) if block_missing_error(&err) => Ok(()),
                 other => other.map_err(TaskControlError::Rex),
             }?;
+            if verify_archive && !state.archive_pane_gone(&block)? {
+                return Err(TaskControlError::Conflict(
+                    "Rex has not confirmed that the pane closed. The session remains visible."
+                        .into(),
+                ));
+            }
             Ok::<_, TaskControlError>(control)
         })
         .await
@@ -3280,7 +3326,10 @@ impl DaemonState {
             if matches!(now.state, TaskState::Exited | TaskState::Failed) {
                 return Ok(Some(now.clone()));
             }
-            if !matches!(now.state, TaskState::Idle | TaskState::Waiting) {
+            if !matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                || (verify_archive
+                    && (now.attention.is_some() || now.updated_at_secs != task.updated_at_secs))
+            {
                 return Err(changed_pane());
             }
             tasks
@@ -3300,6 +3349,14 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.stop_selected(task, false).await
+    }
+
+    async fn stop_selected(
+        &self,
+        task: TaskRecord,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
         if task.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(TaskControlError::Conflict(
                 "stop this session on its owning host".into(),
@@ -3318,9 +3375,15 @@ impl DaemonState {
         let state = self.clone();
         let expected = task.clone();
         crate::blocking::run(move || {
-            let _control = state.reserve_pane_control(&expected, |now| {
+            let _control = state.reserve_pane_control(&expected, false, |now| {
                 matches!(now.state, TaskState::Launching | TaskState::Working)
             })?;
+            if verify_archive {
+                state.check_archive_owner(&expected, &block, |now| {
+                    now.updated_at_secs == expected.updated_at_secs
+                        && matches!(now.state, TaskState::Launching | TaskState::Working)
+                })?;
+            }
             state
                 .inner
                 .rex_client

@@ -712,6 +712,13 @@ pub async fn execute_rpc(
             sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
         }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
+        ("POST", ["", "v1", "tasks", id, "archive"]) => {
+            !id.is_empty()
+                && body
+                    .as_ref()
+                    .and_then(|value| value["host_id"].as_str())
+                    .is_some_and(|host| !host.trim().is_empty())
+        }
         // What this host serves. The event log itself is not readable through the relay.
         ("GET", ["", "v2", "meta"]) | ("POST", ["", "v2", "dispatch"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])

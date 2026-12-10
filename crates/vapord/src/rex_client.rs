@@ -100,6 +100,12 @@ pub trait RexClient: Send + Sync {
         Ok(None)
     }
 
+    /// PID of the process Rex started for this block, when Rex identifies it.
+    /// A shell's PID does not identify a wrapper running inside that shell.
+    fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+
     /// Sets the label Rex shows for a block.
     fn rename_block(&self, _session_id: &str, _block_id: &str, _label: &str) -> Result<(), String> {
         Ok(())
@@ -467,6 +473,15 @@ impl RexClient for CliRexClient {
         Ok(parse_block_process(&raw))
     }
 
+    fn block_root_pid(&self, session: &str, block: &str) -> Result<Option<u32>, String> {
+        let mut args = vec!["block", "call"];
+        if !session.is_empty() {
+            args.extend(["-s", session]);
+        }
+        args.extend(["-b", block, "process"]);
+        parse_block_root_pid(&self.query_rex(&args)?)
+    }
+
     fn rename_block(&self, session_id: &str, block_id: &str, label: &str) -> Result<(), String> {
         let label = label.trim();
         if block_id.trim().is_empty() || label.is_empty() {
@@ -813,6 +828,16 @@ pub fn locate_focus_target(
 /// (no server, a timeout) says nothing about the block.
 pub fn block_missing_error(err: &str) -> bool {
     err.contains("block target") && err.contains("not found")
+}
+
+fn parse_block_root_pid(reply: &str) -> Result<Option<u32>, String> {
+    let process: Value =
+        serde_json::from_str(reply).map_err(|_| "Rex returned an unreadable process record")?;
+    Ok(process
+        .pointer("/child/pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|pid| *pid != 0))
 }
 
 /// Reads `rex block call ... process`: a block whose program ended has a `last_exit` and no
@@ -1701,6 +1726,23 @@ mod tests {
         assert!(!block_missing_error(
             "rex \"block\" failed: context deadline exceeded"
         ));
+    }
+
+    #[test]
+    fn only_a_positive_rex_child_pid_identifies_the_pane() {
+        assert_eq!(
+            parse_block_root_pid(r#"{"child":{"pid":19053}}"#),
+            Ok(Some(19053))
+        );
+        for raw in [
+            r#"{"child":null}"#,
+            r#"{"child":{"pid":0}}"#,
+            r#"{"child":{"pid":4294967296}}"#,
+            r#"{"pid":19053}"#,
+        ] {
+            assert_eq!(parse_block_root_pid(raw), Ok(None));
+        }
+        assert!(parse_block_root_pid("block missing").is_err());
     }
 
     #[test]

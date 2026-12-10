@@ -153,7 +153,14 @@ fn scoped_router(
         .route("/v1/plugins/reload", post(reload_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
         .route("/v1/routing", get(routing_status))
-        .route("/v1/dispatch", post(dispatch_task))
+        .route(
+            "/v1/dispatch",
+            post(dispatch_task).layer(axum::extract::DefaultBodyLimit::max(
+                // Each decoded ASCII byte can be written as a six-byte JSON
+                // escape. Allow space for the other DispatchRequest fields.
+                6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
+            )),
+        )
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
@@ -167,6 +174,7 @@ fn scoped_router(
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/tasks/{id}/close", post(close_task))
+        .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
         .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
@@ -748,6 +756,14 @@ async fn dispatch_task(
     State(state): State<DaemonState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
+    if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The prompt exceeds 1 MiB.".into(),
+        ));
+    }
+    vapor_core::dispatch::check_direct_prompt(&req.prompt)
+        .map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, msg))?;
     // The launch belongs to the daemon, not the request. Run inside the request, it ends
     // where it stands when a client stops waiting part way (the apps give a dispatch 60
     // seconds): after the session record was written and before its pane opened, or the
@@ -901,6 +917,21 @@ async fn close_task(
         .map_err(task_control_error)?
     {
         Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+    }
+}
+
+async fn archive_selected(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(selected): Json<crate::state::archive::Selection>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match state
+        .archive_selected(&id, selected)
+        .await
+        .map_err(task_control_error)?
+    {
+        Some(outcome) => Ok(Json(serde_json::json!({"outcome":outcome}))),
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
@@ -1112,6 +1143,43 @@ mod tests {
             _: Option<&str>,
         ) -> Result<FocusTaskResponse, String> {
             Err("this test focuses nothing".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_reads_the_encoded_envelope_but_refuses_an_unlaunchable_prompt_before_recording()
+     {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        );
+        let app = router(state.clone());
+        // A valid 1 MiB plain-text prompt encoded as Unicode escapes is over Axum's
+        // normal 2 MiB JSON limit. The endpoint must diagnose its actual decoded size.
+        for (len, status, part) in [
+            (1 << 20, 422, "direct launch"),
+            ((1 << 20) + 1, 413, "1 MiB"),
+        ] {
+            let body = format!(r#"{{"prompt":"{}"}}"#, r"\u005c".repeat(len));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/dispatch")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(std::str::from_utf8(&body).unwrap().contains(part));
+            assert!(state.list_tasks().is_empty());
         }
     }
 
