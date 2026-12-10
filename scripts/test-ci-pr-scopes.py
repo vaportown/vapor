@@ -46,7 +46,7 @@ class IntegrationScopes(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        self.git("add", name)
+        self.git("add", "--", name)
 
     def commit(self, message="fixture"):
         self.git("commit", "-qm", message)
@@ -65,7 +65,7 @@ class IntegrationScopes(unittest.TestCase):
         self.output.write_text("")
         env = {**os.environ, "EVENT": event, "PR_BASE": base, "PR_HEAD": head,
                "GITHUB_SHA": integration or self.git("rev-parse", "HEAD"), "GITHUB_OUTPUT": str(self.output)}
-        subprocess.run(["bash", "-e", "-c", filter_step()], cwd=self.root, env=env, check=True)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", filter_step()], cwd=self.root, env=env, check=True)
         values = dict(s.split("=", 1) for s in self.output.read_text().splitlines())
         self.assertEqual(values.keys(), ALL)
         self.assertTrue(all(v in ("true", "false") for v in values.values()))
@@ -85,6 +85,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-vt/src/base.rs", "base-only")
         self.add("specs/GroupChainOther.cfg", "base-only")
         self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_option_shaped_name_is_literal_input(self):
+        self.add("-n", "a filename, independent of shell options")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
 
     def test_quoted_paths_choose_full_checks(self):
         self.add("docs/two\nlines.md", "valid Git pathname")
