@@ -107,6 +107,8 @@
  *                     keeps the displaced key as the held one (Scenario "H")
  *   "refound_from_seen" a re-founding is built from the state the person
  *                     saw, and no device compares it (Scenario "C")
+ *   "no_path"         a device does not verify the versions between its head
+ *                     and a re-founding on a chain through it (Scenario "H")
  *   "compare_seen"    built from the state the person saw, and compared with
  *                     that state instead of the device's newest
 
@@ -272,6 +274,16 @@ EntriesNoMore(d, i) ==
     \/ Mutant = "refound_from_seen"
     \/ \A t \in V(i).st.mem \cap cmp.ever : V(i).st.caps[t] \subseteq cmp.caps[t]
 
+\* A re-founding on a chain through the device's head: the device verifies
+\* every version after its head in order, each against its parent (design
+\* 2.10 (4)). On another fork the device judges the re-founding against its
+\* own state only; how a fork's own versions are verified is not modelled
+\* (rulings 106 and 111).
+InOrder(d, i) ==
+    \/ Mutant = "no_path"
+    \/ head[d] \notin Path(i)
+    \/ \A j \in Path(i) \ Path(head[d]) : ValidAt(j, St(V(j).par))
+
 \* Device d, at head h, accepts version i.
 Accepts(d, i) ==
     LET h == head[d] IN
@@ -279,6 +291,7 @@ Accepts(d, i) ==
     THEN /\ CountOK(V(i).cnt, acc[d])
          /\ ValidFor(d, i, St(h))
          /\ EntriesNoMore(d, i)
+         /\ InOrder(d, i)
     ELSE /\ ~stopped[d]
          /\ V(i).par = h
          /\ V(i).v = V(h).v + 1
@@ -641,12 +654,9 @@ ThiefRefound ==
     \* re-founding with a lying relay (Prepare).
     /\ \E p \in (IF Liar THEN {q \in Ids : ValidChain(q)} ELSE {rhead}),
          named \in (SUBSET ThiefDevs) \ {{}}, nk \in {None, "KT2"} :
-         \* The thief signs with a key it holds that is current or previous
-         \* at the parent: a re-founding valid there. A device checks a
-         \* re-founding against its own head, so a version signed with KT on
-         \* a parent the thief had already moved to KT2 would reach a device
-         \* the same way; the thief holds both keys either way.
-       \E k \in {"KT", "KT2"} \cap {St(p).rk, St(p).prev} :
+       \* The thief signs with either key it holds, at any parent; devices
+       \* verify the path in order (InOrder).
+       \E k \in {"KT", "KT2"} :
          LET r == [d |-> "R", base |-> p, named |-> named, key |-> k,
                    cnt |-> MaxCnt(p) + 1, known |-> {},
                    carry |-> {St(j).eid : j \in Path(p)}]
@@ -656,9 +666,10 @@ ThiefRefound ==
          IN IF Liar
             THEN /\ pool' = Append(pool, x)
                  /\ UNCHANGED <<rhead, app>>
-            \* A rule-following relay checks the key (above, p = rhead)
-            \* and the count (MaxCnt(p) + 1) as for the person's.
-            ELSE /\ pool' = Append(pool, x)
+            \* A rule-following relay checks the key and the count (MaxCnt(p)
+            \* + 1, p = rhead) as for the person's.
+            ELSE /\ (k = St(rhead).rk \/ k = St(rhead).prev)
+                 /\ pool' = Append(pool, x)
                  /\ app' = app \cup {Len(pool) + 1}
                  /\ rhead' = Len(pool) + 1
     /\ UNCHANGED <<sealedE, pend, refused, missed>>
