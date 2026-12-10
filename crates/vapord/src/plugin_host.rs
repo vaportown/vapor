@@ -43,6 +43,10 @@ pub enum RenderAction {
     },
     Icon {
         seed: String,
+        #[serde(default)]
+        size_px: Option<u32>,
+        #[serde(default)]
+        accent_hex: Option<String>,
     },
     Slots {
         slot: String,
@@ -322,14 +326,23 @@ impl GeneratedArt {
     }
 }
 pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
-    generate_procedural_art(db, seed)?.store(db, None)
+    generate_procedural_art(db, seed, 128, None)?.store(db, None)
 }
 pub(crate) fn generate_procedural_art(
     db: &VaporStore,
     seed: String,
+    size_px: u32,
+    accent_hex: Option<String>,
 ) -> Result<GeneratedArt, String> {
     use base64::Engine;
-    let mut icon = invoke(db, RenderAction::Icon { seed })?;
+    let mut icon = invoke(
+        db,
+        RenderAction::Icon {
+            seed,
+            size_px: Some(size_px),
+            accent_hex,
+        },
+    )?;
     let encoded = icon
         .as_object_mut()
         .and_then(|obj| obj.remove("png"))

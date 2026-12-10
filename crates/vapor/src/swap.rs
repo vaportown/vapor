@@ -5974,8 +5974,17 @@ fi
                  stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
-                 trap 'stty size >> \"{sizes}\"' WINCH\n\
-                 i=0; while [ $i -lt 100 ] && [ \"$(wc -l < \"{sizes}\" 2>/dev/null || echo 0)\" -lt 2 ]; do sleep 0.02; i=$((i+1)); done\n\
+                 shrunk=0\n\
+                 resized() {{\n\
+                   size=$(stty size)\n\
+                   printf '%s\\n' \"$size\" >> '{sizes}'\n\
+                   case \"$size\" in\n\
+                     '29 100') shrunk=1 ;;\n\
+                     '30 100') [ \"$shrunk\" -eq 0 ] || exit 0 ;;\n\
+                   esac\n\
+                 }}\n\
+                 trap resized WINCH\n\
+                 i=0; while [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n\
                  exit 0\n",
                 idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE),
                 sizes = sizes.display(),

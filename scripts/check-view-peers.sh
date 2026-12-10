@@ -23,7 +23,7 @@ python3 - "$ROOT_DIR/budgets.json" "$RUN_MS" <<'PY'
 import json, sys
 
 budgets = json.load(open(sys.argv[1]))["budgets"]
-known = {"linux", "macos", "linux-peers", "linux-static"}
+known = {"linux", "macos", "linux-peers", "linux-static", "linux-shadow"}
 bad = [k for k, s in budgets.items() if s.get("runner", "linux") not in known]
 if bad:
     print("BUDGET CHECK FAILED: unknown runner on", ", ".join(bad), file=sys.stderr)

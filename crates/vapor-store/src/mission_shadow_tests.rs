@@ -754,3 +754,44 @@ fn a_bad_record_or_event_does_not_hide_valid_later_work() {
         "failed"
     );
 }
+
+#[test]
+fn interrupted_bulk_repair_commits_no_partial_membership_and_retries_cleanly() {
+    let file = Fixture::new();
+    let store = file.store();
+    for id in ["a", "b", "c"] {
+        store.upsert_task(&sample_task(id, "synthetic", 1)).unwrap();
+    }
+    store.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    worker
+        .conn
+        .exec_batch(
+            "CREATE TRIGGER fail_bulk_stay BEFORE INSERT ON mission_child_stays
+        WHEN NEW.child='session/b' BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END",
+        )
+        .unwrap();
+    assert!(worker.repair_batch(0).is_err());
+    for table in [
+        "mission_actors",
+        "mission_children",
+        "mission_child_stays",
+        "mission_mailbox",
+    ] {
+        assert_eq!(count(&worker.conn, table), 0);
+    }
+    worker
+        .conn
+        .exec_batch("DROP TRIGGER fail_bulk_stay")
+        .unwrap();
+    worker.repair_batch(0).unwrap();
+    for table in [
+        "mission_actors",
+        "mission_children",
+        "mission_child_stays",
+        "mission_mailbox",
+    ] {
+        assert_eq!(count(&worker.conn, table), 3);
+    }
+    assert!(worker.repair_batch(0).unwrap().is_none());
+}

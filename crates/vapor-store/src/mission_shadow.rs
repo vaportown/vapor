@@ -425,10 +425,30 @@ pub struct ShadowWorker {
     host: String,
 }
 
+#[derive(Serialize)]
+struct RepairStay {
+    mission: String,
+    child: String,
+    status: &'static str,
+    outcome: Option<&'static str>,
+    project: Option<String>,
+    created: u64,
+    updated: u64,
+    title: String,
+    title_source: &'static str,
+    pid: Option<u32>,
+}
+
 impl ShadowWorker {
     pub fn open(path: &std::path::Path, host: &str) -> Result<Self, String> {
+        let conn = SqliteConn::open_file(path)?;
+        conn.exec_batch(
+            "PRAGMA temp_store=MEMORY; CREATE TEMP TABLE shadow_first_stays(
+            mission TEXT,child TEXT,status TEXT,outcome TEXT,project TEXT,host TEXT,
+            created INTEGER,updated INTEGER,title TEXT,title_source TEXT,pid INTEGER)",
+        )?;
         Ok(Self {
-            conn: SqliteConn::open_file(path)?,
+            conn,
             host: host.to_owned(),
         })
     }
@@ -445,7 +465,7 @@ impl ShadowWorker {
         );
         let host_id = normalize_device_hex16(&self.host);
         let scan = format!(
-            "SELECT t.rowid FROM core_tasks t WHERE t.rowid>?3 AND {eligible}
+            "SELECT t.rowid FROM core_tasks t NOT INDEXED WHERE t.rowid>?3 AND {eligible}
                             ORDER BY t.rowid LIMIT 500"
         );
         // Anti-joining a large already-repaired database must not hold the writer lock.
@@ -460,44 +480,69 @@ impl ShadowWorker {
         if candidates.is_empty() {
             return Ok(None);
         }
+        // Drive the join from the short id page. Starting at the deleted-state index
+        // would scan all live records afresh for every small transaction.
         let read = format!(
-            "SELECT t.record_json,t.facets_json,t.deleted,t.id FROM core_tasks t
-                            WHERE t.rowid=?3 AND {eligible}"
+            "SELECT t.record_json,t.facets_json,t.deleted,t.id FROM json_each(?3) ids
+             CROSS JOIN core_tasks t ON t.rowid=ids.value WHERE {eligible} ORDER BY t.rowid"
         );
+        // Consume this 500-id page once. Re-reading the first 500 eligible records
+        // after every short write repeatedly checks records that are already in this page.
+        let ids: Vec<_> = candidates.iter().map(|r| r.get_i64(0)).collect();
         self.conn.with_tx(|conn| {
-            let started = std::time::Instant::now();
-            let mut last = None;
-            for candidate in candidates {
-                let row_id = candidate.get_i64(0);
-                // A normal record write or a concurrent repair can win after the scan.
-                if let Some(row) = conn
-                    .query_cached(
-                        &read,
-                        &[
-                            self.host.as_str().into(),
-                            host_id.as_str().into(),
-                            row_id.into(),
-                        ],
-                    )?
-                    .first()
-                {
+                let mut roots = Vec::with_capacity(ids.len());
+                let mut continuations = Vec::new();
+                let page = serde_json::to_string(&ids).map_err(|err| err.to_string())?;
+                let rows = conn.query_cached(&read, &[
+                    self.host.as_str().into(), host_id.as_str().into(), page.into()
+                ])?;
+                for row in rows {
                     if row.get_i64(2) == 1 {
                         remove_record(conn, &row.get_string(3))?;
+                        continue;
+                    }
+                    let (Ok(mut task), Ok(facets)) = (row.json::<TaskRecord>(0), row.json(1)) else {
+                        continue;
+                    };
+                    task.facets = facets;
+                    if previous(&task).is_some() {
+                        continuations.push(task);
                     } else {
-                        if let (Ok(mut task), Ok(facets)) = (row.json::<TaskRecord>(0), row.json(1))
-                        {
-                            task.facets = facets;
-                            enroll(conn, &self.host, &task, true)?;
-                        }
+                        let (child_status, outcome) = status(&task);
+                        roots.push(RepairStay {
+                            mission: mint_id(task.created_at_secs)?,
+                            child: format!("session/{}", task.id),
+                            status: child_status,
+                            outcome,
+                            project: (!task.project.is_empty()).then_some(task.project),
+                            created: task.created_at_secs,
+                            updated: task.updated_at_secs,
+                            title: task.title.chars().take(120).collect(),
+                            title_source: if task.title_pinned { "person" } else { "auto" },
+                            pid: task.pid,
+                        });
                     }
                 }
-                last = Some(row_id);
-                if started.elapsed() >= std::time::Duration::from_millis(2) {
-                    break;
+                if !roots.is_empty() {
+                    conn.execute_cached("DELETE FROM temp.shadow_first_stays", &[])?;
+                    let records = serde_json::to_string(&roots).map_err(|err| err.to_string())?;
+                    conn.execute_cached(
+                        "INSERT INTO temp.shadow_first_stays SELECT
+                         json_extract(value,'$.mission'),json_extract(value,'$.child'),
+                         json_extract(value,'$.status'),json_extract(value,'$.outcome'),
+                         json_extract(value,'$.project'),?2,json_extract(value,'$.created'),
+                         json_extract(value,'$.updated'),json_extract(value,'$.title'),
+                         json_extract(value,'$.title_source'),json_extract(value,'$.pid') FROM json_each(?1)",
+                        &[records.into(), self.host.as_str().into()],
+                    )?;
+                    conn.exec_batch(include_str!("mission_shadow_repair.sql"))?;
                 }
-            }
-            Ok(last)
-        })
+                for task in continuations {
+                    enroll(conn, &self.host, &task, true)?;
+                }
+                Ok(())
+        })?;
+        Ok(ids.last().copied())
     }
 }
 
