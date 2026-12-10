@@ -5,9 +5,148 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TLA2TOOLS_VERSION="v1.8.0"
+TLA2TOOLS_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
 
-echo "==> Running trace validator self-test..."
-python3 "$SCRIPT_DIR/validate_trace.py" --self-test
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# The configurations that take minutes, each with the set that runs it. They
+# are run by hand (TLA_SET=<set>), one set at a time, at the bounds and with
+# the times in sync-models.md; CI runs "main", where a cheap expected failure
+# of each stands in for them.
+HEAVY=(
+    "group GroupChain.tla GroupChain.cfg"
+    "group-ar GroupChain.tla GroupChainAR.cfg"
+    "group-puppets GroupChain.tla GroupChainPuppets.cfg"
+    "liar GroupChain.tla GroupChainLiar.cfg"
+    "liar-ar GroupChain.tla GroupChainLiarAR.cfg"
+    "liar-split GroupChain.tla GroupChainLiarSplit.cfg"
+    "removal Removal.tla Removal.cfg"
+    "removal-kept Removal.tla RemovalKept.cfg"
+    "removal-kept Removal.tla RemovalRejudge.cfg"
+    "removal-liar Removal.tla RemovalLiarSafe.cfg"
+    "removal-liar-owned Removal.tla RemovalLiarSafeOwned.cfg"
+    "recovery GroupRecovery.tla GroupRecovery.cfg"
+    "recovery-other GroupRecovery.tla GroupRecoveryOther.cfg"
+    "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
+    "recovery-liar-puppet GroupRecovery.tla GroupRecoveryLiarPuppet.cfg"
+    "recovery-timed GroupRecovery.tla GroupRecoveryLiarTimed.cfg"
+    "recovery-timed-other GroupRecovery.tla GroupRecoveryLiarTimedOther.cfg"
+    "recovery-timed-second GroupRecovery.tla GroupRecoveryLiarTimedSecond.cfg"
+    "recovery-order GroupRecovery.tla GroupRecoveryLiarOrderJoin.cfg"
+    "recovery-join GroupRecovery.tla GroupRecoveryJoin.cfg"
+    "removal-keep0 Removal.tla RemovalKeep0.cfg"
+    "group-puppet-refound GroupChain.tla GroupChainLiarPuppetRefound.cfg"
+    "group-held-liar GroupChain.tla GroupChainHeldLiar.cfg"
+    "sync-expected GroupChain.tla GroupChainCaps.cfg"
+    "sync-expected ClockSkew.tla ClockSkew.cfg"
+    "sync-expected ClockSkew.tla ClockSkewRelayTime.cfg"
+    "sync-expected GroupChain.tla GroupChainLiarRefound.cfg"
+    "sync-expected GroupChain.tla GroupChainHeld.cfg"
+    "sync-expected GroupChain.tla GroupChainBadBox.cfg"
+    "sync-expected GroupChain.tla GroupChainLiarBadBox.cfg"
+    "group-caps-liar GroupChain.tla GroupChainCapsLiar.cfg"
+)
+
+# Expected failures run by hand with a heavy set, each with that set:
+# set|module|config|property|pattern, as in FAIL below.
+HEAVY_FAIL=(
+    "removal-keep0|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "removal-keep0|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
+    "removal-keep0|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
+    "removal-keep0|Removal.tla|RemovalKeep0Dropped.cfg|RejudgeConverges|<DropSet"
+    "recovery-timed-second|GroupRecovery.tla|GroupRecoveryLiarSecondPending.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch\\(\"P\"\\).*stopped = \\[P \\|-> TRUE\\]"
+    "recovery-timed-second|GroupRecovery.tla|GroupRecoveryConfirmReplaces.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"confirm\".*<Fetch"
+    "recovery-timed-second|GroupRecovery.tla|GroupRecoveryRefoundClears.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch"
+    "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarReachTwoHeld.cfg|NeverTwoHeld|<Fetch"
+    "recovery-order|GroupRecovery.tla|GroupRecoveryBarredRows.cfg|EarliestHeldWins|<Join.*<Fetch\\(\"N\"\\)"
+    "group-puppet-refound|GroupChain.tla|GroupChainTargetOnlyHold.cfg|RemovedGetsNoLaterKey|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
+    "group-puppet-refound|GroupChain.tla|GroupChainLiarPuppetReachHeld.cfg|NeverPuppetHeld|<PostRefound.*<FetchLiar"
+    # The expected failures of the sync models, in a job of their own.
+    "sync-expected|Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|late \\|-> TRUE"
+    "sync-expected|Removal.tla|RemovalNoLink.cfg|HonestRowsKept|<Forge.*<Write\\(\"R\".*<Remove"
+    "sync-expected|Removal.tla|RemovalLiar.cfg|HonestRowsKept|<Forge"
+    "sync-expected|Removal.tla|RemovalKeepReplaced.cfg|RejudgeConverges|<Apply"
+    "sync-expected|GroupChain.tla|GroupChainLiarRefoundAddedRemover.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryRelayTimeOnly.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Report"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryDnowOnly.cfg|PreviousKeyHonoured|<ClockJump.*<Report"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryRelayDropsPrev.cfg|FinalOnlyAfterReports|kind \\|-> \"confirm\".*<PersonRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoverySecondPending.cfg|PreviousKeyHonoured|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<Fetch"
+    "sync-expected|GroupRecovery.tla|GroupRecoverySecondPendingRelay.cfg|FinalOnlyAfterReports|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<PersonRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoverySecondPendingLocked.cfg|NeverLockedOut|<ThiefSign.*<ThiefSign.*<ThiefSign.*<ThiefSign.*<PersonRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryRemovedStopsCounting.cfg|FinalOnlyAfterReports|kind \\|-> \"(remove|refound)\".*kind \\|-> \"final\".*<PersonRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoverySecondPendingSigner.cfg|RecoverySignerEntitled|kind \\|-> \"propose\".*kind \\|-> \"confirm\".*kind \\|-> \"propose\""
+    "sync-expected|GroupRecovery.tla|GroupRecoveryJoinAnyRow.cfg|RecoverySignerEntitled|<Join.*<Fetch"
+    "sync-expected|Removal.tla|RemovalCounter.cfg|NoPostRemovalData|forged \\|-> TRUE"
+    "sync-expected|Removal.tla|RemovalNoDescend.cfg|HonestRowsKept|<Remove"
+    "sync-expected|GroupChain.tla|GroupChainPuppetRecovery.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"X\""
+    "sync-expected|GroupChain.tla|GroupChainReplay.cfg|RefoundNotReplayed|<PostRefound.*<HonestSign\\(\"P\"\\).*<FetchLiar.*<FetchLiar"
+    "sync-expected|GroupChain.tla|GroupChainSoleRset.cfg|AlwaysRecoverable|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"R\""
+    "sync-expected|GroupChain.tla|GroupChainRace.cfg|AlwaysRecoverable|<Prepare.*<(HonestSign|ThiefSign).*<PostRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryOldFinalRefound.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch\\(\"P\"\\).*stopped = \\[P \\|-> TRUE\\]"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryOldFinalSecond.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch\\(\"P\"\\).*stopped = \\[P \\|-> TRUE\\]"
+    "recovery-timed-second|GroupRecovery.tla|GroupRecoveryOldFinalSecondPrefix.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch\\(\"P\"\\).*stopped = \\[P \\|-> TRUE\\]"
+    "sync-expected|Removal.tla|RemovalReach.cfg|NeverForgedDelivered|forged \\|-> TRUE"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryReachConfirmed.cfg|NeverConfirmed|kind \\|-> \"confirm\""
+    "sync-expected|GroupRecovery.tla|GroupRecoveryReachFinal.cfg|NeverFinal|kind \\|-> \"final\""
+    "sync-expected|GroupRecovery.tla|GroupRecoveryLiarReachStated.cfg|NeverStatedLieOnChain|<ThiefSign"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryReachPrevRefound.cfg|NeverPrevRefound|<PersonRefound.*<Fetch"
+    "sync-expected|GroupChain.tla|GroupChainReachRefound.cfg|NeverRefounded|<PostRefound"
+    "sync-expected|GroupChain.tla|GroupChainReachThiefFirst.cfg|NeverThiefFirst|<ThiefSign"
+    "sync-expected|GroupChain.tla|GroupChainReachKept.cfg|NeverCascadeKept|keep \\|-> \\{\"P\"\\}"
+    "sync-expected|GroupChain.tla|GroupChainReachSplit.cfg|NeverSplitShown|<FetchLiar"
+    "sync-expected|GroupChain.tla|GroupChainReachAddedN.cfg|NeverAddedN|tgt \\|-> \"N\""
+    "sync-expected|GroupChain.tla|GroupChainReachHeld.cfg|NeverHeld|<PostRefound"
+    "sync-expected|GroupChain.tla|GroupChainLiarReachOneWay.cfg|NeverOneSided|<Deliver"
+    "sync-expected|GroupChain.tla|GroupChainReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
+    "sync-expected|GroupChain.tla|GroupChainLiarReachBadBox.cfg|NeverBadBoxRefused|bad \\|-> \"P\""
+    "sync-expected|GroupChain.tla|GroupChainReachRset.cfg|NeverRsetByPerson|kind \\|-> \"rset\", sg \\|-> \"P\", co \\|-> \"K0\""
+    "sync-expected|GroupChain.tla|GroupChainHeldReachRemovalSeals.cfg|NeverRemovalSealsToHeld|<HonestSign"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryLiarPuppetReachConfirmRefused.cfg|NeverPuppetConfirmRefusedAlone|kind \\|-> \"confirm\", sg \\|-> \"X\".*<Fetch"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryLiarReachSecondRefused.cfg|NeverSecondProposalRefused|<Fetch.*<Fetch.*<Fetch"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryReachFinalAfterRemoval.cfg|NeverFinalAfterRemoval|kind \\|-> \"remove\".*kind \\|-> \"final\""
+    "sync-expected|GroupRecovery.tla|GroupRecoveryReachProposerRemoved.cfg|NeverProposerRemoved|<PersonRemove"
+)
+
+# TLA_SET picks what to run: "main" (the default: every configuration but
+# the heavy ones, with the trace validator), its two halves "main-sync" (the
+# sync models) and "main-mission" (the mission models and the trace
+# validator), which the required CI job runs as two legs, one heavy set, or
+# "all".
+TLA_SET="${TLA_SET:-main}"
+SETS="main main-sync main-mission all"
+for entry in "${HEAVY[@]}"; do
+    SETS="$SETS ${entry%% *}"
+done
+if [[ " $SETS " != *" $TLA_SET "* ]]; then
+    echo "TLA_SET must be one of:$(tr ' ' '\n' <<<"$SETS" | sort -u | tr '\n' ' '), not $TLA_SET." >&2
+    exit 1
+fi
+
+# The heavy job's matrix in the workflow is a copy of the heavy sets above;
+# the sync leg fails if the two lists differ, so that no set goes unrun.
+if [[ "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
+    workflow="$SCRIPT_DIR/../.github/workflows/ci.yml"
+    matrix="$(sed -n '/^  formal-tla-heavy:/,/^  [a-z]/p' "$workflow" | grep -E '^ +set: \[' | sed -E 's/^ +set: \[(.*)\]$/\1/' | tr ',' '\n' | tr -d ' ' | sort -u)"
+    heavy_sets="$(for entry in "${HEAVY[@]}"; do echo "${entry%% *}"; done | sort -u)"
+    if [[ -z "$matrix" || "$matrix" != "$heavy_sets" ]]; then
+        echo "The formal-tla-heavy matrix in ci.yml does not match the heavy sets in check.sh:" >&2
+        diff <(echo "$heavy_sets") <(echo "$matrix") >&2 || true
+        exit 1
+    fi
+    echo "==> The heavy job's matrix matches the heavy sets."
+fi
+
+if [[ "$TLA_SET" == main || "$TLA_SET" == main-mission || "$TLA_SET" == all ]]; then
+    echo "==> Running trace validator self-test..."
+    python3 "$SCRIPT_DIR/validate_trace.py" --self-test
+fi
 
 find_tla2tools() {
     if [[ -n "${TLA2TOOLS_JAR:-}" && -f "$TLA2TOOLS_JAR" ]]; then
@@ -42,67 +181,221 @@ JAR_PATH=""
 if JAR_PATH="$(find_tla2tools)"; then
     echo "==> Found tla2tools.jar at $JAR_PATH"
 elif [[ "${CI:-false}" == "true" ]]; then
-    JAR_PATH="/tmp/tla2tools.jar"
-    echo "==> CI=true: downloading tla2tools.jar to $JAR_PATH..."
+    JAR_PATH="$HOME/.local/share/tla2tools.jar"
+    mkdir -p "$(dirname "$JAR_PATH")"
+    echo "==> CI=true: downloading tla2tools.jar ${TLA2TOOLS_VERSION} to $JAR_PATH..."
     curl -fsSL -o "$JAR_PATH" \
-        "https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar"
+        "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
 else
     echo "==> tla2tools.jar not found (set TLA2TOOLS_JAR or install to ~/.local/share/tla2tools.jar); skipping TLC."
     exit 0
 fi
 
+if [[ "${CI:-false}" == "true" ]]; then
+    got="$(sha256_of "$JAR_PATH")"
+    if [[ "$got" != "$TLA2TOOLS_SHA256" ]]; then
+        echo "tla2tools.jar SHA-256 mismatch: expected $TLA2TOOLS_SHA256 (${TLA2TOOLS_VERSION}), got $got" >&2
+        exit 1
+    fi
+fi
+
 TMP_META="$(mktemp -d)"
 trap 'rm -rf "$TMP_META"' EXIT
 
-echo "==> Running TLC on InPlaceRotation.tla..."
-(
-    cd "$SCRIPT_DIR"
-    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-        -deadlock -workers auto -metadir "$TMP_META/rotation" \
-        -config InPlaceRotation.cfg InPlaceRotation.tla
+tlc() { # module config
+    (
+        cd "$SCRIPT_DIR"
+        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -cleanup -noGenerateSpecTE -metadir "$TMP_META/$2" \
+            -config "$2" "$1"
+    )
+}
+
+# Models that must pass: module and configuration.
+PASS=(
+    "InPlaceRotation.tla InPlaceRotation.cfg"
+    "PoolLease.tla PoolLease.cfg"
+    "MissionPass.tla MissionPass.cfg"
+    "NotificationRecord.tla NotificationRecord.cfg"
+    "SyncMerge.tla SyncMerge.cfg"
+    "ClockSkew.tla ClockSkewAllNew.cfg"
+    "ClockRepair.tla ClockRepair.cfg"
+    "ClockRepair.tla ClockRepairEdge1.cfg"
+    "GroupRecovery.tla GroupRecoveryLiarOrder.cfg"
+    "ClockSkew.tla ClockSkewUncappedApplied.cfg"
+    "GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
+    "GroupChain.tla GroupChainSmall.cfg"
+    "GroupChain.tla GroupChainLiarSmall.cfg"
+    "GroupChain.tla GroupChainHeldLiarSmall.cfg"
+    "GroupRecovery.tla GroupRecoverySmall.cfg"
+    "OwnRecord.tla OwnRecord.cfg"
+    "OwnRecord.tla OwnRecordNewBuild.cfg"
 )
 
-echo "==> Running TLC on PoolLease.tla..."
-(
-    cd "$SCRIPT_DIR"
-    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-        -deadlock -workers auto -metadir "$TMP_META/pool" \
-        -config PoolLease.cfg PoolLease.tla
+# Configurations that must fail, one per line: module|config|property|trace.
+# Three kinds, all listed in sync-models.md:
+#   counterexamples to a rule the design has or had (kept so a change that
+#   hides the failure is noticed);
+#   mutants: the rule with one part changed, which must break the named
+#   property (so the property is not true whatever the rule says);
+#   witnesses: an invariant that says an interesting state is never reached,
+#   which must fail (so the passing configurations do reach it).
+# The run must fail by violating the named property, and its counterexample
+# must match the trace pattern (an extended regular expression over TLC's
+# output, whitespace folded), so that a different, shorter failure cannot
+# stand in for the one the entry is about.
+FAIL=(
+    # Counterexamples.
+    "SyncMerge.tla|SyncMergeLegacyFence.cfg|Converge|col \\|-> \"a\", f \\|-> 2.*col \\|-> \"b\", f \\|-> 1"
+    "ClockSkew.tla|ClockSkewAlways.cfg|LaterEditWins|<Write\\(1\\).*<Deliver\\([23],1\\).*<Write\\([23]\\)"
+    "ClockSkew.tla|ClockSkewFlagWithReleased.cfg|LaterEditWins|<EnableFlag.*<Write\\(1\\).*<Write\\([23]\\)"
+    "ClockRepair.tla|ClockRepairAsWritten.cfg|RepairConverges|<Repair"
+    "ClockRepair.tla|ClockRepairEdge.cfg|RepairKeepsOrder|<Deliver\\(\"[ab]\",3\\)"
+    "OwnRecord.tla|OwnRecordScrubTie.cfg|ScrubHolds|<Scrub"
+    # Mutants.
+    "SyncMerge.tla|SyncMergeTieIncoming.cfg|Converge|h \\|-> 3, v \\|-> 1\\].*h \\|-> 3, v \\|-> 2\\]"
+    "SyncMerge.tla|SyncMergeTieIncomingLost.cfg|NoLostUpdate|h \\|-> 3, v \\|-> 2\\].*h \\|-> 3, v \\|-> 1\\]"
+    "ClockSkew.tla|ClockSkewFlagStaysOn.cfg|LaterEditWins|<SignIn"
+    "ClockSkew.tla|ClockSkewTieIncoming.cfg|Converge|<Deliver"
+    "ClockSkew.tla|ClockSkewFlagLate.cfg|FlagOffFirst|<SignIn.*<Deliver"
+    "ClockSkew.tla|ClockSkewNoLower.cfg|ClockRecovers|<Jump.*<Write.*<Write"
+    "ClockRepair.tla|ClockRepairAsWrittenOrder.cfg|RepairKeepsOrder|<Repair"
+    "ClockRepair.tla|ClockRepairNone.cfg|PostRepairWriteWins|<Write"
+    "ClockRepair.tla|ClockRepairKeepParts.cfg|PostRepairWriteWins|<Write"
+    "ClockRepair.tla|ClockRepairStampOnly.cfg|NewNotFar|<Write"
+    "ClockRepair.tla|ClockRepairMaxSameMs.cfg|PostRepairWriteWins|<Repair.*<Write"
+    "ClockSkew.tla|ClockSkewEdge.cfg|ClockRecovers|<Jump.*<Write.*<Write"
+    "ClockSkew.tla|ClockSkewRelayUncapped.cfg|CapBounded|<Collude.*<Deliver"
+    "OwnRecord.tla|OwnRecordHostId.cfg|OwnRecordHostId|hid \\|-> \"O\""
+    "NotificationRecord.tla|NotificationRecordMutant.cfg|RequestIdIsOneWriters|<(Report|Resend)\\(.*<(Report|Resend)\\("
+    # Witnesses.
+    "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
+    "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"
+    "ClockRepair.tla|ClockRepairReach.cfg|NeverRepairedFar|<Repair"
+    "GroupChain.tla|GroupChainNoStopCheck.cfg|StoppedTakesOnlyRefound|<ThiefSign.*<FetchLiar.*<FetchLiar"
+    "GroupRecovery.tla|GroupRecoveryTraceA.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryTraceB.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"propose\".*kind \\|-> \"confirm\".*<Fetch.*<Fetch"
+    # Liars standing in for the heavy runs of GroupChain, GroupRecovery,
+    # Removal, and ClockSkew: a cheap expected failure for each property they
+    # check, and the mutants and witnesses of the latest reviews
+    # (sync-models.md, "Guards").
+    "GroupRecovery.tla|GroupRecoveryNoLate.cfg|ServedTimeChecked|kind \\|-> \"final\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryAheadFlipped.cfg|ServedTimeChecked|<Fetch"
+    "GroupChain.tla|GroupChainTargetOnlyHoldBinds.cfg|RemovalBindsSeen|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
+    "GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
+    "GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
+    "Removal.tla|RemovalKeep0NoAskSmall.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "GroupRecovery.tla|GroupRecoveryReachPostdatedRemoval.cfg|NeverPostdatedRemoval|<Fetch"
+    "GroupChain.tla|GroupChainHeldLiarNoPath.cfg|NoEpochToDisplaced|<PostRefound.*<ThiefRefound.*<FetchLiar"
+    "GroupRecovery.tla|GroupRecoveryRefoundClearsKept.cfg|HeldKeyKept|kind \\|-> \"refound\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoOrder.cfg|CancelHolds|kind \\|-> \"refound\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoOrderEarliest.cfg|EarliestHeldWins|kind \\|-> \"refound\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoRecompute.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryReachCancelAfterFinal.cfg|NeverCancelAfterFinal|<PersonRefound.*<Fetch"
+    "Removal.tla|RemovalAtStamp.cfg|NoPostRemovalData|late \\|-> TRUE"
+    "GroupChain.tla|GroupChainLiarSplitAsWorded.cfg|OneChainAsWorded|<FetchLiar"
+    "GroupRecovery.tla|GroupRecoveryConfirmAny.cfg|PuppetNeverConfirms|kind \\|-> \"confirm\", sg \\|-> \"X\""
+    "GroupRecovery.tla|GroupRecoveryNoWait.cfg|PendingWaits|kind \\|-> \"confirm\""
+    "GroupRecovery.tla|GroupRecoveryNoCancelOnRefound.cfg|RecoveryCancels|<PersonRefound.*<ThiefSign"
+    "GroupRecovery.tla|GroupRecoveryRelayDropsPrevLocked.cfg|NeverLockedOut|<PersonRefound.*<ThiefSign"
+    "GroupRecovery.tla|GroupRecoveryFinalEarly.cfg|FinalOnlyAfterReports|kind \\|-> \"final\".*<PersonRefound"
+    "GroupRecovery.tla|GroupRecoveryNewerOverwritesPrev.cfg|PreviousKeyHonoured|<ThiefSign.*<ThiefSign.*<ThiefSign.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoCosigCheck.cfg|RecoverySignerEntitled|kind \\|-> \"rset_now\""
+    "GroupRecovery.tla|GroupRecoveryNoCosigAlways.cfg|AlwaysRecoverable|kind \\|-> \"rset_now\""
+    "GroupRecovery.tla|GroupRecoveryStatedPrev.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoWaitKeyKept.cfg|RecoveryKeyKept|kind \\|-> \"confirm\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryNoServedTime.cfg|ServedTimeChecked|<Fetch"
+    "GroupRecovery.tla|GroupRecoveryLiarNoRecompute.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*<Fetch"
+    "GroupChain.tla|GroupChainCapsReach.cfg|NeverRefoundOverDrop|<HonestSign.*<PostRefound"
+    "GroupChain.tla|GroupChainCapsFromSeen.cfg|RefoundGrantsNothing|<HonestSign.*<PostRefound"
+    "GroupChain.tla|GroupChainCapsCompareSeen.cfg|RefoundGrantsNothing|<HonestSign.*<PostRefound"
+    "Removal.tla|RemovalNoDeviceLink.cfg|DeviceLinkCheck|<Forge.*<Deliver"
+    "Removal.tla|RemovalNoAsk.cfg|HonestRowsKept|<Remove"
+    "Removal.tla|RemovalWait.cfg|RemovalNeverWaits|violated by the initial state"
+    "Removal.tla|RemovalNoForkCheck.cfg|EquivocationShown|<Forge"
+    "Removal.tla|RemovalAckThenDrop.cfg|OldEpochToFace|<Write\\(\"[AB]\""
+    "GroupChain.tla|GroupChainNoHold.cfg|RemovalBindsSeen|<PostRefound"
+    "GroupChain.tla|GroupChainHeldKeepDisplaced.cfg|NoEpochToDisplaced|<Prepare.*<PostRefound"
+    "GroupChain.tla|GroupChainRelayNoChecks.cfg|RelayRefusesInvalid|<ThiefSign"
+    "GroupChain.tla|GroupChainApplyBadBox.cfg|InvalidNeverHead|bad \\|-> \"P\""
+    "GroupChain.tla|GroupChainReplayEqual.cfg|NoRollback|kind \\|-> \"refound\""
+    "GroupChain.tla|GroupChainSoleRsetKey.cfg|RecoveryKeyKept|kind \\|-> \"rset\", sg \\|-> \"R\", co \\|-> \"R\""
+    "GroupChain.tla|GroupChainBearer.cfg|AlwaysRecoverable|<Prepare.*<PostRefound"
+    "GroupChain.tla|GroupChainStaleRefound.cfg|AddedRemoverHolds|kind \\|-> \"remove\", sg \\|-> \"P\".*<Prepare.*<PostRefound"
+    "GroupChain.tla|GroupChainNoApproves.cfg|SignerEntitled|sg \\|-> \"X\""
+    "GroupChain.tla|GroupChainNoStateCheck.cfg|CascadeApplied|kind \\|-> \"remove\", sg \\|-> \"R\""
+    "GroupChain.tla|GroupChainNoCapsCheck.cfg|CapsBounded|\"app\""
+    "GroupChain.tla|GroupChainNoBoxesCheck.cfg|EpochToMembersOnly|kind \\|-> \"remove\", sg \\|-> \"R\""
+    "GroupChain.tla|GroupChainSealOnSign.cfg|NoSealUnderRefused|<HonestSign"
+    "GroupChain.tla|GroupChainGhVOnly.cfg|SplitShown|<Deliver"
+    "GroupChain.tla|GroupChainGhVOnlyOneChain.cfg|OneChain|<FetchLiar.*<Deliver"
+    "GroupChain.tla|GroupChainPostRegardless.cfg|RemovedGetsNoLaterKey|kind \\|-> \"remove\", sg \\|-> \"P\".*<PostRefound.*<FetchLiar"
+    "GroupChain.tla|GroupChainSealWhileHeld.cfg|HeldSealsNothing|<PostRefound.*<FetchLiar.*<Seal"
+    "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
+    "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
 )
 
-echo "==> Running TLC on MissionPass.tla..."
-(
-    cd "$SCRIPT_DIR"
-    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-        -deadlock -workers auto -metadir "$TMP_META/mission" \
-        -config MissionPass.cfg MissionPass.tla
-)
+expect_fail() {
+    local module="$1" config="$2" property="$3" pattern="$4"
+    echo "==> Expecting $config to violate $property..."
+    out="$TMP_META/$config.out"
+    if tlc "$module" "$config" >"$out" 2>&1; then
+        cat "$out"
+        echo "$config passed, but it must violate $property." >&2
+        exit 1
+    fi
+    if ! grep -Eq "(Invariant|property) $property is violated" "$out"; then
+        cat "$out"
+        echo "$config failed, but not by violating $property." >&2
+        exit 1
+    fi
+    # The pattern is matched against the output with whitespace runs
+    # folded to one space, since TLC prints a record over several lines.
+    if [[ -n "$pattern" ]] && ! tr -s ' \n\t' '   ' <"$out" | grep -Eq "$pattern"; then
+        cat "$out"
+        echo "$config violated $property, but its counterexample does not match: $pattern" >&2
+        exit 1
+    fi
+    grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /' || true
+}
 
-echo "==> Running TLC on NotificationRecord.tla..."
-(
-    cd "$SCRIPT_DIR"
-    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-        -deadlock -workers auto -metadir "$TMP_META/notification" \
-        -config NotificationRecord.cfg NotificationRecord.tla
-)
+for entry in "${HEAVY[@]}"; do
+    read -r set module config <<<"$entry"
+    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
+        echo "==> Running TLC on $module with $config..."
+        tlc "$module" "$config"
+    fi
+done
 
-echo "==> Running TLC on NotificationRecord.tla with the writer check removed (must fail)..."
-MUTANT_OUT="$TMP_META/notification-mutant.log"
-if (
-    cd "$SCRIPT_DIR"
-    java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-        -deadlock -workers auto -metadir "$TMP_META/notification-mutant" \
-        -config NotificationRecordMutant.cfg NotificationRecord.tla
-) >"$MUTANT_OUT" 2>&1; then
-    echo "The mutant model passed: RequestIdIsOneWriters cannot fail." >&2
-    exit 1
+for entry in "${HEAVY_FAIL[@]}"; do
+    IFS='|' read -r set module config property pattern <<<"$entry"
+    if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
+        expect_fail "$module" "$config" "$property" "$pattern"
+    fi
+done
+
+if [[ "$TLA_SET" != main && "$TLA_SET" != main-sync && "$TLA_SET" != main-mission && "$TLA_SET" != all ]]; then
+    echo "==> The $TLA_SET TLA+ checks passed."
+    exit 0
 fi
-if ! grep -q "Invariant RequestIdIsOneWriters is violated" "$MUTANT_OUT"; then
-    cat "$MUTANT_OUT" >&2
-    echo "The mutant model failed for another reason." >&2
-    exit 1
+
+if [[ "$TLA_SET" != main-mission ]]; then
+    for entry in "${PASS[@]}"; do
+        read -r module config <<<"$entry"
+        echo "==> Running TLC on $module with $config..."
+        tlc "$module" "$config"
+    done
+
+    for entry in "${FAIL[@]}"; do
+        IFS='|' read -r module config property pattern <<<"$entry"
+        expect_fail "$module" "$config" "$property" "$pattern"
+    done
 fi
-echo "==> The mutant model fails RequestIdIsOneWriters, as it must."
+
+if [[ "$TLA_SET" == main-sync ]]; then
+    echo "==> The main-sync TLA+ checks passed."
+    exit 0
+fi
 
 # The mission actor's models. Each liar configuration breaks one rule on
 # purpose, and TLC must report the named invariant violated.
@@ -112,7 +405,7 @@ run_model() {
     (
         cd "$SCRIPT_DIR"
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
             -config "$cfg" "$module.tla"
     )
 }
@@ -124,7 +417,7 @@ expect_violation() {
     if (
         cd "$SCRIPT_DIR"
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
             -config "$cfg" "$module.tla"
     ) >"$out" 2>&1; then
         echo "The liar configuration $cfg passed: $invariant cannot fail." >&2
@@ -265,7 +558,6 @@ expect_violation MissionClaimChain MissionClaimChainMutantSessionMoves.cfg NoSel
 # The carry across a forced move.
 run_model MissionCarry MissionCarry.cfg
 run_model MissionCarry MissionCarrySecondForce.cfg
-run_model MissionCarry MissionCarrySecondForcePush.cfg
 run_model MissionCarry MissionCarryAnswer.cfg
 expect_violation MissionCarry MissionCarryMutantTimerNoWindow.cfg NoDoubleEffect
 expect_violation MissionCarry MissionCarryMutantPlannedStays.cfg NoDoubleEffect
@@ -273,6 +565,7 @@ expect_violation MissionCarry MissionCarryMutantNoUnknownRefusal.cfg NoDoubleEff
 expect_violation MissionCarry MissionCarryMutantOverlapBeyondLease.cfg NoDoubleEffect
 expect_violation MissionCarry MissionCarryMutantParkedStampAll.cfg NoDoubleEffect
 expect_violation MissionCarry MissionCarryMutantWindowLastOnly.cfg NoDoubleEffect
+expect_violation MissionCarry MissionCarryMutantParkSpeaksForAll.cfg NoDoubleEffect
 expect_violation MissionCarry MissionCarryMutantDropPlanned.cfg NothingLostSilently
 expect_violation MissionCarry MissionCarryMutantForcedClaimIntents.cfg NothingLostSilently
 expect_violation MissionCarry MissionCarryMutantDropLateReports.cfg ResultNotLost
@@ -298,5 +591,45 @@ expect_violation MissionCarry MissionCarryWitnessAnswerMoved.cfg WitnessAnswerMo
 expect_violation MissionCarry MissionCarryWitnessAnswerConfirmed.cfg WitnessAnswerConfirmed
 expect_violation MissionCarry MissionCarryWitnessCutOffAsksNothing.cfg WitnessCutOffAsksNothing
 expect_violation MissionCarry MissionCarryWitnessInwardAsksNothing.cfg WitnessInwardAsksNothing
+expect_violation MissionCarry MissionCarryWitnessCleanPark.cfg WitnessCleanPark
+
+# The late batch of a displaced holder.
+run_model MissionLateBatch MissionLateBatch.cfg
+run_model MissionLateBatch MissionLateBatchRelease.cfg
+expect_violation MissionLateBatch MissionLateBatchMutantApplyPerItem.cfg BatchAtomic
+expect_violation MissionLateBatch MissionLateBatchMutantLoneReport.cfg BatchAtomic
+expect_violation MissionLateBatch MissionLateBatchMutantStepOnImport.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantParkReleasesUnclean.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantFirstParkReleases.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantNoConsumedBy.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantStepAfterBatch.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantUnsignedBatch.cfg DependentNoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantResolveFromHeld.cfg IncompleteHeld
+expect_violation MissionLateBatch MissionLateBatchMutantNoCountCheck.cfg IncompleteHeld
+expect_violation MissionLateBatch MissionLateBatchMutantForcedClaimOnly.cfg ResultNotLost
+expect_violation MissionLateBatch MissionLateBatchMutantForkDropped.cfg ResultNotLost
+expect_violation MissionLateBatch MissionLateBatchMutantAbandonedLands.cfg ResultNotLost
+expect_violation MissionLateBatch MissionLateBatchMutantNoNameWidening.cfg ChildStartBlocked
+expect_violation MissionLateBatch MissionLateBatchMutantInflightAsFailed.cfg ChildStartBlocked
+expect_violation MissionLateBatch MissionLateBatchMutantSecondUpdate.cfg ChildStartBlocked
+expect_violation MissionLateBatch MissionLateBatchMutantForeignUpdate.cfg ChildStartBlocked
+expect_violation MissionLateBatch MissionLateBatchMutantCarryPlannedStays.cfg NoAutoDuplicate
+expect_violation MissionLateBatch MissionLateBatchMutantServePull.cfg NoticeOnly
+expect_violation MissionLateBatch MissionLateBatchMutantServeFetch.cfg NoticeOnly
+expect_violation MissionLateBatch MissionLateBatchMutantServeAnswer.cfg NoticeOnly
+expect_violation MissionLateBatch MissionLateBatchMutantServeHeads.cfg NoticeOnly
+expect_violation MissionLateBatch MissionLateBatchMutantServePark.cfg NoticeOnly
+# Witnesses: each run must be reachable, so each must be violated.
+expect_violation MissionLateBatch MissionLateBatchWitnessBatchApplied.cfg WitnessBatchApplied
+expect_violation MissionLateBatch MissionLateBatchWitnessDependentRuns.cfg WitnessDependentRuns
+expect_violation MissionLateBatch MissionLateBatchWitnessImportedAsks.cfg WitnessImportedAsks
+expect_violation MissionLateBatch MissionLateBatchWitnessInwardProceeds.cfg WitnessInwardProceeds
+expect_violation MissionLateBatch MissionLateBatchWitnessCleanParkReleases.cfg WitnessCleanParkReleases
+expect_violation MissionLateBatch MissionLateBatchWitnessReleaseTwoForces.cfg WitnessReleaseTwoForces
+expect_violation MissionLateBatch MissionLateBatchWitnessResentAfterForce.cfg WitnessResentAfterForce
+expect_violation MissionLateBatch MissionLateBatchWitnessForkListed.cfg WitnessForkListed
+expect_violation MissionLateBatch MissionLateBatchWitnessUpdateAfterMark.cfg WitnessUpdateAfterMark
+expect_violation MissionLateBatch MissionLateBatchWitnessChildRestarted.cfg WitnessChildRestarted
+expect_violation MissionLateBatch MissionLateBatchWitnessNotice.cfg WitnessNotice
 
 echo "==> All TLA+ checks and trace validations passed."

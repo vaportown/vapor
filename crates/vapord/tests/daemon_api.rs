@@ -8,6 +8,7 @@ mod support;
 
 mod event_log;
 mod landings;
+mod long_run;
 mod notifications;
 mod reports;
 mod triggers;
@@ -49,7 +50,7 @@ static NATIVE_FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 /// The tests that need the daemon beside its sandbox helper, as installed. They
 /// run together in one copy of this binary in that layout, which the first of them
 /// to run here starts; the other waits for its result. The copy fails unless each
-/// of them ran in it and passed.
+/// of them ran in it and passed. Both are ignored, so they run after the timed run.
 #[cfg(unix)]
 const INSTALLED: [&str; 2] = [
     "dispatch_persists_model_title_and_content_addressed_icon",
@@ -855,8 +856,10 @@ esac
 "#,
         0o700,
     );
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
+    // A test left out of the timed run is ignored, so the child names ignored tests too;
+    // the count below proves the test ran there rather than being filtered out.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env_clear()
         .env("HOME", home.path())
         .env("TMPDIR", &temp_root)
@@ -864,11 +867,13 @@ esac
         .env("VAPOR_CLAUDE_BIN", claude)
         .env("VAPOR_CODEX_BIN", home.path().join("unavailable-codex"))
         .env(FIXTURE, home.path())
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        status.success(),
-        "{test} failed in the isolated account fixture"
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{test} failed in the isolated account fixture\n{stdout}"
     );
     None
 }
@@ -913,6 +918,7 @@ fn account_fixture_rejects_an_external_home_before_writing() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn claim_reset_dispatches_to_claude_capability_plugin() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -2825,6 +2831,7 @@ fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> Plugin
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -2883,6 +2890,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -2931,6 +2939,7 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3517,6 +3526,7 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs in a copy of this binary laid out as installed (see long_run)"]
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
     if ran_in_installed_copy().await {
         return;
@@ -3599,6 +3609,7 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
 async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("rename", &mock);
@@ -3748,6 +3759,7 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3890,6 +3902,7 @@ esac"#,
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -4059,6 +4072,7 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();

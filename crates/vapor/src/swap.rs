@@ -17,6 +17,7 @@ use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
 use vapor_core::rotation::InPlaceRotation;
+use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -91,6 +92,8 @@ enum PromptDelivery {
     },
     /// The client answered Enter with a paid-usage choice.
     PaidAfterEnter,
+    /// The typing rules refused the prompt, and nothing of it was typed.
+    Refused(TypedTextRefused),
 }
 
 struct BlockedHandoff {
@@ -111,6 +114,15 @@ impl PromptDelivery {
                 AttentionKind::Question,
                 "you took over the editor. Review the handoff in the terminal",
             ),
+            Self::Refused(refused) => {
+                return Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Error,
+                    message: format!(
+                        "Continued on {label}: {refused}. Resume from the handoff file in the terminal scrollback"
+                    ),
+                });
+            }
             Self::Limited(reason) => {
                 return Some(BlockedHandoff {
                     since: Instant::now(),
@@ -222,6 +234,7 @@ struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
     last_typed_ms: Arc<AtomicU64>,
+    input_generation: Arc<AtomicU64>,
     /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
     /// What the person's keys have drafted since the last submit.
@@ -311,6 +324,7 @@ impl InputRouter {
             target: Arc::new(Mutex::new(target)),
             started: Instant::now(),
             last_typed_ms: Arc::new(AtomicU64::new(0)),
+            input_generation: Arc::new(AtomicU64::new(0)),
             enters: Arc::new(AtomicU64::new(0)),
             keys: Arc::new(Mutex::new(TurnKeys::default())),
             at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -337,6 +351,8 @@ impl InputRouter {
     }
 
     fn forward(&self, bytes: &[u8]) {
+        // Mouse reports can move a menu even though they are not typed text.
+        self.input_generation.fetch_add(1, Ordering::SeqCst);
         if !is_terminal_report(bytes) {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
@@ -352,6 +368,29 @@ impl InputRouter {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         };
+    }
+
+    fn input_generation(&self) -> u64 {
+        self.input_generation.load(Ordering::SeqCst)
+    }
+
+    /// The check and write share the lock used to forward human input. A person who
+    /// moves the menu pointer cannot get their key in ahead of an automated Enter.
+    fn write_if_unchanged(
+        &self,
+        target: &SharedPtyWriter,
+        input_generation: u64,
+        bytes: &[u8],
+    ) -> io::Result<bool> {
+        let mut writer = target
+            .lock()
+            .map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
+        if self.input_generation() != input_generation {
+            return Ok(false);
+        }
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(true)
     }
 
     /// How many times a person has pressed Enter in the session.
@@ -1067,13 +1106,18 @@ impl LivePty {
     /// key Vapor sends while a paid choice is on screen: the menu is read first, the key
     /// only moves the pointer toward the wait choice, and Enter goes only when the pointer
     /// is on it.
-    fn step_to_limit_wait(&self) -> io::Result<Option<vapor_vt::FolderStep>> {
+    fn step_to_limit_wait(
+        &self,
+        router: &InputRouter,
+        input_generation: u64,
+    ) -> io::Result<Option<vapor_vt::FolderStep>> {
         let Some(menu) = vapor_vt::read_claude_limit_menu(&self.screen) else {
             return Ok(None);
         };
         let step = menu.step_to_wait();
-        self.write_bytes(self.modes.key_for(step))?;
-        Ok(Some(step))
+        router
+            .write_if_unchanged(&self.writer, input_generation, self.modes.key_for(step))
+            .map(|sent| sent.then_some(step))
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
@@ -1144,6 +1188,9 @@ impl LivePty {
     /// editor still holds the text after Enter, Enter is pressed again, a few times at most.
     ///
     /// Everything the client draws meanwhile goes to `host_out`.
+    ///
+    /// The typing rules are applied before anything else happens: a prompt they refuse is
+    /// answered [`PromptDelivery::Refused`] with nothing written to the client.
     fn deliver_prompt<W: Write>(
         &mut self,
         line: &str,
@@ -1152,7 +1199,12 @@ impl LivePty {
         answer_query: bool,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
-        let collapsed = collapse_prompt_line(line);
+        let checked = typed_input::typed_line(line, self.modes.bracketed_paste)
+            .and_then(|collapsed| Ok((self.modes.typed_text(&collapsed)?, collapsed)));
+        let (typed, collapsed) = match checked {
+            Ok(checked) => checked,
+            Err(refused) => return Ok(PromptDelivery::Refused(refused)),
+        };
         let step = pace.enter_delay.max(Duration::from_millis(1));
         // A client can open a dialog just after its first empty prompt. Let it settle, so
         // the text goes to the editor and not to a menu drawn a moment later.
@@ -1163,7 +1215,6 @@ impl LivePty {
                 && now.duration_since(pty.last_output) >= step * PROMPT_SETTLE_STEPS
                 && pty.screen.frame_complete()
         })?;
-        let typed = self.modes.typed_text(&collapsed);
         let typed_at = Instant::now();
         let output_before = self.last_output;
         if person_typed() {
@@ -1873,9 +1924,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut limit = LimitLatch::default();
         // When no harness could take over, how long the session waits at its limit.
         let mut park: Option<Park> = None;
-        // When the first walk for the limit on screen began. A person who types after it
-        // decides the limit menu for themselves, through every wait until the limit ends.
-        let mut limit_since: Option<Instant> = None;
+        // Human input from the first display of a limit owns its menu until the limit ends.
+        let mut limit_input = None;
+        let mut last_work_input = router.input_generation();
+        let mut pending_output = None;
         let mut last_resize_check = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
@@ -1972,8 +2024,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            match active.rx.recv_timeout(POLL_INTERVAL) {
+            let output = pending_output
+                .take()
+                .map_or_else(|| active.rx.recv_timeout(POLL_INTERVAL), Ok);
+            match output {
                 Ok(PtyEvent::Output(chunk)) => {
+                    let before_display = router.input_generation();
                     host_out
                         .write_all(&chunk)
                         .and_then(|()| host_out.flush())
@@ -1983,10 +2039,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     view = ScreenView::read(&active);
                     let cls = view.classification;
-                    if at_work(cls) {
-                        limit_since = None;
+                    if at_work(cls)
+                        && active.screen.frame_complete()
+                        && active.screen.drawn_since_resize()
+                    {
+                        last_work_input = before_display;
+                        limit_input = None;
+                        park = None;
                     }
                     let limit_reason = is_limit_state(cls);
+                    if limit_reason.is_some() {
+                        // The first part of a split menu may already accept input before
+                        // it is recognized. Fence from the last complete working frame.
+                        limit_input.get_or_insert(last_work_input);
+                    }
                     router.set_at_limit(limit_reason.is_some());
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
@@ -2092,7 +2158,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !limit.walked
             {
                 let screen_epoch = active.screen.screen_epoch();
-                self.note_limited(&active.account);
                 self.emit_event(PoolEvent::LimitHit {
                     session_id: self.config.session_id.clone(),
                     account_id: active.account.id.clone(),
@@ -2146,6 +2211,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
+                self.note_limited(&active.account);
+
                 // Ensure OSC 7501 blocked is emitted before transitioning to rotation.
                 emit_osc_force(
                     &mut host_out,
@@ -2165,7 +2232,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // An Enter sent while the walk ran begins a new turn.
                 router.forget_draft();
                 let enters_before = router.enters() + active.enters_written.get();
-                let walk_began = *limit_since.get_or_insert_with(Instant::now);
+                let input_before_walk = router.input_generation();
                 let swapped = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -2183,7 +2250,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 );
                 if swapped {
                     park = None;
-                    limit_since = None;
+                    limit_input = None;
+                    last_work_input = input_before_walk;
                     suppressed_limit_epoch = None;
                     reset_tried_epoch = None;
                     limit = LimitLatch::default();
@@ -2214,7 +2282,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // answered with its choice to wait here.
                     if is_limit_state(view.classification).is_some() {
                         let wait = self.rewalk_wait(&active.account.id);
-                        park = Some(Park::new(Instant::now() + wait, walk_began));
+                        park = Some(Park::new(Instant::now() + wait));
                         let notice = format!(
                             "\r\n[vapor] No harness has capacity. Waiting for a limit to \
                              reset; Vapor tries the other harnesses again in {}.\r\n",
@@ -2256,11 +2324,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if let Some(p) = park.as_mut()
                 && !p.answered
                 && active.provider == ProviderKind::Claude
+                && let Some(input_generation) = limit_input
             {
                 let pace = self.config.pace;
-                if typed_ago.is_some_and(|ago| ago < now.saturating_duration_since(p.since))
-                    || p.keys >= PARK_KEYS
-                {
+                if router.input_generation() != input_generation || p.keys >= PARK_KEYS {
                     p.answered = true;
                 } else if now.duration_since(active.last_output) >= pace.output_quiet
                     // The client must have redrawn since the last key, so the pointer read
@@ -2269,11 +2336,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         active.last_change > at
                             && now.duration_since(at) >= pace.settle + pace.output_quiet
                     })
-                    && let Ok(Some(step)) = active.step_to_limit_wait()
                 {
-                    p.keys += 1;
-                    p.last_key = Some(now);
-                    p.answered = step == vapor_vt::FolderStep::Confirm;
+                    match active.rx.try_recv() {
+                        Ok(event) => pending_output = Some(event),
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if let Ok(Some(step)) =
+                                active.step_to_limit_wait(&router, input_generation)
+                            {
+                                p.keys += 1;
+                                p.last_key = Some(now);
+                                p.answered = step == vapor_vt::FolderStep::Confirm;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                    }
                 }
             }
             let mut found_copy = None;
@@ -2502,6 +2578,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
                     format!("Stopped retrying after repeated errors: {summary}"),
+                ))),
+                ContinueAction::Refused(refused) => tracker.set_hold(Some(Status::needs_you(
+                    AttentionKind::Error,
+                    format!("Vapor did not continue the turn: {refused}"),
                 ))),
                 ContinueAction::Nothing => {}
             }
@@ -3871,9 +3951,6 @@ struct LimitLatch {
 struct Park {
     /// When the pool is walked again.
     rewalk_at: Instant,
-    /// When the first walk for this limit began: a person who types after it decides for
-    /// themselves, in this wait and every later one for the same limit.
-    since: Instant,
     /// Claude's limit menu was answered with its choice to wait here, or left alone.
     answered: bool,
     /// Keys sent toward that choice, and when the last one went.
@@ -3886,10 +3963,9 @@ struct Park {
 const PARK_KEYS: u32 = 6;
 
 impl Park {
-    fn new(rewalk_at: Instant, since: Instant) -> Self {
+    fn new(rewalk_at: Instant) -> Self {
         Self {
             rewalk_at,
-            since,
             answered: false,
             keys: 0,
             last_key: None,
@@ -4132,14 +4208,6 @@ fn emit_osc_force<W: Write>(
         .map_err(|e| format!("failed to write OSC 7501 sequence: {e}"))?;
     *last = Some(status);
     Ok(())
-}
-
-fn collapse_prompt_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn default_handoff_dir() -> PathBuf {
@@ -5219,6 +5287,84 @@ mod tests {
             Some((original.into(), Some(copy.into())))
         );
         assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+    }
+
+    #[test]
+    fn a_refused_handoff_prompt_types_nothing_and_is_reported() {
+        let dir = unique_temp_dir("refused-prompt");
+        let mut account = codex_account("agy:a", "agy:a", &dir, false);
+        account.provider = ProviderKind::Antigravity;
+        account.config_dir = None;
+        let spec = SpawnSpec {
+            // A client that stays and draws nothing, so a wait on its screen would last.
+            program: "/bin/sleep".into(),
+            argv: vec!["30".into()],
+            env: Vec::new(),
+            cwd: dir.to_string_lossy().into_owned(),
+            initial_prompt_via_queue: false,
+        };
+        let mut pty = LivePty::spawn(
+            &spec,
+            account,
+            ProviderKind::Antigravity,
+            24,
+            80,
+            &SessionId("refused-prompt".into()),
+            None,
+        )
+        .expect("spawn the stand-in client");
+        // Any key write from here on fails and leaves this file behind.
+        let wrote = dir.join("wrote");
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(wrote.clone()));
+        let mut host = Vec::new();
+        // A control character and a layout control, each between ordinary words.
+        let lines = [
+            format!("Continue {} here.", char::from_u32(0x1B).unwrap()),
+            format!("Continue {} here.", char::from_u32(0x202E).unwrap()),
+        ];
+        // A pace whose settle wait alone would take many seconds: a refusal must come
+        // before any wait on the screen, so it returns at once.
+        let slow = Pace {
+            enter_delay: Duration::from_secs(5),
+            ..Pace::default()
+        };
+        let started = Instant::now();
+        let deliveries: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                pty.deliver_prompt(line, &mut host, &slow, false, || {
+                    panic!("a refused prompt asks nothing of the person")
+                })
+            })
+            .collect();
+        let took = started.elapsed();
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
+        // Hang up on the stand-in and reap it, without the grace wait of a full kill.
+        let _ = pty.child.clone_killer().kill();
+        let _ = pty.child.wait();
+        let wrote_any = wrote.exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            deliveries,
+            [
+                Ok(PromptDelivery::Refused(TypedTextRefused::Control)),
+                Ok(PromptDelivery::Refused(TypedTextRefused::Layout)),
+            ]
+        );
+        assert!(!wrote_any, "no key was written for a refused prompt");
+        assert!(took < Duration::from_secs(1), "the refusal waited {took:?}");
+        assert!(host.is_empty(), "nothing was waited for or drawn");
+
+        let blocked = PromptDelivery::Refused(TypedTextRefused::Control)
+            .blocked("Account B", false)
+            .expect("a refusal is reported");
+        assert_eq!(blocked.kind, AttentionKind::Error);
+        assert!(
+            blocked.message.contains(TypedTextRefused::Control.reason())
+                && blocked.message.contains("handoff file"),
+            "{}",
+            blocked.message
+        );
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

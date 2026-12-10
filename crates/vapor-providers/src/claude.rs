@@ -567,12 +567,11 @@ pub fn place_conversation(
 }
 
 /// Background work a Claude client started: a shell (`Bash` with `run_in_background`) or an
-/// agent (`Agent`), by the id the client gave it and what it was for.
+/// agent (`Agent`), by the id the client gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundWork {
     pub agent: bool,
     pub id: String,
-    pub about: String,
 }
 
 /// The most background work a handoff names.
@@ -580,11 +579,11 @@ const MAX_BACKGROUND: usize = 20;
 
 /// Background shells and agents a Claude transcript started that had not finished by its
 /// end: each launch the client confirmed (`"status":"async_launched"`) with no later
-/// `<task-notification>` that says it completed, failed, or was stopped. When the client
-/// is replaced they stop with it, so the next client is told which to restart or resume.
-/// Reads only the tool calls' kind, description, and ids.
+/// `<task-notification>` that says it completed, failed, or was stopped. The next
+/// client gets the IDs so it can check what happened before restarting or resuming.
+/// Reads only the tool calls' kind and ids.
 pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
-    let mut asked: std::collections::HashMap<String, (bool, String)> = Default::default();
+    let mut asked: std::collections::HashMap<String, bool> = Default::default();
     let mut started: Vec<BackgroundWork> = Vec::new();
     let mut ended: std::collections::HashSet<String> = Default::default();
     for record in jsonl
@@ -599,14 +598,10 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
                     let input = &block["input"];
                     let name = block["name"].as_str().unwrap_or_default();
                     let agent = matches!(name, "Agent" | "Task");
-                    if agent || input["run_in_background"] == true {
-                        let about = input["description"]
-                            .as_str()
-                            .or_else(|| input["command"].as_str())
-                            .unwrap_or_default();
-                        if let Some(id) = block["id"].as_str() {
-                            asked.insert(id.to_owned(), (agent, about.to_owned()));
-                        }
+                    if (agent || (name == "Bash" && input["run_in_background"] == true))
+                        && let Some(id) = block["id"].as_str()
+                    {
+                        asked.insert(id.to_owned(), agent);
                     }
                 }
                 Some("tool_result") => {
@@ -622,9 +617,8 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
                             .and_then(|call| asked.get(call)),
                     ) {
                         started.push(BackgroundWork {
-                            agent: call.0,
+                            agent: *call,
                             id: work.to_owned(),
-                            about: call.1.clone(),
                         });
                     }
                 }
@@ -654,54 +648,36 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
     started
 }
 
-/// One line of what a piece of background work was for, safe to quote in a prompt.
-fn about_line(about: &str) -> String {
-    let line: String = about
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| *c != '`' && !c.is_control())
-        .take(80)
-        .collect();
-    if line.is_empty() {
-        "no description".into()
-    } else {
-        line
-    }
-}
-
 /// What the next client is told about background work the replaced one ran, if any ran.
 pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
-    if work.is_empty() {
-        return None;
-    }
-    let list = |agent: bool| {
+    let list = |agent| {
         work.iter()
-            .filter(|w| w.agent == agent)
-            .map(|w| {
-                let id: String =
-                    w.id.chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                        .take(64)
-                        .collect();
-                format!("`{id}` ({})", about_line(&w.about))
+            .filter(|w| {
+                w.agent == agent
+                    && !w.id.is_empty()
+                    && w.id.len() <= 64
+                    && w.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
+            .map(|w| format!("`{}`", w.id))
             .collect::<Vec<_>>()
     };
     let (agents, shells) = (list(true), list(false));
-    let mut note = String::from(
-        "The previous client was stopped with background work still running, and that work stopped with it.",
-    );
+    if agents.is_empty() && shells.is_empty() {
+        return None;
+    }
+    let mut note =
+        String::from("The previous client recorded background work without a completion result.");
     if !shells.is_empty() {
         note.push_str(&format!(
-            " Background shells: {}. Start again the ones the work still needs.",
+            " Background shells: {}. Check whether each is still running or finished before restarting it.",
             shells.join(", ")
         ));
     }
     if !agents.is_empty() {
         note.push_str(&format!(
-            " Background agents: {}. Resume each one the work still needs with SendMessage to its id, where SendMessage is available, and check what it finished first.",
+            " Background agents: {}. Check what each finished before resuming it with SendMessage, where available.",
             agents.join(", ")
         ));
     }
@@ -964,9 +940,12 @@ impl ProviderAdapter for ClaudeAdapter {
             .map(|t| t.text.clone());
 
         let extra_note = [
-            staged_transcript_path
-                .as_ref()
-                .map(|staged| format!("Staged Claude transcript available at `{staged}`.")),
+            staged_transcript_path.as_ref().map(|staged| {
+                format!(
+                    "Staged Claude transcript available at {}.",
+                    vapor_core::typed_input::quote_path(staged)
+                )
+            }),
             background,
         ]
         .into_iter()
@@ -1051,31 +1030,26 @@ mod tests {
                 BackgroundWork {
                     agent: true,
                     id: "a1b2".into(),
-                    about: "Review the parser".into()
                 },
                 BackgroundWork {
                     agent: false,
                     id: "bash_9".into(),
-                    about: "cargo test --workspace\n  --all".into()
                 },
             ]
         );
         let note = background_note(&work).unwrap();
-        assert!(
-            note.contains("`bash_9` (cargo test --workspace --all)"),
-            "{note}"
-        );
-        assert!(note.contains("`a1b2` (Review the parser)"), "{note}");
+        assert!(note.contains("`bash_9`"), "{note}");
+        assert!(note.contains("`a1b2`"), "{note}");
+        assert!(!note.contains("cargo test"), "{note}");
+        assert!(!note.contains("Review the parser"), "{note}");
         assert!(note.contains("SendMessage"), "{note}");
-        // Control characters in a description or id never reach the next client's editor.
-        let sneaky = background_note(&[BackgroundWork {
-            agent: false,
-            id: "bash_1\x1b[201~".into(),
-            about: "ls\x1b[201~\x03 now".into(),
-        }])
-        .unwrap();
-        assert!(!sneaky.chars().any(char::is_control), "{sneaky:?}");
-        assert!(sneaky.contains("`bash_1201` (ls[201~ now)"), "{sneaky}");
+        assert!(
+            background_note(&[BackgroundWork {
+                agent: false,
+                id: "bash_1\x1b[201~".into(),
+            }])
+            .is_none()
+        );
         assert!(!note.contains("c3d4"), "{note}");
         assert_eq!(background_note(&[]), None);
         assert!(interrupted_background("").is_empty());
