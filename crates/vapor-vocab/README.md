@@ -14,7 +14,9 @@ the generated file byte for byte.
 For JavaScript Mission programs, use the two unpublished declarations in
 `programs/` together with TypeScript’s `noLib` option. The language-specific
 file describes the worker globals available to authors. The other file types
-the `step(state, entry, context)` arguments, mailbox bodies, and effects. See
+the `step(state, entry, context)` arguments, mailbox bodies, and effects.
+Current mailbox types follow frames from the kernel step. The generated catalogue
+also names later wire shapes, including the richer Decision record. See
 `programs/authoring.test.ts` for a typed step. These files describe programs for
 the library’s current language ID. They are developed here before release.
 

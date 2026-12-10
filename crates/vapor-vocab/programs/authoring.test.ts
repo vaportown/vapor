@@ -3,8 +3,9 @@
 
 function step(state: VaporObject, entry: VaporEntry, context: VaporContext): VaporStepOutput {
   const effects: VaporEffect[] = [];
-  if (entry.kind === "check.reported" && entry.body.verdict === "blocked") {
-    effects.push({ command: "notify@1", args: { kind: "problem", text: entry.body.note ?? "Blocked" } });
+  if (entry.kind === "effect.failed" && entry.body.reason !== null) {
+    const reason = entry.body.reason;
+    effects.push({ command: "notify@1", args: { kind: "problem", text: typeof reason === "string" ? reason : reason.named } });
   }
   if (entry.kind === "decision.answered" && entry.body.choice === "retry") {
     effects.push({
@@ -12,7 +13,7 @@ function step(state: VaporObject, entry: VaporEntry, context: VaporContext): Vap
       args: { prompt: { from: "mission" }, child: { name: "next" }, continue: { $: "state.session" } },
     });
   }
-  if (entry.kind === "effect.ok") state.last = entry.body.once;
+  if (entry.kind === "effect.ok") state.last = entry.body.key;
   state.count = Math.min(context.planned.length, 8);
   return { state, effects };
 }
@@ -42,3 +43,26 @@ const combined: VaporEffect = { command: "session.start@1", args: { prompt: { fr
 const badReference: VaporEffect = { command: "timer.cancel@1", args: { key: { $: "clock.now" } } };
 // @ts-expect-error A Map cannot be returned as state across the JSON boundary.
 const invalidOutput: VaporStepOutput = { state: new Map<string, string>(), effects: [] };
+
+
+function inspectCurrentEntry(entry: VaporEntry) {
+  if (entry.kind === "effect.ok") {
+    // @ts-expect-error The current transaction emits no once field.
+    entry.body.once;
+  }
+  if (entry.kind === "decision.answered") {
+    // @ts-expect-error The current answer carries no stage.
+    entry.body.stage;
+  }
+  if (entry.kind === "decision.expired") {
+    const expired: null = entry.body;
+    // @ts-expect-error An expiry has a null body.
+    entry.body.decision;
+  }
+  if (entry.kind === "check.reported") {
+    // @ts-expect-error A future catalogue shape is not a current receipt.
+    entry.body.verdict;
+  }
+  // @ts-expect-error The step projection can omit the lane.
+  const lane: string = entry.lane;
+}

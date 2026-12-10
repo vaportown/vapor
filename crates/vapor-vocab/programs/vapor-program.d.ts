@@ -54,12 +54,11 @@ interface VaporEffectArgs {
 }
 
 interface VaporEntryBodies {
-  "check.reported": VaporCheckReported;
-  "decision.answered": VaporDecisionEntry;
-  "decision.expired": VaporDecisionEntry;
-  "effect.failed": VaporEffectEntry;
-  "effect.ok": VaporEffectEntry;
-  "effect.unknown": VaporEffectEntry;
+  "decision.answered": { choice: string; decision: string; child_name?: string };
+  "decision.expired": null;
+  "effect.failed": { command: string; key: string; reason: string | { named: string } | null; result: VaporJson };
+  "effect.ok": { command: string; key: string; reason: string | { named: string } | null; result: VaporJson };
+  "effect.unknown": { command: string; key: string; reason: string | { named: string } | null; result: VaporJson };
 }
 
 type VaporEntryKind =
@@ -196,12 +195,12 @@ type VaporEffect = {
 type VaporEntry<K extends string = VaporEntryKind> = K extends string ? {
   kind: K;
   key: string;
-  lane: "control" | "normal";
+  lane?: "control" | "normal";
   subject: string;
   count: number;
   first_at: number;
   last_at: number;
-  body: K extends keyof VaporEntryBodies ? VaporEntryBodies[K] : VaporObject;
+  body: K extends keyof VaporEntryBodies ? VaporEntryBodies[K] : VaporJson;
 } : never;
 
 interface VaporProgramMission {

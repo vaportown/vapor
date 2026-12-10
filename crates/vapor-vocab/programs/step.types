@@ -7,12 +7,12 @@ type VaporEffect = {
 type VaporEntry<K extends string = VaporEntryKind> = K extends string ? {
   kind: K;
   key: string;
-  lane: "control" | "normal";
+  lane?: "control" | "normal";
   subject: string;
   count: number;
   first_at: number;
   last_at: number;
-  body: K extends keyof VaporEntryBodies ? VaporEntryBodies[K] : VaporObject;
+  body: K extends keyof VaporEntryBodies ? VaporEntryBodies[K] : VaporJson;
 } : never;
 
 interface VaporProgramMission {
