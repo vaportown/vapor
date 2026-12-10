@@ -795,3 +795,67 @@ fn interrupted_bulk_repair_commits_no_partial_membership_and_retries_cleanly() {
     }
     assert!(worker.repair_batch(0).unwrap().is_none());
 }
+
+#[test]
+fn downgraded_shadow_preserves_newer_commands_and_steps_only_its_builtin_entries() {
+    let file = Fixture::new();
+    let store = file.store();
+    store.enable_mission_shadow(HOST).unwrap();
+    store
+        .upsert_task(&sample_task("first", "synthetic", 1))
+        .unwrap();
+    let worker = file.worker();
+    let (mission, _) = member(&worker.conn, "first");
+    worker.conn.execute("INSERT INTO mission_mailbox(mission,lane,key,kind,source,issuer,subject,body,first_at,last_at)
+        VALUES(?1,'normal','req/future','command','command','person','session/first','{}',2,2)",
+        &[mission.into()]).unwrap();
+    store
+        .upsert_task(&sample_task("later", "synthetic", 3))
+        .unwrap();
+    drain(&worker);
+    assert_eq!(count(&worker.conn, "mission_steps"), 2);
+    let rows = worker
+        .conn
+        .query(
+            "SELECT state,attempts FROM mission_mailbox WHERE key='req/future'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (rows[0].get_string(0), rows[0].get_u64(1)),
+        ("pending".into(), 0)
+    );
+}
+
+#[test]
+fn deleting_the_last_session_from_an_upgraded_journal_preserves_its_live_receipt() {
+    let file = Fixture::new();
+    let store = file.store();
+    store.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    store
+        .upsert_task(&sample_task("child", "synthetic", 1))
+        .unwrap();
+    drain(&worker);
+    let (mission, _) = member(&worker.conn, "child");
+    worker
+        .conn
+        .exec_batch(
+            "CREATE TABLE fixture_outcomes(mission TEXT,state TEXT);
+         CREATE VIEW mission_history_holds AS
+             SELECT mission FROM fixture_outcomes WHERE state='unknown';",
+        )
+        .unwrap();
+    worker
+        .conn
+        .execute(
+            "INSERT INTO fixture_outcomes VALUES(?1,'unknown')",
+            &[mission.as_str().into()],
+        )
+        .unwrap();
+    store.remove_task("child", 3).unwrap();
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 0);
+    assert_eq!(count(&worker.conn, "mission_steps"), 1);
+    let owner=worker.conn.query("SELECT c.status FROM mission_children c JOIN mission_actors a ON a.id=c.mission WHERE a.id=?1", &[mission.into()]).unwrap();
+    assert_eq!(owner[0].get_string(0), "lost");
+}

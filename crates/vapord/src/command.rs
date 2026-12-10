@@ -452,6 +452,9 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     }
     let mission_shadow = crate::mission_shadow::start(&state)?;
     let retention = crate::events_v2::spawn_retention(state.clone());
+    // With the `connections` switch on, the secret store opens and the display copy
+    // is checked against it. Off, nothing happens.
+    crate::connections::start(&state);
     // The built-in delivery triggers exist before the evaluator's first pass.
     let notification_clock = state.start_notifications();
     // Follows the log from its cursor; its first pass finishes firings a crash left.

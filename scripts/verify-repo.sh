@@ -45,7 +45,7 @@ if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
   cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-core", "vapor-vt", "vapor-view", "vapor-device", "vapor-tls"}
+pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-vocab", "vapor-core", "vapor-vt", "vapor-view", "vapor-device", "vapor-tls"}
 forbidden = {"tokio", "axum", "reqwest", "portable-pty"}
 errs = []
 for pkg in data["packages"]:
@@ -101,6 +101,17 @@ if command -v cargo >/dev/null 2>&1; then
   fi
 fi
 
+# The runtime contains the CLI and daemon, and vapord's package builds the plugin
+# host. None of their normal/build graphs (including optional features) may link
+# the client SDK. The Apple app core is shipped independently.
+if ! tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor -p vapord -p vapor-runtime -p vapor-app-core --all-features -e normal,build --target all --prefix none)"; then
+  echo "FAIL: cargo tree failed while checking client dependencies" >&2
+  FAIL=1
+elif grep -Eq '^(vapor-vocab|vapor-client|vapor-mcp) ' <<<"$tree"; then
+  echo "FAIL: a shipped program depends on a client crate" >&2
+  FAIL=1
+fi
+
 # 5. Every workspace crate's tests run in a timed step. The timed workspace run in
 #    scripts/check-budgets.sh may leave a crate out only if a budget names it with
 #    "crate", and that budget's step must run the crate's tests: a "cargo test" command
@@ -112,7 +123,7 @@ if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
 import json, re, sys
 members = {p["name"] for p in json.load(sys.stdin)["packages"]}
 budgets = json.load(open(sys.argv[1]))["budgets"]
-scripts = {"linux-peers": sys.argv[2]}
+scripts = {"linux-peers": sys.argv[2], "linux-vocab": sys.argv[3]}
 def commands(path):
     # Shell lines without comments, with backslash continuations joined.
     text = re.sub(r"\\\n", " ", open(path).read())
@@ -136,17 +147,17 @@ for key, spec in budgets.items():
             if re.match(r"cargo test\b", c) and re.search(rf"(^|\s)-p\s+\"?{re.escape(crate)}\"?(\s|$)", c) and "--no-run" not in c]
     if not runs:
         errs.append(f"budget {key}: {script} has no cargo test command that runs {crate}")
-for line in commands(sys.argv[3]):
+for line in commands(sys.argv[4]):
     for crate in re.findall(r"--exclude(?:=|\s+)(\S+)", line):
         if crate not in seen:
             errs.append(f"scripts/check-budgets.sh leaves {crate} out of the timed workspace run, and no budget names it")
-for path, line in ((p, l) for p in sys.argv[4:] for l in open(p)):
+for path, line in ((p, l) for p in sys.argv[5:] for l in open(p)):
     if re.search(r"Connection::open", line) and not path.endswith("sqlite_ffi.rs"):
         errs.append(f"{path} opens SQLite directly; use vapor_store::sqlite_ffi::open_raw_for_tests")
 for e in errs:
     print("FAIL:", e, file=sys.stderr)
 sys.exit(1 if errs else 0)
-' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
+' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-vocab.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
 fi
 
 # 6. Tests write the scripts they run with vapor_test_support::write_executable. A file

@@ -151,7 +151,7 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 
 ## CLI reference
 
-This table describes the main branch. Every command in it is in Vapor 0.7.10, the latest release.
+This table describes the main branch. Every command in it is in Vapor 0.7.11, the latest release.
 
 | Command | Action |
 | --- | --- |

@@ -4187,7 +4187,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vapor"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "libc",
  "portable-pty",
@@ -4196,6 +4196,7 @@ dependencies = [
  "tokio",
  "vapor-core",
  "vapor-events",
+ "vapor-os",
  "vapor-proto",
  "vapor-providers",
  "vapor-store",
@@ -4208,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-app-core"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4249,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-core"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde",
@@ -4259,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-device"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "ring",
@@ -4268,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-events"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde",
@@ -4278,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-kernel"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde",
@@ -4288,7 +4289,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-notify"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde",
@@ -4298,18 +4299,21 @@ dependencies = [
 
 [[package]]
 name = "vapor-os"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
+ "base64 0.22.1",
  "landlock",
  "libc",
+ "rand 0.9.5",
  "rustix 1.1.6",
  "seccompiler",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
 name = "vapor-program"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "cc",
  "proptest",
@@ -4321,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -4329,7 +4333,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "libc",
  "proptest",
@@ -4345,15 +4349,16 @@ dependencies = [
 
 [[package]]
 name = "vapor-runtime"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "vapor",
+ "vapor-os",
  "vapord",
 ]
 
 [[package]]
 name = "vapor-search"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4364,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-sim"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "crossterm",
  "rand 0.9.5",
@@ -4385,7 +4390,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-store"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "base64 0.22.1",
  "fips204",
@@ -4404,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-telemetry"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde",
@@ -4415,14 +4420,14 @@ dependencies = [
 
 [[package]]
 name = "vapor-test-support"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "vapor-tls"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "fips203",
  "ring",
@@ -4433,7 +4438,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-triggers"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4442,7 +4447,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tui"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -4460,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-update"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "base64 0.22.1",
  "fips204",
@@ -4474,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -4494,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view-peers"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
  "rand 0.9.5",
@@ -4510,15 +4515,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-vocab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "vapor-vt"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vapord"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "axum",
  "base64 0.22.1",
