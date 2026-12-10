@@ -1,0 +1,225 @@
+theory Group
+begin
+
+/*
+ * The key group's signed chain, with the relay as the network attacker: it
+ * reads, drops, replays, reorders, and substitutes every message, shows any
+ * version to any device, and may learn the private key of any device (R is
+ * the stolen one) or the recovery key.
+ *
+ * Devices A, B, and R start the group with a recovery key; one more device N
+ * may join later. A device's view is its head and (sR, x, by, rpk): R's
+ * status ('act' or 'rem'), the key of the added device N ('none' before, and
+ * 'gone' once removed), who added it ('AB' for A or B, 'R', or 'rec' for the
+ * recovery key), and the recovery public key. A version is <change, parent
+ * head>, and a device accepts it only on top of its own head:
+ *
+ *   <'addN', head, pk>     signed by A or B, or by R while R is active
+ *   <'removeR', head>      signed by A or B; the remover makes a new epoch key
+ *                          and seals it to the members in its own view
+ *   <'raddN', head, pk>    signed by the recovery key
+ *   <'rotate', head, rpk>  signed by the recovery key, replacing it
+ *
+ * The cascade. A stolen R can add a device of the attacker's (a puppet) with
+ * no person involved. Removing R therefore also removes a device R added,
+ * unless a person confirmed it (not modelled here: the removal keeps no
+ * device R added). check.sh also proves a mutant that seals the new epoch to
+ * every device in the remover's view, and requires that
+ * removed_cannot_read_new_epoch is falsified.
+ *
+ * Signers that follow the rules sign on any head the relay shows them.
+ * TLC explores the chain (one parent per version, the relay's conditional
+ * write, splits, and the re-founding) in GroupChain.tla, and the recovery
+ * key's change that waits in GroupRecovery.tla and recovery.spthy.
+ */
+
+builtins: hashing, signing, asymmetric-encryption
+
+rule Genesis:
+    let g = h(<'genesis', pk(~ka), pk(~kb), pk(~kr), pk(~rk)>) in
+    [ Fr(~ka), Fr(~kb), Fr(~kr), Fr(~rk) ]
+  --[ Genesis(g), RecKey(pk(~rk)), Holds('A', pk(~rk)), Holds('B', pk(~rk)) ]->
+    [ !Ltk('A', ~ka), !Ltk('B', ~kb), !Ltk('R', ~kr), !RecLtk(~rk),
+      !Pk('A', pk(~ka)), !Pk('B', pk(~kb)), !Pk('R', pk(~kr)),
+      View('A', g, 'act', 'none', 'none', pk(~rk)),
+      View('B', g, 'act', 'none', 'none', pk(~rk)),
+      Out(<g, pk(~ka), pk(~kb), pk(~kr), pk(~rk)>) ]
+
+restriction One_genesis:
+  "All g1 g2 #i #j. Genesis(g1) @ i & Genesis(g2) @ j ==> #i = #j"
+
+rule Reveal_device:
+    [ !Ltk(D, k) ] --[ Reveal(D) ]-> [ Out(k) ]
+
+rule Reveal_new:
+    [ !NewLtk(k) ] --[ RevealN() ]-> [ Out(k) ]
+
+rule Reveal_recovery:
+    [ !RecLtk(rk) ] --[ RevealRec() ]-> [ Out(rk) ]
+
+/* ------------------------------ signers ------------------------------ */
+
+/* A member adds a device whose key reached it through a join. */
+rule Sign_addN:
+    let v = <'addN', hd, pk(~kn)> in
+    [ !Ltk(D, k), In(hd), Fr(~kn) ]
+  --[ HonestKey(pk(~kn)) ]->
+    [ !NewLtk(~kn), Out(<v, sign(v, k)>) ]
+
+/* The person adds a device with the recovery key. */
+rule Sign_raddN:
+    let v = <'raddN', hd, pk(~kn)> in
+    [ !RecLtk(rk), In(hd), Fr(~kn) ]
+  --[ HonestKey(pk(~kn)) ]->
+    [ !NewLtk(~kn), Out(<v, sign(v, rk)>) ]
+
+/* The person replaces the recovery key. */
+rule Sign_rotate:
+    let v = <'rotate', hd, pk(~rk2)> in
+    [ !RecLtk(rk), In(hd), Fr(~rk2) ]
+  --[ RecKey(pk(~rk2)) ]->
+    [ !RotatedLtk(~rk2), Out(<v, sign(v, rk)>) ]
+
+/* A or B removes R from its own view and seals a new epoch key to the
+   members left in that view: A, B, the recovery key, and N unless R added
+   it. */
+rule Remove_R_alone:
+    let v = <'removeR', hd> in
+    [ View(D, hd, 'act', x, by, rpk), !Ltk(D, k), !Pk('A', pkA), !Pk('B', pkB), Fr(~e2) ]
+  --[ NIn(D, x, by), OnlyAB(D), NewEpoch(~e2), NoN(x), Moved(D, hd, h(v)) ]->
+    [ View(D, h(v), 'rem', x, by, rpk), Out(<v, sign(v, k)>),
+      Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
+
+rule Remove_R_keep_N:
+    let v = <'removeR', hd> in
+    [ View(D, hd, 'act', x, by, rpk), !Ltk(D, k), !Pk('A', pkA), !Pk('B', pkB), Fr(~e2) ]
+  --[ NIn(D, x, by), OnlyAB(D), NewEpoch(~e2), HasN(x), NotByR(by), Moved(D, hd, h(v)) ]->
+    [ View(D, h(v), 'rem', x, by, rpk), Out(<v, sign(v, k)>),
+      Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)), Out(aenc(~e2, x)) ]
+
+rule Remove_R_cascade:
+    let v = <'removeR', hd> in
+    [ View(D, hd, 'act', x, 'R', rpk), !Ltk(D, k), !Pk('A', pkA), !Pk('B', pkB), Fr(~e2) ]
+  --[ NIn(D, 'gone', 'R'), OnlyAB(D), NewEpoch(~e2), HasN(x), Moved(D, hd, h(v)) ]->
+    [ View(D, h(v), 'rem', 'gone', 'R', rpk), Out(<v, sign(v, k)>),
+      Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
+
+restriction Only_A_or_B_remove:
+  "All D #i. OnlyAB(D) @ i ==> (D = 'A' | D = 'B')"
+
+restriction No_N:
+  "All x #i. NoN(x) @ i ==> (x = 'none' | x = 'gone')"
+
+restriction Has_N:
+  "All x #i. HasN(x) @ i ==> not (x = 'none' | x = 'gone')"
+
+restriction Not_by_R:
+  "All b #i. NotByR(b) @ i ==> not (b = 'R')"
+
+/* ---------------------------- verification --------------------------- */
+
+rule Accept_addN_by_AB:
+    let v = <'addN', hd, x> in
+    [ View(D, hd, sR, 'none', 'none', rpk), In(<v, sig>), !Pk(S, spk) ]
+  --[ NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true), Founder(S), AcceptAddN(D, x),
+      Moved(D, hd, h(v)), Holds(D, rpk) ]->
+    [ View(D, h(v), sR, x, 'AB', rpk) ]
+
+rule Accept_addN_by_R:
+    let v = <'addN', hd, x> in
+    [ View(D, hd, 'act', 'none', 'none', rpk), In(<v, sig>), !Pk('R', spk) ]
+  --[ NIn(D, x, 'R'), Eq(verify(sig, v, spk), true), AcceptAddN(D, x), AcceptAddByR(D, x),
+      Moved(D, hd, h(v)), Holds(D, rpk) ]->
+    [ View(D, h(v), 'act', x, 'R', rpk) ]
+
+/* Accepting a removal signed by A or B, with the same cascade. */
+rule Accept_removeR:
+    let v = <'removeR', hd> in
+    [ View(D, hd, 'act', x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
+  --[ NIn(D, x, by), Eq(verify(sig, v, spk), true), Founder(S), NotByR(by),
+      Moved(D, hd, h(v)), Holds(D, rpk) ]->
+    [ View(D, h(v), 'rem', x, by, rpk) ]
+
+rule Accept_removeR_cascade:
+    let v = <'removeR', hd> in
+    [ View(D, hd, 'act', x, 'R', rpk), In(<v, sig>), !Pk(S, spk) ]
+  --[ NIn(D, 'gone', 'R'), Eq(verify(sig, v, spk), true), Founder(S), Moved(D, hd, h(v)), Holds(D, rpk) ]->
+    [ View(D, h(v), 'rem', 'gone', 'R', rpk) ]
+
+/* The recovery key's two changes, and nothing else. */
+rule Accept_raddN:
+    let v = <'raddN', hd, x> in
+    [ View(D, hd, sR, 'none', 'none', rpk), In(<v, sig>) ]
+  --[ NIn(D, x, 'rec'), Eq(verify(sig, v, rpk), true), AcceptAddN(D, x), Moved(D, hd, h(v)), Holds(D, rpk) ]->
+    [ View(D, h(v), sR, x, 'rec', rpk) ]
+
+rule Accept_rotate:
+    let v = <'rotate', hd, r2> in
+    [ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
+  --[ NIn(D, x, by), Eq(verify(sig, v, rpk), true), AcceptRotate(D, r2), Moved(D, hd, h(v)), Holds(D, r2) ]->
+    [ View(D, h(v), sR, x, by, r2) ]
+
+restriction Eq:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction Removal_by_A_or_B:
+  "All S #i. Founder(S) @ i ==> (S = 'A' | S = 'B')"
+
+/* ------------------------------- lemmas ------------------------------ */
+
+lemma removal_possible:
+  exists-trace
+  "Ex e2 #i. NewEpoch(e2) @ i & not (Ex X #r. Reveal(X) @ r)"
+
+lemma rotation_possible:
+  exists-trace
+  "Ex g r h2 #k #i. Genesis(g) @ k & Moved('A', g, h2) @ i & AcceptRotate('A', r) @ i
+     & not (Ex #x. RevealRec() @ x) & not (Ex X #x. Reveal(X) @ x)"
+
+lemma recovery_join_possible:
+  exists-trace
+  "Ex g x h2 #k #i #j. Genesis(g) @ k & Moved('A', g, h2) @ i & AcceptAddN('A', x) @ i
+     & HonestKey(x) @ j
+     & not (Ex #x. RevealRec() @ x) & not (Ex X #x. Reveal(X) @ x)"
+
+/* The puppet path can happen: the stolen R adds a key of the attacker's. */
+lemma puppet_added_possible:
+  exists-trace
+  "Ex D x #i #r. AcceptAddByR(D, x) @ i & Reveal('R') @ r & not (Ex #j. HonestKey(x) @ j)"
+
+/* Every recovery key a device holds is one the person made, unless the
+   recovery key leaked (a helper for the lemmas below). */
+lemma recovery_held_genuine [reuse, use_induction]:
+  "All D r #i. Holds(D, r) @ i & not (Ex #x. RevealRec() @ x)
+     ==> (Ex #j. RecKey(r) @ j)"
+
+/* The added device in a view came from a person, unless R added it or a
+   key that could sign for it leaked (a helper for the epoch lemma). */
+lemma added_device_genuine [reuse, use_induction]:
+  "All D x by #i. NIn(D, x, by) @ i & not (x = 'none') & not (x = 'gone') & not (by = 'R')
+     ==> (Ex #j. HonestKey(x) @ j) | (Ex #r. Reveal('A') @ r) | (Ex #r. Reveal('B') @ r)
+       | (Ex #r. RevealRec() @ r)"
+
+/* Without a leaked device or recovery key, every device a member accepts is
+   one the person added: the relay cannot add a member. */
+lemma no_member_without_a_person:
+  "All D x #i.
+     AcceptAddN(D, x) @ i
+     & not (Ex X #r. Reveal(X) @ r) & not (Ex #r. RevealRec() @ r)
+     ==> (Ex #j. HonestKey(x) @ j & j < i)"
+
+/* Unless the recovery key leaked, a device takes a new recovery key only
+   when the person made it: the relay cannot swap the recovery key. */
+lemma recovery_key_not_swapped:
+  "All D r #i. AcceptRotate(D, r) @ i & not (Ex #x. RevealRec() @ x)
+     ==> (Ex #j. RecKey(r) @ j & j < i)"
+
+/* The epoch key made at R's removal stays secret with R's key leaked and R
+   free to add devices before its removal, unless A, B, a device the person
+   added, or the recovery key leaked. */
+lemma removed_cannot_read_new_epoch:
+  "All e2 #i #k. NewEpoch(e2) @ i & K(e2) @ k
+     ==> (Ex #r. Reveal('A') @ r) | (Ex #r. Reveal('B') @ r)
+       | (Ex #r. RevealN() @ r) | (Ex #r. RevealRec() @ r)"
+
+end
