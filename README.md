@@ -294,7 +294,7 @@ Any one of these turns it off:
 
 `vapor telemetry enable` turns it back on with a new install id, and `vapor telemetry reset` replaces the install id. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
 
-Every event carries the app (`vapor-cli` or `vapord`), its version, build, and channel, the OS with its major and minor version, the CPU architecture, and the install method. Events name a random install id, or your opaque vapor.town user id while you are signed in, never your email. These are all the events:
+Every event carries the app (`vapor-cli` or `vapord`), its version, build, and channel, the OS with its major and minor version, the CPU architecture, and the install method. Events name a random install id, or your opaque vapor.town user id while you are signed in, never your email. Signing out, or vapor.town rejecting this device (a revoked device or a deleted account), starts a new install id and drops events not yet sent. These are all the events:
 
 | Event | Recorded when | Properties |
 | --- | --- | --- |
