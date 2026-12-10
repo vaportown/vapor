@@ -514,6 +514,7 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub mission_class: Option<WorkClass>,
+    pub launch_orders: Option<vapor_core::mission_routing::MissionRoutingPreferences>,
     pub mission_run_id: Option<String>,
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
@@ -565,6 +566,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             mission_class: None,
+            launch_orders: None,
             mission_run_id: None,
             spare_capacity: false,
             extra_args: Vec::new(),
@@ -2869,11 +2871,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let routes = mission_routing::resolve_for_launch(
+        let routes = mission_routing::resolve_ordered(
             &home,
             Path::new(&self.config.cwd),
             class,
             &eligible,
+            true,
+            self.config.launch_orders.as_ref(),
         )?;
         let former = self.mission_route.replace(None);
         for route in routes {
@@ -5533,6 +5537,16 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         store.upsert_account(second).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
+        config.launch_orders =
+            Some(vapor_core::mission_routing::MissionRoutingPreferences::default());
+        // The admitted order still picks Fable, then Carbon on rotation. The file offers neither.
+        let preferences = vapor_providers::mission_routing::preference_path(&home);
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(
+            preferences,
+            r#"{"version":1,"taste":["opus"],"complex":["opus"],"routine":["opus"]}"#,
+        )
+        .unwrap();
         let run = "mission-1234567890abcdef1234567890abcdef";
         vapor_providers::mission_receipts::prepare(&home, run).unwrap();
         config.mission_run_id = Some(run.into());
