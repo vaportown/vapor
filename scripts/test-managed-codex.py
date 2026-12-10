@@ -275,6 +275,7 @@ def main(binary):
         for options in [
             reviewed[:2] + reviewed[4:], reviewed[2:], reviewed[4:] + ['--'] + reviewed[:4],
             reviewed + ['-a', 'untrusted'], reviewed + ['-s', 'read-only'],
+            reviewed + ['--full-auto'], ['--dangerously-bypass-approvals-and-sandbox'] + reviewed,
             reviewed[:4] + ['-c', 'approvals_reviewer=unknown'],
         ]:
             native_args.unlink(missing_ok=True)
