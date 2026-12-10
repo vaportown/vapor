@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The invariants the kernel simulation checks after every transaction, each by
 //! name. The first group restates the ones `docs/mission-actor.md` lists for the
 //! crate's own tests; the rest need the outside world, crashes, two clocks, or the

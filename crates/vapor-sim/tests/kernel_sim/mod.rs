@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The mission actor kernel's simulation (`vapor_sim::kernel`), part of the DST suite.
 //!
 //! The tests here run in the timed workspace run on a small fixed set of seeds,

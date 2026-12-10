@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Scenarios for the rules the simulation turns off as named liars: each write that
 //! raises a revision a step reads, the commit's entry count, the lost hand-over's
 //! clock, the restart window's edge, the end waiting for child entries, a move into

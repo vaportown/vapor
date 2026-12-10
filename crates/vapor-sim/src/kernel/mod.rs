@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Seeded simulation of the mission actor kernel (`vapor-kernel`).
 //!
 //! The run drives the kernel's real transactions over a store model (the kernel's

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The handlers the simulated missions run: a rule set that reads the step's view
 //! (its children, its open Decisions, its revision) and asks for effects. It is a
 //! pure function of the step's input, so a step prepared again from the same rows
