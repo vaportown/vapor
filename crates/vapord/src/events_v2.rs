@@ -947,7 +947,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     }
     // What a client gates on beside the event log: renaming sessions, discovering local
     // sign-ins, and self-update with its restart policy.
-    for name in ["rename", "account-discovery", "update"] {
+    for name in [
+        "rename",
+        "account-discovery",
+        "update",
+        "confirmed-session-archive",
+    ] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
             levels: Vec::new(),

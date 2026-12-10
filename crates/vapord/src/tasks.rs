@@ -26,6 +26,9 @@ pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: BTreeSet<String>,
     pub(crate) controlling_panes: BTreeSet<String>,
+    /// Archive has accepted these sessions for confirmed closure. A new question
+    /// must be admitted before that decision, or get an explicit conflict.
+    pub(crate) archiving_sessions: BTreeSet<String>,
     /// The running sessions a trigger started, by record id.
     started: BTreeSet<String>,
     freed: Option<Arc<Notify>>,
@@ -131,6 +134,7 @@ impl TaskStore {
             tasks,
             dirty: BTreeSet::new(),
             controlling_panes: BTreeSet::new(),
+            archiving_sessions: BTreeSet::new(),
             started,
             freed: None,
         })

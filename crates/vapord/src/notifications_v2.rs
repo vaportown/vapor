@@ -763,9 +763,12 @@ async fn open(
             Trust::Internal
         };
         let w = write(state, Some(&b.request_id), &writer_id, trust);
-        let opened = db
-            .open_notification(w, &id, &key, content)
-            .map_err(unavailable)?;
+        let named_question = session.as_deref().filter(|_| content.counts());
+        let opened = state.admit_question(named_question, || db.open_notification(w, &id, &key, content))
+            .map_err(|err| match err {
+                crate::state::TaskControlError::Conflict(message) => refuse(StatusCode::CONFLICT, message),
+                _ => unavailable("Cannot verify the session's archive state."),
+            })?.map_err(unavailable)?;
         wake_readers(state, db);
         opened.map_err(refusal)
     })

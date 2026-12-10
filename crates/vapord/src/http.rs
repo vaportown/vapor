@@ -168,6 +168,7 @@ fn scoped_router(
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/tasks/{id}/close", post(close_task))
+        .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
         .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
@@ -902,6 +903,21 @@ async fn close_task(
         .map_err(task_control_error)?
     {
         Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+    }
+}
+
+async fn archive_selected(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(selected): Json<crate::state::archive::Selection>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match state
+        .archive_selected(&id, selected)
+        .await
+        .map_err(task_control_error)?
+    {
+        Some(outcome) => Ok(Json(serde_json::json!({"outcome":outcome}))),
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
