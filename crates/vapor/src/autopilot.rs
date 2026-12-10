@@ -22,6 +22,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
+use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::{
     AttentionKind, InboxMessage, InboxSettle, PoolEvent, SessionActivity, SessionId, TaskAttention,
 };
@@ -192,16 +193,26 @@ impl TermModes {
 
     /// `text` as the child expects typed-in text: one bracketed paste when it asked for
     /// those, so a long sentence arrives whole rather than as keystrokes.
-    #[must_use]
-    pub fn typed_text(&self, text: &str) -> Vec<u8> {
-        if self.bracketed_paste {
+    ///
+    /// Every prompt Vapor types into a client goes through here. Its lines are first
+    /// joined into one, with a tab typed as a space outside a bracketed paste; then text
+    /// that still holds a character the client may read as something other than text,
+    /// or that is too long, is refused whole ([`typed_input::typed_line`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the text was refused. No bytes are produced for refused text, so nothing of it
+    /// can be written.
+    pub fn typed_text(&self, text: &str) -> Result<Vec<u8>, TypedTextRefused> {
+        let line = typed_input::typed_line(text, self.bracketed_paste)?;
+        Ok(if self.bracketed_paste {
             let mut bytes = BRACKETED_PASTE_START.to_vec();
-            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(line.as_bytes());
             bytes.extend_from_slice(BRACKETED_PASTE_END);
             bytes
         } else {
-            text.as_bytes().to_vec()
-        }
+            line.into_bytes()
+        })
     }
 }
 
@@ -734,6 +745,9 @@ pub enum ContinueAction {
     Type(Vec<u8>),
     /// Retrying stopped; tell the person, with this summary of the last failure.
     GaveUp(String),
+    /// The continue sentence was refused by the typing rules and nothing was typed.
+    /// Continuing stops for this session; tell the person why.
+    Refused(TypedTextRefused),
 }
 
 /// Retypes a turn that ended in a transient failure (an overloaded or unreachable API),
@@ -758,6 +772,8 @@ pub struct Continuation {
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
     turn_seen: bool,
+    /// The sentence typed to continue: [`CONTINUE_PROMPT`] outside tests.
+    prompt: &'static str,
 }
 
 impl Continuation {
@@ -775,6 +791,7 @@ impl Continuation {
             pending_enter: None,
             gave_up_on: None,
             turn_seen: false,
+            prompt: CONTINUE_PROMPT,
         }
     }
 
@@ -892,9 +909,18 @@ impl Continuation {
                     self.next_read = None;
                     return ContinueAction::Nothing;
                 }
-                self.attempts_ms.push(now_ms);
-                self.pending_enter = Some((now + self.pace.enter_delay, now_ms));
-                ContinueAction::Type(modes.typed_text(CONTINUE_PROMPT))
+                match modes.typed_text(self.prompt) {
+                    Ok(bytes) => {
+                        self.attempts_ms.push(now_ms);
+                        self.pending_enter = Some((now + self.pace.enter_delay, now_ms));
+                        ContinueAction::Type(bytes)
+                    }
+                    Err(refused) => {
+                        // The sentence is fixed: a refusal now is a refusal every time.
+                        self.enabled = false;
+                        ContinueAction::Refused(refused)
+                    }
+                }
             }
             ContinuationDecision::LeaveToPerson(reason) => {
                 if reason == TOO_MANY && self.gave_up_on.as_deref() != Some(failure.id.as_str()) {
@@ -934,6 +960,8 @@ pub const INBOX_WRITE_FAILED: &str = "write_failed";
 /// Outcome of a message the session still held when it ended, or was typing when
 /// another client took the session over.
 pub const INBOX_SESSION_ENDED: &str = "session_ended";
+/// Outcome of a message the typing rules refused; nothing of it was typed.
+pub const INBOX_REFUSED: &str = "refused";
 /// Outcome of a message whose Enter went in, after which the screen showed neither a
 /// turn, nor the message, nor an empty prompt the person had left alone.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
@@ -1279,7 +1307,17 @@ impl Inbox {
         let Some(message) = self.waiting.pop_front() else {
             return InboxAction::Nothing;
         };
-        let bytes = modes.typed_text(&message.text);
+        let bytes = match modes.typed_text(&message.text) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // Nothing was typed. The message is given up, and the daemon records why.
+                self.settle(message.id.clone(), INBOX_REFUSED);
+                return match self.settled.pop_front() {
+                    Some((id, outcome)) => InboxAction::Settled { id, outcome },
+                    None => InboxAction::Nothing,
+                };
+            }
+        };
         self.typing = Some(InboxTyping {
             message,
             typed_ms: now_ms,
@@ -1344,11 +1382,117 @@ mod tests {
         assert!(modes.bracketed_paste && modes.app_cursor);
         assert_eq!(modes.key_for(FolderStep::MoveDown), b"\x1bOB");
         assert_eq!(modes.key_for(FolderStep::Confirm), b"\r");
-        assert_eq!(modes.typed_text("go"), b"\x1b[200~go\x1b[201~".to_vec());
+        assert_eq!(modes.typed_text("go"), Ok(b"\x1b[200~go\x1b[201~".to_vec()));
         modes.feed(b"[?1l\x1b[?2004l\x1b[2J");
         assert!(!modes.bracketed_paste && !modes.app_cursor);
         assert_eq!(modes.key_for(FolderStep::MoveUp), b"\x1b[A");
-        assert_eq!(modes.typed_text("go"), b"go".to_vec());
+        assert_eq!(modes.typed_text("go"), Ok(b"go".to_vec()));
+    }
+
+    /// One representative of each class the typing rules refuse, as a code point.
+    const REFUSED_POINTS: [(u32, TypedTextRefused); 6] = [
+        (0x0007, TypedTextRefused::Control),
+        (0x001B, TypedTextRefused::Control),
+        (0x009B, TypedTextRefused::Control),
+        (0x202E, TypedTextRefused::Layout),
+        (0x2068, TypedTextRefused::Layout),
+        (0xE0041, TypedTextRefused::HiddenTag),
+    ];
+
+    /// Ordinary text with the character at `point` in the middle of it.
+    fn holding(point: u32) -> String {
+        format!("Continue with {} the work.", char::from_u32(point).unwrap())
+    }
+
+    #[test]
+    fn typed_text_refuses_each_class_whole_in_either_mode_and_produces_no_bytes() {
+        for bracketed_paste in [false, true] {
+            let modes = TermModes {
+                bracketed_paste,
+                ..TermModes::default()
+            };
+            for (point, class) in REFUSED_POINTS {
+                assert_eq!(
+                    modes.typed_text(&holding(point)),
+                    Err(class),
+                    "U+{point:04X}"
+                );
+            }
+            // A tab is text inside a paste and a space outside one.
+            let tab = modes.typed_text("Continue\tthe work.").unwrap();
+            let line = if bracketed_paste {
+                "Continue\tthe work."
+            } else {
+                "Continue the work."
+            };
+            assert!(tab.windows(line.len()).any(|w| w == line.as_bytes()));
+            // The fixed continue sentence always passes.
+            assert!(modes.typed_text(CONTINUE_PROMPT).is_ok());
+        }
+    }
+
+    #[test]
+    fn typed_text_joins_every_kind_of_line_break_and_never_types_one() {
+        for bracketed_paste in [false, true] {
+            let modes = TermModes {
+                bracketed_paste,
+                ..TermModes::default()
+            };
+            let expected = modes.typed_text("first second third").unwrap();
+            for brk in ["\n", "\r\n", "\r"] {
+                let text = format!("first{brk}second {brk}{brk} third{brk}");
+                let typed = modes.typed_text(&text).unwrap();
+                assert_eq!(typed, expected, "{brk:?}");
+            }
+        }
+        // Outside a paste a lone carriage return would be the key that submits a turn.
+        let raw = TermModes::default().typed_text("one\rtwo").unwrap();
+        assert!(!raw.contains(&b'\r') && !raw.contains(&b'\n'));
+        assert_eq!(raw, b"one two".to_vec());
+    }
+
+    #[test]
+    fn a_refused_continue_sentence_is_reported_and_continuing_stops() {
+        let start = Instant::now();
+        let mut c = Continuation::new(true, STARTED_MS).with_timing(
+            ContinuationPolicy {
+                first_wait_ms: 0,
+                ..ContinuationPolicy::default()
+            },
+            Pace::default(),
+        );
+        c.turn_seen = true;
+        c.prompt = "Continue \u{202E}the turn.";
+        let failed_at = STARTED_MS + 60_000;
+        let mut read = || Some(failure("f1", failed_at, 1));
+        let modes = TermModes::default();
+        let idle = |now, now_ms| Observed {
+            now,
+            now_ms,
+            at_empty_prompt: true,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert_eq!(
+            c.tick(idle(start, failed_at + 100), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        assert_eq!(
+            c.tick(
+                idle(start + IDLE_SETTLE, failed_at + 2_000),
+                &modes,
+                &mut read
+            ),
+            ContinueAction::Refused(TypedTextRefused::Layout)
+        );
+        assert!(!c.typing(), "no Enter waits for text that was not typed");
+        assert!(c.attempts_ms.is_empty(), "a refusal is not an attempt");
+        let later = start + IDLE_SETTLE + Duration::from_secs(600);
+        assert_eq!(
+            c.tick(idle(later, failed_at + 600_000), &modes, &mut read),
+            ContinueAction::Nothing
+        );
     }
 
     #[test]
@@ -2385,6 +2529,37 @@ mod tests {
             blind(&mut inbox, quiet(start, Duration::from_secs(60))),
             InboxAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_refused_inbox_message_is_settled_refused_and_nothing_is_typed() {
+        // The inbox cleans what it is offered, so this message is put in line directly,
+        // as a caller that skipped the cleaning would.
+        for (point, _) in REFUSED_POINTS {
+            let start = Instant::now();
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.remember(INBOX_ID);
+            inbox.waiting.push_back(InboxMessage {
+                id: INBOX_ID.to_string(),
+                text: format!("{INBOX_PREFIX}{}", holding(point)),
+            });
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::ZERO)),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                settled(INBOX_ID, INBOX_REFUSED),
+                "U+{point:04X}"
+            );
+            assert!(!inbox.typing() && !inbox.holding());
+            // Offered again, the message is not typed: its outcome is reported again.
+            inbox.offer(message(INBOX_ID, "anything"));
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE * 2)),
+                settled(INBOX_ID, INBOX_REFUSED)
+            );
+        }
     }
 
     #[test]

@@ -66,7 +66,10 @@ pub use plugins::{
     hex_decode, hex_encode, personal_lens_parent, publisher_from_key, sign_plugin_bundle,
     verify_plugin_bundle_ed25519,
 };
-pub use scrub::{blank_task_envelope, scrub_secrets, scrub_text_secrets};
+pub use scrub::{
+    blank_sent_envelope, blank_session_facet, blank_session_facets, blank_task_envelope,
+    scrub_secrets, scrub_text_secrets,
+};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
@@ -144,6 +147,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("notifications.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     facets::restore_older_client_records(conn)?;
+    rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
     search_source::repair(conn);
     Ok(fts5_enabled)
@@ -935,10 +939,15 @@ impl VaporStore {
             let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
             let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
             scrub_secrets(&mut envelope);
-            // Also covers rows queued by a build that sent these fields readable.
-            if row.get_string(1) == "core" && row.get_string(2) == "core_tasks" {
-                blank_task_envelope(&mut envelope);
-            }
+            // Every push reads its ops here, so this is where a session record and a
+            // session facet row take their sent form. It also covers rows queued by a
+            // build that sent them readable.
+            blank_sent_envelope(
+                &row.get_string(1),
+                &row.get_string(2),
+                &row.get_string(3),
+                &mut envelope,
+            );
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
                 namespace: row.get_string(1),
@@ -2090,6 +2099,131 @@ const OWN_FIELDS: &[&str] = &[
     "title_pinned",
 ];
 
+/// The version of the sent form whose rewrite of queued bytes has run on this store.
+const SENT_FORM_VERSION: &str = "1";
+
+/// Rewrites, once per sent form, the queued bytes an older build wrote readable: session
+/// record and session facet row envelopes in the outbox, and the queued copy of each
+/// session record, so no readable copy waits on disk to be sent. Send time blanks them
+/// in any case. Stored records and rows are not touched.
+fn rewrite_queued_sent_forms(conn: &SqliteConn) -> Result<(), String> {
+    let done = conn
+        .query(
+            "SELECT value FROM _vapor_meta WHERE key='sync.sent_form'",
+            &[],
+        )?
+        .first()
+        .is_some_and(|row| row.get_string(0) == SENT_FORM_VERSION);
+    if done {
+        return Ok(());
+    }
+    conn.with_tx(|conn| {
+        conn.execute(
+            "UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1",
+            &[],
+        )?;
+        let result = (|| -> Result<(), String> {
+            for row in conn.query(
+                "SELECT local_seq, table_name, pk, envelope_json FROM _vapor_outbox
+                 WHERE namespace='core' AND table_name IN ('core_tasks','core_record_facets')",
+                &[],
+            )? {
+                let Ok(mut envelope) = row.json::<Value>(3) else {
+                    continue;
+                };
+                let before = envelope.clone();
+                blank_sent_envelope(
+                    "core",
+                    &row.get_string(1),
+                    &row.get_string(2),
+                    &mut envelope,
+                );
+                if envelope != before {
+                    conn.execute(
+                        "UPDATE _vapor_outbox SET envelope_json=?2 WHERE local_seq=?1",
+                        &[
+                            SqlVal::from(row.get_i64(0)),
+                            SqlVal::from(envelope.to_string()),
+                        ],
+                    )?;
+                }
+            }
+            for row in conn.query("SELECT id, envelope_json FROM core_tasks", &[])? {
+                let Ok(mut envelope) = row.json::<Value>(1) else {
+                    continue;
+                };
+                let before = envelope.clone();
+                blank_task_envelope(&mut envelope);
+                if envelope != before {
+                    conn.execute(
+                        "UPDATE core_tasks SET envelope_json=?2 WHERE id=?1",
+                        &[
+                            SqlVal::from(row.get_string(0)),
+                            SqlVal::from(envelope.to_string()),
+                        ],
+                    )?;
+                }
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('sync.sent_form',?1)",
+                &[SqlVal::from(SENT_FORM_VERSION)],
+            )?;
+            Ok(())
+        })();
+        // A failed reset fails the transaction, so suppress = 1 is never committed.
+        let reset = conn.execute(
+            "UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1",
+            &[],
+        );
+        result?;
+        reset.map(|_| ())
+    })
+}
+
+/// The bag an own record takes from `incoming`: each namespace as it arrives, except one
+/// whose incoming value is the sent blank of this host's differing value, which keeps
+/// this host's value. A namespace the incoming bag lacks is removed.
+fn keep_own_facets(local: Option<&Value>, incoming: Option<&Value>) -> Option<Value> {
+    let incoming = incoming?;
+    let (Some(local), Some(namespaces)) = (local.and_then(Value::as_object), incoming.as_object())
+    else {
+        return Some(incoming.clone());
+    };
+    let mut bag = namespaces.clone();
+    for (namespace, value) in bag.iter_mut() {
+        if let Some(own) = local.get(namespace)
+            && own != value
+        {
+            let mut sent = own.clone();
+            blank_session_facet(namespace, &mut sent);
+            if sent == *value {
+                *value = own.clone();
+            } else if namespace == scrub::LANDING_NAMESPACE {
+                keep_own_landing_text(own, value);
+            }
+        }
+    }
+    Some(Value::Object(bag))
+}
+
+/// A landing for the same pull request never takes a blank repository, URL, or detail
+/// over this host's value, whatever its stamp.
+fn keep_own_landing_text(own: &Value, incoming: &mut Value) {
+    let (Some(own), Some(fields)) = (own.as_object(), incoming.as_object_mut()) else {
+        return;
+    };
+    if own.get("pr").is_none() || own.get("pr") != fields.get("pr") {
+        return;
+    }
+    for key in scrub::UNSENT_LANDING_FIELDS {
+        if fields.get(*key).is_some_and(|value| value == "")
+            && let Some(text) = own.get(*key)
+        {
+            fields.insert((*key).to_owned(), text.clone());
+        }
+    }
+}
+
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
 /// field clock carries this device (as `task_history_origins` decides).
 fn own_record(
@@ -2376,7 +2510,16 @@ fn apply_remote_core_task(
                 continue;
             }
             if wins {
-                if let Some(rv) = remote_obj.get(&col).filter(|v| !v.is_null()) {
+                let kept;
+                let remote_value = if col == "facets" && own {
+                    // Rows off: the origin keeps each value whose incoming copy is its
+                    // own sent blank.
+                    kept = keep_own_facets(local_obj.get("facets"), remote_obj.get("facets"));
+                    kept.as_ref()
+                } else {
+                    remote_obj.get(&col)
+                };
+                if let Some(rv) = remote_value.filter(|v| !v.is_null()) {
                     local_obj.insert(col.clone(), rv.clone());
                 } else {
                     local_obj.remove(&col);
@@ -2456,6 +2599,10 @@ fn apply_remote_core_task(
                 && let Ok(local_hlcs) = row.json::<BTreeMap<String, HlcStamp>>(1)
                 && own_record(&local, &local_hlcs, device)
             {
+                if let Some(facets) = keep_own_facets(local.get("facets"), remote_obj.get("facets"))
+                {
+                    raw.insert("facets".into(), facets);
+                }
                 for col in OWN_FIELDS.iter().chain(["id"].iter()) {
                     if *col != "id" && !keeps_own_field(col, remote_obj) {
                         continue;
@@ -3029,6 +3176,9 @@ mod sent_text_tests;
 
 #[cfg(test)]
 mod session_facet_tests;
+
+#[cfg(test)]
+mod facet_blank_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3608,9 +3758,10 @@ mod tests {
         for step in 0..50 {
             let mut t = sample_task("task-000", &format!("Refined {step}"), 2000 + step);
             t.headline = format!("Using key sk-ant-api03-secretsecretsecret123456 on step {step}");
-            // Session text is sent empty; the scrub covers what is sent, such as facets.
+            // Session text is sent empty; the scrub covers what is sent, such as the
+            // facets that leave whole.
             t.facets.insert(
-                "session-art".into(),
+                "vapor.mission".into(),
                 serde_json::json!({"step": step, "note": t.headline, "dir": t.cwd}),
             );
             store.upsert_task(&t).unwrap();
@@ -3631,7 +3782,10 @@ mod tests {
         assert!(env_str.contains("[REDACTED]"));
         assert!(!env_str.contains("/Users/dev/"));
         assert_eq!(last.envelope["cwd"], "");
-        assert_eq!(last.envelope["facets"]["session-art"]["dir"], "~/src/vapor");
+        assert_eq!(
+            last.envelope["facets"]["vapor.mission"]["dir"],
+            "~/src/vapor"
+        );
         assert_eq!(
             store.get_task("task-000").unwrap().unwrap().cwd,
             "/Users/dev/src/vapor"

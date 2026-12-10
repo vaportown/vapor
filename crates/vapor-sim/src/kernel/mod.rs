@@ -2276,7 +2276,7 @@ impl Sim {
                 s.store.t.accept(
                     Arrival {
                         mission: m.clone(),
-                        issuer: s.admission.root_rule("ask"),
+                        issuer: s.admission.router(),
                         occurrence: Occurrence::Decision {
                             id,
                             event: DecisionEvent::Asked,
