@@ -7,6 +7,8 @@ on:
       - "docs/**"
   # Pull requests always report Required; a docs-only change skips the builds.
   pull_request:
+  # By hand: every job, and the heavy model configurations.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,6 +30,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       tla: ${{ steps.filter.outputs.tla }}
+      tlaheavy: ${{ steps.filter.outputs.tlaheavy }}
       lean: ${{ steps.filter.outputs.lean }}
       kani: ${{ steps.filter.outputs.kani }}
       tamarin: ${{ steps.filter.outputs.tamarin }}
@@ -49,11 +52,15 @@ jobs:
         run: |
           if [ "$EVENT" != "pull_request" ]; then
             for scope in code tla lean kani tamarin macos view; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
+            # The heavy model configurations run on pull requests that change
+            # their models and by hand (formal-tla-heavy), never on a push.
+            echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
             # A push to main builds no release archives; a tag does, in release.yml.
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           DIFF="$(git diff --name-only "$PR_BASE" "$PR_HEAD")"
+          echo "$DIFF" | grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Evq '^docs/' && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
@@ -115,12 +122,18 @@ jobs:
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
           python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
 
+  # Two legs, each within the limit; Required reads the job's result, which
+  # fails if either leg fails, times out, or is cancelled.
   formal-tla:
     name: Formal (TLA+ model check & trace validation)
     needs: changes
     if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [sync, mission]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -133,10 +146,37 @@ jobs:
       - name: Check TLA+ specs
         run: |
           if [ -f specs/check.sh ]; then
-            TLA_SET=main bash specs/check.sh
+            TLA_SET=main-${{ matrix.part }} bash specs/check.sh
           else
             echo "specs/check.sh pending"
           fi
+
+  # Not required: the passing runs of the sync models at their documented
+  # bounds, one job per set, on pull requests that change those models and
+  # by hand. Required does not wait on them.
+  formal-tla-heavy:
+    name: Formal (TLA+ heavy ${{ matrix.set }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.tlaheavy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [group, group-ar, group-puppets, group-puppet-refound, liar, liar-ar, liar-split, removal, removal-kept, removal-keep0, removal-liar, removal-liar-owned, recovery, recovery-other, recovery-liar, recovery-liar-puppet, recovery-timed, recovery-timed-other, recovery-timed-second, recovery-order, recovery-join, group-held-liar, group-caps-liar, sync-expected]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Cache tla2tools.jar
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.local/share/tla2tools.jar
+          key: tla2tools-v1.8.0
+      - name: Check the heavy TLA+ configurations
+        env:
+          TLA_SET: ${{ matrix.set }}
+        run: bash specs/check.sh
 
   formal-tamarin:
     name: Formal (Tamarin ${{ matrix.set }})

@@ -47,8 +47,6 @@ HEAVY=(
     "sync-expected GroupChain.tla GroupChainCaps.cfg"
     "sync-expected ClockSkew.tla ClockSkew.cfg"
     "sync-expected ClockSkew.tla ClockSkewRelayTime.cfg"
-    "sync-expected ClockSkew.tla ClockSkewUncappedApplied.cfg"
-    "sync-expected GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
     "sync-expected GroupChain.tla GroupChainLiarRefound.cfg"
     "sync-expected GroupChain.tla GroupChainHeld.cfg"
     "sync-expected GroupChain.tla GroupChainBadBox.cfg"
@@ -59,11 +57,6 @@ HEAVY=(
 # Expected failures run by hand with a heavy set, each with that set:
 # set|module|config|property|pattern, as in FAIL below.
 HEAVY_FAIL=(
-    "sync-expected|GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
-    "sync-expected|GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
-    "sync-expected|GroupRecovery.tla|GroupRecoveryNoLate.cfg|ServedTimeChecked|kind \\|-> \"final\".*<Fetch"
-    "sync-expected|GroupRecovery.tla|GroupRecoveryAheadFlipped.cfg|ServedTimeChecked|<Fetch"
-    "removal-keep0|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
     "removal-keep0|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
     "removal-keep0|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
     "removal-keep0|Removal.tla|RemovalKeep0Dropped.cfg|RejudgeConverges|<DropSet"
@@ -73,7 +66,6 @@ HEAVY_FAIL=(
     "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarReachTwoHeld.cfg|NeverTwoHeld|<Fetch"
     "recovery-order|GroupRecovery.tla|GroupRecoveryBarredRows.cfg|EarliestHeldWins|<Join.*<Fetch\\(\"N\"\\)"
     "group-puppet-refound|GroupChain.tla|GroupChainTargetOnlyHold.cfg|RemovedGetsNoLaterKey|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
-    "group-puppet-refound|GroupChain.tla|GroupChainTargetOnlyHoldBinds.cfg|RemovalBindsSeen|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
     "group-puppet-refound|GroupChain.tla|GroupChainLiarPuppetReachHeld.cfg|NeverPuppetHeld|<PostRefound.*<FetchLiar"
     # The expected failures of the sync models, in a job of their own.
     "sync-expected|Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|late \\|-> TRUE"
@@ -119,14 +111,15 @@ HEAVY_FAIL=(
     "sync-expected|GroupRecovery.tla|GroupRecoveryLiarReachSecondRefused.cfg|NeverSecondProposalRefused|<Fetch.*<Fetch.*<Fetch"
     "sync-expected|GroupRecovery.tla|GroupRecoveryReachFinalAfterRemoval.cfg|NeverFinalAfterRemoval|kind \\|-> \"remove\".*kind \\|-> \"final\""
     "sync-expected|GroupRecovery.tla|GroupRecoveryReachProposerRemoved.cfg|NeverProposerRemoved|<PersonRemove"
-    "sync-expected|GroupRecovery.tla|GroupRecoveryReachPostdatedRemoval.cfg|NeverPostdatedRemoval|<Fetch"
 )
 
-# TLA_SET picks what to run: "main" (the default and CI's: every
-# configuration but the heavy ones, with the trace validator), one heavy
-# set, or "all".
+# TLA_SET picks what to run: "main" (the default: every configuration but
+# the heavy ones, with the trace validator), its two halves "main-sync" (the
+# sync models) and "main-mission" (the mission models and the trace
+# validator), which the required CI job runs as two legs, one heavy set, or
+# "all".
 TLA_SET="${TLA_SET:-main}"
-SETS="main all"
+SETS="main main-sync main-mission all"
 for entry in "${HEAVY[@]}"; do
     SETS="$SETS ${entry%% *}"
 done
@@ -135,7 +128,7 @@ if [[ " $SETS " != *" $TLA_SET "* ]]; then
     exit 1
 fi
 
-if [[ "$TLA_SET" == main || "$TLA_SET" == all ]]; then
+if [[ "$TLA_SET" == main || "$TLA_SET" == main-mission || "$TLA_SET" == all ]]; then
     echo "==> Running trace validator self-test..."
     python3 "$SCRIPT_DIR/validate_trace.py" --self-test
 fi
@@ -214,6 +207,12 @@ PASS=(
     "ClockRepair.tla ClockRepair.cfg"
     "ClockRepair.tla ClockRepairEdge1.cfg"
     "GroupRecovery.tla GroupRecoveryLiarOrder.cfg"
+    "ClockSkew.tla ClockSkewUncappedApplied.cfg"
+    "GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
+    "GroupChain.tla GroupChainSmall.cfg"
+    "GroupChain.tla GroupChainLiarSmall.cfg"
+    "GroupChain.tla GroupChainHeldLiarSmall.cfg"
+    "GroupRecovery.tla GroupRecoverySmall.cfg"
     "OwnRecord.tla OwnRecord.cfg"
     "OwnRecord.tla OwnRecordNewBuild.cfg"
 )
@@ -258,9 +257,18 @@ FAIL=(
     "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
     "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"
     "ClockRepair.tla|ClockRepairReach.cfg|NeverRepairedFar|<Repair"
-    # Liars standing in for the hand runs of GroupChain, GroupRecovery, and
-    # Removal: a cheap expected failure for each property they check, and
-    # the mutants and witnesses of the latest review (sync-models.md).
+    # Liars standing in for the heavy runs of GroupChain, GroupRecovery,
+    # Removal, and ClockSkew: a cheap expected failure for each property they
+    # check, and the mutants and witnesses of the latest reviews
+    # (sync-models.md, "Guards").
+    "GroupRecovery.tla|GroupRecoveryNoLate.cfg|ServedTimeChecked|kind \\|-> \"final\".*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryAheadFlipped.cfg|ServedTimeChecked|<Fetch"
+    "GroupChain.tla|GroupChainTargetOnlyHoldBinds.cfg|RemovalBindsSeen|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
+    "GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
+    "GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
+    "Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "GroupRecovery.tla|GroupRecoveryReachPostdatedRemoval.cfg|NeverPostdatedRemoval|<Fetch"
+    "GroupChain.tla|GroupChainHeldLiarNoPath.cfg|NoEpochToDisplaced|<PostRefound.*<ThiefRefound.*<FetchLiar"
     "GroupRecovery.tla|GroupRecoveryRefoundClearsKept.cfg|HeldKeyKept|kind \\|-> \"refound\".*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoOrder.cfg|CancelHolds|kind \\|-> \"refound\".*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoOrderEarliest.cfg|EarliestHeldWins|kind \\|-> \"refound\".*<Fetch"
@@ -348,21 +356,28 @@ for entry in "${HEAVY_FAIL[@]}"; do
     fi
 done
 
-if [[ "$TLA_SET" != main && "$TLA_SET" != all ]]; then
+if [[ "$TLA_SET" != main && "$TLA_SET" != main-sync && "$TLA_SET" != main-mission && "$TLA_SET" != all ]]; then
     echo "==> The $TLA_SET TLA+ checks passed."
     exit 0
 fi
 
-for entry in "${PASS[@]}"; do
-    read -r module config <<<"$entry"
-    echo "==> Running TLC on $module with $config..."
-    tlc "$module" "$config"
-done
+if [[ "$TLA_SET" != main-mission ]]; then
+    for entry in "${PASS[@]}"; do
+        read -r module config <<<"$entry"
+        echo "==> Running TLC on $module with $config..."
+        tlc "$module" "$config"
+    done
 
-for entry in "${FAIL[@]}"; do
-    IFS='|' read -r module config property pattern <<<"$entry"
-    expect_fail "$module" "$config" "$property" "$pattern"
-done
+    for entry in "${FAIL[@]}"; do
+        IFS='|' read -r module config property pattern <<<"$entry"
+        expect_fail "$module" "$config" "$property" "$pattern"
+    done
+fi
+
+if [[ "$TLA_SET" == main-sync ]]; then
+    echo "==> The main-sync TLA+ checks passed."
+    exit 0
+fi
 
 # The mission actor's models. Each liar configuration breaks one rule on
 # purpose, and TLC must report the named invariant violated.
@@ -372,7 +387,7 @@ run_model() {
     (
         cd "$SCRIPT_DIR"
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
             -config "$cfg" "$module.tla"
     )
 }
@@ -384,7 +399,7 @@ expect_violation() {
     if (
         cd "$SCRIPT_DIR"
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers auto -metadir "$TMP_META/$cfg" \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
             -config "$cfg" "$module.tla"
     ) >"$out" 2>&1; then
         echo "The liar configuration $cfg passed: $invariant cannot fail." >&2

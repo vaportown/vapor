@@ -107,8 +107,8 @@
  *                     keeps the displaced key as the held one (Scenario "H")
  *   "refound_from_seen" a re-founding is built from the state the person
  *                     saw, and no device compares it (Scenario "C")
- *   "no_path"         a device does not verify the versions between its head
- *                     and a re-founding on a chain through it (Scenario "H")
+ *   "no_path"         a device does not verify, in order, the versions of a
+ *                     re-founding's chain after its head (Scenario "H")
  *   "compare_seen"    built from the state the person saw, and compared with
  *                     that state instead of the device's newest
 
@@ -274,14 +274,13 @@ EntriesNoMore(d, i) ==
     \/ Mutant = "refound_from_seen"
     \/ \A t \in V(i).st.mem \cap cmp.ever : V(i).st.caps[t] \subseteq cmp.caps[t]
 
-\* A re-founding on a chain through the device's head: the device verifies
-\* every version after its head in order, each against its parent (design
-\* 2.10 (4)). On another fork the device judges the re-founding against its
-\* own state only; how a fork's own versions are verified is not modelled
-\* (rulings 106 and 111).
+\* The device verifies every version of the re-founding's chain after its
+\* own head in order, each against its parent (design 2.10 (4)). On another
+\* fork, these are the fork's versions after the last one the device holds:
+\* the model assumes that step 1's exception verifies them in order too,
+\* which the design does not yet say (rulings 106 and 111, open).
 InOrder(d, i) ==
     \/ Mutant = "no_path"
-    \/ head[d] \notin Path(i)
     \/ \A j \in Path(i) \ Path(head[d]) : ValidAt(j, St(V(j).par))
 
 \* Device d, at head h, accepts version i.

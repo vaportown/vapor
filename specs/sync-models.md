@@ -16,7 +16,7 @@ bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux 
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
-CI runs one TLA+ job, `main` (`TLA_SET=main`, the default), with a limit of 15 minutes for every model in `specs/`, and the Tamarin checks in four jobs (`join`, `group`, `mutants`, `recovery`). The heavy configurations of `GroupChain`, `GroupRecovery`, `Removal`, and `ClockSkew` do not fit that limit, so they are run by hand, one set at a time (`TLA_SET=<set> bash specs/check.sh`, `TLA_WORKERS` to cap TLC's workers), and their results and times are recorded in the table below. The sets are `group`, `group-ar`, `group-puppets`, `group-puppet-refound`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-keep0`, `removal-liar`, `removal-liar-owned`, `recovery`, `recovery-other`, `recovery-liar`, `recovery-liar-puppet`, `recovery-timed`, `recovery-timed-other`, `recovery-timed-second`, `recovery-order`, `recovery-join`, `group-held-liar`, `group-caps-liar`, and `sync-expected` (the slower expected failures); `TLA_SET=all` runs everything. In `main` a cheap expected failure stands in for each property the hand runs check: a mutant that breaks it or a witness that the passing runs reach it, so a change to a rule that breaks a property's check fails CI even though the passing run is by hand. `main` also runs the latest review's mutants and witnesses that take a few seconds (`GroupRecoveryNoLate` and `GroupRecoveryAheadFlipped`, at half a minute each, are hand runs, with `GroupRecoveryNoServedTime` standing in; `GroupChainNoPost`, the mutant of `Resealed`, and `GroupRecoveryJoinNoHandover` are hand runs too), and `GroupRecoveryLiarOrder`, which passes in seconds. The sync models add under 3 minutes to `main` on a CI runner, against about 8 for the mission models. A change to `GroupChain`, `GroupRecovery`, or `Removal` must be followed by the hand runs of the sets it touches. Two runs are split by cases: `GroupRecovery` and `GroupRecoveryLiarTimed` explore the behaviours whose second version is a proposal (`FirstPropose`), and `GroupRecoveryOther` and `GroupRecoveryLiarTimedOther` the rest (`FirstOther`); every behaviour falls in one of them, so together they check what the unsplit run did. The bounds below are the ones that show each property, not ones shrunk to fit a job.
+CI's required TLA+ job, `formal-tla`, runs in two legs with a limit of 15 minutes each: `main-sync` (the sync models' small configurations and every mutant and witness that takes seconds, with the four small models that share their lists) and `main-mission` (the mission models and the trace validator); `TLA_SET=main`, the default, runs both. `Required` reads the job's result, which fails if either leg fails, times out, or is cancelled; the legs share the job's condition, so one cannot be skipped while the other runs. The Tamarin checks run in four jobs (`join`, `group`, `mutants`, `recovery`). The heavy configurations of `GroupChain`, `GroupRecovery`, `Removal`, and `ClockSkew` run in `formal-tla-heavy`, one job per set with a limit of 60 minutes, on pull requests that change those models or `specs/check.sh` and by hand (`workflow_dispatch`), never on a push to `main`. That job is not required: a set that fails or times out is a finding to fix, in a follow-up if it lands after the merge. The sets are `group`, `group-ar`, `group-puppets`, `group-puppet-refound`, `liar`, `liar-ar`, `liar-split`, `removal`, `removal-kept`, `removal-keep0`, `removal-liar`, `removal-liar-owned`, `recovery`, `recovery-other`, `recovery-liar`, `recovery-liar-puppet`, `recovery-timed`, `recovery-timed-other`, `recovery-timed-second`, `recovery-order`, `recovery-join`, `group-held-liar`, `group-caps-liar`, and `sync-expected` (the slower expected failures); locally, `TLA_SET=<set> bash specs/check.sh` runs one (`TLA_WORKERS` caps TLC's workers) and `TLA_SET=all` runs everything. Every property a heavy configuration checks has a guard in `main-sync` too ("Guards" below). Two runs are split by cases: `GroupRecovery` and `GroupRecoveryLiarTimed` explore the behaviours whose second version is a proposal (`FirstPropose`), and `GroupRecoveryOther` and `GroupRecoveryLiarTimedOther` the rest (`FirstOther`); every behaviour falls in one of them, so together they check what the unsplit run did. The bounds below are the ones that show each property, not ones shrunk to fit a job.
 
 ## What a failing configuration means
 
@@ -78,7 +78,7 @@ Every property is one line of the design's list. "Any relay" means the property 
 | `GroupChain` | `RecoveryKeyKept` | Any, two paths (the third is in `GroupRecovery`) | `GroupChain`, `GroupChainLiar` | `GroupChainSoleRsetKey` |
 | `GroupChain` | `RefoundNotReplayed` | Any | `GroupChain`, `GroupChainLiar` | `GroupChainReplay`: no count check |
 | `GroupChain` | `InvalidNeverHead` | Any | `GroupChainBadBox`, `GroupChainLiarBadBox`, `GroupChain`, `GroupChainLiar` | `GroupChainApplyBadBox`: a device applies a version whose box for it does not open |
-| `GroupChain` | `NoEpochToDisplaced` (ruling 79) | Any, Scenario `H`: after the person's re-founding with the held previous key, no epoch an uncompromised device accepted on that chain is sealed to the key it displaced. The thief, holding KT, re-founds at any parent whose chain is valid (at the head with the rule-following relay), signing with whichever of KT and KT2 is current or previous there, naming its own devices and optionally KT2, before or after the person. A device checks a re-founding's key against its own head, not the re-founding's parent, so a KT signature on a parent the thief had moved to KT2 reaches a device the same way; the restriction keeps `SignerEntitled`, which reads each version's parent, about the person's chain rather than the thief's unchecked one | `GroupChainHeld` (with `EpochToMembersOnly`, `SignerEntitled`, `RecoveryKeyKept`, `RemovalBindsSeen`), `GroupChainHeldLiar` | `GroupChainHeldKeepDisplaced`: the re-founding keeps KT as the held key, so its epoch is sealed to KT. Witness `GroupChainHeldReachRemovalSeals`: P's plain removal of R during the hold still seals to KT, as the design says |
+| `GroupChain` | `NoEpochToDisplaced` (ruling 79) | Any, Scenario `H`: after the person's re-founding with the held previous key, no epoch an uncompromised device accepted on that chain is sealed to the key it displaced. The thief, holding KT, re-founds at any parent whose chain is valid (at the head with the rule-following relay), signing with KT or KT2, naming its own devices and optionally KT2, before or after the person. A device accepting a re-founding verifies every version of its chain after the device's own head in order, each against its parent (design 2.10 (4), `InOrder`). On another fork these are the fork's versions after the last one the device holds; that step 1's exception verifies them in order is an assumption of the model, open under rulings 106 and 111 | `GroupChainHeld` (with `EpochToMembersOnly`, `SignerEntitled`, `RecoveryKeyKept`, `RemovalBindsSeen`), `GroupChainHeldLiar`, `GroupChainHeldLiarSmall` (lying relay, 3 versions, with `SignerEntitled` and `RecoveryKeyKept`) | `GroupChainHeldKeepDisplaced`: the re-founding keeps KT as the held key, so its epoch is sealed to KT. `GroupChainHeldLiarNoPath` (no in-order check, the independent check's case): the thief re-founds with KT on top of the person's K0 re-founding, P, still at the start, accepts it in one step, and its epoch is sealed to KT; P then holds no K0 and refuses the person's next re-founding. Witness `GroupChainHeldReachRemovalSeals`: P's plain removal of R during the hold still seals to KT, as the design says |
 | `GroupChain` | `RefoundGrantsNothing` (ruling 119) | Any, Scenario `C` (the person takes R's approve capability away): no device accepts a re-founding that gives a listed device more capabilities than the newest state it holds. The re-founding is built from its parent's state, and a device compares each listed entry with its own newest state | `GroupChainCaps`, `GroupChainCapsLiar` | `GroupChainCapsFromSeen`: the re-founding built from the state the person saw, and no comparison; `GroupChainCapsCompareSeen`: built from the state the person saw and compared with that state. In both the person, unaware that R is stolen, re-founds on a chain before the drop naming R, and R regains the approve capability. Witness `GroupChainCapsReach`: such a re-founding is accepted under the rule, without the capability |
 | `GroupChain` | `RelayRefusesInvalid` | Rule-following | `GroupChain`, `GroupChainBadBox` | `GroupChainRelayNoChecks`: the relay checks only the signer's key |
 | `GroupRecovery` | `PendingWaits` | Rule-following | `GroupRecovery` | `GroupRecoveryNoWait`: the relay appends a confirmation at once |
@@ -127,7 +127,7 @@ Witnesses, each a configuration of a passing model that must fail: `GroupChainRe
 
 ### Configurations and bounds
 
-States are distinct states. The set is the hand run's `TLA_SET`, or `main` for CI. Times are wall times on a CI runner from the rounds when the heavy sets ran in CI, or local times with 4 workers where marked.
+States are distinct states. The set is the heavy job's `TLA_SET`, or `main` for the required run. Times are wall times on a CI runner, or local times with 4 workers where marked.
 
 | Configuration | Set | Bound | Distinct states | Time |
 | --- | --- | --- | --- | --- |
@@ -138,8 +138,10 @@ States are distinct states. The set is the hand run's `TLA_SET`, or `main` for C
 | `GroupChainLiarAR` | `liar-ar` | Lying relay, scenario `AR`, up to 3 versions | 10,702,780 | 12 min |
 | `GroupChainLiarSplit` | `liar-split` | Lying relay, scenario `R`, up to 4 versions, `Compare` (pairs that compared heads tracked), `OneChain` | 52,024,540 | 31 min |
 | `GroupChainLiarPuppetRefound` | `group-puppet-refound` | Lying relay, puppet X, up to 4 versions, `RemovalBindsSeen` (over the cascade), `RemovedGetsNoLaterKey`, `HeldSealsNothing`, `Resealed` | 42,848,972 | 41 min |
+| `GroupChainSmall`, `GroupChainLiarSmall`, `GroupChainHeldLiarSmall` | `main` | As `GroupChain` at 4 versions; as `GroupChainLiar` at 3; as `GroupChainHeldLiar` at 3 with `NoEpochToDisplaced`, `SignerEntitled`, `RecoveryKeyKept` | 740,210; 190,582; 243,116 | 1 min; seconds; seconds |
+| `GroupRecoverySmall` | `main` | As `GroupRecovery` at 3 versions, both cases | 149,830 | seconds |
 | `GroupChainHeld` | `sync-expected` | Scenario `H`, rule-following relay, up to 4 versions, the thief's re-founding at the head | 515,986 | seconds |
-| `GroupChainHeldLiar` | `group-held-liar` | Scenario `H`, lying relay, up to 4 versions, the thief's re-founding at any parent whose chain is valid | 23,914,470 | 17 min locally |
+| `GroupChainHeldLiar` | `group-held-liar` | Scenario `H`, lying relay, up to 4 versions, the thief's re-founding at any parent whose chain is valid, with KT or KT2, and the in-order check | 28,544,058 | 11 min locally |
 | `GroupChainCaps` | `sync-expected` | Scenario `C`, rule-following relay, up to 4 versions | 1,003,834 | 1 min |
 | `GroupChainCapsLiar` | `group-caps-liar` | Scenario `C`, lying relay, up to 4 versions | 22,636,664 | 16 min locally |
 | `GroupChainLiarRefound` | `sync-expected` | Lying relay, scenario `R`, up to 3 versions (the stale re-founding needs 3), `RemovalBindsSeen`, `RemovedGetsNoLaterKey`, `HeldSealsNothing`, `Resealed` | 190,582 | seconds |
@@ -160,7 +162,7 @@ States are distinct states. The set is the hand run's `TLA_SET`, or `main` for C
 | `RemovalLiarSafe` | `removal-liar` | As `Removal` with the lying relay and its link check off, field `x` | 9,474,601 | 8 min |
 | `RemovalLiarSafeOwned` | `removal-liar-owned` | As `RemovalLiarSafe` with the owned row `o` instead of `x` | 3,357,709 | 3 min |
 | `ClockSkew` | `sync-expected` | 2 ms of relay time, bound 1 ms, 2 stamps per ms, 3 writes | 1,416,012 | under 1 min |
-| `ClockSkewRelayTime`, `ClockSkewUncappedApplied` | `sync-expected` | As `ClockSkew` with no released client, `Mode` always, `Lead` 1, colluding device 3 | 502,300; 455,844 | under 1 min |
+| `ClockSkewRelayTime`, `ClockSkewUncappedApplied` | `sync-expected`, `main` | As `ClockSkew` with no released client, `Mode` always, `Lead` 1, colluding device 3 | 502,300; 455,844 | under 1 min |
 | `ClockRepair`, `ClockRepairEdge1` | `main` | Replicas a and b, `R` 2, bound 1, rule `max` | 1,664 each | seconds |
 | `SyncMerge`, `OwnRecord`, `OwnRecordNewBuild`, `ClockSkewAllNew`, `NotificationRecord` | `main` | As in their files | 1,408; 2; 5; 58,084; 350,641 | seconds |
 
@@ -180,6 +182,57 @@ The lying relay's recovery run is split by property and by what each needs, and 
 Round six's other model changes are fixes, not rules. `ServedTimeChecked` judges "ahead" at acceptance. That reveals a model choice: the held set reads `late` against the device's clock now, so a key whose end took effect is honoured again if the clock steps back; the design does not say so, and it only makes a device more permissive, so the order's properties stay conservative. A joining device takes rows only from confirmations it accepts, as its verified chain shows them. The cancel recomputation for a held row's key is a design rule (ruling 136 b, and `GroupRecoveryNoRecompute` its test), and the naming restriction is a restriction on the person, above.
 
 The design states the chain model's bounds as an assumption: longer chains and deeper cascades rest on argument. The bounds above contain every attack listed: the thief moving first, the stolen sole genesis member, the uncompromised added remover, the replay, the lone `recovery_set`, the missing bearer, the race, the stale re-founding, the puppet confirmation, and the lying relay's clock each appear in a trace within them.
+
+### Guards
+
+Every property a heavy configuration checks is also guarded in the required run (`main-sync`): by a mutant or witness that must fail on it, by a small configuration that must pass it, or both. `AnyRelay` and `Safety` are conjunctions, each of whose parts has its own row. `NeverPostdatedRemoval` passes in `GroupRecoveryRefusePostdated` and its witness `GroupRecoveryReachPostdatedRemoval` fails, both in the required run. `LaterEditWinsApplied` has no mutant (the property holds under every cap and is no evidence for it); its guard is the passing `ClockSkewUncappedApplied`. The heavy run is the passing evidence at the documented bounds.
+
+| Model | Property | Required run (`main-sync`) | Heavy run (`formal-tla-heavy`) |
+| --- | --- | --- | --- |
+| `ClockSkew` | `CapBounded` | `ClockSkewRelayUncapped` | `ClockSkewRelayTime` |
+| `ClockSkew` | `ClockRecovers` | `ClockSkewAllNew` (passes), `ClockSkewNoLower`, `ClockSkewEdge` | `ClockSkew` |
+| `ClockSkew` | `Converge` | `ClockSkewAllNew` (passes), `ClockSkewTieIncoming` | `ClockSkew` |
+| `ClockSkew` | `FlagOffFirst` | `ClockSkewAllNew` (passes), `ClockSkewFlagLate` | `ClockSkew` |
+| `ClockSkew` | `LaterEditWins` | `ClockSkewAllNew` (passes), `ClockSkewAlways`, `ClockSkewFlagWithReleased`, `ClockSkewFlagStaysOn` | `ClockSkew` |
+| `ClockSkew` | `LaterEditWinsApplied` | `ClockSkewUncappedApplied` (passes) | `ClockSkewRelayTime` |
+| `ClockSkew` | `TypeOK` | `ClockSkewAllNew` (passes), `ClockSkewUncappedApplied` (passes) | `ClockSkew`, `ClockSkewRelayTime` |
+| `GroupChain` | `AlwaysRecoverable` | `GroupChainSmall` (passes), `GroupChainBearer` | `GroupChain`, `GroupChainAR`, `GroupChainPuppets`, `GroupChainBadBox` |
+| `GroupChain` | `AnyRelay` | `GroupChainLiarSmall` (passes) | `GroupChainLiar`, `GroupChainLiarAR` |
+| `GroupChain` | `EpochToMembersOnly` | `GroupChainNoBoxesCheck` | `GroupChainHeldLiar`, `GroupChainHeld` |
+| `GroupChain` | `HeldSealsNothing` | `GroupChainSealWhileHeld` | `GroupChainLiarPuppetRefound`, `GroupChainLiarRefound` |
+| `GroupChain` | `InvalidNeverHead` | `GroupChainApplyBadBox` | `GroupChainBadBox`, `GroupChainLiarBadBox` |
+| `GroupChain` | `NoEpochToDisplaced` | `GroupChainHeldLiarSmall` (passes), `GroupChainHeldLiarNoPath`, `GroupChainHeldKeepDisplaced` | `GroupChainHeldLiar`, `GroupChainHeld` |
+| `GroupChain` | `OneChain` | `GroupChainGhVOnlyOneChain` | `GroupChainLiarSplit`, `GroupChainLiarBadBox` |
+| `GroupChain` | `RecoveryKeyKept` | `GroupChainHeldLiarSmall` (passes), `GroupChainSoleRsetKey` | `GroupChainHeldLiar`, `GroupChainCaps`, `GroupChainHeld`, `GroupChainCapsLiar` |
+| `GroupChain` | `RefoundGrantsNothing` | `GroupChainCapsFromSeen`, `GroupChainCapsCompareSeen` | `GroupChainCaps`, `GroupChainCapsLiar` |
+| `GroupChain` | `RelayRefusesInvalid` | `GroupChainRelayNoChecks` | `GroupChainBadBox` |
+| `GroupChain` | `RemovalBindsSeen` | `GroupChainTargetOnlyHoldBinds`, `GroupChainNoHold` | `GroupChainLiarPuppetRefound`, `GroupChainHeldLiar`, `GroupChainCaps`, `GroupChainLiarRefound`, `GroupChainHeld` |
+| `GroupChain` | `RemovedGetsNoLaterKey` | `GroupChainPostRegardless` | `GroupChainLiarPuppetRefound`, `GroupChainLiarRefound` |
+| `GroupChain` | `Resealed` | `GroupChainNoPost` | `GroupChainLiarPuppetRefound`, `GroupChainLiarRefound` |
+| `GroupChain` | `Safety` | `GroupChainSmall` (passes) | `GroupChain`, `GroupChainAR`, `GroupChainPuppets` |
+| `GroupChain` | `SignerEntitled` | `GroupChainHeldLiarSmall` (passes), `GroupChainNoApproves` | `GroupChainHeldLiar`, `GroupChainCaps`, `GroupChainHeld`, `GroupChainCapsLiar` |
+| `GroupChain` | `SplitShown` | `GroupChainGhVOnly` | `GroupChainLiarBadBox` |
+| `GroupRecovery` | `AlwaysRecoverable` | `GroupRecoverySmall` (passes), `GroupRecoveryNoCosigAlways` | `GroupRecovery`, `GroupRecoveryOther` |
+| `GroupRecovery` | `CancelHolds` | `GroupRecoveryLiarOrder` (passes), `GroupRecoverySmall` (passes), `GroupRecoveryNoOrder` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `GroupRecovery` | `EarliestHeldWins` | `GroupRecoveryLiarOrder` (passes), `GroupRecoverySmall` (passes), `GroupRecoveryNoOrderEarliest` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet`, `GroupRecoveryLiarOrderJoin` |
+| `GroupRecovery` | `FinalOnlyAfterReports` | `GroupRecoverySmall` (passes), `GroupRecoveryFinalEarly` | `GroupRecovery`, `GroupRecoveryOther` |
+| `GroupRecovery` | `HeldKeyKept` | `GroupRecoveryLiarOrder` (passes), `GroupRecoverySmall` (passes), `GroupRecoveryRefoundClearsKept` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `GroupRecovery` | `NeverLockedOut` | `GroupRecoverySmall` (passes), `GroupRecoveryRelayDropsPrevLocked` | `GroupRecovery`, `GroupRecoveryOther` |
+| `GroupRecovery` | `PendingWaits` | `GroupRecoverySmall` (passes), `GroupRecoveryNoWait` | `GroupRecovery`, `GroupRecoveryOther` |
+| `GroupRecovery` | `PreviousKeyHonoured` | `GroupRecoveryLiarOrder` (passes), `GroupRecoverySmall` (passes), `GroupRecoveryNoRecompute`, `GroupRecoveryNewerOverwritesPrev`, `GroupRecoveryStatedPrev`, `GroupRecoveryLiarNoRecompute` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiar`, `GroupRecoveryLiarPuppet`, `GroupRecoveryLiarTimed`, `GroupRecoveryLiarTimedOther`, `GroupRecoveryLiarTimedSecond` |
+| `GroupRecovery` | `PreviousKeyHonouredJoined` | `GroupRecoveryJoinNoHandover` | `GroupRecoveryJoin` |
+| `GroupRecovery` | `PuppetNeverConfirms` | `GroupRecoverySmall` (passes), `GroupRecoveryConfirmAny` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `GroupRecovery` | `RecoveryCancels` | `GroupRecoverySmall` (passes), `GroupRecoveryNoCancelOnRefound` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `GroupRecovery` | `RecoveryKeyKept` | `GroupRecoverySmall` (passes), `GroupRecoveryNoWaitKeyKept` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `GroupRecovery` | `RecoverySignerEntitled` | `GroupRecoveryLiarOrder` (passes), `GroupRecoverySmall` (passes), `GroupRecoveryNoCosigCheck` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet`, `GroupRecoveryJoin` |
+| `GroupRecovery` | `ServedTimeChecked` | `GroupRecoverySmall` (passes), `GroupRecoveryNoLate`, `GroupRecoveryAheadFlipped`, `GroupRecoveryNoServedTime` | `GroupRecovery`, `GroupRecoveryOther`, `GroupRecoveryLiarPuppet` |
+| `Removal` | `DeviceLinkCheck` | `RemovalNoDeviceLink` | `Removal`, `RemovalKept`, `RemovalLiarSafe`, `RemovalLiarSafeOwned` |
+| `Removal` | `EquivocationShown` | `RemovalNoForkCheck` | `Removal`, `RemovalKept`, `RemovalLiarSafe`, `RemovalLiarSafeOwned` |
+| `Removal` | `HonestRowsKept` | `RemovalNoAsk` | `Removal`, `RemovalKept` |
+| `Removal` | `NoPostRemovalData` | `RemovalAtStamp` | `Removal`, `RemovalKept`, `RemovalLiarSafe`, `RemovalLiarSafeOwned` |
+| `Removal` | `OldEpochToFace` | `RemovalAckThenDrop` | `Removal`, `RemovalKept`, `RemovalLiarSafe`, `RemovalLiarSafeOwned` |
+| `Removal` | `RejudgeConverges` | `RemovalKeep0NoAsk` | `RemovalKept`, `RemovalRejudge`, `RemovalKeep0` |
+| `Removal` | `RemovalNeverWaits` | `RemovalWait` | `Removal`, `RemovalLiarSafe`, `RemovalLiarSafeOwned` |
 
 ### Counterexamples: where the design as written fails
 
@@ -245,6 +298,16 @@ The proof session's refusal of the sync routes, and the read route's refusal of 
 ### The 20-bit code
 
 The symbolic model shows that the relay has no input it can choose after seeing the other side's values. How often a choice made blind matches is not a symbolic question. With the hash as a random oracle: a relay in the middle must send N a nonce before N reveals its own, which N committed to first, and must send A a commitment before A reveals its nonce. Whichever side it completes first, the code on the other side depends on a nonce of 256 bits that the relay fixed its values against before seeing, so the codes match with probability 2^-20 per attempt. One session per device at a time, no second code for the same nonces, and rate limits on both sides bound the attempts; a relay that tries k times succeeds with probability at most k times 2^-20. QR mode carries the whole nonce and keeps no short code.
+
+## What these models do not claim
+
+The models are evidence for the rules, not proof. They do not claim:
+
+- That the held-row order holds in every shape. The order's attack is checked only under `AttackPrefix` (the first five versions fixed) and `JoinOrderPrefix` (the joiner's seven); no argument shows that other shapes are covered. Shapes with one change are checked unrestricted; two changes in other orders, or interleaved with other versions, are not.
+- Rulings 87, 92, 106, 111, and 118. Not modelled: the forgotten list; the re-founding checked against its `seen` state; implied freezes; the count of exactly one more (the model takes any higher count); the first appended winning on equal counts; and the comparison of every field across a fork.
+- Re-founding across a fork. A device verifies a re-founding's chain in order from its own head; on another fork the model assumes it verifies the fork's versions after the last one it holds in order too, which the design does not yet say (106 and 111). Without the in-order check the thief's re-founding on top of the person's locks P out of K0 (`GroupChainHeldLiarNoPath`).
+- Large bounds. `GroupChain` runs up to 4 or 5 versions, `GroupRecovery` 5 to 10 under constraints, and every result holds only at its bounds.
+- Results from a run that is not recorded. The heavy passing runs are listed with their states and times in the table above: the CI runner's where the heavy job ran, local runs with 4 workers where marked. They run off the required path (`formal-tla-heavy`), so a heavy set that fails after a merge is fixed in a follow-up.
 
 ## What the models cannot state
 
