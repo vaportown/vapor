@@ -147,6 +147,9 @@ pub const FAMILIES: &[Family] = &[
         producer: "The mission store",
         types: &[
             fact("mission.created"),
+            live(fact("mission.started")),
+            live(fact("mission.ending")),
+            live(fact("mission.moved")),
             fact("mission.updated"),
             fact("mission.woken"),
             fact("mission.run.started"),
@@ -157,7 +160,7 @@ pub const FAMILIES: &[Family] = &[
             fact("mission.session.ended"),
             fact("mission.paused"),
             fact("mission.resumed"),
-            fact("mission.ended"),
+            live(fact("mission.ended")),
         ],
     },
     Family {

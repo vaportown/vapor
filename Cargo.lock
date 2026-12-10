@@ -4541,6 +4541,7 @@ dependencies = [
  "vapor-app-core",
  "vapor-core",
  "vapor-events",
+ "vapor-kernel",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",

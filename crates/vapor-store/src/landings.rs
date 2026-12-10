@@ -562,8 +562,11 @@ impl VaporStore {
             )?;
             let held = conn.query(
                 "SELECT 1 FROM session_inbox WHERE wrapper_session = ?1 AND state = 'claimed' \
-                 LIMIT 1",
-                &[wrapper_session.into()],
+                 AND claimed_at > ?2 LIMIT 1",
+                &[
+                    wrapper_session.into(),
+                    SqlVal::Int(now as i64 - INBOX_CLAIM_SECS as i64),
+                ],
             )?;
             if !held.is_empty() {
                 return Ok(None);
