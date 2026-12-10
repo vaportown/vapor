@@ -2040,5 +2040,939 @@
       "summary": null
     }
   },
-  "vocabulary": 1
+  "vocabulary": 1,
+  "wire_schema": {
+    "$defs": {
+      "CheckReported": {
+        "properties": {
+          "at_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "child": {
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verdict": {
+            "enum": [
+              "done",
+              "passed",
+              "failed",
+              "blocked"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "child",
+          "verdict",
+          "note",
+          "at_ms"
+        ],
+        "type": "object"
+      },
+      "Child": {
+        "properties": {
+          "deadline_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_restarts": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "restart": {
+            "enum": [
+              "temporary",
+              "transient"
+            ],
+            "type": "string"
+          },
+          "stall_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "template": {
+            "type": "string"
+          },
+          "window_secs": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "ChoiceId": {
+        "type": "string"
+      },
+      "CommandAccepted": {
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "mission": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "mission",
+          "entry",
+          "state",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "CommandRequest": {
+        "properties": {
+          "args": {
+            "type": "object"
+          },
+          "command": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "command",
+          "args"
+        ],
+        "type": "object"
+      },
+      "DecisionAnswerArgs": {
+        "properties": {
+          "choice": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "choice"
+        ],
+        "type": "object"
+      },
+      "DecisionAskArgs": {
+        "properties": {
+          "about": {
+            "type": "string"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/$defs/DecisionChoice"
+            },
+            "type": "array"
+          },
+          "deadline_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "question",
+              "notice",
+              "agent_request"
+            ],
+            "type": "string"
+          },
+          "on_deadline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "enum": [
+                "rules",
+                "program",
+                "manager",
+                "person"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "question",
+          "choices"
+        ],
+        "type": "object"
+      },
+      "DecisionChoice": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "person": {
+            "type": "boolean"
+          },
+          "safe": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "DecisionEntry": {
+        "properties": {
+          "about_once": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "asked_once": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "by": {
+            "type": "string"
+          },
+          "choice": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ChoiceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/DecisionKind"
+          },
+          "stage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "kind",
+          "choice",
+          "stage",
+          "by",
+          "about_once",
+          "asked_once"
+        ],
+        "type": "object"
+      },
+      "DecisionKind": {
+        "type": "string"
+      },
+      "DecisionWithdrawArgs": {
+        "properties": {
+          "once": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "once",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "DefinitionChangeArgs": {
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "body": {
+            "type": "object"
+          },
+          "patch": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "base"
+        ],
+        "type": "object"
+      },
+      "EffectEntry": {
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "once": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "settled_at_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "command",
+          "reason",
+          "result",
+          "once",
+          "settled_at_ms"
+        ],
+        "type": "object"
+      },
+      "EventEmitArgs": {
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "subject",
+          "data"
+        ],
+        "type": "object"
+      },
+      "FailureReason": {
+        "type": "string"
+      },
+      "MissionAdoptArgs": {
+        "properties": {
+          "child": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "child",
+          "from"
+        ],
+        "type": "object"
+      },
+      "MissionFinishArgs": {
+        "properties": {
+          "outcome": {
+            "enum": [
+              "finished",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "MissionStartAccepted": {
+        "properties": {
+          "mission": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "mission",
+          "session",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "MissionStartArgs": {
+        "properties": {
+          "definition": {
+            "type": "string"
+          },
+          "grants": {},
+          "kept": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "prompt": {
+            "$ref": "#/$defs/Prompt"
+          }
+        },
+        "required": [
+          "definition",
+          "name"
+        ],
+        "type": "object"
+      },
+      "MissionStartRequest": {
+        "properties": {
+          "definition": {
+            "type": "string"
+          },
+          "kept": {
+            "default": false,
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "prompt": {
+            "$ref": "#/$defs/Prompt"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "start": {
+            "$ref": "#/$defs/SessionStartArgs"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "NotifyArgs": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "report",
+              "problem"
+            ],
+            "type": "string"
+          },
+          "need": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "urgency": {
+            "enum": [
+              "passive",
+              "active",
+              "time_sensitive"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "Permissions": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/StartPermission"
+          },
+          {
+            "items": {
+              "$ref": "#/$defs/StartPermission"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "Prompt": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "writing": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "writing"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "const": "mission"
+              }
+            },
+            "required": [
+              "from"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RecordWriteArgs": {
+        "properties": {
+          "from": {
+            "enum": [
+              "children"
+            ],
+            "type": "string"
+          },
+          "record": {
+            "enum": [
+              "summary",
+              "goals",
+              "result"
+            ],
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "record"
+        ],
+        "type": "object"
+      },
+      "RequestRoute": {
+        "properties": {
+          "effect": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RouteEffect"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entry": {
+            "enum": [
+              "pending",
+              "done",
+              "dropped"
+            ],
+            "type": "string"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "entry",
+          "step",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "RouteEffect": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "state",
+          "reason",
+          "result"
+        ],
+        "type": "object"
+      },
+      "RunResult": {
+        "properties": {
+          "ended_at": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "final_answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "examples": [
+              "finished",
+              "failed",
+              "stopped"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "$ref": "#/$defs/RunStart"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "outcome",
+          "final_answer",
+          "summary",
+          "start",
+          "ended_at"
+        ],
+        "type": "object"
+      },
+      "RunStart": {
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "SessionAnswerArgs": {
+        "properties": {
+          "choice": {
+            "type": "string"
+          },
+          "request": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "request",
+          "choice"
+        ],
+        "type": "object"
+      },
+      "SessionPromptArgs": {
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "when": {
+            "enum": [
+              "turn_end"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "text",
+          "when"
+        ],
+        "type": "object"
+      },
+      "SessionStartArgs": {
+        "properties": {
+          "child": {
+            "$ref": "#/$defs/Child"
+          },
+          "continue": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "permissions": {
+            "$ref": "#/$defs/Permissions"
+          },
+          "project": {
+            "type": "string"
+          },
+          "prompt": {
+            "$ref": "#/$defs/Prompt"
+          },
+          "ultra": {
+            "enum": [
+              "off",
+              "small",
+              "medium",
+              "large",
+              "up",
+              "down"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "SessionStopArgs": {
+        "properties": {
+          "mode": {
+            "enum": [
+              "turn_end",
+              "now"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "StartPermission": {
+        "enum": [
+          "ask",
+          "reviewed",
+          "full_auto",
+          "harness"
+        ],
+        "type": "string"
+      },
+      "StateSetArgs": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "remove": {
+            "type": "boolean"
+          },
+          "value": {}
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "TimerCancelArgs": {
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "TimerSetArgs": {
+        "properties": {
+          "after_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "at": {},
+          "body": {},
+          "every_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      }
+    }
+  }
 }
