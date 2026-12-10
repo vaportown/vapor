@@ -1466,3 +1466,33 @@ fn a_zero_generation_stop_without_a_membership_never_authorizes_a_signal() {
         ("failed".into(), "moved".into())
     );
 }
+
+#[test]
+fn deleting_a_keyed_session_never_discards_its_uncertain_receipt_or_live_owner() {
+    let store = VaporStore::open_in_memory("fixture").unwrap();
+    store.enable_mission_shadow("fixture").unwrap();
+    store.enable_mission_effects().unwrap();
+    let effect = keyed_fixture(&store, "history");
+    let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
+    assert!(
+        store
+            .record_mission_launch(&effect, &task, &LaunchPolicy::default(), 2)
+            .unwrap()
+    );
+    assert_eq!(store.observe_mission_sessions(0, 123).unwrap(), 1);
+    assert!(store.remove_task(&task.id, 124).unwrap());
+    let receipt = store
+        .mission_request("root", CommandWriter::Person, "history")
+        .unwrap();
+    assert_eq!(receipt.body["effect"]["state"], "unknown");
+    let inner = store.inner.lock().unwrap();
+    let owner = inner
+        .conn
+        .query(
+            "SELECT status FROM mission_children WHERE mission=?1 AND child=?2",
+            &[effect.mission.into(), format!("session/{}", task.id).into()],
+        )
+        .unwrap();
+    assert_eq!(owner.len(), 1);
+    assert_eq!(owner[0].get_string(0), "lost");
+}

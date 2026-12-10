@@ -570,14 +570,31 @@ pub(super) fn remove_record(conn: &SqliteConn, id: &str) -> Result<(), String> {
                          WHERE child=?1 AND status!='exited'",
         &args,
     )?;
-    conn.execute_cached(
-        "DELETE FROM mission_children WHERE child=?1 AND NOT EXISTS(SELECT 1
-        FROM mission_child_stays s WHERE s.mission=mission_children.mission
-        AND s.name=mission_children.name)",
-        &args,
-    )?;
+    // A newer journal can retain this actor across a downgrade. It owns its
+    // retention rules; shadow only needs the mission identifiers it still uses.
+    let has_holds = !conn
+        .query_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='mission_history_holds'",
+            &[],
+        )?
+        .is_empty();
     for row in parents {
         let mission = [row.get_string(0).into()];
+        if has_holds
+            && !conn
+                .query_cached(
+                    "SELECT 1 FROM mission_history_holds WHERE mission=?1 LIMIT 1",
+                    &mission,
+                )?
+                .is_empty()
+        {
+            continue;
+        }
+        conn.execute_cached(
+            "DELETE FROM mission_children WHERE child=?1 AND mission=?2 AND NOT EXISTS(SELECT 1
+             FROM mission_child_stays s WHERE s.mission=mission_children.mission AND s.name=mission_children.name)",
+            &[child.as_str().into(), row.get_string(0).into()],
+        )?;
         if !conn
             .query_cached(
                 "SELECT 1 FROM mission_actors WHERE id=?1 AND kept=0

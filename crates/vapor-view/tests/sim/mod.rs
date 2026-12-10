@@ -439,6 +439,9 @@ pub struct TurnStandIn {
     relay_owner: HashMap<SocketAddr, usize>,
     next_port: u16,
     pub seen: Vec<u8>,
+    /// Drop peer traffic to allocated UDP relay ports while allowing allocation.
+    pub block_udp_relay_path: bool,
+    pub blocked_udp_relay_packets: u64,
     pub relayed_packets: u64,
     pub relayed_bytes: u64,
     /// Usernames whose credentials have expired: their requests over UDP go
@@ -467,6 +470,8 @@ impl TurnStandIn {
             relay_owner: HashMap::new(),
             next_port: 49152,
             seen: Vec::new(),
+            block_udp_relay_path: false,
+            blocked_udp_relay_packets: 0,
             relayed_packets: 0,
             relayed_bytes: 0,
             expired: HashSet::new(),
@@ -527,6 +532,10 @@ impl TurnStandIn {
             return Vec::new();
         }
         if self.relay_owner.contains_key(&p.to) {
+            if self.block_udp_relay_path && matches!(self.servers[index], Server::Udp(_)) {
+                self.blocked_udp_relay_packets += 1;
+                return Vec::new();
+            }
             self.relayed_packets += 1;
             self.relayed_bytes += p.bytes.len() as u64;
         }

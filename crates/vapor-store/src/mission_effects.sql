@@ -61,3 +61,23 @@ CREATE TRIGGER IF NOT EXISTS mission_effect_changed AFTER UPDATE OF state,reason
             updated=max(updated,coalesce(NEW.settled_at,NEW.started_at,NEW.created))
         WHERE id=NEW.mission;
     END;
+
+-- Shadow versions consult this view before removing an actor with its last
+-- session record. An action may still be in flight, or a child or pending
+-- command may still belong to the actor after that session disappears.
+CREATE VIEW IF NOT EXISTS mission_history_holds AS
+    SELECT mission FROM mission_effects WHERE state IN ('planned','started','unknown')
+    UNION ALL SELECT mission FROM mission_children WHERE kind='mission' AND status NOT IN ('exited','handed')
+    UNION ALL SELECT mission FROM mission_mailbox WHERE source='command' AND state IN ('pending','held')
+    UNION ALL SELECT owner FROM mission_timers
+    UNION ALL SELECT id FROM mission_actors WHERE json_extract(origin,'$.via')='mission';
+
+-- First answers have their own 30-day minimum. Other private history ends
+-- with an actor once no remaining work holds it.
+CREATE TRIGGER IF NOT EXISTS mission_actor_retire_effects AFTER DELETE ON mission_actors BEGIN
+    DELETE FROM mission_effects WHERE mission=OLD.id;
+    DELETE FROM mission_once WHERE mission=OLD.id;
+    DELETE FROM mission_timers WHERE owner=OLD.id;
+    DELETE FROM mission_budget_entries WHERE owner=OLD.id;
+    DELETE FROM mission_budgets WHERE owner=OLD.id;
+END;

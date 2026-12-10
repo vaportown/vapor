@@ -37,6 +37,7 @@ jobs:
       macos: ${{ steps.filter.outputs.macos }}
       view: ${{ steps.filter.outputs.view }}
       shadow: ${{ steps.filter.outputs.shadow }}
+      vocab: ${{ steps.filter.outputs.vocab }}
       release: ${{ steps.filter.outputs.release }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -52,7 +53,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
-            for scope in code tla lean kani tamarin macos view shadow; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
+            for scope in code tla lean kani tamarin macos view shadow vocab; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
             # The heavy model configurations run on pull requests that change
             # their models and by hand (formal-tla-heavy), never on a push.
             echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
@@ -70,6 +71,7 @@ jobs:
           echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
@@ -115,7 +117,7 @@ jobs:
         with:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --exclude vapor-view-peers --all-targets -- -D warnings
+      - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --all-targets -- -D warnings
       - name: Run workspace tests & enforce performance budgets
         run: bash scripts/check-budgets.sh
       - name: Verify Mission recovery and spare-capacity admission
@@ -307,6 +309,21 @@ jobs:
       - name: Measure the remote view transport and enforce its budgets
         run: bash scripts/check-view-budgets.sh
 
+  vocab:
+    name: Client vocabulary (Linux)
+    needs: changes
+    if: needs.changes.outputs.vocab == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy -p vapor-vocab --all-targets -- -D warnings
+      - run: bash scripts/check-vocab.sh
+
   view-peers:
     name: View peers (Linux, test-only crypto)
     needs: changes
@@ -335,7 +352,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, release]
+    needs: [changes, fast, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -344,7 +361,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
-          SCOPED: ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.release.result }}
+          SCOPED: ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"

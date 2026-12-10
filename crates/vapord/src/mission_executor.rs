@@ -5,8 +5,8 @@
 //! A missing acknowledgement after a keyed dispatch goes through observation.
 
 use crate::state::{DaemonState, Keyed};
-use std::sync::Arc;
-use vapor_proto::{DispatchRequest, TaskState};
+use std::{path::Path, sync::Arc};
+use vapor_proto::{DispatchRequest, HostId, ProjectInfo, TaskState};
 use vapor_store::{
     VaporStore,
     mission_effects::{LaunchRefusal, MissionEffect},
@@ -89,28 +89,50 @@ async fn launch(
                 project: args["project"]
                     .as_str()
                     .or(effect.project.as_deref())
-                    .and_then(|p| p.strip_prefix("project/"))
+                    .map(|p| p.strip_prefix("project/").unwrap_or(p))
                     .map(str::to_owned),
                 cwd: args["cwd"].as_str().map(str::to_owned),
                 host_id: Some(state.host_id().clone()),
             };
-            let Some(policy) = launch_policy(db, &effect)? else {
-                db.refuse_unstarted_launch(&effect, LaunchRefusal::Settings, at)?;
-                return Ok(());
-            };
+            let home = state.effective_home_dir();
+            let host = state.host_id().clone();
+            let requested_project =
+                req.project.is_some() || vapor_core::extract_at_project(prompt).0.is_some();
             let callback_effect = effect.clone();
             let store = db.clone();
             let keyed = Keyed {
                 id: id.to_owned(),
                 facets: Default::default(),
                 fixed_route: true,
-                record: Arc::new(move |task| {
-                    store.record_mission_launch(
-                        &callback_effect,
-                        task,
-                        &policy,
-                        DaemonState::now_secs(),
-                    )
+                record: Arc::new(move |task, projects| {
+                    let at = DaemonState::now_secs();
+                    // The dispatcher has now resolved the explicit project, cwd,
+                    // @mention or prompt words against this host's own catalogue.
+                    if !verified_project(
+                        &task.project,
+                        Path::new(&task.cwd),
+                        projects,
+                        &host,
+                        &home,
+                        requested_project,
+                    ) {
+                        store.refuse_unstarted_launch(
+                            &callback_effect,
+                            LaunchRefusal::Settings,
+                            at,
+                        )?;
+                        return Ok(false);
+                    }
+                    let project = format!("project/{}", task.project);
+                    let Some(policy) = launch_policy(&store, Some(&project))? else {
+                        store.refuse_unstarted_launch(
+                            &callback_effect,
+                            LaunchRefusal::Settings,
+                            at,
+                        )?;
+                        return Ok(false);
+                    };
+                    store.record_mission_launch(&callback_effect, task, &policy, at)
                 }),
             };
             Some((req, keyed))
@@ -129,9 +151,36 @@ async fn launch(
     Ok(())
 }
 
+fn verified_project(
+    project: &str,
+    cwd: &Path,
+    catalogue: &[ProjectInfo],
+    host: &HostId,
+    home: &Path,
+    requested: bool,
+) -> bool {
+    let Ok(dir) = cwd.canonicalize() else {
+        return false;
+    };
+    if !dir.is_dir() {
+        return false;
+    }
+    if let Some(known) = catalogue
+        .iter()
+        .find(|p| p.name == project && p.host_id.as_ref() == Some(host))
+    {
+        return Path::new(&known.path)
+            .canonicalize()
+            .is_ok_and(|p| p == dir);
+    }
+    // The unscoped normal fallback has a fixed project name and directory.
+    // A missing named project can also fall back to home but cannot use this path.
+    !requested && project == "scratch" && home.canonicalize().is_ok_and(|p| p == dir)
+}
+
 fn launch_policy(
     db: &VaporStore,
-    effect: &MissionEffect,
+    project: Option<&str>,
 ) -> Result<Option<vapor_store::mission_effects::LaunchPolicy>, String> {
     use vapor_core::settings::{Layers, resolve};
     use vapor_store::mission_effects::LaunchDefinition;
@@ -155,9 +204,6 @@ fn launch_policy(
                 (Some(hash), body.len(), doc)
             }
         };
-    let project = effect.args["project"]
-        .as_str()
-        .or(effect.project.as_deref());
     let section = project.and_then(|id| document["projects"].get(id));
     if section.is_some_and(|p| !p.is_object() || p.get("settings").is_some_and(|s| !s.is_object()))
     {
@@ -240,17 +286,7 @@ mod tests {
     #[test]
     fn an_existing_malformed_scope_never_turns_into_the_default_launch_policy() {
         let db = VaporStore::open_in_memory("fixture").unwrap();
-        let effect = MissionEffect {
-            mission: "fixture".into(),
-            key: "1:1.0".into(),
-            command: "session.start@1".into(),
-            args: json!({"prompt":{"text":"fixture"}}),
-            target: Some("s_fixture".into()),
-            started_at: None,
-            initial_prompt: None,
-            project: Some("project/p".into()),
-        };
-        assert!(launch_policy(&db, &effect).unwrap().is_some());
+        assert!(launch_policy(&db, None).unwrap().is_some());
         let mut revision = None;
         let mut good = vapor_core::settings::global_document(json!({}));
         good["projects"] = json!({"project/p":{"settings":{"limits":{"starts_per_hour":2}}}});
@@ -295,12 +331,157 @@ mod tests {
                 .unwrap()
                 .unwrap();
             revision = Some(head.revision);
-            let policy = launch_policy(&db, &effect).unwrap();
+            let policy = launch_policy(&db, Some("project/p")).unwrap();
             assert_eq!(
                 policy.as_ref().map(|p| p.starts_per_hour),
                 expected,
                 "{body}"
             );
         }
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("p");
+        std::fs::create_dir(&directory).unwrap();
+        let host = HostId("fixture".into());
+        let catalogue = [ProjectInfo {
+            facet_id: String::new(),
+            facets: Default::default(),
+            name: "p".into(),
+            path: directory.to_string_lossy().into_owned(),
+            active_rex_session: false,
+            host_id: Some(host.clone()),
+            worktree_of: None,
+        }];
+        let chosen = vapor_core::resolve_dispatch_with_config(
+            "fix p",
+            None,
+            None,
+            None,
+            &catalogue,
+            &[],
+            home.path().to_str().unwrap(),
+            vapor_core::DEFAULT_MAX_PANES_PER_WINDOW,
+            &vapor_core::RoutingConfig::default(),
+        )
+        .plan;
+        assert_eq!(chosen.project, "p");
+        assert!(verified_project(
+            &chosen.project,
+            Path::new(&chosen.cwd),
+            &catalogue,
+            &host,
+            home.path(),
+            false
+        ));
+        let project = format!("project/{}", chosen.project);
+        assert_eq!(
+            launch_policy(&db, Some(&project))
+                .unwrap()
+                .unwrap()
+                .starts_per_hour,
+            2
+        );
+        assert!(!verified_project(
+            "unknown",
+            home.path(),
+            &catalogue,
+            &host,
+            home.path(),
+            true
+        ));
+        assert!(!verified_project(
+            "p",
+            home.path(),
+            &catalogue,
+            &host,
+            home.path(),
+            true
+        ));
+        assert!(!verified_project(
+            "p",
+            &directory,
+            &catalogue,
+            &HostId("other".into()),
+            home.path(),
+            false
+        ));
+        assert!(verified_project(
+            "scratch",
+            home.path(),
+            &catalogue,
+            &host,
+            home.path(),
+            false
+        ));
+    }
+    #[tokio::test]
+    async fn the_keyed_dispatch_callback_applies_the_routed_projects_pin_before_spawning() {
+        use vapor_store::mission_effects::CommandWriter;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("src/pinned/.git")).unwrap();
+        let rex = Arc::new(crate::trigger_runs::FakeRex::default());
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.path().to_owned())
+            .with_host_id(HostId("fixture".into()))
+            .with_rex_client(rex.clone());
+        let store = state.vapor_store().unwrap();
+        store.enable_mission_shadow("fixture").unwrap();
+        store.enable_mission_effects().unwrap();
+        let mut doc = vapor_core::settings::global_document(json!({}));
+        doc["projects"] =
+            json!({"project/pinned":{"settings":{"route":{"pin":{"harness":"codex"}}}}});
+        let bytes = vapor_core::settings::canonical_bytes(&doc).unwrap();
+        store
+            .definition_append(&NewDefinitionVersion {
+                owner: GLOBAL_OWNER,
+                expected_revision: None,
+                body: &bytes,
+                author: "person",
+                author_session: None,
+                cause: "person",
+                reason: "synthetic",
+                diff: None,
+                decision: None,
+                created: 1,
+            })
+            .unwrap()
+            .unwrap();
+        for (id, prompt, extras) in [
+            ("at", "@pinned fix the fixture", json!({})),
+            ("word", "fix pinned", json!({})),
+            (
+                "cwd",
+                "fix the fixture",
+                json!({"cwd":home.path().join("src/pinned")}),
+            ),
+            (
+                "missing",
+                "fix the fixture",
+                json!({"project":"project/missing"}),
+            ),
+        ] {
+            let mut start = json!({"prompt":{"text":prompt},"harness":"claude"});
+            start
+                .as_object_mut()
+                .unwrap()
+                .extend(extras.as_object().unwrap().clone());
+            let request = serde_json::from_value(json!({"request_id":id,"start":start})).unwrap();
+            assert_eq!(
+                store
+                    .create_actor_mission(CommandWriter::Person, &request, 1)
+                    .unwrap()
+                    .status,
+                201
+            );
+            assert!(round(&state, &store, 1).await.unwrap());
+            let receipt = store
+                .mission_request("root", CommandWriter::Person, id)
+                .unwrap();
+            assert_eq!(
+                receipt.body["effect"]["state"], "failed",
+                "{id}: {receipt:?}"
+            );
+            assert_eq!(receipt.body["effect"]["reason"], "settings", "{id}");
+        }
+        assert!(rex.launched().is_empty());
     }
 }

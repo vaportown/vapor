@@ -1,4 +1,22 @@
 {
+  "event_example": {
+    "cause": null,
+    "data": {
+      "generation": 1
+    },
+    "depth": 0,
+    "host": "example",
+    "id": "event-1",
+    "received": "2026-01-01T00:00:00.000Z",
+    "refs": {},
+    "seq": 1,
+    "source": "daemon",
+    "subject": "session/example",
+    "time": "2026-01-01T00:00:00.000Z",
+    "trust": "internal",
+    "type": "session.started",
+    "verified": null
+  },
   "families": [
     {
       "guarantee": "after",
@@ -726,5 +744,118 @@
         "harness.lease.released"
       ]
     }
-  ]
+  ],
+  "wire_schema": {
+    "$defs": {
+      "Event": {
+        "properties": {
+          "cause": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "data": {
+            "default": {},
+            "type": "object"
+          },
+          "depth": {
+            "default": 0,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "received": {
+            "type": "string"
+          },
+          "refs": {
+            "$ref": "#/$defs/EventRefs",
+            "default": {}
+          },
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string"
+          },
+          "trust": {
+            "enum": [
+              "internal",
+              "declared",
+              "detected",
+              "external",
+              "legacy"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/$defs/EventType"
+          },
+          "verified": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "seq",
+          "id",
+          "source",
+          "type",
+          "time",
+          "received",
+          "host",
+          "subject",
+          "trust"
+        ],
+        "type": "object"
+      },
+      "EventRefs": {
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "mission": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "EventType": {
+        "type": "string"
+      }
+    }
+  }
 }

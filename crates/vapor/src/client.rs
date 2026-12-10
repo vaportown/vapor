@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
+use vapor_os::secrets::Zeroizing;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
@@ -2592,7 +2593,9 @@ fn build_http_request(
     }
     req.push_str("\r\n");
 
+    // Reserved first, so the body is copied once and no outgrown buffer holds it.
     let mut bytes = req.into_bytes();
+    bytes.reserve_exact(payload.len());
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -2687,6 +2690,8 @@ async fn send_prepared_http(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<HttpResponse, RequestFailure> {
+    // The serialized buffer may carry a connection value or acting credential.
+    let raw_req = Zeroizing::new(raw_req);
     match endpoint {
         DaemonEndpoint::Tcp {
             host, port, tls, ..
