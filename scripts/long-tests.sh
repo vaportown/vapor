@@ -11,7 +11,8 @@
 # timed run, in the required Fast job; the macOS smoke job runs pty, daemon_api and
 # vapord_lib. Each list has a guard test that checks it against the ignored tests of its
 # binary and checks the step's command below, as the whole line. Each step prints its
-# time as a report, not a limit.
+# time as a report, not a limit, and a failing step still prints the times before it.
+# scripts/check-ignored-tests.py requires the default line below as written.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,11 +71,23 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 if [[ "$#" -eq 0 ]]; then set -- pty engine daemon_api vapord_lib; fi
 TOTAL_START="$(now_ms)"
 REPORT=""
+STEP=""
+# A failing step ends the script (set -e); the timings gathered so far still print.
+report_failure() {
+  local code=$?
+  if [[ -n "$STEP" ]]; then
+    printf '%s' "$REPORT"
+    echo "After the timed run: ${STEP} failed after $(($(now_ms) - START)) ms (exit ${code})"
+  fi
+}
+trap report_failure EXIT
 for step in "$@"; do
+  STEP="$step"
   START="$(now_ms)"
   run_step "$step"
   REPORT="${REPORT}After the timed run: ${step} $(($(now_ms) - START)) ms
 "
 done
+STEP=""
 printf '%s' "$REPORT"
 echo "After the timed run: total $(($(now_ms) - TOTAL_START)) ms (a report, not a limit)"
