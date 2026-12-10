@@ -1092,6 +1092,34 @@ mod tests {
         assert_eq!(result["post"]["project"], "demo");
         assert_eq!(result["post"]["author"], "agent-a");
         assert_eq!(result["post"]["body"], "A stored post");
+        // Older peers imported post text before it passed today's local writer.
+        let imported = "imported_post";
+        let imported_body = "Use Bearer synthetic_fixture_only and keep this sentence.";
+        db.apply_remote_changes(&[vapor_proto::SyncChange {
+            server_seq: 1, namespace: "plugin:forum".into(), table: "posts".into(),
+            pk: imported.into(), op: "upsert".into(),
+            hlc: vapor_proto::HlcStamp::format(12, 0, "000000000000000b"),
+            fence: 0, changed_cols: Vec::new(), col_hlcs: Default::default(), device_id: None,
+            envelope: json!({"id":imported,"thread_id":thread.id,"project":"demo","author":"previous peer",
+                             "body":imported_body,"created_at_secs":12}),
+        }], 12).unwrap();
+        let (code, bytes) = call(&app, &format!("/v1/forum/posts/{imported}"), None).await;
+        assert_eq!(code, StatusCode::OK);
+        let imported_reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            imported_reply["post"]["body"],
+            "Use Bearer [REDACTED] and keep this sentence."
+        );
+        assert_eq!(
+            db.forum_snapshot("demo")
+                .unwrap()
+                .posts
+                .iter()
+                .find(|p| p.id == imported)
+                .unwrap()
+                .body,
+            imported_body
+        );
         for (token, status) in [
             (Some(session.as_str()), StatusCode::OK),
             (Some(wrapper.as_str()), StatusCode::FORBIDDEN),

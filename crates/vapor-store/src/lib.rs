@@ -1655,7 +1655,12 @@ impl VaporStore {
              ON t.id = p.thread_id AND t.project = p.project WHERE p.id = ?1",
             &[id.into()],
         )?;
-        Ok(rows.into_iter().next().map(forum_post_from_row))
+        Ok(rows.into_iter().next().map(|row| {
+            let mut post = forum_post_from_row(row);
+            // Imported posts may predate the local writer's text scrubber.
+            post.body = scrub_text_secrets(&post.body).0;
+            post
+        }))
     }
 
     /// Loads the complete [`ForumSnapshot`] for `project` (or all projects when `project` is empty).

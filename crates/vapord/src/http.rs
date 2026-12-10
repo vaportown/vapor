@@ -117,6 +117,18 @@ fn scoped_router(
     } else {
         get(snapshot)
     };
+    let forum_posts = if rule == HostRule::Remote {
+        Router::new()
+    } else {
+        crate::workspace_http::forum_action(state.clone(), rule, auth_token.clone()).merge(
+            crate::events_v2::guarded_read(
+                crate::workspace_http::forum_post_reader(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ),
+        )
+    };
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
@@ -146,17 +158,7 @@ fn scoped_router(
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
-        .merge(crate::workspace_http::forum_action(
-            state.clone(),
-            rule,
-            auth_token.clone(),
-        ))
-        .merge(crate::events_v2::guarded_read(
-            crate::workspace_http::forum_post_reader(),
-            state.clone(),
-            rule,
-            auth_token.clone(),
-        ))
+        .merge(forum_posts)
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -977,6 +979,33 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {
+        use tower::ServiceExt;
+        let app = scoped_router(
+            DaemonState::new(Default::default(), None, None),
+            Some("fixture".into()),
+            false,
+            HostRule::Remote,
+        );
+        for (method, path) in [
+            ("GET", "/v1/forum/posts/old"),
+            ("POST", "/v1/forum/posts/old/dispatch"),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .method(method)
+                .header("authorization", "Bearer fixture")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
 
     #[test]
     fn only_a_claim_that_says_a_person_asked_and_names_no_session_is_a_persons() {
