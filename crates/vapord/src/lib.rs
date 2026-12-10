@@ -28,6 +28,7 @@ mod forum_search_fixture;
 mod local_auth;
 #[cfg(test)]
 mod long_run;
+mod model_dispatch;
 mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;

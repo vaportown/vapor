@@ -877,6 +877,24 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(store_of(&state).keys().unwrap().is_empty());
+    let model_request = axum::http::Request::post("/v2/dispatch")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t")
+        .extension(axum::extract::ConnectInfo(
+            Peer::Process(std::process::id()),
+        ))
+        .body(Body::from(
+            json!({"prompt":"hello","route":{"choice":"auto","ultra":false}}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        crate::http::router(state.clone())
+            .oneshot(model_request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let request = axum::http::Request::post("/v2/redact")
         .header("content-type", "application/json")
         .header("authorization", "Bearer t")

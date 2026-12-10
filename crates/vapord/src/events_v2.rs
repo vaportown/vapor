@@ -920,7 +920,10 @@ async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
     .map_err(|e| e.to_string())?
 }
 
-async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
+async fn meta(
+    State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
+) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
     let (id, head) = log_position(&state).await.unwrap_or_default();
     let mut meta = Meta::for_host(
@@ -939,6 +942,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     ] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    if rule != HostRule::Remote {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
             levels: Vec::new(),
         });
     }

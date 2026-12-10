@@ -148,7 +148,9 @@ pub const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max
 /// Ultra mode sizes, narrowest first.
 pub const SIZES: &[&str] = &["small", "medium", "large"];
 /// Model families today's routing knows.
-pub const FAMILIES: &[&str] = &["fable", "opus", "astra", "carbon", "sol", "neon"];
+pub const FAMILIES: &[&str] = &[
+    "fable", "opus", "astra", "carbon", "sol", "neon", "sonnet", "terra", "hydrogen",
+];
 
 const EFFORT: Shape = Shape::Word(EFFORTS);
 const SECS: Shape = Shape::Int {
