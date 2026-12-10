@@ -30,10 +30,15 @@ mapfile -t sources < <(find "$out/kotlin" -type f -name '*.kt' | sort)
 # A consumer of the shared session/replica surface must compile against the generated API.
 cat > "$out/Consumer.kt" <<'KOTLIN'
 import uniffi.vapor_app_core.SurfaceCore
+import uniffi.vapor_app_core.SurfaceException
 import uniffi.vapor_app_core.SurfaceReplica
 
 fun sessions(core: SurfaceCore): String = core.sessions(360f)
 fun forum(replica: SurfaceReplica): String = replica.forum("sample")
+fun detail(error: SurfaceException): String = when (error) {
+    is SurfaceException.Invalid -> error.detail
+    is SurfaceException.Unavailable -> error.detail
+}
 KOTLIN
 kotlinc -cp /usr/share/java/jna.jar "${sources[@]}" "$out/Consumer.kt" -d "$out/consumer.jar"
 test -s "$out/consumer.jar"
@@ -42,3 +47,6 @@ test -s "$out/consumer.jar"
 grep -F 'uniffi_vapor_app_core_fn_method_surfacecore_sessions' "$out/exports"
 grep -F 'uniffi_vapor_app_core_fn_method_surfacereplica_forum' "$out/exports"
 wc -c "$out/libvapor_app_core.so" "$out/consumer.jar"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "kotlin=$out/kotlin" >> "$GITHUB_OUTPUT"
+fi

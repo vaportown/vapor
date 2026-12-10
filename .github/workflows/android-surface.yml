@@ -41,6 +41,14 @@ jobs:
           sudo apt-get install -y libjna-java
           cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$RUNNER_TEMP/uniffi" uniffi
       - name: Link the Android library, generate its Kotlin bindings and compile the consumer
+        id: bindings
         env:
           VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
         run: bash scripts/platforms/build-android-surface.sh
+      - name: Keep the checked Kotlin sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vapor-app-core-android-kotlin
+          path: ${{ steps.bindings.outputs.kotlin }}
+          if-no-files-found: error
+          retention-days: 1
