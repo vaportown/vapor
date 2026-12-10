@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Seeded simulations of a view's transport and signalling, and the wire fixtures.
 
 mod sim;

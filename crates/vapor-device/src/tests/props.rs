@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Property and mutation tests over the decoder: decode(encode(x)) == x for any record,
 //! encode(decode(b)) == b for any accepted bytes, no input panics, and a changed byte never
 //! yields a second encoding of the same signed content.

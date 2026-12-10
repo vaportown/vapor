@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Exercise a bound work-seat launch on an actual PTY with a synthetic Diocles authority."""
 import argparse
 import json

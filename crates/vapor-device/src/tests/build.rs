@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Test devices and valid versions of every kind. Every key here is made in the test from a
 //! fixed label, so the fixture is the same on every run; none is a key any device uses.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 

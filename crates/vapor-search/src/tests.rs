@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use super::*;
 use serde_json::json;
 use vapor_proto::search::{DataClass, DocKind, SearchQuery, VectorCoverage};

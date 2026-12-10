@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The release signing key ring: the Ed25519 public keys whose signature on
 //! `vapor-release.json` this build accepts. Any one valid signature is enough, so a new
 //! key can be added a release before the old one is retired.

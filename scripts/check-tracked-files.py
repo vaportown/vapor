@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Fail when the repository tracks compiled Python or a path inside someone's home folder.
 
 Compiled Python (`__pycache__/`, `*.pyc`, `*.pyo`) is opaque, goes stale on every edit, and

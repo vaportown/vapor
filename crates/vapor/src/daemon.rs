@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! macOS `LaunchAgent` (`town.vapor.vapord`) lifecycle management for `vapor daemon`.
 //!
 //! Plist rendering, binary discovery, and path validation are pure functions so they

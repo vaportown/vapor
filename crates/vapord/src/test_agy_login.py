@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Exercise the provider's session-only callback with a synthetic terminal client."""
 import json
 import os

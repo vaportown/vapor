@@ -1,6 +1,6 @@
 # Scoped settings
 
-> **Not yet used.** This page describes the resolver in `vapor-core` (`vapor_core::settings`). No command, route, router, or placement step reads it yet, and every setting below keeps its present source until a later release turns scoped settings on.
+> **Off by default.** Placement and the mission model route read these settings only while the `routing.scoped` switch is on (see [the switch](#the-routingscoped-switch)). With it off, `vapord` reads `routing.toml` and `mission-routing.json` directly. Today the switch reads only the global scope: commands that write a project, mission, or session scope are not built yet.
 
 Set a value once for the whole machine, override it for one project or one mission, and override it again for one session. Vapor reads the nearest value and records which scope supplied it, so a routing decision can say why it picked a harness.
 
@@ -64,3 +64,37 @@ An empty object is a leaf of its own, so `set_by` names a layer for it too. An u
 ## Today's files
 
 `from_today` maps the placement rules file (`routing.toml` or `routing.json`), the mission routing preferences (`mission-routing.json`), and the approvals settings (`approvals.json`) to one global settings document. Resolved with only that global layer, the values match what the present readers use, including any pane count of at least 1 and the judges as provider and model pairs. A test in the CLI reads every approvals file through both paths and compares them. The `VAPOR_APPROVALS` environment variable stays a per-process override and is not copied.
+
+## The `routing.scoped` switch
+
+Start `vapord` with `VAPOR_ROUTING_SCOPED=1` (`on`, `true`, and `yes` work too) to have placement and the mission model route read the global settings instead of the files. Any other value, or none, leaves the switch off, and `vapord` behaves exactly as it does without this page. While the switch is on, `GET /v2/meta` lists the feature `routing.scoped`.
+
+```sh
+VAPOR_ROUTING_SCOPED=1 vapord
+```
+
+With the switch on, each dispatch and each mission's model choice first carries the three files into the host's global definition in `vapor.db` (the `definitions`, `definition_versions`, and `definition_heads` tables). The first read writes version 1. A later edit to a file writes the next version, with the RFC 6902 patch from the one before, for as long as every version came from the files; a save that leaves the settings as they were writes none. Once a version comes from another writer, the files are no longer carried or read: placement and the model route follow that version. The files are never written or deleted, so turning the switch off, or running an older release, reads them as before.
+
+No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
+
+Two more limits hold until commands that write the definition exist. A version from another writer that cannot be read (its settings do not resolve to a placement or a family order) falls back to the files it replaced. And the session wrapper picks a mission's model, inside the harness the definition chose, from `mission-routing.json`; that choice must read the resolved orders, or a mission must fall back while another writer's version is the newest and its record must say so, before any such command ships.
+
+Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
+
+If a file holds a value that no setting carries unchanged, such as a pane count above 2^53, a definition over 64 KiB, a `mission-routing.json` that the model route cannot read, or anything but a regular file at `approvals.json`, `vapord` logs one line naming the file and key and reads the files for that dispatch. While it does, `GET /v2/meta` names the file or the cause in `routingScopedFallback`, without any value from it. A malformed `routing.toml` is read as the defaults, as it is with the switch off.
+
+A session record placed this way carries the settings it read in its `vapor.settings` facet: the definition's hash and the scope that supplied each key.
+
+```json
+{
+  "config": {"global": "sha256:3f1c…"},
+  "set_by": {
+    "/placement/buckets": "global",
+    "/placement/default_provider": "default",
+    "/placement/max_panes_per_window": "global",
+    "/placement/rules": "global"
+  }
+}
+```
+
+`approvals.json` is copied into `approvals.mode` and `approvals.judge`, but the session wrapper reads `approvals.json` and `VAPOR_APPROVALS` directly, with the switch on or off.

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Terminal rendering of approved vector surfaces. Keep one bounded raster between frames.
 use crate::{GraphicsMode, TuiState, graphics::encode_kitty_png};
 use ratatui::{Frame, layout::Rect, style::Color};

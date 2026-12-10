@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Deterministic multi-host Rex mesh simulator (`SimWorld`).
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
@@ -693,6 +696,37 @@ fn wider_fails_closed_on_values_it_cannot_order() {
         "fuel.budgets",
         Some(json!([{"id": "day", "kind": "day", "on_cross": "stop"}])),
         Some(json!([]))
+    ));
+    // Called directly, a budget row the resolver would refuse is wider wherever it
+    // appears: a newly added row or one matching an earlier budget.
+    let row = |id: &str, limit: i64, cross: &str| json!({"id": id, "kind": "day", "limit_fuel": limit, "on_cross": cross});
+    for bad in [row("a", 1, "maybe"), row("a", -1, "stop"), row("a", 0, "")] {
+        assert!(w("fuel.budgets", None, Some(json!([bad]))), "{bad}");
+        assert!(
+            w(
+                "fuel.budgets",
+                Some(json!([row("day", 40, "stop")])),
+                Some(json!([row("day", 40, "stop"), bad]))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(w(
+        "fuel.budgets",
+        Some(json!([row("day", 40, "stop")])),
+        Some(json!([row("day", -5, "stop")]))
+    ));
+    assert!(w(
+        "fuel.budgets",
+        Some(json!([row("day", 40, "debt")])),
+        Some(json!([row("day", 40, "never")]))
+    ));
+    // Well-formed added rows, including a limit of 0, still narrow.
+    assert!(!w("fuel.budgets", None, Some(json!([row("a", 0, "stop")]))));
+    assert!(!w(
+        "fuel.budgets",
+        Some(json!([row("day", 40, "stop")])),
+        Some(json!([row("day", 40, "stop"), row("week", 90, "debt")]))
     ));
     // Setting and clearing.
     assert!(w("route.effort", None, Some(json!("minimal"))));

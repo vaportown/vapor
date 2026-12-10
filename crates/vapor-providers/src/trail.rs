@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Shared contract with the versioned Vapor Trail binary in the release archive.
 use serde_json::Value;
 use sha2::{Digest, Sha256};

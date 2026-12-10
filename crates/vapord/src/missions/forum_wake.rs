@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The switch `forum.wake_by_event`: Forum answers wake Missions through the event log.
 //!
 //! Off by default. With `VAPOR_FORUM_WAKE_BY_EVENT=1` the store records

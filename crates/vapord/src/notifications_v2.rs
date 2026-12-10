@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Notification records on the daemon: records from what sessions report, the
 //! `/v2/notifications` routes and who may use each, the clock that ends snoozes,
 //! sends reminders, and expires requests, the built-in triggers that deliver

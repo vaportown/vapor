@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor daemon` on Linux: `vapord` as a systemd user service (`vapord.service`), managed
 //! with `systemctl --user`. The unit restarts `vapord` when it exits with a failure
 //! status, and when it exits with 75 to restart itself into an installed update. A user

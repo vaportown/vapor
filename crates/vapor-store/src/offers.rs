@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Device-local review of signed packages delivered through the user's workspace.
 //! Transport never copies a grant, enabled flag, or executable registry row.
 use super::*;

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `SearchQuery` to `SearchPage`: up to three ranked lists (words and identifier
 //! substrings, exact facts, vectors) over the documents the filters allow, fused by
 //! reciprocal rank with the priors of `ranking.v1`.

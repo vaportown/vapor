@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The event log on the daemon: recording each broadcast, reconciliation at start,
 //! retention, and the `/v2` routes that serve the log, behind the page guard.
 
@@ -872,6 +875,13 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if state.routing_scoped() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    meta.routing_scoped_fallback = state.routing_scoped_fallback();
     meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
     meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
     meta.update_pending =

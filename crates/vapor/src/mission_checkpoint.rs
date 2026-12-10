@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Local operations for the wrapper assigned to a Mission pass.
 use crate::{VaporClient, client::http_request_async_with_auth};
 use serde::de::DeserializeOwned;

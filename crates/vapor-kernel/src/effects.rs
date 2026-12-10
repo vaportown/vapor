@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Effects: the catalogue's columns the kernel needs, the intents a step produces,
 //! the subjects of the unknown refusal, and the row's protocol as a pure machine
 //! (`planned`, `started`, then `ok`, `failed`, or `unknown`).

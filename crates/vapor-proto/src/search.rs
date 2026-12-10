@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Search wire types: one query, one hit, and one page, shared by the CLI, named
 //! queries, and the merge of result lists from several hosts.
 //!

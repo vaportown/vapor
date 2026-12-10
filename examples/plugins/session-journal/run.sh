@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Appends one line per change to journal-YYYY-MM-DD.md in this folder (plugins run from
 # their own folder). Renames and bare state changes are left out to keep it readable.
 

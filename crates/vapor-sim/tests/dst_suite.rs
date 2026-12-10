@@ -1,4 +1,9 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Deterministic Simulation Testing (DST) integration suite for `vapor-sim`.
+
+mod kernel_sim;
 
 use std::path::PathBuf;
 use std::process::Command;

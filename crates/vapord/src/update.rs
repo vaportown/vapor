@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Background update checks and restarting into an installed release.
 //!
 //! Every 12 to 24 hours (the first check a few minutes after start) the daemon asks

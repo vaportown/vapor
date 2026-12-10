@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! What the background check last learned, kept in `~/.local/state/vapor/update.json` so
 //! the command line can mention an update without asking the network.
 

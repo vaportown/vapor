@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Ratatui layout and Kitty Graphics Protocol overlay renderer for Vapor.
 
 use ratatui::{

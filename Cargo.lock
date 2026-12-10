@@ -4255,6 +4255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-program"
+version = "0.7.10"
+dependencies = [
+ "cc",
+ "proptest",
+ "rquickjs",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+]
+
+[[package]]
 name = "vapor-proto"
 version = "0.7.10"
 dependencies = [
@@ -4309,6 +4321,7 @@ dependencies = [
  "serde_json",
  "vapor-core",
  "vapor-events",
+ "vapor-kernel",
  "vapor-proto",
  "vapor-search",
  "vapor-store",

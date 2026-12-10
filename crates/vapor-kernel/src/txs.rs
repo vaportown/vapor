@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The kernel's other transactions: routing the log into mailboxes, starting and
 //! settling effects, answering Decisions, firing timers, wrapper reports, the
 //! reconciliation of children at start-up, and moving a child between missions.
@@ -264,7 +267,9 @@ pub fn start(
         refusal = Some(Reason::Duplicate);
         first = Some(*claimed);
     }
-    tables.touch(mission);
+    if config.on(Rule::StartRaises) {
+        tables.touch(mission);
+    }
     if let Some(reason) = refusal {
         if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
             row.state = EffectState::Failed;
@@ -367,7 +372,9 @@ pub fn settle(
             Some(EffectResult::Unknown),
         ),
     };
-    tables.touch(mission);
+    if config.on(Rule::SettleRaises) {
+        tables.touch(mission);
+    }
     if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
         row.state = state;
         row.reason = reason;
@@ -401,8 +408,17 @@ pub fn settle(
     }
     if state == EffectState::Unknown {
         let about = key.address(mission);
-        let ask =
+        let mut ask =
             Ask::uncertain_outcome(about.clone(), command.repeat_safe(), now.calendar, config);
+        // Asked after its mission ended, the question is the person's and a record
+        // only: nothing can be started again for an ended mission.
+        if tables
+            .missions
+            .get(mission)
+            .is_none_or(|r| r.status == Status::Ended)
+        {
+            ask.choices.retain(|c| c.id != "retry");
+        }
         let (grants, active) = tables.missions.get(mission).map_or_else(
             || (crate::grants::GrantSet::default(), false),
             |r| (r.held.clone(), r.status == Status::Active),
@@ -494,7 +510,9 @@ pub fn dispatched(
             .reservations
             .insert((row.mission.clone(), session.clone()), reserve);
     }
-    tables.touch(&row.mission);
+    if config.on(Rule::DispatchRaises) {
+        tables.touch(&row.mission);
+    }
     tables.put_child(after);
 }
 
@@ -650,8 +668,10 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, now: Now, 
     d.answer = Some(answer.clone());
     let d = d.clone();
     let concerns = d.concerns.clone();
-    tables.touch(&d.mission);
-    tables.touch(&concerns);
+    if config.on(Rule::AnswerRaises) {
+        tables.touch(&d.mission);
+        tables.touch(&concerns);
+    }
     let child_name = d
         .about
         .split_once("#child=")
@@ -837,7 +857,9 @@ pub fn fire_timers(tables: &mut Tables, now: Now, config: &Config) {
         .collect();
     for ((mission, key), due) in due {
         tables.timers.remove(&(mission.clone(), key.clone()));
-        tables.touch(&mission);
+        if config.on(Rule::TimerRaises) {
+            tables.touch(&mission);
+        }
         tables.accept(
             arrival(
                 &mission,
@@ -909,12 +931,12 @@ pub fn move_child(
     let target = (to.clone(), row.name.clone());
     let floor = tables.generations.get(&target).copied().unwrap_or(0);
     let floor_taken = config.on(Rule::GenerationFloor) && floor >= row.generation;
-    if tables
-        .children
-        .get(&target)
-        .is_some_and(|r| r.status.live())
-        || floor_taken
-    {
+    let live_name = config.on(Rule::MoveChecksLiveName)
+        && tables
+            .children
+            .get(&target)
+            .is_some_and(|r| r.status.live());
+    if live_name || floor_taken {
         return Err(MoveRefused::NameTaken);
     }
     let seq = tables.append_log(
@@ -939,8 +961,12 @@ pub fn move_child(
         name: row.name.clone(),
         from_seq: seq,
     });
-    tables.touch(&from);
-    tables.touch(to);
+    if config.on(Rule::MoveRaisesSource) {
+        tables.touch(&from);
+    }
+    if config.on(Rule::MoveRaisesTarget) {
+        tables.touch(to);
+    }
     if config.on(Rule::MoveFailsPlanned) {
         let planned: Vec<EffectKey> = tables
             .effects

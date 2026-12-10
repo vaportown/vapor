@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Measure a proposed composition before copying the host view into any placeholders.
 use std::io::{self, Write};
 use vapor_proto::{SlotAdviceMode, ViewNode};

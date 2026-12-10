@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Fail unless each file is a statically linked ELF executable.
 # A static executable has no program interpreter and needs no shared library, so it
 # starts on any Linux of its architecture, whatever C library the system has.

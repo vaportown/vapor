@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Vapor's triggers, without I/O: the definition a person writes, the pattern matcher,
 //! the overlap policy, the keys that make each firing unique, and the decision for one
 //! event. `vapor-store` keeps triggers and firings, and `vapord` runs the evaluator
