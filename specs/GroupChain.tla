@@ -18,7 +18,9 @@
  *          added R. Scenario "H" is "R" with a members-only change the
  *          thief proposed confirmed and held: KT is the current recovery
  *          key, the person's K0 the previous one, and every epoch is sealed
- *          to both until the person's re-founding with K0 (ruling 79).
+ *          to both until the person's re-founding with K0 (ruling 79). The
+ *          thief, holding KT, re-founds too. Scenario "C" is "R" where the
+ *          person can take R's approve capability away (ruling 119).
  *   P      an honest phone, added by R after genesis in every scenario.
  *   A      an honest genesis device (Scenario "AR" only).
  *   N      an honest device in the person's hand that was never a member: it
@@ -103,22 +105,27 @@
  *   "seal_while_held" a device seals while it holds a device back
  *   "keep_displaced"  the person's re-founding with the held previous key
  *                     keeps the displaced key as the held one (Scenario "H")
+ *   "refound_from_seen" a re-founding is built from the state the person
+ *                     saw, and no device compares it (Scenario "C")
+ *   "compare_seen"    built from the state the person saw, and compared with
+ *                     that state instead of the device's newest
+
  *)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS Scenario, Liar, Puppets, Mutant, MaxV, BadBox, Compare
 
 None == "none"
-HonestDevs == IF Scenario \in {"R", "H"} THEN {"P", "N"} ELSE {"A", "P", "N"}
+HonestDevs == IF Scenario \in {"R", "H", "C"} THEN {"P", "N"} ELSE {"A", "P", "N"}
 ThiefDevs == {"R"} \cup Puppets
 Devs == {"A", "P", "N"} \cup ThiefDevs
 Caps == {"ap", "app"}
 PersonKeys == {"K0", "K1"}
 
-StartMem == IF Scenario \in {"R", "H"} THEN {"R", "P"} ELSE {"A", "R", "P"}
+StartMem == IF Scenario \in {"R", "H", "C"} THEN {"R", "P"} ELSE {"A", "R", "P"}
 StartBy == [d \in Devs |->
               CASE d = "A" /\ Scenario = "AR" -> "g"
-                [] d = "R" -> IF Scenario \in {"R", "H"} THEN "g" ELSE "A"
+                [] d = "R" -> IF Scenario \in {"R", "H", "C"} THEN "g" ELSE "A"
                 [] d = "P" -> "R"
                 [] OTHER -> None]
 \* R is a command-line Mac: it lacks the app-keys cap, and so does P,
@@ -168,11 +175,13 @@ VARIABLES
     missed,    \* an exchange between split devices left one applying
     hold,      \* devices each uncompromised device holds back after a refound
     answered,  \* removals whose target the person answered for, on each of them
-    compared   \* <<d, e>>: e received d's head since either moved
+    compared,  \* <<d, e>>: e received d's head since either moved
+    granted    \* a device accepted a re-founding giving a listed entry more
+               \* capabilities than the newest state it held (ruling 119)
 
 vars == <<pool, rhead, app, head, acc, keys, stopped, sealedE, pend, posted,
           ghostPre, hremv, refused, rolled, replayed, missed, hold, answered,
-          compared, owe, leaked, heldSealed>>
+          compared, owe, leaked, heldSealed, granted>>
 
 Ids == 1..Len(pool)
 V(i) == pool[i]
@@ -205,6 +214,8 @@ Apply(st, k, s, t, keep, gc, id) ==
            [st EXCEPT !.mem = @ \ ({t} \cup (Cascade(st, t, s) \ keep)),
                       !.eid = id]
       [] k = "rset" -> [st EXCEPT !.rk = t, !.eid = id]
+      \* Scenario "C": a member takes the approve capability from another.
+      [] k = "drop" -> [st EXCEPT !.caps[t] = @ \ {"ap"}]
       [] OTHER -> st
 
 NewEpoch(k) == k \in {"remove", "rset", "refound"}
@@ -254,12 +265,20 @@ ValidFor(d, i, pst) ==
     /\ ValidAt(i, pst)
     /\ (V(i).bad # d \/ Mutant = "apply_badbox")
 
+\* Ruling 119: every entry a re-founding lists that the device's newest
+\* state holds gives no more capabilities than that state.
+EntriesNoMore(d, i) ==
+    LET cmp == IF Mutant = "compare_seen" THEN St(V(i).seen) ELSE St(head[d]) IN
+    \/ Mutant = "refound_from_seen"
+    \/ \A t \in V(i).st.mem \cap cmp.ever : V(i).st.caps[t] \subseteq cmp.caps[t]
+
 \* Device d, at head h, accepts version i.
 Accepts(d, i) ==
     LET h == head[d] IN
     IF V(i).kind = "refound"
     THEN /\ CountOK(V(i).cnt, acc[d])
          /\ ValidFor(d, i, St(h))
+         /\ EntriesNoMore(d, i)
     ELSE /\ ~stopped[d]
          /\ V(i).par = h
          /\ V(i).v = V(h).v + 1
@@ -332,6 +351,8 @@ Accept(d, i) ==
                  ELSE @]
     /\ leaked' = (leaked \/ \E q \in new : Leaks(d, i, q[2], ans1))
     /\ UNCHANGED heldSealed
+    /\ granted' = (granted \/ (isRef /\ \E t \in x.st.mem \cap St(head[d]).ever :
+                                     ~(x.st.caps[t] \subseteq St(head[d]).caps[t])))
     /\ ghostPre' = IF named THEN ghostPre \cup {<<i, e, d>> : e \in keys[d]}
                    ELSE ghostPre
     /\ hremv' = [hremv EXCEPT ![d] =
@@ -387,7 +408,7 @@ Room == Len(pool) < MaxV
 
 Untouched == UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv,
                          rolled, replayed, hold, answered, compared, owe,
-                         leaked, heldSealed>>
+                         leaked, heldSealed, granted>>
 
 \* ------------------------------------------------------------------------
 \* Honest devices.
@@ -412,6 +433,12 @@ HonestSign(d) ==
        \/ /\ "N" \notin st.ever
           /\ Post(Honest(st, "add", d, None, "N", {}, st.caps[d], h))
           /\ UNCHANGED sealedE
+       \* Scenario "C": the person takes R's approve capability away.
+       \/ /\ Scenario = "C"
+          /\ \E t \in st.mem \cap ThiefDevs :
+               /\ "ap" \in st.caps[t]
+               /\ Post(Honest(st, "drop", d, None, t, {}, {}, h))
+          /\ UNCHANGED sealedE
        \* The person co-signs with the current recovery key.
        \/ /\ st.rk = "K0"
           /\ Post(Honest(st, "rset", d, st.rk, "K1", {}, {}, h))
@@ -430,7 +457,7 @@ Seal(d) ==
     /\ heldSealed' = (heldSealed \/ hold[d] # {})
     /\ UNCHANGED <<pool, rhead, app, pend, refused, missed>>
     /\ UNCHANGED <<head, acc, keys, stopped, posted, ghostPre, hremv, rolled,
-                   replayed, hold, answered, compared, owe, leaked>>
+                   replayed, hold, answered, compared, owe, leaked, granted>>
 
 \* Fetching from the rule-following relay: the next version on its chain
 \* after the device's head.
@@ -447,7 +474,7 @@ FetchHonest(d) ==
                     THEN /\ stopped' = [stopped EXCEPT ![d] = TRUE]
                          /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv,
                                         rolled, replayed, hold, answered, compared,
-                                        owe, leaked, heldSealed>>
+                                        owe, leaked, heldSealed, granted>>
                     ELSE Untouched
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, missed>>
 
@@ -461,7 +488,7 @@ FetchLiar(d) ==
             /\ stopped' = [stopped EXCEPT ![d] = TRUE]
             /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv, rolled,
                            replayed, hold, answered, compared, owe, leaked,
-                           heldSealed>>
+                           heldSealed, granted>>
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, refused, missed>>
 
 \* The person answers a held device on d. Keep: d posts the keys it held
@@ -473,7 +500,7 @@ PersonAnswers(d) ==
         hs == hold[d] \cap st.mem \cap ThiefDevs
     IN
     /\ hold[d] # {}
-    /\ answered' = [answered EXCEPT ![d] = @ \cup {r \in hremv[d] : V(r).tgt \in hold[d]}]
+    /\ answered' = [answered EXCEPT ![d] = @ \cup {r \in hremv[d] : RemovedBy(r) \cap hold[d] # {}}]
     /\ hold' = [hold EXCEPT ![d] = {}]
     /\ owe' = [owe EXCEPT ![d] = {}]
     /\ \/ /\ posted' = posted \cup {<<q[1], q[2], d>> : q \in owe[d]}
@@ -485,7 +512,7 @@ PersonAnswers(d) ==
                IN /\ Post(x)
                   /\ posted' = posted \cup {<<Len(pool) + 1, q[2], d>> : q \in owe[d]}
     /\ UNCHANGED <<head, acc, keys, stopped, sealedE, pend, ghostPre, hremv,
-                   refused, rolled, replayed, missed, compared, leaked, heldSealed>>
+                   refused, rolled, replayed, missed, compared, leaked, heldSealed, granted>>
 
 \* The relay carries a signed message with d's verified head to e, one way:
 \* only e compares, and d learns nothing (the relay may drop the other
@@ -507,7 +534,7 @@ Deliver(d, e) ==
     /\ compared' = IF Compare THEN compared \cup {<<d, e>>} ELSE compared
     /\ UNCHANGED <<pool, rhead, app, head, acc, keys, sealedE, pend, posted,
                    ghostPre, hremv, refused, rolled, replayed, hold, answered,
-                   owe, leaked, heldSealed>>
+                   owe, leaked, heldSealed, granted>>
 
 \* ------------------------------------------------------------------------
 \* The person's refound: fetched and prepared on device d, then posted.
@@ -551,7 +578,13 @@ Prepare(d) ==
 RefoundV(p, r) ==
     LET i == Len(pool) + 1
         bst == St(r.base)
+        pst == St(p)
+        \* Ruling 119: a listed entry is built from the parent's state, the
+        \* newest the relay holds, not from the state the person saw.
         nst == [bst EXCEPT !.mem = r.named, !.ever = @ \cup r.named,
+                           !.caps = IF Mutant \in {"refound_from_seen", "compare_seen"}
+                                    THEN @
+                                    ELSE [x \in Devs |-> IF x \in pst.ever THEN pst.caps[x] ELSE @[x]],
                            !.by = [x \in Devs |->
                                      IF x \in r.named \ bst.ever THEN "rec"
                                      ELSE bst.by[x]],
@@ -597,6 +630,39 @@ PostRefound ==
 BadOf(lie) ==
     IF \E b \in HonestDevs : lie = "bad" \o b
     THEN CHOOSE b \in HonestDevs : lie = "bad" \o b ELSE None
+
+\* Scenario "H": the thief holds KT, the current key, and can re-found at
+\* any parent (with a lying relay) or at the relay's head, naming its own
+\* devices only and optionally the new key KT2. A rule-following relay
+\* checks the key and the count as for the person's re-founding.
+ThiefRefound ==
+    /\ Scenario = "H" /\ Room
+    \* On a chain every version of which is valid, as for the person's
+    \* re-founding with a lying relay (Prepare).
+    /\ \E p \in (IF Liar THEN {q \in Ids : ValidChain(q)} ELSE {rhead}),
+         named \in (SUBSET ThiefDevs) \ {{}}, nk \in {None, "KT2"} :
+         \* The thief signs with a key it holds that is current or previous
+         \* at the parent: a re-founding valid there. A device checks a
+         \* re-founding against its own head, so a version signed with KT on
+         \* a parent the thief had already moved to KT2 would reach a device
+         \* the same way; the thief holds both keys either way.
+       \E k \in {"KT", "KT2"} \cap {St(p).rk, St(p).prev} :
+         LET r == [d |-> "R", base |-> p, named |-> named, key |-> k,
+                   cnt |-> MaxCnt(p) + 1, known |-> {},
+                   carry |-> {St(j).eid : j \in Path(p)}]
+             v == RefoundV(p, r)
+             nst == [v.st EXCEPT !.rk = IF nk = None THEN @ ELSE nk]
+             x == [v EXCEPT !.st = nst, !.boxes = named \cup RecBoxes(nst)]
+         IN IF Liar
+            THEN /\ pool' = Append(pool, x)
+                 /\ UNCHANGED <<rhead, app>>
+            \* A rule-following relay checks the key (above, p = rhead)
+            \* and the count (MaxCnt(p) + 1) as for the person's.
+            ELSE /\ pool' = Append(pool, x)
+                 /\ app' = app \cup {Len(pool) + 1}
+                 /\ rhead' = Len(pool) + 1
+    /\ UNCHANGED <<sealedE, pend, refused, missed>>
+    /\ Untouched
 
 ThiefSign ==
     /\ Room
@@ -659,6 +725,7 @@ Init ==
     /\ owe = [d \in HonestDevs |-> {}]
     /\ leaked = FALSE
     /\ heldSealed = FALSE
+    /\ granted = FALSE
 
 Next ==
     \/ \E d \in HonestDevs :
@@ -671,6 +738,7 @@ Next ==
     \/ \E d, e \in HonestDevs : Deliver(d, e)
     \/ PostRefound
     \/ ThiefSign
+    \/ ThiefRefound
 
 Spec == Init /\ [][Next]_vars
 
@@ -756,6 +824,18 @@ Resealed ==
 RemovedGetsNoLaterKey == ~leaked
 
 \* A device seals nothing while it holds a device back.
+\* Ruling 119: no device accepts a re-founding that gives a listed entry
+\* more capabilities than the newest state it held.
+RefoundGrantsNothing == ~granted
+
+\* Witness (reach): a device accepts a re-founding whose person saw a state
+\* with more capabilities for a listed device than its parent has. Must fail.
+NeverRefoundOverDrop ==
+    ~\E d \in HonestDevs : \E i \in Chain(d) :
+        /\ V(i).kind = "refound"
+        /\ \E t \in V(i).st.mem \cap St(V(i).par).ever :
+              ~(St(V(i).seen).caps[t] \subseteq St(V(i).par).caps[t])
+
 HeldSealsNothing == ~heldSealed
 
 \* With a rule-following relay, no item is sealed under an epoch whose
@@ -786,13 +866,14 @@ RecoveryKeyKept ==
             \/ V(i).kind = "rset" /\ V(i).co = St(V(i).par).rk
                /\ Approves(St(V(i).par), V(i).sg)
 
-\* On every device that accepted a removal, its target is held back whenever
-\* a later state names it again, unless the person answered for that
+\* On every device that accepted a removal, its target and every device its
+\* cascade removed are held back whenever a later state names them again,
+\* unless the person answered for that
 \* removal: on that device, or by preparing the re-founding on a chain that
 \* showed it.
 RemovalBindsSeen ==
-    \A d \in HonestDevs : \A r \in hremv[d] :
-        V(r).tgt \in St(head[d]).mem => (V(r).tgt \in hold[d] \/ r \in answered[d])
+    \A d \in HonestDevs : \A r \in hremv[d] : \A t \in RemovedBy(r) :
+        t \in St(head[d]).mem => (t \in hold[d] \/ r \in answered[d])
 
 \* No device's head is a version that fails a check, its own box included.
 InvalidNeverHead ==

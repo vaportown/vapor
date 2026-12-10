@@ -242,6 +242,10 @@ if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
         "Eq(verify(sig, <'vapor-item-v1', m>, pkA), true)" "Eq(verify(sig, m, pkA), true)"
     falsify "item signed over the bare content" \
         "$WORK/rec-item-untagged.spthy" no_confusion_confirm
+    mutate "$RC" "$WORK/rec-item-group.spthy" \
+        "Eq(verify(sig, <'vapor-item-v1', m>, pkA), true)" "Eq(verify(sig, <'vapor-group-v1', m>, pkA), true)"
+    falsify "member accepting an item that verifies under the version tag" \
+        "$WORK/rec-item-group.spthy" no_confusion_item
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then

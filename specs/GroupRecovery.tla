@@ -84,6 +84,13 @@
  *   "thief_changes_only"    the thief proposes, confirms, finals, adds, and
  *                           removes P, but signs no immediate change and no
  *                           re-founding
+ *   "no_recompute"          a device does not recompute a re-founding signed
+ *                           with a held row's key as the cancel when its
+ *                           state shows no held change
+ *   "no_late"               the end of a key served ahead of the clock does
+ *                           not wait (the monotone check kept)
+ *   "ahead_flipped"         the time rule's direction reversed
+ *   "barred_rows"           the order bars only the keys of later rows
  *   "order_only"            the thief signs no immediate change and does not
  *                           remove P; the person only re-founds
  *)
@@ -136,7 +143,7 @@ VARIABLES
     allRows,  \* every held row each device ever entered (a history variable)
     barred,   \* keys each device refuses to re-found with, by the order
     late,     \* previous keys whose end d received ahead of its clock: [key, at]
-    ahead,    \* indices each device accepted while served ahead of its clock (history)
+    ahead,    \* finals and removals each device accepted served ahead of its clock, by AheadSpec (history)
     out,      \* uncompromised devices that have not joined yet (N, with Joiner)
     handed    \* the rows N would take from an uncompromised adder (a history variable)
 
@@ -277,7 +284,14 @@ OldHeld(d) ==
 \* is applied at once, but d still honours that key until its clock reaches
 \* the served time less the bound.
 Skew == MaxOff
-Ahead(d, a) == a > T + off[d] + Skew
+\* "Ahead" in the design's words, for the properties only, independent of
+\* the rule's Ahead: a served time more than the skew bound (the largest
+\* clock offset) past the device's clock c.
+AheadSpec(c, a) == a - MaxOff > c
+
+Ahead(d, a) ==
+    IF "ahead_flipped" \in Mutant THEN a < T + off[d] - Skew
+    ELSE a > T + off[d] + Skew
 
 HeldKeys(d) ==
     (IF DevSt(d).rprev.conf # 0 THEN {DevSt(d).rprev.key} ELSE {})
@@ -302,7 +316,8 @@ Cancelled(st, s, a) ==
 \* in a row is a cancel on d even when the chain no longer records the
 \* change as held (after a final served before d's own count ended).
 DevEffect(d, st, k, s, a, n, i) ==
-    IF k = "refound" /\ ~Old /\ a # st.rk /\ a \in HeldKeys(d)
+    IF k = "refound" /\ ~Old /\ "no_recompute" \notin Mutant
+       /\ a # st.rk /\ a \in HeldKeys(d)
     THEN Cancelled(st, s, a)
     ELSE Effect(st, k, s, a, n, i)
 
@@ -519,6 +534,13 @@ PersonRemove(d) ==
 PersonHolds ==
     IF \E j \in Ids : ch[j].kind = "rset_now" /\ ch[j].sg \in Honest THEN {"K1"} ELSE {"K0"}
 
+\* The recovery fields the person's client states for its re-founding
+\* with key a at the relay's head: a cancel when a is not the current key.
+PersonStated(keep, a) ==
+    IF a # Hd.st.rk /\ ~Old
+    THEN Cancelled(Hd.st, keep, a)
+    ELSE Effect(Hd.st, "refound", keep, a, None, Len1 + 1)
+
 \* The person names the devices that stay (carried in the version's `sg`
 \* field): P alone, or P and R when it does not know R is stolen.
 PersonRefound ==
@@ -532,10 +554,7 @@ PersonRefound ==
            IN IF Liar
               \* The person's client states a cancel when it signs with a
               \* key that is not the current one.
-              THEN /\ ch' = Append(ch, [x EXCEPT !.at = 0,
-                                          !.st = IF a # Hd.st.rk /\ ~Old
-                                                 THEN Cancelled(Hd.st, keep, a)
-                                                 ELSE Effect(Hd.st, "refound", keep, a, None, Len1 + 1)])
+              THEN /\ ch' = Append(ch, [x EXCEPT !.at = 0, !.st = PersonStated(keep, a)])
                    /\ UNCHANGED prevRefused
               ELSE IF ok
               THEN /\ ch' = Append(ch, [x EXCEPT !.at = T,
@@ -558,6 +577,23 @@ FirstP == IF \E i \in Ids : ch[i].kind = "propose"
           ELSE 0
 pk0 == IF FirstP = 0 THEN None ELSE St(FirstP - 1).rk
 
+\* d accepts version x at index i served with time a: the recovery fields it
+\* states equal d's recomputation from its own state, the served time does
+\* not run backwards, and the version is valid on d's state (a re-founding:
+\* a higher count and a key d honours). Fetch takes a version exactly when
+\* this holds; PreviousKeyHonoured reads it for the person's re-founding.
+Accepts(d, x, i, a) ==
+    LET st == DevSt(d)
+        eff == DevEffect(d, st, x.kind, x.sg, x.arg, x.nk, i)
+        recOK == IF "stated_prev" \in Mutant
+                 THEN <<x.st.rk, x.st.rp>> = <<eff.rk, eff.rp>>
+                 ELSE <<x.st.rk, x.st.rp, x.st.rprev>> = <<eff.rk, eff.rp, eff.rprev>>
+    IN /\ recOK
+       /\ TimeOK(d, a)
+       /\ IF x.kind = "refound" THEN x.st.cnt > st.cnt /\ DevKeyOK(d, x.arg)
+          ELSE Valid(st, x, a, IF x.kind \in {"confirm", "final"}
+                               THEN accAt[d][x.arg] ELSE 0)
+
 \* P fetches: the next version, or, while stopped, any later refound. A
 \* rule-following relay serves only a device with a bearer, serves each
 \* version with the time it recorded, and reports T; a lying relay serves
@@ -573,16 +609,7 @@ Fetch(d) ==
         LET x == ch[i]
             st == DevSt(d)
             isRef == x.kind = "refound"
-            \* The recovery fields recomputed from d's own state.
-            eff == DevEffect(d, st, x.kind, x.sg, x.arg, x.nk, i)
-            recOK == IF "stated_prev" \in Mutant
-                     THEN <<x.st.rk, x.st.rp>> = <<eff.rk, eff.rp>>
-                     ELSE <<x.st.rk, x.st.rp, x.st.rprev>> = <<eff.rk, eff.rp, eff.rprev>>
-            ok == /\ recOK
-                  /\ TimeOK(d, a)
-                  /\ IF isRef THEN x.st.cnt > st.cnt /\ DevKeyOK(d, x.arg)
-                     ELSE Valid(st, x, a, IF x.kind \in {"confirm", "final"}
-                                          THEN accAt[d][x.arg] ELSE 0)
+            ok == Accepts(d, x, i, a)
             \* A proposal-time member's first sight of the proposal.
             p == IF x.kind = "propose" THEN i
                  ELSE IF x.kind = "confirm" THEN x.arg ELSE 0
@@ -621,9 +648,10 @@ Fetch(d) ==
                               ELSE IF isRef /\ ~Old /\ x.arg # st.rk
                               THEN {q \in @ : q.key # x.arg}
                               ELSE @]
-                /\ ahead' = [ahead EXCEPT ![d] = IF Ahead(d, a) /\ x.kind \in {"remove", "final"} THEN @ \cup {i} ELSE @]
+                /\ ahead' = [ahead EXCEPT ![d] = IF AheadSpec(T + off[d], a) /\ x.kind \in {"remove", "final"} THEN @ \cup {i} ELSE @]
                 /\ late' = [late EXCEPT ![d] =
-                              IF ~NoTimeRule /\ Ahead(d, a) /\ st.rprev.conf # 0
+                              IF ~NoTimeRule /\ "no_late" \notin Mutant
+                                 /\ Ahead(d, a) /\ st.rprev.conf # 0
                                  /\ x.st.rprev.conf = 0
                               THEN @ \cup {[key |-> st.rprev.key, at |-> a]}
                               ELSE @]
@@ -637,7 +665,12 @@ Fetch(d) ==
                               IF isRef /\ x.arg # st.rk /\ \E q \in prevs[d] : q.key = x.arg
                               THEN LET c == CHOOSE c \in {q.conf : q \in {q \in prevs[d] : q.key = x.arg}} :
                                               \A q \in prevs[d] : q.key = x.arg => c <= q.conf
-                                   IN @ \cup ({St(m).rk : m \in {m \in acc[d] : m >= c}} \ {x.arg})
+                                   \* Every key current on d at or after row c's confirmation.
+                                   \* The mutant "barred_rows" bars only the keys of the rows
+                                   \* confirmed after row c.
+                                   IN @ \cup (IF "barred_rows" \in Mutant
+                                             THEN {q.key : q \in {q \in prevs[d] : q.conf > c}} \ {x.arg}
+                                             ELSE {St(m).rk : m \in {m \in acc[d] : m >= c}} \ {x.arg})
                               ELSE @]
                 /\ sight0' = [sight0 EXCEPT ![d] =
                               IF @ < 0 /\ p # 0 /\ p = FirstP /\ d \in pm THEN T ELSE @]
@@ -741,6 +774,13 @@ PersonVer(j) ==
     \/ ch[j].kind \in {"cancel", "rset_now"} /\ ch[j].sg \in Honest
     \/ ch[j].kind = "refound" /\ ch[j].arg \in PersonKeys
 
+\* d would accept the person's re-founding with key a, naming the honest
+\* devices, if the relay appended it now.
+PersonAccepted(d, a) ==
+    LET keep == Honest \ out
+        x == [Mk("refound", keep, a) EXCEPT !.st = PersonStated(keep, a)]
+    IN Accepts(d, x, Len1 + 1, IF Liar THEN accAt[d][pos[d]] ELSE T)
+
 \* Stated over the person's key at the first proposal: every uncompromised
 \* member at that proposal accepts (as a device; the relay is
 \* FinalOnlyAfterReports) a re-founding with that key until true
@@ -752,7 +792,13 @@ PreviousKeyHonoured ==
         (/\ FirstP # 0 /\ sight0[d] >= 0 /\ T - sight0[d] < W
          /\ d \in St(FirstP).rp.pmem
          /\ ~\E j \in acc[d] : PersonVer(j))
-            => DevKeyOK(d, pk0)
+            => /\ DevKeyOK(d, pk0)
+               \* Acceptance of the re-founding itself, not only of its key:
+               \* the person's version, built at the relay's head and served
+               \* at d's current served time, passes every check of Fetch on
+               \* d, at d's next position (d at the head) or as a stopped
+               \* device.
+               /\ (pos[d] = Len1 \/ stopped[d]) => PersonAccepted(d, pk0)
 
 \* A rule-following relay accepts a refound with the previous key of the
 \* first confirmed change until every proposal-time member reported or F has
@@ -784,7 +830,8 @@ PreviousKeyHonouredJoined ==
         \A q \in handed :
             (/\ q.key \in PersonKeys /\ ElapsedOf("N", q) < W
              /\ ~\E j \in acc["N"] : PersonVer(j))
-                => DevKeyOK("N", q.key)
+                => /\ DevKeyOK("N", q.key)
+                   /\ (pos["N"] = Len1 \/ stopped["N"]) => PersonAccepted("N", q.key)
 
 \* Ruling 76: a held row stays on d while its own count runs, unless d
 \* accepted a re-founding signed with its key after its confirmation.
@@ -830,9 +877,18 @@ ServedTimeChecked ==
                \* Ahead of d's clock when d accepted it, and still ahead: a
                \* key that had ended does not come back when the clock steps
                \* back.
-               /\ i \in ahead[d] /\ Ahead(d, accAt[d][i])
+               /\ i \in ahead[d] /\ AheadSpec(T + off[d], accAt[d][i])
                /\ ~\E j \in acc[d] : j > i /\ ch[j].kind = "refound")
                   => b.rprev.key \in HeldKeys(d) \cup {DevSt(d).rk}
+
+\* Witness (reach): a device accepts the person's re-founding with a held
+\* key while the state before it shows no held change: the cancel after a
+\* final, recomputed by the device. Must fail.
+NeverCancelAfterFinal ==
+    ~\E d \in Honest : \E i \in acc[d] :
+        LET b == St(Before(d, i)) IN
+        /\ ch[i].kind = "refound" /\ ch[i].arg \in PersonKeys
+        /\ ch[i].arg # b.rk /\ b.rprev.conf = 0
 
 \* Ruling 81's reach check: a removal served ahead of d's clock is applied
 \* at once. Expected to fail; with "refuse_postdated" it passes.
@@ -902,6 +958,21 @@ FirstOther == Len(ch) < 2 \/ ch[2].kind # "propose"
 \* held: proposal, confirmation, final, proposal, confirmation. Everything
 \* else (who signs, served times, clocks, fetches, reports, and every
 \* version after the fifth) stays free.
+\* The run for the order's second clause: two changes held, N added by the
+\* thief between the second proposal and its confirmation, then the final,
+\* and after them only re-foundings (the person's cancel, the thief's).
+JoinOrderPrefix ==
+    \A i \in 2..Len(ch) :
+        IF i <= 8
+        THEN ch[i].kind = <<"propose", "confirm", "final", "propose", "add", "confirm", "final">>[i - 1]
+        ELSE ch[i].kind = "refound"
+
+\* The order run's restriction (sync-models.md argues it hides no run that
+\* matters to the order): the first two versions after the start are a
+\* proposal and its confirmation.
+ChangePrefix ==
+    \A i \in 2..Len(ch) : i <= 3 => ch[i].kind = <<"propose", "confirm">>[i - 1]
+
 AttackShape == <<"propose", "confirm", "final", "propose", "confirm">>
 AttackPrefix ==
     \A i \in 2..Len(ch) : i <= 6 => ch[i].kind = AttackShape[i - 1]
