@@ -1899,6 +1899,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
+                    // A complete quota screen replaces any permission request, even
+                    // when Vapor cannot switch to another client.
+                    if limit_reason.is_some()
+                        && active.screen.frame_complete()
+                        && active.screen.drawn_since_resize()
+                        && let Some(record) =
+                            approver.client_exited(now_secs(), LastScreen::Neither)
+                    {
+                        self.emit_event(PoolEvent::ApprovalUpdated(record));
+                    }
                     router.set_at_limit(limit_reason.is_some());
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {

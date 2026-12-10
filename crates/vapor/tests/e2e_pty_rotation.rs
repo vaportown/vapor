@@ -2680,6 +2680,72 @@ mod unix_e2e {
         );
     }
 
+    fn real_pty_rejudges_an_approval_after_the_quota_dialog() {
+        let dir = unique_temp_dir("approval-quota");
+        let question = frame_file(&dir, "approval", samples::CLAUDE_COMMAND_APPROVAL);
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let first = dir.join("first-request");
+        let withdrawn = dir.join("withdrawn");
+        let second = dir.join("second-request");
+        let script = dir.join("claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo min 0 time 1\n\
+                 cat '{question}'\n\
+                 for i in $(seq 100); do [ -f '{first}' ] && break; sleep 0.01; done\n\
+                 [ -f '{first}' ] || exit 1\n\
+                 cat '{limit}'\n\
+                 for i in $(seq 100); do [ -f '{withdrawn}' ] && break; sleep 0.01; done\n\
+                 cat '{question}'\n\
+                 for i in $(seq 100); do [ -f '{second}' ] && exit 0; sleep 0.01; done\n\
+                 exit 2\n",
+                first = first.display(),
+                withdrawn = withdrawn.display(),
+                second = second.display(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &dir))
+            .unwrap();
+        let mut config =
+            RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().into_owned());
+        config.session_id = SessionId("e2e-approval-quota".into());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.approvals.mode = ApprovalMode::Auto;
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_judge(|_| Err("No verdict.".into()))
+            .with_event_callback(move |event| {
+                if let PoolEvent::ApprovalUpdated(record) = event {
+                    let marker = match record.state {
+                        ApprovalState::Reviewing if !first.exists() => &first,
+                        ApprovalState::Reviewing => &second,
+                        ApprovalState::Withdrawn if !withdrawn.exists() => &withdrawn,
+                        _ => return,
+                    };
+                    fs::write(marker, record.approval_id).unwrap();
+                }
+            })
+            .run_with_writer(host_out.clone(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{}", host_out.as_string());
+        assert_eq!(
+            fs::read_to_string(dir.join("first-request")).unwrap(),
+            fs::read_to_string(dir.join("withdrawn")).unwrap()
+        );
+        assert_ne!(
+            fs::read_to_string(dir.join("first-request")).unwrap(),
+            fs::read_to_string(dir.join("second-request")).unwrap()
+        );
+    }
+
     // Regression: under an MCP tool approval Codex writes empty frames many times a
     // second, so its output never went quiet, and an approved request was never pressed.
     fn real_pty_presses_an_approved_request_while_the_client_redraws_nothing() {
@@ -3698,6 +3764,7 @@ mod unix_e2e {
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
