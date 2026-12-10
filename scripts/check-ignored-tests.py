@@ -10,7 +10,9 @@ BY_HAND with the reason it is run by hand. A BY_HAND entry that names no ignored
 fails too. An ignore written inside a `macro_rules!` body cannot be tied to the tests the
 macro makes, so it fails unless BY_HAND names the macro, as `macro_rules! name`.
 Comments and string literals (plain, raw, byte and C strings) are blanked before the search,
-so text in them is not read. A file with no ignore or cfg_attr attribute is not read at all. A test
+so text in them is not read. A file without the word ignore or cfg_attr is not read at all.
+`ignore` handed to a macro as a parameter (a `$a:meta` written as `#[$a]`) is not seen:
+only an ignore written in the macro's own body is. A test
 framework's own ignore attribute, such as `#[some_framework::test(ignore)]`, is not read:
 the workspace uses no such framework today, so add it here before adopting one.
 
@@ -66,7 +68,7 @@ WIRING = {
 }
 
 
-MAY_IGNORE = re.compile(r"#\s*\[\s*(?:ignore\b|cfg_attr\b)")
+MAY_IGNORE = re.compile(r"\b(?:ignore|cfg_attr)\b")
 
 
 # Where a comment, a string or a char literal may begin.
@@ -153,8 +155,9 @@ def ignored(files):
     """(file, function or `macro_rules! name`) for every test marked ignored."""
     found = []
     for path, raw in files.items():
-        # Only an ignore attribute or a cfg_attr can mark a test ignored; most files
-        # have neither and are not blanked.
+        # Only an attribute naming ignore or cfg_attr can mark a test ignored, and a
+        # comment may sit anywhere inside it, so a file without either word is not
+        # blanked.
         if not MAY_IGNORE.search(raw):
             continue
         text = blank(raw)
@@ -258,6 +261,9 @@ def self_check(files, scripts):
         "a multi-line cfg_attr ignore": "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore\n)]\nfn planted_split() {}\n",
         "an ignore after C strings": 'const P: &CStr = cr"C:\\";\nconst Q: &CStr = cr#"a"b"#;\n'
         'const R: &CStr = c"x\\"";\n#[test]\n' + IGNORE + ']\nfn planted_after_c() {}\n',
+        "an ignore with a block comment in it": "#[test]\n#[/* why */ " + 'ignore]\nfn planted_block() {}\n',
+        "an ignore split by a line comment": "#[test]\n#[ // why\n    " + 'ignore]\nfn planted_line() {}\n',
+        "a cfg_attr with a comment before it": "#[test]\n#[/*c*/ cfg_attr(unix, " + 'ignore)]\nfn planted_cfg_comment() {}\n',
         "an ignore in a macro": "macro_rules! planted_macro {\n    ($n:ident) => {\n        #[test]\n        "
         + IGNORE + "]\n        fn $n() {}\n    };\n}\nplanted_macro!(made);\n",
     }
@@ -266,6 +272,9 @@ def self_check(files, scripts):
         "a cfg_attr ignore": "planted_cfg_attr",
         "a multi-line cfg_attr ignore": "planted_split",
         "an ignore after C strings": "planted_after_c",
+        "an ignore with a block comment in it": "planted_block",
+        "an ignore split by a line comment": "planted_line",
+        "a cfg_attr with a comment before it": "planted_cfg_comment",
         "an ignore in a macro": "macro_rules! planted_macro",
     }
     for label, text in cases.items():
