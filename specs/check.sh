@@ -45,12 +45,24 @@ HEAVY=(
     "group-puppet-refound GroupChain.tla GroupChainLiarPuppetRefound.cfg"
     "group-held-liar GroupChain.tla GroupChainHeldLiar.cfg"
     "sync-expected GroupChain.tla GroupChainCaps.cfg"
+    "sync-expected ClockSkew.tla ClockSkew.cfg"
+    "sync-expected ClockSkew.tla ClockSkewRelayTime.cfg"
+    "sync-expected ClockSkew.tla ClockSkewUncappedApplied.cfg"
+    "sync-expected GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
+    "sync-expected GroupChain.tla GroupChainLiarRefound.cfg"
+    "sync-expected GroupChain.tla GroupChainHeld.cfg"
+    "sync-expected GroupChain.tla GroupChainBadBox.cfg"
+    "sync-expected GroupChain.tla GroupChainLiarBadBox.cfg"
     "group-caps-liar GroupChain.tla GroupChainCapsLiar.cfg"
 )
 
 # Expected failures run by hand with a heavy set, each with that set:
 # set|module|config|property|pattern, as in FAIL below.
 HEAVY_FAIL=(
+    "sync-expected|GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryNoLate.cfg|ServedTimeChecked|kind \\|-> \"final\".*<Fetch"
+    "sync-expected|GroupRecovery.tla|GroupRecoveryAheadFlipped.cfg|ServedTimeChecked|<Fetch"
     "removal-keep0|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
     "removal-keep0|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
     "removal-keep0|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
@@ -198,18 +210,10 @@ PASS=(
     "MissionPass.tla MissionPass.cfg"
     "NotificationRecord.tla NotificationRecord.cfg"
     "SyncMerge.tla SyncMerge.cfg"
-    "ClockSkew.tla ClockSkew.cfg"
     "ClockSkew.tla ClockSkewAllNew.cfg"
-    "ClockSkew.tla ClockSkewRelayTime.cfg"
-    "ClockSkew.tla ClockSkewUncappedApplied.cfg"
-    "GroupRecovery.tla GroupRecoveryRefusePostdated.cfg"
     "ClockRepair.tla ClockRepair.cfg"
     "ClockRepair.tla ClockRepairEdge1.cfg"
-    "GroupChain.tla GroupChainLiarRefound.cfg"
-    "GroupChain.tla GroupChainHeld.cfg"
     "GroupRecovery.tla GroupRecoveryLiarOrder.cfg"
-    "GroupChain.tla GroupChainBadBox.cfg"
-    "GroupChain.tla GroupChainLiarBadBox.cfg"
     "OwnRecord.tla OwnRecord.cfg"
     "OwnRecord.tla OwnRecordNewBuild.cfg"
 )
@@ -275,8 +279,6 @@ FAIL=(
     "GroupRecovery.tla|GroupRecoveryStatedPrev.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch.*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoWaitKeyKept.cfg|RecoveryKeyKept|kind \\|-> \"confirm\".*<Fetch"
     "GroupRecovery.tla|GroupRecoveryNoServedTime.cfg|ServedTimeChecked|<Fetch"
-    "GroupRecovery.tla|GroupRecoveryNoLate.cfg|ServedTimeChecked|kind \\|-> \"final\".*<Fetch"
-    "GroupRecovery.tla|GroupRecoveryAheadFlipped.cfg|ServedTimeChecked|<Fetch"
     "GroupRecovery.tla|GroupRecoveryLiarNoRecompute.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*<Fetch"
     "GroupChain.tla|GroupChainCapsReach.cfg|NeverRefoundOverDrop|<HonestSign.*<PostRefound"
     "GroupChain.tla|GroupChainCapsFromSeen.cfg|RefoundGrantsNothing|<HonestSign.*<PostRefound"
@@ -298,7 +300,6 @@ FAIL=(
     "GroupChain.tla|GroupChainNoStateCheck.cfg|CascadeApplied|kind \\|-> \"remove\", sg \\|-> \"R\""
     "GroupChain.tla|GroupChainNoCapsCheck.cfg|CapsBounded|\"app\""
     "GroupChain.tla|GroupChainNoBoxesCheck.cfg|EpochToMembersOnly|kind \\|-> \"remove\", sg \\|-> \"R\""
-    "GroupChain.tla|GroupChainNoPost.cfg|Resealed|<PostRefound"
     "GroupChain.tla|GroupChainSealOnSign.cfg|NoSealUnderRefused|<HonestSign"
     "GroupChain.tla|GroupChainGhVOnly.cfg|SplitShown|<Deliver"
     "GroupChain.tla|GroupChainGhVOnlyOneChain.cfg|OneChain|<FetchLiar.*<Deliver"
@@ -306,7 +307,6 @@ FAIL=(
     "GroupChain.tla|GroupChainSealWhileHeld.cfg|HeldSealsNothing|<PostRefound.*<FetchLiar.*<Seal"
     "GroupChain.tla|GroupChainAnyParent.cfg|RaceOneWins|<HonestSign"
     "GroupChain.tla|GroupChainAnyParentStale.cfg|StaleSignerVoid|<FetchHonest"
-    "GroupRecovery.tla|GroupRecoveryJoinNoHandover.cfg|PreviousKeyHonouredJoined|<PersonAdd.*<Join"
 )
 
 expect_fail() {
