@@ -103,7 +103,7 @@ impl MissionRecord {
             revision: 0,
             claim: 1,
             step: 0,
-            definition_hash: "core/default@1".to_owned(),
+            definition_hash: crate::vocabulary::DEFAULT_DEFINITION.to_owned(),
             state: Map::new(),
             grants,
             held,
@@ -169,6 +169,8 @@ pub struct ChildRow {
     /// The start's harness and folder, which a restart carries over.
     pub harness: Option<String>,
     pub cwd: Option<String>,
+    /// The child template it takes when that is not the one its name names.
+    pub template: Option<ChildName>,
 }
 
 /// A child's stay in a mission from a log sequence on, so an event is routed to the
@@ -437,10 +439,26 @@ impl Tables {
             return Accepted::NoMission;
         };
         let status = record.status;
-        let key = arrival.occurrence.key(config);
+        let mut key = arrival.occurrence.key(config);
+        // A request is keyed on (mission, issuer, request id): a duplicate is only
+        // ever the same issuer's own retry.
+        if let Occurrence::Command { request } | Occurrence::Control { request, .. } =
+            &arrival.occurrence
+            && config.on(crate::Rule::KeysByIssuer)
+        {
+            key = format!("req/{}/{request}", arrival.issuer.key_part());
+        }
         let mission = arrival.mission.clone();
+        // The idempotency lookup comes first, within the issuer's own keys.
         if self.keys.contains_key(&(mission.clone(), key.clone())) {
             return Accepted::Duplicate;
+        }
+        // One admission path: every arrival is held to the who-may-issue table by
+        // its issuer before anything is written.
+        if let Err(reason) =
+            crate::vocabulary::admit(&arrival.issuer, &arrival.occurrence, &arrival.body, config)
+        {
+            return Accepted::Refused(reason);
         }
         let lane = arrival.occurrence.lane();
         let kind = arrival.occurrence.kind();

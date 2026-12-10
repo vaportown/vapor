@@ -22,8 +22,10 @@ pub enum Class {
     Model,
 }
 
-/// Vocabulary 1's commands. The serialised catalogue and its fixture are a later
-/// slice; these are the columns the step and the journal read.
+/// Vocabulary 1's effect commands. Their catalogue entries (arguments, reasons, who
+/// may issue them, and whether the kernel carries them out yet) are in
+/// [`vocabulary`](crate::vocabulary); these are the columns the step and the journal
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Command {
     SessionStart,
@@ -46,6 +48,8 @@ pub enum Command {
     NotificationDeliver,
     ManagerAsk,
     HelperCall,
+    /// Withdraws a `question` the mission itself asked; its behaviour is not built.
+    DecisionWithdraw,
 }
 
 impl Command {
@@ -72,6 +76,7 @@ impl Command {
             Self::NotificationDeliver => "notification.deliver",
             Self::ManagerAsk => "manager.ask",
             Self::HelperCall => "helper.call",
+            Self::DecisionWithdraw => "decision.withdraw",
         }
     }
 
@@ -101,12 +106,47 @@ impl Command {
         matches!(self, Self::SessionStart | Self::MissionStart)
     }
 
+    /// Every effect command, in catalogue order.
+    pub const ALL: [Command; 21] = [
+        Self::SessionStart,
+        Self::SessionPrompt,
+        Self::SessionAnswer,
+        Self::SessionStop,
+        Self::MissionFinish,
+        Self::MissionStart,
+        Self::MissionAdopt,
+        Self::Notify,
+        Self::EventEmit,
+        Self::StateSet,
+        Self::DecisionAsk,
+        Self::DecisionAnswer,
+        Self::DecisionWithdraw,
+        Self::TimerSet,
+        Self::TimerCancel,
+        Self::RecordWrite,
+        Self::DefinitionChange,
+        Self::MissionSend,
+        Self::NotificationDeliver,
+        Self::ManagerAsk,
+        Self::HelperCall,
+    ];
+
+    /// The command its catalogue name names.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
     /// A mission may always do this to itself; no grant is checked.
     #[must_use]
     pub fn own_mission_always(self) -> bool {
         matches!(
             self,
-            Self::MissionFinish | Self::StateSet | Self::TimerSet | Self::TimerCancel
+            Self::MissionFinish
+                | Self::StateSet
+                | Self::TimerSet
+                | Self::TimerCancel
+                | Self::DecisionWithdraw
         )
     }
 }
@@ -149,6 +189,9 @@ pub struct ChildSpec {
     pub harness: Option<String>,
     /// The folder it works in, checked against the grant's `paths`.
     pub cwd: Option<String>,
+    /// The child template whose settings, grants, and permissions it takes, when it
+    /// is not the one its name names; each attempt may then have its own name.
+    pub template: Option<ChildName>,
 }
 
 impl ChildSpec {
@@ -162,7 +205,14 @@ impl ChildSpec {
             window_secs: 3600,
             harness: None,
             cwd: None,
+            template: None,
         }
+    }
+
+    /// The template it takes: `template`, else the one its name names.
+    #[must_use]
+    pub fn template(&self) -> &ChildName {
+        self.template.as_ref().unwrap_or(&self.name)
     }
 }
 
@@ -406,7 +456,80 @@ pub enum Reason {
     Interrupted,
     /// The executor could not tell whether it happened.
     Unclear,
+    /// The command names a vocabulary major the kernel does not serve.
+    Version,
+    /// The catalogue names the command, but the kernel does not carry it out yet.
+    NotBuilt,
+    /// A choice or act only the person may make.
+    PersonOnly,
+    /// The client that sent it was revoked.
+    Revoked,
+    /// The client's token or grant expired.
+    Expired,
+    /// A request id used again with other arguments.
+    RequestReused,
+    /// A kept mission asked for by a mission whose origin includes a client.
+    ClientOrigin,
+    /// A Decision asked by another writer.
+    NotOwn,
     Named(String),
+}
+
+impl Reason {
+    /// Every reason with a fixed word, in the vocabulary's spelling.
+    pub const FIXED: [Reason; 21] = [
+        Self::Grant,
+        Self::Invalid,
+        Self::Reference,
+        Self::UnknownPending,
+        Self::Ending,
+        Self::Paused,
+        Self::Moved,
+        Self::Duplicate,
+        Self::NameTaken,
+        Self::EphemeralDone,
+        Self::Cancelled,
+        Self::Interrupted,
+        Self::Unclear,
+        Self::Version,
+        Self::NotBuilt,
+        Self::PersonOnly,
+        Self::Revoked,
+        Self::Expired,
+        Self::RequestReused,
+        Self::ClientOrigin,
+        Self::NotOwn,
+    ];
+
+    /// Its word in the vocabulary (`unknown_pending`, `not_built`); a command's own
+    /// reason is its name.
+    #[must_use]
+    pub fn word(&self) -> &str {
+        match self {
+            Self::Grant => "grant",
+            Self::Invalid => "invalid",
+            Self::Reference => "reference",
+            Self::UnknownPending => "unknown_pending",
+            Self::Ending => "ending",
+            Self::Paused => "paused",
+            Self::Moved => "moved",
+            Self::Duplicate => "duplicate",
+            Self::NameTaken => "name_taken",
+            Self::EphemeralDone => "ephemeral_done",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Unclear => "unclear",
+            Self::Version => "version",
+            Self::NotBuilt => "not_built",
+            Self::PersonOnly => "person_only",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+            Self::RequestReused => "request_reused",
+            Self::ClientOrigin => "client_origin",
+            Self::NotOwn => "not_own",
+            Self::Named(name) => name,
+        }
+    }
 }
 
 /// Who wrote a result that replaced `unknown`.
@@ -431,6 +554,8 @@ pub enum Origin {
     Session(ChildRef),
     /// A message a global rule of root's sent.
     RootRule(String),
+    /// A `command` a client program sent with its own token.
+    Client(String),
 }
 
 impl Origin {
@@ -444,7 +569,7 @@ impl Origin {
             Self::Program => Some(Stage::Program),
             Self::Manager => Some(Stage::Manager),
             Self::Person => Some(Stage::Person),
-            Self::Kernel | Self::Session(_) | Self::RootRule(_) => None,
+            Self::Kernel | Self::Session(_) | Self::RootRule(_) | Self::Client(_) => None,
         }
     }
 }

@@ -1,0 +1,715 @@
+{
+  "families": [
+    {
+      "guarantee": "after",
+      "name": "session",
+      "producer": "The daemon's session table and the wrapper's reports",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.started"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "session.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.titled"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.native.copied"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "session.activity.changed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.paused"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.resumed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.ended"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.removed"
+        }
+      ]
+    },
+    {
+      "guarantee": "keyed",
+      "name": "session turn",
+      "producer": "The trail store",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.turn.started"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.turn.ended"
+        }
+      ]
+    },
+    {
+      "guarantee": "after",
+      "name": "session switch",
+      "producer": "The switch flow",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.switch.requested"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "session.switch.committed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.switch.failed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "session.switch.cancelled"
+        }
+      ]
+    },
+    {
+      "guarantee": "keyed",
+      "name": "trail",
+      "producer": "The trail store",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.opened"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.extended"
+        },
+        {
+          "class": "state",
+          "emitted": false,
+          "name": "trail.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.closed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.routing.recorded"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.outcome.recorded"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trail.adapter.unknown-seen"
+        }
+      ]
+    },
+    {
+      "guarantee": "after",
+      "name": "harness",
+      "producer": "The pool ledger",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.added"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "harness.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.removed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.held"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.released"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.signed_out"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "harness.usage.observed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.limit.reached"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.limit.reset"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "harness.reset.claimed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.reset_eligible"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.lease.acquired"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.lease.released"
+        }
+      ]
+    },
+    {
+      "guarantee": "keyed",
+      "name": "routing",
+      "producer": "The router",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "routing.decided"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "routing.config.changed"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "mission",
+      "producer": "The mission store",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.created"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.woken"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.run.started"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.run.paused"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.run.resumed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.run.ended"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.run.stale"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.session.ended"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.paused"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.resumed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "mission.ended"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "fuel",
+      "producer": "The mission fuel ledger",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "fuel.recorded"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "fuel.budget.crossed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "fuel.replenished"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "forum",
+      "producer": "The record engine, from Forum's declarations",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.post.added"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.post.changed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.post.removed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.relation.added"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.relation.removed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "forum.space.changed"
+        }
+      ]
+    },
+    {
+      "guarantee": "after",
+      "name": "plugin",
+      "producer": "The plugin registry",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.installed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.enabled"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.disabled"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.removed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.failed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "plugin.permission.requested"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "schedule",
+      "producer": "The clock",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "schedule.due"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "schedule.deferred"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "schedule.missed"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "webhook",
+      "producer": "Webhook ingress",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "webhook.received"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "trigger",
+      "producer": "The trigger evaluator",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.created"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.removed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.fired"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.suppressed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "trigger.held"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.action.finished"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "trigger.action.failed"
+        }
+      ]
+    },
+    {
+      "guarantee": "after",
+      "name": "approval",
+      "producer": "The wrapper's approval supervisor",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "approval.requested"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "approval.decided"
+        }
+      ]
+    },
+    {
+      "guarantee": "atomic",
+      "name": "notification",
+      "producer": "The notification store",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.opened"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.updated"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.delivered"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.acknowledged"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.snoozed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.reminded"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.answered"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "notification.resolved"
+        }
+      ]
+    },
+    {
+      "guarantee": "observed",
+      "name": "machine",
+      "producer": "The daemon's observers",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "daemon.started"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "daemon.stopping"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "machine.woke"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "machine.sleeping"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "machine.power.changed"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "machine.presence.changed"
+        }
+      ]
+    },
+    {
+      "guarantee": "keyed",
+      "name": "browser",
+      "producer": "Vapor Browser",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "browser.handoff.requested"
+        },
+        {
+          "class": "fact",
+          "emitted": false,
+          "name": "browser.handoff.finished"
+        }
+      ]
+    }
+  ],
+  "open_families": [
+    {
+      "class": "fact",
+      "guarantee": "atomic",
+      "prefix": "user.",
+      "producer": "Trigger emit actions"
+    }
+  ],
+  "registry": 1,
+  "reserved_prefixes": [
+    "session.",
+    "trail.",
+    "harness.",
+    "routing.",
+    "mission.",
+    "fuel.",
+    "forum.",
+    "plugin.",
+    "schedule.",
+    "webhook.",
+    "trigger.",
+    "notification.",
+    "daemon.",
+    "machine.",
+    "browser.",
+    "approval."
+  ],
+  "v1_aliases": [
+    {
+      "alias": "session_started",
+      "types": [
+        "session.started"
+      ]
+    },
+    {
+      "alias": "session_ended",
+      "types": [
+        "session.ended"
+      ]
+    },
+    {
+      "alias": "limit_hit",
+      "types": [
+        "harness.limit.reached"
+      ]
+    },
+    {
+      "alias": "handoff_committed",
+      "types": [
+        "session.switch.committed"
+      ]
+    },
+    {
+      "alias": "native_session_copied",
+      "types": [
+        "session.native.copied"
+      ]
+    },
+    {
+      "alias": "approval_updated",
+      "types": [
+        "approval.requested",
+        "approval.decided"
+      ]
+    },
+    {
+      "alias": "reset_eligible",
+      "types": [
+        "harness.reset_eligible"
+      ]
+    },
+    {
+      "alias": "task_updated",
+      "types": [
+        "session.updated"
+      ]
+    },
+    {
+      "alias": "task_removed",
+      "types": [
+        "session.removed"
+      ]
+    },
+    {
+      "alias": "task_lifecycle",
+      "types": [
+        "session.started",
+        "session.titled",
+        "session.activity.changed",
+        "session.ended"
+      ]
+    },
+    {
+      "alias": "account_updated",
+      "types": [
+        "harness.updated"
+      ]
+    },
+    {
+      "alias": "usage_observed",
+      "types": [
+        "harness.usage.observed"
+      ]
+    },
+    {
+      "alias": "lease_acquired",
+      "types": [
+        "harness.lease.acquired"
+      ]
+    },
+    {
+      "alias": "lease_released",
+      "types": [
+        "harness.lease.released"
+      ]
+    }
+  ]
+}

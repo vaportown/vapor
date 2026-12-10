@@ -46,6 +46,19 @@ fn stage(pick: u64) -> Handler {
     }
 }
 
+/// The stage for an effect of `command`: the picked one, or the rules when the
+/// catalogue's column does not let the manager issue it.
+fn stage_for(pick: u64, command: Command) -> Handler {
+    let picked = stage(pick);
+    let manager_may =
+        vapor_kernel::vocabulary::entry(command).is_some_and(|e| e.issue.manager.allows());
+    if picked == Handler::Manager && !manager_may {
+        Handler::Rule("r".to_owned())
+    } else {
+        picked
+    }
+}
+
 fn text(body: &Value, field: &str) -> String {
     body.get(field)
         .and_then(Value::as_str)
@@ -129,7 +142,7 @@ impl Handlers for Script {
                             StopMode::Now
                         };
                         effects.push((
-                            stage(pick),
+                            stage_for(pick, Command::SessionStop),
                             Request::new(Intent::SessionStop {
                                 session: c.child.clone(),
                                 mode,
@@ -141,7 +154,7 @@ impl Handlers for Script {
                     if let Ok(name) = ChildName::parse(&text(body, "name")) {
                         let kept = body.get("kept").and_then(Value::as_bool) == Some(true);
                         effects.push((
-                            stage(pick),
+                            stage_for(pick, Command::MissionStart),
                             Request::new(Intent::MissionStart {
                                 name,
                                 grants: mission_grants(None),

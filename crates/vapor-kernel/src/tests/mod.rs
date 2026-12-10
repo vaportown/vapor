@@ -13,6 +13,7 @@ mod liars;
 mod mailbox;
 mod moves;
 mod scenarios;
+mod vocab;
 
 use std::collections::BTreeSet;
 
@@ -226,6 +227,7 @@ fn all_scenarios() -> Vec<Named> {
     // the first scenario that fails, so their rules do not run the whole list.
     liars::ALL
         .iter()
+        .chain(vocab::ALL.iter())
         .chain(scenarios::ALL.iter())
         .chain(fixes::ALL.iter())
         .chain(moves::ALL.iter())
