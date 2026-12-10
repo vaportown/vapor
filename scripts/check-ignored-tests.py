@@ -51,6 +51,8 @@ BY_HAND = {
         "exhaustive; run when the record format changes",
     ("crates/vapor-kernel/src/tests/mod.rs", "print_mutation_table"):
         "prints the mutation table for a person to read; it asserts nothing new",
+    ("crates/vapor-sim/tests/kernel_sim/mod.rs", "print_seed_search"):
+        "prints the lowest qualifying crash and liar seeds for a person to pin; it asserts nothing",
     ("crates/vapor/src/client.rs", "installed_tls_transport_reaches_public_health_from_async_and_blocking_clients"):
         "needs the installed TLS helper and the public health endpoint",
     ("crates/vapord/src/rex_client.rs", "focus_script_on_a_rex_server"):

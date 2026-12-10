@@ -283,6 +283,10 @@ Each `MissionLateBatchWitness*.cfg` names a run that must be reachable, so each 
 
 Bounds: one dependent pair and one child. `MissionLateBatch.cfg` has one forced move. `MissionLateBatchRelease.cfg` has two, with A parking first and B acting before the second force, without the child. `MissionLateBatchSecondForce.cfg` has two with the child, without the park, B's acts, and the inward step; it runs by hand, and CI runs its liar and witness. After a second force, B's batch is one step that completes, holding y when B ran it; B does not park. The end mark's hash, a prompt reference, and entries served but never consumed are not modelled, and resolving a row is liveness.
 
+### 8. Sync and devices
+
+`SyncMerge.tla`, `ClockSkew.tla`, `ClockRepair.tla`, `OwnRecord.tla`, `Removal.tla`, `GroupChain.tla`, and `GroupRecovery.tla` model the sync merge, clock skew and its repair, a host's own record, the removal freeze and re-judging, the device group as a chain with its re-founding, and the change of a lost recovery key that waits. `tamarin/join.spthy`, `tamarin/group.spthy`, and `tamarin/recovery.spthy` prove the device join, the group's removal and epoch, and the recovery key's change and proof session against a relay that controls the network. Configurations marked `Expected to fail` are counterexamples, mutants, and witnesses that must fail. See [`sync-models.md`](sync-models.md).
+
 ## Running locally
 
 ### Trace validator
@@ -301,7 +305,7 @@ python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
 bash specs/check.sh
 ```
 
-The definition model at three changes is too slow for every pull request (about 11 million states, about 3 minutes on a 4-core runner) and no scheduled job runs TLC, so run it by hand when that model changes:
+The definition model at three changes is too slow for every pull request (about 11 million states, about 3 minutes on a 4-core runner) and the weekly job runs only the heavy sets, so run it by hand when that model changes:
 ```bash
 cd specs && meta="$(mktemp -d)" && java -XX:+UseParallelGC -cp ~/.local/share/tla2tools.jar \
   tlc2.TLC -deadlock -workers auto -metadir "$meta" \
@@ -320,14 +324,14 @@ The same holds for these configurations, each run the same way with its module:
 | `MissionLateBatchSecondForce.cfg` | `MissionLateBatch.tla` | two forces with the child, every invariant |
 | `MissionClaimChainFourVersions.cfg` | `MissionClaimChain.tla` | four versions instead of three |
 
-To run TLC locally, install a Java runtime and place `tla2tools.jar` in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
+To run TLC locally, install a Java runtime and place `tla2tools.jar` v1.8.0 in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
 ```bash
 mkdir -p ~/.local/share
 curl -fsSL -o ~/.local/share/tla2tools.jar \
-  https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+  https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 bash specs/check.sh
 ```
 
 ## Running in CI
 
-When `CI=true` and `java` is installed in the CI runner, `specs/check.sh` downloads `tla2tools.jar` to `/tmp/tla2tools.jar`, runs `validate_trace.py --self-test`, and model-checks `InPlaceRotation.cfg`, `PoolLease.cfg`, `MissionPass.cfg`, `NotificationRecord.cfg`, and the mission actor's models with TLC, and checks that every liar configuration fails with the invariant it names.
+When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists, the mission actor's models included, and checks that every liar configuration fails with the invariant it names. CI splits it in jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job for each heavy set that `check.sh` lists (the chain with a relay that follows its rules, with puppets, and with a lying relay; the removal freeze, its kept store, and its lying relay; the recovery key's change with each relay). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, `mutants`, and `recovery`.
