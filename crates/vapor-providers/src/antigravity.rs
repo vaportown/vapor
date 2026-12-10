@@ -475,7 +475,7 @@ fn parse_timestamp_value(val: &Value) -> Option<u64> {
 }
 
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
-pub(crate) fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
+pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
         return None;

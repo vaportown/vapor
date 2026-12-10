@@ -957,6 +957,40 @@ impl VaporClient {
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
+    /// Renews a Claude Code sign-in through Vapor Browser
+    /// (`POST /v1/accounts/{id}/renew-sign-in`). Waits up to 11 minutes, the
+    /// renewal's own limit plus a margin.
+    pub async fn renew_sign_in(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<vapor_proto::RenewSignInResponse, String> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or("Start the local Vapor daemon to renew a sign-in")?;
+        let path = format!(
+            "/v1/accounts/{}/renew-sign-in",
+            encode_path_segment(&account_id.0)
+        );
+        let response = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            &path,
+            Some(b"{}"),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(660),
+        )
+        .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "The sign-in renewal returned HTTP {}.",
+                response.status
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
+
     /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
     pub async fn hold_account(
         &self,
