@@ -23,7 +23,8 @@ pub struct MissionStartRequest {
     pub prompt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// A run is never kept: a client sends `false`.
+    /// A run is never kept: a client sends `false`, the default.
+    #[serde(default)]
     pub kept: bool,
     /// One `session.start` body, written in the same transaction as the mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]

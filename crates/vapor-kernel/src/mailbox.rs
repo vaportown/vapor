@@ -101,10 +101,12 @@ pub enum Control {
 /// Who an entry is from, set when it is admitted from the path it arrived by and
 /// never from its content: the person's own token from outside a session, the
 /// terminal interface, or the signed-in apps give the person; a session's token
-/// gives that session; the router and the child, timer, effect, and Decision paths
-/// give the kernel; a global rule's message gives that rule of root's. It has no
-/// `Deserialize`, so no body or stored text becomes one, and only [`Admission`] (the
-/// admitting code's handle) and the kernel construct it.
+/// gives that session; a client's own token gives that client; the router and the
+/// child, timer, effect, and Decision paths give the router; a global rule's message
+/// gives that rule of root's. It has no `Deserialize`, so no body or stored text
+/// becomes one, and only [`Admission`] (the admitting code's handle) and the kernel
+/// construct it. The kernel's own issuer, for its retries and ends, has no public
+/// constructor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issuer(IssuerKind);
 
@@ -118,6 +120,9 @@ pub enum IssuerKind {
     /// A client program, by its own token, outside any wrapped session (inside one,
     /// a client acts as that session).
     Client(String),
+    /// The router and the child, timer, effect, and Decision paths. They deliver
+    /// what happened, never a command or a control entry.
+    Router,
 }
 
 impl Issuer {
@@ -141,7 +146,7 @@ impl Issuer {
         match &self.0 {
             IssuerKind::Person => Origin::Person,
             IssuerKind::Session(s) => Origin::Session(s.clone()),
-            IssuerKind::Kernel => Origin::Kernel,
+            IssuerKind::Kernel | IssuerKind::Router => Origin::Kernel,
             IssuerKind::RootRule(r) => Origin::RootRule(r.clone()),
             IssuerKind::Client(c) => Origin::Client(c.clone()),
         }
@@ -175,11 +180,12 @@ impl Admission {
         Issuer(IssuerKind::RootRule(rule.to_owned()))
     }
 
-    /// The kernel's own paths: the router, and the child, timer, effect, and
-    /// Decision paths.
+    /// The router and the child, timer, effect, and Decision paths: logged events,
+    /// child changes and moves, timers, results, Decision events, and the kernel's
+    /// own bookkeeping entries; never a command, a control entry, or a message.
     #[must_use]
-    pub fn kernel(&self) -> Issuer {
-        Issuer(IssuerKind::Kernel)
+    pub fn router(&self) -> Issuer {
+        Issuer(IssuerKind::Router)
     }
 
     /// A client program's own token (`client/<name>`).

@@ -208,6 +208,9 @@ pub enum Rule {
     /// Child, timer, effect, Decision, and kernel entries arrive only on the
     /// kernel's own paths, and a message only from the kernel or a global rule.
     KernelPathsOnly,
+    /// The router's issuer delivers what happened: a command or a control entry
+    /// from it is refused.
+    RouterDeliversOnly,
     /// A command naming a major the kernel does not serve is refused `version`.
     VersionChecked,
     /// A catalogue entry whose behaviour is not built yet is refused `not_built`.
@@ -221,7 +224,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 60] = [
+    pub const ALL: [Rule; 61] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -278,6 +281,7 @@ impl Rule {
         Rule::ControlPersonOnly,
         Rule::ClientsWaitForGrants,
         Rule::KernelPathsOnly,
+        Rule::RouterDeliversOnly,
         Rule::VersionChecked,
         Rule::NotBuiltRefused,
         Rule::PermissionListsNarrow,

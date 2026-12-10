@@ -10,6 +10,10 @@
 //! fails when the two differ. An entry whose behaviour belongs to a later slice is
 //! named here with [`Status::NotBuilt`], and the kernel refuses it with reason
 //! `not_built`, so nothing half-works.
+//!
+//! Request keys are not scoped by issuer here: an entry's key is its request id
+//! alone, and the duplicate lookup comes before admission, as the request-keys
+//! design asks for a request already admitted.
 
 use serde::Serialize;
 
@@ -18,7 +22,7 @@ use crate::effects::{Class, Command, Origin, Reason};
 use serde_json::Value;
 
 use crate::effects::Intent;
-use crate::mailbox::{Control, Issuer, Occurrence};
+use crate::mailbox::{Control, Issuer, IssuerKind, Occurrence};
 use crate::permissions::Mode;
 use crate::{Config, Rule};
 
@@ -355,10 +359,17 @@ const fn other(
     }
 }
 
+/// The catalogue, built once.
+static CATALOGUE: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(build);
+
 /// Every catalogue entry, in a fixed order.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn catalogue() -> Vec<Entry> {
+    CATALOGUE.clone()
+}
+
+#[allow(clippy::too_many_lines)]
+fn build() -> Vec<Entry> {
     use Class::{Local, Model, Outside};
     use Command as C;
     let mut v = vec![
@@ -790,7 +801,10 @@ pub fn catalogue() -> Vec<Entry> {
 /// The catalogue entry of an effect command.
 #[must_use]
 pub fn entry(command: Command) -> Option<Entry> {
-    catalogue().into_iter().find(|e| e.command == Some(command))
+    CATALOGUE
+        .iter()
+        .find(|e| e.command == Some(command))
+        .cloned()
 }
 
 /// Resolves `family.verb` or `family.verb@major` to its entry: an unknown name is
@@ -801,9 +815,10 @@ pub fn resolve(name: &str, config: &Config) -> Result<Entry, Reason> {
         Some((base, major)) => (base, Some(major)),
         None => (name, None),
     };
-    let found = catalogue()
-        .into_iter()
+    let found = CATALOGUE
+        .iter()
         .find(|e| e.name == base)
+        .cloned()
         .ok_or(Reason::Invalid)?;
     if let Some(major) = major
         && major != found.major.to_string()
@@ -877,8 +892,9 @@ pub fn admit_effect(origin: &Origin, command: Command, config: &Config) -> Resul
 /// - a control entry is held to its control command's column, so only the person
 ///   (and the kernel's own end) pauses, resumes, ends, reopens, moves, or changes
 ///   grants;
-/// - every other occurrence arrives only on the kernel's own paths (a message also
-///   from a global rule of root's).
+/// - the router delivers what happened and never a command or a control entry;
+/// - every other occurrence arrives only from the router or the kernel, and a
+///   message only from the kernel or a global rule of root's.
 pub fn admit(
     issuer: &Issuer,
     occurrence: &Occurrence,
@@ -887,6 +903,15 @@ pub fn admit(
 ) -> Result<(), Reason> {
     let origin = issuer.origin();
     match occurrence {
+        Occurrence::Command { .. } | Occurrence::Control { .. }
+            if *issuer.kind() == IssuerKind::Router && config.on(Rule::RouterDeliversOnly) =>
+        {
+            Err(if matches!(occurrence, Occurrence::Control { .. }) {
+                Reason::PersonOnly
+            } else {
+                Reason::Grant
+            })
+        }
         Occurrence::Command { .. } => {
             let intent = body
                 .get("intent")
@@ -909,13 +934,13 @@ pub fn admit(
             by_column(&entry, &origin, config)?;
             built(&entry, config)
         }
-        Occurrence::Message { .. } => match origin {
-            Origin::Kernel | Origin::RootRule(_) => Ok(()),
+        Occurrence::Message { .. } => match issuer.kind() {
+            IssuerKind::Kernel | IssuerKind::RootRule(_) => Ok(()),
             _ if !config.on(Rule::KernelPathsOnly) => Ok(()),
             _ => Err(Reason::Grant),
         },
-        _ => match origin {
-            Origin::Kernel => Ok(()),
+        _ => match issuer.kind() {
+            IssuerKind::Kernel | IssuerKind::Router => Ok(()),
             _ if !config.on(Rule::KernelPathsOnly) => Ok(()),
             _ => Err(Reason::Grant),
         },

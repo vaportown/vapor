@@ -51,6 +51,8 @@ scenarios!(
     a_client_waits_for_client_grants,
     only_the_person_controls_a_mission,
     kernel_paths_admit_only_the_kernel,
+    the_router_sends_no_command,
+    the_router_sends_no_control,
     a_stage_issues_nothing_outside_its_column,
     an_unknown_version_is_refused,
     a_not_built_entry_is_refused,
@@ -372,11 +374,33 @@ fn kernel_paths_admit_only_the_kernel(config: &Config) -> Check {
     let message = |t: &Tables| Occurrence::Message {
         firing: format!("f{}", t.next_seq),
     };
-    let occ = message(&t);
+    // A message is a global rule's send: the person, a session, a client, and the
+    // router have no cell for it.
+    for issuer in [
+        Issuer::person(),
+        admission().session(session("s1")),
+        admission().client("ci"),
+        admission().router(),
+    ] {
+        let occ = message(&t);
+        let before = t.clone();
+        ensure(
+            offer(&mut t, &m, issuer.clone(), occ, json!({}), config)
+                == Accepted::Refused(Reason::Grant),
+            &format!("{:?} sends no message", issuer.kind()),
+        )?;
+        ensure(t == before, "a refused message changes nothing")?;
+    }
+    let occ = Occurrence::Timer {
+        key: "t".to_owned(),
+        due: 1,
+    };
     ensure(
-        offer(&mut t, &m, admission().client("ci"), occ, json!({}), config)
-            == Accepted::Refused(Reason::Grant),
-        "a client sends no message",
+        matches!(
+            offer(&mut t, &m, admission().router(), occ, json!({}), config),
+            Accepted::New(_)
+        ),
+        "the router delivers a timer",
     )?;
     let occ = message(&t);
     ensure(
@@ -393,6 +417,80 @@ fn kernel_paths_admit_only_the_kernel(config: &Config) -> Check {
         ),
         "a global rule of root's sends a message",
     )
+}
+
+fn the_router_sends_no_command(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    // Commands no grant would cover, and one any mission may always do.
+    let commands = [
+        Intent::Other {
+            command: Command::ManagerAsk,
+            args: json!({}),
+            subject: None,
+        },
+        Intent::Other {
+            command: Command::MissionSend,
+            args: json!({}),
+            subject: None,
+        },
+        Intent::Other {
+            command: Command::DefinitionChange,
+            args: json!({}),
+            subject: None,
+        },
+        set("by_router"),
+    ];
+    for intent in commands {
+        let occ = command_entry(&t);
+        let before = t.clone();
+        ensure(
+            offer(
+                &mut t,
+                &m,
+                admission().router(),
+                occ,
+                json!({ "intent": intent }),
+                config,
+            ) == Accepted::Refused(Reason::Grant),
+            "the router's command is refused `grant`",
+        )?;
+        ensure(t == before, "a refused command changes nothing")?;
+    }
+    Ok(())
+}
+
+fn the_router_sends_no_control(config: &Config) -> Check {
+    use crate::mailbox::Control;
+    let mut t = world(true, config);
+    let m = mid(1);
+    for command in [
+        Control::Paused,
+        Control::Resumed,
+        Control::Ending,
+        Control::Reopened,
+        Control::GrantsChanged,
+        Control::DefinitionMoved,
+    ] {
+        let occurrence = Occurrence::Control {
+            request: format!("ctl{}", t.next_seq),
+            command,
+        };
+        let before = t.clone();
+        ensure(
+            offer(
+                &mut t,
+                &m,
+                admission().router(),
+                occurrence,
+                Value::Null,
+                config,
+            ) == Accepted::Refused(Reason::PersonOnly),
+            &format!("the router's {command:?} is refused `person_only`"),
+        )?;
+        ensure(t == before, "a refused control entry changes nothing")?;
+    }
+    Ok(())
 }
 
 fn a_stage_issues_nothing_outside_its_column(config: &Config) -> Check {
