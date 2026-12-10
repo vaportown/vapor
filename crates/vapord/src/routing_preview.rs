@@ -38,7 +38,7 @@ async fn preferences(State(state): State<DaemonState>) -> Reply {
 }
 
 /// The version already recorded at dispatch chooses the model even if a newer version
-/// lands before Rex starts the wrapper, or while it is switching accounts.
+/// lands before Rex starts the wrapper, or while it is switching logins.
 pub(crate) async fn launch_orders(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
