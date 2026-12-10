@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! CPU time against the meter: what a charged step costs next to a step of plain
-//! bytecode, and how long the work the meter does not count can run between two polls.
-//! Both measure wall time, so both run after the timed run.
+//! bytecode, and how the work the meter does not count grows with its operand. Both
+//! measure wall time, so both run after the timed run. Neither asserts on one sample:
+//! each time is the least of several runs (noise only adds time), and what they assert
+//! is a ratio of two times measured in the same process, so it holds on any machine.
 
 use std::time::Instant;
 
@@ -14,27 +16,44 @@ use super::PLAIN_INPUT;
 /// The steps between two polls of QuickJS's interrupt counter.
 const POLL_INTERVAL: f64 = 10_000.0;
 
-/// The best of three runs of a step that runs `setup` and then `work`: its wall time in
-/// seconds and the meter steps it used (polls x the interval), with the run.
-fn timed(setup: &str, work: &str) -> (f64, f64, Run) {
-    let source = format!(
+/// How many times each program runs; its time is the least of them.
+const REPEATS: usize = 5;
+
+/// A step that runs `setup` and then `work`.
+fn program(setup: &str, work: &str) -> String {
+    format!(
         "function step(st) {{\n{setup}\n  let z = 0;\n  {work}\n  return {{ state: {{ z: typeof z }}, effects: [] }};\n}}"
-    );
+    )
+}
+
+/// Runs each of `sources` [`REPEATS`] times, taking turns so a burst of load on the
+/// machine falls on all of them alike, and returns for each the least wall time in
+/// seconds with its last run.
+fn least_times(sources: &[String]) -> Vec<(f64, Run)> {
     let mut engine = Engine::new(Limits::PRODUCTION);
-    let mut best = f64::MAX;
-    let mut last = None;
-    for _ in 0..3 {
-        let start = Instant::now();
-        let run = engine.run_once(&Request {
-            source: &source,
-            function: Function::Step,
-            input: PLAIN_INPUT,
-        });
-        best = best.min(start.elapsed().as_secs_f64());
-        last = Some(run);
+    let mut best: Vec<(f64, Option<Run>)> = sources.iter().map(|_| (f64::MAX, None)).collect();
+    for _ in 0..REPEATS {
+        for (source, slot) in sources.iter().zip(best.iter_mut()) {
+            let start = Instant::now();
+            let run = engine.run_once(&Request {
+                source,
+                function: Function::Step,
+                input: PLAIN_INPUT,
+            });
+            slot.0 = slot.0.min(start.elapsed().as_secs_f64());
+            slot.1 = Some(run);
+        }
     }
-    let run = last.unwrap();
-    (best, f64::from(run.polls) * POLL_INTERVAL, run)
+    best.into_iter()
+        .map(|(time, run)| (time, run.unwrap()))
+        .collect()
+}
+
+/// The least wall time of a step that runs `setup` and then `work`, in seconds, and the
+/// meter steps it used (polls x the interval), with the run.
+fn timed(setup: &str, work: &str) -> (f64, f64, Run) {
+    let (time, run) = least_times(&[program(setup, work)]).pop().unwrap();
+    (time, f64::from(run.polls) * POLL_INTERVAL, run)
 }
 
 /// Nanoseconds per meter step that `work` adds to `setup`.
@@ -135,120 +154,235 @@ fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
     assert!(worst <= FACTOR, "{report:#?}");
 }
 
-/// The work the meter does not count, run once per loop iteration on the longest
-/// operand each test uses, and how long one poll interval of it takes (10,000
-/// iterations), in seconds. The bounds are the figures `docs/programs.md` states,
-/// measured on an Apple M5 Max; the test allows `SLACK` times them for slower runners.
-/// Each scales with its strings' length, up to the engine's cap of 2^30 units, which
-/// ropes reach with little heap: the 2^28-unit rows show it. None is bounded by the
-/// meter, only by the worker's wall-clock kill. (`BigInt` is not part of the language,
-/// so it has no row; the docs give its figure until the static check refuses literals.)
-const FAMILIES: &[(&str, &str, &str, f64, u32)] = &[
-    // (family, setup, one operation, seconds per poll interval, iterations measured)
-    (
-        "comparing two 4 Mi-unit strings",
-        "ropes",
-        "z = a === b;",
-        1.0,
-        20,
-    ),
-    (
-        "ordering two 4 Mi-unit strings",
-        "ropes",
-        "z = a < b;",
-        1.0,
-        20,
-    ),
-    (
-        "a 4 Mi-unit string as a Set key",
-        "ropes",
-        "z = S.has(a);",
-        4.5,
-        10,
-    ),
-    (
-        "a 4 Mi-unit string as a Map key",
-        "ropes",
-        "z = M.get(a);",
-        4.5,
-        10,
-    ),
-    (
-        "a 4 Mi-unit string as a property key",
-        "ropes",
-        "z = a in o;",
-        0.2,
-        20,
-    ),
-    (
-        "a 4 Mi-unit string to a number",
-        "ropes",
-        "z = +a;",
-        11.0,
-        5,
-    ),
-    (
-        "comparing two 256 Mi-unit strings",
-        "ropes28",
-        "z = a === b;",
-        70.0,
-        2,
-    ),
-    (
-        "a 256 Mi-unit string as a Set key",
-        "ropes28",
-        "z = S.has(a);",
-        280.0,
-        2,
-    ),
-    (
-        "3,600 additions, about the most a 64 KiB loop body holds",
-        "",
-        "PLAIN",
-        0.4,
-        20,
-    ),
+/// The work the meter does not count, each at two operand sizes `RATIO` apart. Strings
+/// grow by doubling ropes, so a 2^`bits` rope costs no heap to speak of; the plain-loop
+/// family grows its loop body instead. Each row: (family, the small and large setups,
+/// one operation, the larger size's stated seconds per poll interval, iterations
+/// measured at the small and the large size, the size ratio). The stated figures are
+/// those of `docs/programs.md`, measured on an Apple M5 Max; they are printed as a
+/// report, not asserted, beyond the wide backstop below.
+struct Family {
+    name: &'static str,
+    small: Setup,
+    large: Setup,
+    operation: &'static str,
+    stated: f64,
+    iterations: (u32, u32),
+    ratio: f64,
+}
+
+#[derive(Clone, Copy)]
+enum Setup {
+    /// Two ropes `a` and `b` of 2^n units that differ in their last unit, with an empty
+    /// `Set`, `Map`, and object.
+    Ropes(u32),
+    /// A loop body of n additions.
+    Additions(u32),
+}
+
+impl Setup {
+    fn setup(self) -> String {
+        match self {
+            Setup::Ropes(bits) => format!(
+                "{}{}  a = a + 'z'; b = b + 'y';\n  const S = new Set(); const M = new Map(); const o = {{}};\n",
+                rope("a", bits),
+                rope("b", bits)
+            ),
+            Setup::Additions(_) => String::new(),
+        }
+    }
+
+    fn body(self, operation: &str) -> String {
+        match self {
+            Setup::Ropes(_) => operation.to_owned(),
+            Setup::Additions(n) => "z = (z + 1) | 0; ".repeat(n as usize),
+        }
+    }
+}
+
+const FAMILIES: &[Family] = &[
+    Family {
+        name: "comparing two 4 Mi-unit strings",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        operation: "z = a === b;",
+        stated: 1.0,
+        iterations: (1600, 100),
+        ratio: 16.0,
+    },
+    Family {
+        name: "ordering two 4 Mi-unit strings",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        operation: "z = a < b;",
+        stated: 1.0,
+        iterations: (1600, 100),
+        ratio: 16.0,
+    },
+    Family {
+        name: "a 4 Mi-unit string as a Set key",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        operation: "z = S.has(a);",
+        stated: 4.5,
+        iterations: (400, 25),
+        ratio: 16.0,
+    },
+    Family {
+        name: "a 4 Mi-unit string as a Map key",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        operation: "z = M.get(a);",
+        stated: 4.5,
+        iterations: (400, 25),
+        ratio: 16.0,
+    },
+    Family {
+        name: "a 4 Mi-unit string as a property key",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        // A fresh key each time: the engine keeps the last one it made from a string.
+        operation: "z = (a + i) in o;",
+        stated: 3.6,
+        iterations: (8000, 500),
+        ratio: 16.0,
+    },
+    Family {
+        name: "a 4 Mi-unit string to a number",
+        small: Setup::Ropes(18),
+        large: Setup::Ropes(22),
+        operation: "z = +a;",
+        stated: 11.0,
+        iterations: (160, 10),
+        ratio: 16.0,
+    },
+    Family {
+        name: "comparing two 256 Mi-unit strings",
+        small: Setup::Ropes(22),
+        large: Setup::Ropes(28),
+        operation: "z = a === b;",
+        stated: 70.0,
+        iterations: (128, 2),
+        ratio: 64.0,
+    },
+    Family {
+        name: "a 256 Mi-unit string as a Set key",
+        small: Setup::Ropes(22),
+        large: Setup::Ropes(28),
+        operation: "z = S.has(a);",
+        stated: 280.0,
+        iterations: (64, 1),
+        ratio: 64.0,
+    },
+    Family {
+        name: "3,600 additions, about the most a 64 KiB loop body holds",
+        small: Setup::Additions(225),
+        large: Setup::Additions(3600),
+        operation: "",
+        stated: 0.4,
+        iterations: (3200, 200),
+        ratio: 16.0,
+    },
 ];
 
-#[test]
-#[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
-fn each_uncounted_operation_stays_within_its_stated_time_between_polls() {
-    const SLACK: f64 = 4.0;
-    let ropes = format!(
-        "{}{}  a = a + 'z'; b = b + 'y';\n  const S = new Set(); const M = new Map(); const o = {{}};\n",
-        rope("a", 22),
-        rope("b", 22)
-    );
-    let ropes28 = format!(
-        "{}{}  a = a + 'z'; b = b + 'y';\n  const S = new Set();\n",
-        rope("a", 28),
-        rope("b", 28)
-    );
-    let plain = "z = (z + 1) | 0; ".repeat(3600);
-    let mut report = Vec::new();
-    let mut over = false;
-    for (family, setup, operation, bound, iterations) in FAMILIES {
-        let setup = match *setup {
-            "ropes" => ropes.as_str(),
-            "ropes28" => ropes28.as_str(),
-            _ => "",
-        };
-        let operation = if *operation == "PLAIN" {
-            plain.as_str()
-        } else {
-            operation
-        };
-        // The same source with no iteration, so compiling it is not counted.
-        let looped = |n: u32| format!("for (let i = 0; i < {n}; i++) {{ {operation} }}");
-        let (base, _, _) = timed(setup, &looped(0));
-        let (time, _, run) = timed(setup, &looped(*iterations));
-        assert!(run.error.is_none(), "{family}: {:?}", run.error);
-        let interval = (time - base) / f64::from(*iterations) * POLL_INTERVAL;
-        over |= interval > bound * SLACK;
-        report.push(format!(
-            "{family}: {interval:.2} s a poll interval (stated {bound} s)"
+/// How much faster than its operand an operation's cost may grow before the guard
+/// fails: linear growth gives the size ratio, and caches and noise were measured to add
+/// at most about 2 times; growth one power faster (quadratic) gives the ratio squared,
+/// at least 16 times the ratio here.
+const GROWTH_SLACK: f64 = 4.0;
+
+/// The wide backstop on one poll interval, as a multiple of the stated figure. The worst
+/// single samples seen on shared CI runners were 4.3 times the stated figure (a string
+/// to a number, 46.6 s against 11 s, on an AMD EPYC 9V74), 3.8 times (a `Map` key, 17.3 s
+/// against 4.5 s, on the same) and 3.4 times (a string to a number on an Intel Xeon
+/// 6973P-C); the least of several runs can only be lower. 25 times is nearly six times
+/// the worst of them, so only an operation that became far slower trips it.
+const BACKSTOP: f64 = 25.0;
+
+/// One family measured: its cost per operation at each size, and one poll interval
+/// (10,000 iterations) of the larger, in seconds.
+struct Measured {
+    growth: f64,
+    interval: f64,
+}
+
+/// Measures `family`, with the larger size's operation repeated `slowed` times (1 for
+/// the real measure; the self-check slows it).
+fn measure(family: &Family, slowed: usize) -> Measured {
+    let (small_n, large_n) = family.iterations;
+    let small_body = family.small.body(family.operation);
+    let large_body = family.large.body(family.operation).repeat(slowed);
+    let looped = |body: &str, n: u32| format!("for (let i = 0; i < {n}; i++) {{ {body} }}");
+    let (small_setup, large_setup) = (family.small.setup(), family.large.setup());
+    // Each size also runs with no iteration, the same source otherwise, so neither the
+    // setup nor compiling is counted.
+    let times = least_times(&[
+        program(&small_setup, &looped(&small_body, 0)),
+        program(&small_setup, &looped(&small_body, small_n)),
+        program(&large_setup, &looped(&large_body, 0)),
+        program(&large_setup, &looped(&large_body, large_n)),
+    ]);
+    for (_, run) in &times {
+        assert!(run.error.is_none(), "{}: {:?}", family.name, run.error);
+    }
+    let small = ((times[1].0 - times[0].0) / f64::from(small_n)).max(1e-9);
+    let large = ((times[3].0 - times[2].0) / f64::from(large_n)).max(1e-9);
+    Measured {
+        growth: large / small,
+        interval: large * POLL_INTERVAL,
+    }
+}
+
+/// Why `measured` fails the guard for `family`, if it does.
+fn verdict(family: &Family, measured: &Measured) -> Option<String> {
+    if measured.growth > family.ratio * GROWTH_SLACK {
+        return Some(format!(
+            "cost grew {:.1} times for {} times the operand (limit {})",
+            measured.growth,
+            family.ratio,
+            family.ratio * GROWTH_SLACK
         ));
     }
+    if measured.interval > family.stated * BACKSTOP {
+        return Some(format!(
+            "{:.1} s a poll interval, past {} times the stated {} s",
+            measured.interval, BACKSTOP, family.stated
+        ));
+    }
+    None
+}
+
+/// Each operation the meter does not count grows no faster than its operand, measured
+/// as a ratio within this process, and stays under a wide backstop. One poll interval of
+/// each, at the size `docs/programs.md` states, is printed as a report. None of these is
+/// bounded by the meter, only by the worker's wall-clock kill. (`BigInt` is not part of
+/// the language, so it has no row.)
+///
+/// The guard checks itself first: the same measure with the larger size's operation
+/// repeated 16 times (as if its cost had become quadratic) must fail it.
+#[test]
+#[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
+fn each_uncounted_operation_grows_no_faster_than_its_operand() {
+    let probe = &FAMILIES[0];
+    let slowed = measure(probe, 16);
+    assert!(
+        verdict(probe, &slowed).is_some(),
+        "the guard passed a slowed operation: growth {:.1}, limit {}",
+        slowed.growth,
+        probe.ratio * GROWTH_SLACK
+    );
+    let mut report = Vec::new();
+    let mut failed = Vec::new();
+    for family in FAMILIES {
+        let measured = measure(family, 1);
+        report.push(format!(
+            "{}: {:.2} s a poll interval (stated {} s), cost x{:.1} for x{} the operand",
+            family.name, measured.interval, family.stated, measured.growth, family.ratio
+        ));
+        if let Some(why) = verdict(family, &measured) {
+            failed.push(format!("{}: {why}", family.name));
+        }
+    }
     eprintln!("{report:#?}");
-    assert!(!over, "{report:#?}");
+    assert!(failed.is_empty(), "{failed:#?}\n{report:#?}");
 }
