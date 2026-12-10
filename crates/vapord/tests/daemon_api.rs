@@ -4431,7 +4431,7 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     assert_eq!(status, 200, "{body}");
     let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
     assert_eq!(again.task.id, resumed.id);
-    let (status, _) = http_request(
+    let (status, body) = http_request(
         addr,
         "POST",
         &format!("/v1/tasks/{}/resume", plain.id),
@@ -4439,6 +4439,11 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     )
     .await;
     assert_eq!(status, 409);
+    // The refusal names the way to open that conversation anyway.
+    assert!(
+        body.contains("vapor claude --resume <conversation-id>"),
+        "{body}"
+    );
     let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/resume", None).await;
     assert_eq!(status, 404);
     assert_eq!(

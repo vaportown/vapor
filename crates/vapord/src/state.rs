@@ -2750,7 +2750,8 @@ impl DaemonState {
         else {
             return Err(DispatchError::BadRequest(
                 "only a Claude session lost to a crash or reboot, whose conversation Vapor \
-                 recorded, can be resumed"
+                 recorded, can be resumed here; open any other Claude conversation with \
+                 `vapor claude --resume <conversation-id>` from its folder"
                     .into(),
             ));
         };
