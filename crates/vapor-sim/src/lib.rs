@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Deterministic Simulation Testing (DST) engine for Vapor.
 //!
 //! Inspired by TigerBeetle and FoundationDB, `vapor-sim` drives `vapor-core`'s

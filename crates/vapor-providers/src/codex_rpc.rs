@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Native Codex `app-server` stdio JSON-RPC usage prober and idempotent earned-reset claimer.
 
 use serde::{Deserialize, Serialize};

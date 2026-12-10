@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The device group's chain of signed versions: the record types, their canonical bytes,
 //! and the checks a device makes on one version given its parent.
 //!

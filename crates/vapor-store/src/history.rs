@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Read-only keyset paging over durable session history, independent of live pool retention.
 use super::{SqlVal, SqliteConn, VaporStore, get_task_locked};
 use serde::Serialize;

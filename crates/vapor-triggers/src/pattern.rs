@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! JSON patterns over an event's `data`, in the form AWS EventBridge uses: a pattern
 //! is data, every pattern is checked before it is stored, and matching always ends.
 //!

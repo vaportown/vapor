@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Read the host's routing policy and preview eligible models without acquiring a lease.
 use crate::DaemonState;
 use axum::{

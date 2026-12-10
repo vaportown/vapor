@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Claude Code screens, recognised by where their rows sit.
 //!
 //! A terminal can show any sentence: an agent quotes a dialog, a transcript scrolls past, a

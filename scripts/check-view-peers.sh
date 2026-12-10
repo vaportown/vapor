@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Run the remote view's WebRTC peer and TURN input tests (crate vapor-view-peers) off
 # Apple platforms, with the test-only pure-Rust crypto provider, and hold their time
 # to the budget marked `"runner": "linux-peers"`. The timed workspace run excludes the

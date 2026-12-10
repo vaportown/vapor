@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The switch read end to end: a version another writer wrote, which the files do not
 //! hold, is what placement, the model route, and the preview read.
 

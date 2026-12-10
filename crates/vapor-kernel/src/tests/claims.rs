@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The claim number in effect keys and step identity, and child generations that are
 //! never reset.
 

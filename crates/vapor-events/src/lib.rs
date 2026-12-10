@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Vapor's event log, without I/O: the envelope, the type registry, the mapping from
 //! today's `PoolEvent` broadcasts, and the rules for appending, paging by cursor,
 //! retention, and reconciliation at start. `vapor-store` keeps the rows and `vapord`

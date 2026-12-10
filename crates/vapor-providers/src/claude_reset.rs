@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Built-in Claude weekly reset verifier and claimer driven via `vapor-browser`.
 //!
 //! Talks to the local `vapor-browser` HTTP daemon (`VAPOR_BROWSER_URL`, default

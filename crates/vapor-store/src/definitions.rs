@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Definitions in `vapor.db`: content-addressed documents, each owner's append-only
 //! version history, and each owner's newest version.
 //!

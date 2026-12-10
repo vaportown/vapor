@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The wrapper's lifecycle reports to a daemon on this machine.
 //!
 //! A newer daemon takes them on `POST /v2/events/reports`, which it lists in

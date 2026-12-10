@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Files and folders only the person running Vapor can read.
 //!
 //! On Unix a private folder is created with mode 0700 and a private file with mode 0600.

@@ -160,6 +160,7 @@ This table describes the main branch. Every command in it is in Vapor 0.7.10, th
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
+| `vapor guide` | Print the reference for an agent working in a Vapor session. Every session Vapor starts gets a short primer that points its agent here; switch the primer off with `--no-primer` or `VAPOR_PRIMER=0`. See [agents](docs/agents.md). |
 | `vapor land` · `vapor land --list` · `vapor land --cancel` | Hand a pushed pull request to `vapord` from inside a session and end the turn. The daemon watches the checks, types one line into the session when a check fails or the pull request merges, and queues the squash merge when the required checks pass. `--cancel` recalls a merge the landing queued. See [landing](docs/landing.md). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
 | `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
@@ -268,7 +269,7 @@ export VAPOR_DAEMON_URL=http://127.0.0.1:17845
 vapor pool status
 ```
 
-`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. It syncs session prompts, project names, harness labels, and usage percentages while keeping terminal output and provider credentials local.
+`vapord` refuses non-loopback listeners unless `--auth-token` (or `VAPOR_AUTH_TOKEN`) is set. To link several Macs and Linux hosts without SSH tunnels, [Cloud Relay](https://vapor.town/docs/cloud-relay) (Vapor Pro) pairs each host outbound to `vapor.town`. While a host is connected, it sends its session list (prompts, folders, and titles included), project names, harness labels, and usage percentages through `vapor.town` to your signed-in devices, and keeps terminal output and provider credentials local. Account sync (`vapord --sync`) stores session records on `vapor.town` for your other devices with the prompt, folder, automatic title, project, headline, terminal session names, and attention message sent empty. These fields are left out, not encrypted: nothing is sealed for other devices yet. Another device shows such a session as "Session on another computer", without "Copy prompt", the folder line, text to dispatch it again, a project group, or a match when you search its prompt, and its generated icon differs; the computer that ran the session keeps every field. Session facets travel as they are: a landed pull request's facet names its repository.
 
 ## Telemetry
 

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Claude Code provider adapter (`claude` CLI + `CLAUDE_CONFIG_DIR` isolation).
 
 use crate::stage::{

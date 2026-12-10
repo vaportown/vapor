@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The one merge function for a synced row, pinned by the shared table in
 //! `crates/vapor-proto/fixtures/sync-merge-v1.json`.
 //!

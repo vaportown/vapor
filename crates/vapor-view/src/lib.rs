@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The transport of a remote browser view, without I/O.
 //!
 //! A remote view shows one browser tab on another device and carries the person's

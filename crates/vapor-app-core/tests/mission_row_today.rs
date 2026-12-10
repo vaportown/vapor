@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A session-shaped row shows what today's session list shows for the same record: the
 //! row function in `vapor-core` against `SessionBucket::classify`, for every pair of
 //! task state and attention kind, with and without a pull request landing.

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Stage the exact public upstream trail binary for one target from the reviewed release pin.
 set -eu
 dest=${1:?directory for the Vapor executables}

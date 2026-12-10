@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Opt-in account-scoped SQLite replication. Every HTTP exchange is bounded and
 //! the outbox is acknowledged only after the relay confirms the batch committed.
 use axum::body::Bytes;

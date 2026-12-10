@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A late price takes effect at the original settlement. Replay only financial
 //! events and never recreate dispatch decisions. Journaling starts at an unknown
 //! settlement and ends when all the Mission's outstanding prices are known.

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The global definition: its document seeded from today's files, its canonical bytes,
 //! the patch between two versions, and what placement and the model route read from its
 //! resolved settings.

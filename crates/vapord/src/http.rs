@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! HTTP/1.1 and WebSocket API for `vapord` over TCP or Unix domain sockets.
 
 use std::future::Future;

@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Check the symbol versions required by each shipped x86-64 GNU executable."""
 import os
 from pathlib import Path

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Compile plain TypeScript plug-ins to JavaScript once per registration.
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;

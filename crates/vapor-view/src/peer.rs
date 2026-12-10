@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The WebRTC peer of a view, on `str0m`.
 //!
 //! The viewer makes the offer: one receive-only video section and one data channel.

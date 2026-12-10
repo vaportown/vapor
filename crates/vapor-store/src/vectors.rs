@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The feature-hashed `256d int8` and `256-bit` vectors that `_vapor_vec_index` stores
 //! for a document until the local embedding service replaces them.
 

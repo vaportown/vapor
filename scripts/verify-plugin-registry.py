@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Sign a new official package revision or verify the Git-backed registry without private keys."""
 import argparse
 import base64

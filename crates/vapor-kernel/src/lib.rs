@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The mission actor without I/O.
 //!
 //! A mission is a supervised actor: a state record with a revision, one ordered

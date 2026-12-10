@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Changing shares updates every affected allowance at the same instant.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};

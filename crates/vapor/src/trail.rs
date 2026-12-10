@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Invoke the locally installed Trail or ask the daemon for a read-only route forecast.
 use crate::VaporClient;
 use std::time::Duration;
@@ -670,13 +673,15 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     {
         return false;
     }
-    // A queued prompt follows "--". It can contain arbitrary prose.
-    let mut args = spec.argv.iter().take_while(|s| *s != "--");
-    if vapor_providers::mission_routing::metered_options(kind, args.clone().map(String::as_str)) {
+    // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
+    // same in every launch, so it does not change what the launch is billed as.
+    let options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    let mut args = options.iter().copied();
+    if vapor_providers::mission_routing::metered_options(kind, args.clone()) {
         return true;
     }
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg {
             "--model" | "-m" if args.next().is_some() => {}
             _ => return false,
         }
@@ -881,5 +886,51 @@ mod tests {
         assert!(!codex_subscription_rollout(&path, "another-id"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The primer does not change what a launch is billed as, for the launch shapes
+    /// Vapor's routing chooses.
+    #[test]
+    fn the_primer_leaves_metering_as_it_was() {
+        let launches: [(ProviderKind, &str, &[&str]); 4] = [
+            (ProviderKind::Claude, "claude", &["--model", "m"]),
+            (
+                ProviderKind::Claude,
+                "claude",
+                &["--model", "m", "--effort", "high"],
+            ),
+            (
+                ProviderKind::Codex,
+                "codex",
+                &["--model", "m", "-c", "model_reasoning_effort=\"high\""],
+            ),
+            (
+                ProviderKind::Codex,
+                "codex",
+                &["--model", "m", "--", "-c not an option"],
+            ),
+        ];
+        let home = std::env::temp_dir();
+        for (kind, program, argv) in launches {
+            let plain = vapor_core::SpawnSpec {
+                program: program.into(),
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                env: vec![("CODEX_HOME".into(), "/nonexistent-vapor-test".into())],
+                cwd: "/".into(),
+                initial_prompt_via_queue: true,
+            };
+            let mut primed = plain.clone();
+            vapor_providers::primer::apply(kind, &mut primed, Some(&home));
+            assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
+            assert_eq!(
+                local_subscription(&primed, kind),
+                local_subscription(&plain, kind),
+                "{argv:?}"
+            );
+            assert_eq!(
+                vapor_providers::primer::launch_options(kind, &primed.argv),
+                vapor_providers::primer::launch_options(kind, &plain.argv)
+            );
+        }
     }
 }

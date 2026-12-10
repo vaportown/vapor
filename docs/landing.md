@@ -70,7 +70,7 @@ If `vapor land` fails, fall back to `gh pr checks <number> --watch`.
 
 ### For agents
 
-Copy this paragraph into a repository's `AGENTS.md`:
+Every session Vapor starts learns `vapor land` from the [primer](agents.md), which tells it to run `vapor land --no-merge` unless you want the pull request merged. A repository whose pull requests should merge once their checks pass can say so in its `AGENTS.md`. Copy this paragraph:
 
 > After pushing a pull request from a Vapor session, run `vapor land` and end your turn instead of watching the checks. Vapor messages this session if a check fails, with the path of a file holding the end of the failed log, and when the pull request merges. Fix a reported failure and push to the same branch; do not run `vapor land` again or merge the pull request yourself. If `vapor land` fails, fall back to `gh pr checks --watch`.
 

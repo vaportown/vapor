@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Scoped settings: which value applies to a session, and which scope set it.
 //!
 //! A setting may be written at four scopes: global, project, mission, and session. The

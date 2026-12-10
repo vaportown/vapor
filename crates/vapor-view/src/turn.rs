@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The TURN client, over UDP, TCP, or TLS to the server, without I/O.
 //!
 //! [`Relay`] wraps `turn-client-proto`'s UDP and TCP clients. For TLS it runs the

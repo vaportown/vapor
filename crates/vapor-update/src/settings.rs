@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Who may update, and how: the environment opt-outs and the `[update]` table of
 //! `~/.config/vapor/config.toml`.
 //!

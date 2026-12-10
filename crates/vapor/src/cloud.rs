@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Vapor Cloud device-flow login, logout, and status commands.
 //!
 //! Credentials are persisted with `0600` permissions at `~/.config/vapor/cloud.json`.

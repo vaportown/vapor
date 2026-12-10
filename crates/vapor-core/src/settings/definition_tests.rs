@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The global definition: canonical bytes, the patch between versions, the seeding and
 //! its refusals, and the proof that placement and the model route read the same
 //! settings from the seeded definition as from today's files.

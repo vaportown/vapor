@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The kernel's tables as values: the reference semantics of `mission_actors`,
 //! `mission_mailbox`, `mission_children`, `mission_steps`, `mission_effects`,
 //! `mission_once`, `decisions`, and `mission_timers`. Every transaction in this crate

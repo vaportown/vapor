@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The transport ladder as a pure state machine.
 //!
 //! A view prefers a direct path between the devices. When it cannot have one, it

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 pub mod activity;
 pub mod approval;
 #[allow(clippy::large_enum_variant)]
