@@ -1,0 +1,50 @@
+[
+  {
+    "id": "guide.1", "turn": 1, "previous_chapter": "", "current_chapter": "",
+    "request": "Check why the first exercise fails.",
+    "response": "The guide names a preset that is missing from the download. I am tracing where packaging dropped it.",
+    "expected": {"starts_chapter": true, "outcome": "partial", "asks": []}
+  },
+  {
+    "id": "guide.2", "turn": 2, "previous_chapter": "", "current_chapter": "The guide points to a missing preset. Packaging is under investigation.",
+    "request": "Continue the guide repair on the other subscription.",
+    "response": "The preset is back in the download. I ran the first exercise on a clean checkout and it passed.",
+    "expected": {"starts_chapter": false, "outcome": "done", "asks": []}
+  },
+  {
+    "id": "guide.3", "turn": 3, "previous_chapter": "", "current_chapter": "Restored the missing preset and verified the first exercise.",
+    "request": "Draft the announcement for this release.",
+    "response": "The announcement draft is ready. Which audience should I address first, musicians or developers?",
+    "expected": {"starts_chapter": true, "outcome": "asked", "asks": ["Which audience should I address first, musicians or developers?"]}
+  },
+  {
+    "id": "guide.4", "turn": 4, "previous_chapter": "Restored the missing preset and verified the first exercise.", "current_chapter": "Drafted the release announcement and asked which audience to address.",
+    "request": "Musicians first. Finish the draft.",
+    "response": "The opening paragraph now speaks to musicians. The announcement is ready to publish when your release goes out.",
+    "expected": {"starts_chapter": false, "outcome": "done", "asks": []}
+  },
+  {
+    "id": "review.1", "turn": 1, "previous_chapter": "", "current_chapter": "",
+    "request": "Review the authentication change.",
+    "response": "The timeout tests pass. I found a cancellation bug in the refresh path and recorded it in the review.",
+    "expected": {"starts_chapter": true, "outcome": "done", "asks": []}
+  },
+  {
+    "id": "review.2", "turn": 2, "previous_chapter": "", "current_chapter": "Reviewed authentication and found a refresh cancellation bug.",
+    "request": "Repair the cancellation issue you found.",
+    "response": "I have a failing regression and the repair builds. The test runner is temporarily offline. Vapor has queued the retry.",
+    "expected": {"starts_chapter": false, "outcome": "partial", "asks": []}
+  },
+  {
+    "id": "review.3", "turn": 3, "previous_chapter": "", "current_chapter": "The cancellation repair builds and its test is queued.",
+    "request": "What is a circuit breaker in this context?",
+    "response": "A circuit breaker pauses calls after repeated failures and tries a later probe. Here it would protect the refresh service.",
+    "expected": {"starts_chapter": true, "outcome": "answered", "asks": []}
+  },
+  {
+    "id": "review.4", "turn": 4, "previous_chapter": "The cancellation repair builds and its test is queued.", "current_chapter": "Explained what a circuit breaker would do for refresh calls.",
+    "request": "Please write an example policy for our team.",
+    "response": "I can draft the policy once you choose its target. Should it apply to development or production?",
+    "expected": {"starts_chapter": true, "outcome": "asked", "asks": ["Should it apply to development or production?"]}
+  }
+]

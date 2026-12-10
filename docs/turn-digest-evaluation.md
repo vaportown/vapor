@@ -1,0 +1,26 @@
+# Evaluate turn and chapter decisions
+
+Run the eight synthetic turns as an acceptance check for a proposed turn helper. Two conversations cover a provider handoff, an automatic retry, an explicit decision, its resolution, and a change of objective. Each request supplies the current turn and the earlier chapter summaries a reader could have seen by then. It sends no model request and reads no personal trails.
+
+```sh
+python3 scripts/eval-turn-digests.py requests
+python3 scripts/eval-turn-digests.py score < responses.json
+```
+
+Give the requests to the candidate under evaluation. Store its responses in a JSON object keyed by the supplied case IDs. An output has the following shape.
+
+```json
+{
+  "starts_chapter": false,
+  "turn_summary": "The guide check passed after the preset was restored.",
+  "chapter_summary": "Traced the guide failure to a missing preset, restored it, and verified the first exercise.",
+  "outcome": "done",
+  "asks": []
+}
+```
+
+The command checks summary lengths, turn outcomes, chapter openings and outstanding asks. Each ask must quote the turn's response. It reports missed asks and false asks separately. The first turn always opens a chapter and its compulsory boundary contributes nothing to the accuracy denominator. A mismatch exits with status 1. An invalid or incomplete response set exits with status 2. The test fixture used to verify the scorer contains hand-authored answers.
+
+Passing these cases establishes behavior on this corpus. The scorer checks summary shape, not whether the prose faithfully captures meaning. Each case supplies an annotated predecessor summary. A separate sequential evaluation should feed back the helper's own previous output to measure error accumulation. For an evaluation on personal work, keep labels on the person's host, sample across task kinds, include quiet turns, and compare a judge with independent outcomes such as test results where available. Report sample counts, judge Fuel and disagreements.
+
+See the [one-call turn and chapter contract](https://github.com/vaportown/vapor-spec/blob/8382eb37c8714f8ddce81dca676335f463e9344e/behaviour/turns-and-summaries.md).
