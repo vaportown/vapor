@@ -154,6 +154,12 @@ pub(crate) struct ExitSignals {
     ids: Vec<signal_hook::SigId>,
 }
 
+fn terminal_exit_signals() -> impl Iterator<Item = i32> {
+    vapor_os::process::terminal_hangup_signal()
+        .into_iter()
+        .chain([signal_hook::consts::SIGTERM])
+}
+
 /// Whether the signals' default action (ending the process) runs, which is the case
 /// whenever no terminal interface is watching. signal-hook keeps its handler installed once
 /// registered, so the default comes back through this flag rather than through `SIG_DFL`.
@@ -162,7 +168,7 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::OnceLock::new();
     ARMED.get_or_init(|| {
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+        for signal in terminal_exit_signals() {
             let _ = signal_hook::flag::register_conditional_default(signal, armed.clone());
         }
         armed
@@ -171,11 +177,10 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
 
 impl ExitSignals {
     pub(crate) fn watch() -> io::Result<Self> {
-        use signal_hook::consts::{SIGHUP, SIGTERM};
         default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
         let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut ids = Vec::new();
-        for signal in [SIGHUP, SIGTERM] {
+        for signal in terminal_exit_signals() {
             ids.push(signal_hook::flag::register_usize(
                 signal,
                 received.clone(),

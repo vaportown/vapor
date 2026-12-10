@@ -4577,6 +4577,7 @@ dependencies = [
  "tiny-skia",
  "vapor-app-core",
  "vapor-core",
+ "vapor-os",
  "vapor-proto",
 ]
 

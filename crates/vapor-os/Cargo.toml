@@ -23,8 +23,9 @@ sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 # Apple supports macOS 14 and iOS 17, whose platform SQLite lacks APIs used
-# by the current binding. Android NDK apps likewise need an app-owned SQLite.
-[target.'cfg(any(target_env = "musl", target_vendor = "apple", target_os = "android"))'.dependencies]
+# by the current binding. Android NDK and native Windows builds use the bundled
+# SQLite so their callers do not need to provide a separate native library.
+[target.'cfg(any(target_env = "musl", target_vendor = "apple", target_os = "android", windows))'.dependencies]
 rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
