@@ -22,6 +22,8 @@ echo '{"q":"restore damaged data","hybrid":true}' | vapor history prompts --quer
 
 The query uses vectors when every passage matching its filters has an embedding from the same verified model generation. The generation identifies the revision, tokenizer, inference library, input formats, dimensions and quantization. A changed source, a larger-than-supported corpus, unavailable inference, or incomplete coverage falls back to lexical results. Search waits for explicit local backfill when a model changes. The host stores the vectors in the private history index and removes them with their source.
 
+This release stores one embedding generation per passage. Before publishing a replacement model generation, verify that the previous qualified index remains queryable throughout re-embedding and that the host switches only after the replacement has full coverage. This requires retaining both generations during the transition.
+
 ## Import native prompts
 
 Use the version of `vapor` that serves the local History API and the platform binary from the immutable Trail 0.5.0 release. Match that binary to its published SHA-256 digest. The helper needs Python 3.11 or later. Set the following shell variables to the local binaries, published digest and an explicit time window.
