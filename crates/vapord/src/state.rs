@@ -354,6 +354,8 @@ struct RuntimeNotes {
         Vec<vapor_providers::native_codex_display::ManagedCodexDisplay>,
     )>,
     native_login: RwLock<crate::agy_login::LoginCache>,
+    /// Each local Claude harness's sign-in expiry, and its renewals.
+    claude_logins: crate::claude_login::LoginNotes,
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
@@ -414,6 +416,7 @@ impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
             native_login: RwLock::default(),
+            claude_logins: crate::claude_login::LoginNotes::default(),
             native_codex_displays: RwLock::default(),
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -950,6 +953,11 @@ impl DaemonState {
     /// The wrapper and session tokens this daemon issued.
     pub(crate) fn tokens(&self) -> &crate::tokens::TokenNotes {
         &self.inner.runtime.tokens
+    }
+
+    /// Each local Claude harness's sign-in expiry, and its renewals.
+    pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
+        &self.inner.runtime.claude_logins
     }
 
     /// What the notification records remember of each session's reported need.
@@ -2742,7 +2750,8 @@ impl DaemonState {
         else {
             return Err(DispatchError::BadRequest(
                 "only a Claude session lost to a crash or reboot, whose conversation Vapor \
-                 recorded, can be resumed"
+                 recorded, can be resumed here; open any other Claude conversation with \
+                 `vapor claude --resume <conversation-id>` from its folder"
                     .into(),
             ));
         };
@@ -3133,6 +3142,7 @@ impl DaemonState {
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-native-login");
             account.facets.remove("vapor-managed-display");
+            self.claude_logins().present(account);
         }
         if let Some(idx) = crate::agy_login::native_index(&snapshot.accounts, self.host_id())
             && let Some(cached) = self
@@ -3392,6 +3402,7 @@ impl DaemonState {
         };
 
         crate::probe::invalidate_claude_reset_cache(&account_id.0);
+        self.forget_claude_login(account_id);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         crate::events_v2::record_harness_removed(self, account_id);
         let snapshot = self.snapshot().await;
@@ -3473,6 +3484,10 @@ impl DaemonState {
 
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
         self.inner.ledger.read().await.get_account(id).cloned()
+    }
+
+    pub(crate) async fn accounts(&self) -> Vec<AccountRecord> {
+        self.inner.ledger.read().await.accounts().cloned().collect()
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
@@ -3596,7 +3611,7 @@ impl DaemonState {
             .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
             .collect();
         let trail = crate::trail::executable();
-        let (updated, (), ()) = tokio::join!(
+        let ((updated, logins), (), ()) = tokio::join!(
             crate::probe::probe_observations(
                 &accounts,
                 home_dir,
@@ -3768,6 +3783,7 @@ impl DaemonState {
             });
         }
         self.auto_claim_resets(&native_codex, codex_bin).await;
+        self.note_claude_logins(logins).await;
         Ok(self.snapshot().await)
     }
 

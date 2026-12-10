@@ -89,6 +89,9 @@ enum Command {
     PoolClaimReset {
         account_id: String,
     },
+    PoolRenew {
+        account_id: String,
+    },
     DaemonInstall(InstallOptions),
     DaemonStart,
     DaemonRestart {
@@ -349,7 +352,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
+            "missing `harness` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset, renew)"
                 .to_string(),
         );
     };
@@ -422,19 +425,23 @@ where
                 .ok_or_else(|| "missing `<harness-id>` for `vapor harness rm`".to_string())?;
             Ok(Command::PoolRm { account_id, force })
         }
-        "claim-reset" => {
+        "claim-reset" | "renew" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<harness-id>` for `vapor harness claim-reset`".to_string());
+                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
             }
             if let Some(extra) = iter.next() {
                 return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness claim-reset`"
+                    "unexpected argument `{extra}` for `vapor harness {sub}`"
                 ));
             }
-            Ok(Command::PoolClaimReset { account_id })
+            Ok(if sub == "renew" {
+                Command::PoolRenew { account_id }
+            } else {
+                Command::PoolClaimReset { account_id }
+            })
         }
         "add" => {
             let mut id: Option<String> = None;
@@ -485,7 +492,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset, renew)"
         )),
     }
 }
@@ -1035,6 +1042,12 @@ USAGE:
   vapor harness qualify <managed-codex-id>
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
+  vapor harness renew <harness-id>
+      Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
+      opens the authorize page in the harness's Vapor Browser profile, and clicks
+      Authorize when the page shows the harness's own email. Vapor does this on its
+      own within 3 days of expiry, and opens a notification when it cannot. More:
+      https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart [--force] | stop | uninstall | status
       macOS LaunchAgent, or a systemd user service on Linux. restart refuses while
@@ -1377,8 +1390,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{}", harness_table_header());
             for acc in &snap.accounts {
                 let state = format_readiness(&acc.readiness);
+                let note = sign_in_note(acc, snap.generated_at_secs)
+                    .map(|note| format!("  ({note})"))
+                    .unwrap_or_default();
                 println!(
-                    "{:<24} {:<12} {:<20} {:<10} {:<8} {}",
+                    "{:<24} {:<12} {:<20} {:<10} {:<8} {}{note}",
                     acc.id.0,
                     acc.provider.as_str(),
                     acc.label,
@@ -1588,8 +1604,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             );
             println!("Active leases:  {}", snap.leases.len());
             for account in &snap.accounts {
+                let note = sign_in_note(account, snap.generated_at_secs)
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
                 println!(
-                    "  {} · {}",
+                    "  {} · {}{note}",
                     account.label,
                     vapor_tui::ui::account_runway(account)
                 );
@@ -1613,6 +1632,30 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 println!("Claim URL: {url}");
             }
             Ok(0)
+        }
+        Command::PoolRenew { account_id } => {
+            let client = VaporClient::from_env()?;
+            println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
+            let resp = client.renew_sign_in(&AccountId(account_id)).await?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let expires = resp
+                .expires_at_secs
+                .map(|at| vapor_providers::claude_login::remaining(at, now));
+            if resp.renewed {
+                match expires {
+                    Some(left) => println!(
+                        "Renewed `{}`. Sign-in expires in {left}.",
+                        resp.account_id.0
+                    ),
+                    None => println!("Renewed `{}`.", resp.account_id.0),
+                }
+                return Ok(0);
+            }
+            Err(resp
+                .reason
+                .unwrap_or_else(|| "The sign-in was not renewed.".into()))
         }
         Command::Search { query, project } => {
             let response = VaporClient::from_env()?
@@ -2304,6 +2347,19 @@ fn format_readiness(readiness: &AccountReadiness) -> &'static str {
     }
 }
 
+/// "sign-in expires in 2d" for a Claude harness whose sign-in expires within 7 days.
+fn sign_in_note(account: &AccountRecord, now: u64) -> Option<String> {
+    use vapor_providers::claude_login::{SHOW_WITHIN_SECS, remaining};
+    let at = account.facets.get("vapor-claude-login")?["expires_at_secs"].as_u64()?;
+    if at > now.saturating_add(SHOW_WITHIN_SECS) {
+        return None;
+    }
+    Some(match remaining(at, now).as_str() {
+        "expired" => "sign-in expired".into(),
+        left => format!("sign-in expires in {left}"),
+    })
+}
+
 fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
     match status {
         ClaimResetStatus::Restored => "restored",
@@ -2946,6 +3002,18 @@ mod tests {
         assert!(parse_args(vec_s(&["pool"])).is_err());
         assert!(parse_args(vec_s(&["pool", "add", "--id", "only-id"])).is_err());
         assert!(parse_args(vec_s(&["pool", "claim-reset"])).is_err());
+        assert_eq!(
+            parse_args(vec_s(&["harness", "renew", "claude:work"])).unwrap(),
+            Command::PoolRenew {
+                account_id: "claude:work".to_string(),
+            }
+        );
+        assert!(parse_args(vec_s(&["harness", "renew"])).is_err());
+        assert!(parse_args(vec_s(&["harness", "renew", "claude:work", "extra"])).is_err());
+        assert_eq!(
+            parse_args(vec_s(&["harness", "renew", "--help"])).unwrap(),
+            Command::Help
+        );
         assert!(parse_args(vec_s(&["pool", "hold"])).is_err());
         assert!(parse_args(vec_s(&["pool", "unhold"])).is_err());
         assert!(parse_args(vec_s(&["pool", "rm"])).is_err());
@@ -3409,6 +3477,42 @@ mod tests {
         ] {
             assert!(help.contains(current), "help lacks `{current}`");
         }
+    }
+
+    #[test]
+    fn a_sign_in_note_shows_only_inside_a_week() {
+        let mut row = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:work".into()),
+            label: "Work".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert_eq!(sign_in_note(&row, 1_000), None);
+        let mut at = |secs: u64| {
+            row.facets.insert(
+                "vapor-claude-login".into(),
+                serde_json::json!({"expires_at_secs": secs, "observed_at_secs": 900}),
+            );
+            sign_in_note(&row, 1_000)
+        };
+        assert_eq!(
+            at(1_000 + 2 * 86_400 + 60).as_deref(),
+            Some("sign-in expires in 2d")
+        );
+        assert_eq!(
+            at(1_000 + 3 * 3_600).as_deref(),
+            Some("sign-in expires in 3h")
+        );
+        assert_eq!(at(500).as_deref(), Some("sign-in expired"));
+        assert_eq!(at(1_000 + 8 * 86_400), None);
     }
 
     /// `tests/golden/help.txt` holds the root help with the version left as `{VERSION}`.
