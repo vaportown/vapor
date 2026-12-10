@@ -233,32 +233,46 @@ fn tcp_relay_pair(seed: u64) -> Pair {
     pair
 }
 
-#[test]
-fn the_first_climb_moves_video_from_the_tcp_relay_to_udp() {
-    for seed in (41..=48).chain([122, 239, 275, 373]) {
-        let mut pair = tcp_relay_pair(seed);
-        // The first attempt is scheduled after 8–12 seconds. Stream across it at 30 fps.
-        pair.run_until(Duration::from_secs(6), |_| false);
-        let sent = pair.schedule_frames(seed, 510, 30, 40..41);
-        let climbed = pair.run_until(Duration::from_secs(16), |p| p.rungs.last() == Some(&UDP));
-        assert!(climbed, "seed {seed}: {:?}", pair.rungs);
-        assert_eq!(pair.offers, 2, "seed {seed}: required another restart");
-        assert_eq!(pair.rungs, [TCP, UDP]);
-        let before = pair.frames.len();
-        assert!(before > 0, "seed {seed}: no frames arrived over TCP");
-        assert!(pair.run_until(Duration::from_secs(1), |p| p.frames.len() >= before + 8));
-        // A restart can drop a frame. Every delivered frame is intact and in order.
-        let (frames, remainder) = sent.as_chunks::<45>();
-        assert!(remainder.is_empty());
-        let mut expected = frames.iter();
-        for (_, frame) in &pair.frames {
-            assert!(
-                expected.any(|bytes| bytes.as_slice() == frame.as_slice()),
-                "seed {seed}"
-            );
-        }
+fn first_video_climb(seed: u64) {
+    let mut pair = tcp_relay_pair(seed);
+    // The first attempt is scheduled after 8–12 seconds. Stream across it at 30 fps.
+    pair.run_until(Duration::from_secs(6), |_| false);
+    let sent = pair.schedule_frames(seed, 510, 30, 40..41);
+    let climbed = pair.run_until(Duration::from_secs(16), |p| p.rungs.last() == Some(&UDP));
+    assert!(climbed, "seed {seed}: {:?}", pair.rungs);
+    assert_eq!(pair.offers, 2, "seed {seed}: required another restart");
+    assert_eq!(pair.rungs, [TCP, UDP]);
+    let before = pair.frames.len();
+    assert!(before > 0, "seed {seed}: no frames arrived over TCP");
+    assert!(pair.run_until(Duration::from_secs(1), |p| p.frames.len() >= before + 8));
+    // A restart can drop a frame. Every delivered frame is intact and in order.
+    let (frames, remainder) = sent.as_chunks::<45>();
+    assert!(remainder.is_empty());
+    let mut expected = frames.iter();
+    for (_, frame) in &pair.frames {
+        assert!(
+            expected.any(|bytes| bytes.as_slice() == frame.as_slice()),
+            "seed {seed}"
+        );
     }
 }
+
+// Independent two-peer handshakes run on the normal Rust test workers.
+macro_rules! video_climbs {
+    ($($test:ident: $seed:literal),+ $(,)?) => {$(
+        #[test]
+        fn $test() { first_video_climb($seed); }
+    )+};
+}
+
+video_climbs!(
+    video_climbs_from_tcp_41: 41, video_climbs_from_tcp_42: 42,
+    video_climbs_from_tcp_43: 43, video_climbs_from_tcp_44: 44,
+    video_climbs_from_tcp_45: 45, video_climbs_from_tcp_46: 46,
+    video_climbs_from_tcp_47: 47, video_climbs_from_tcp_48: 48,
+    video_climbs_from_tcp_122: 122, video_climbs_from_tcp_239: 239,
+    video_climbs_from_tcp_275: 275, video_climbs_from_tcp_373: 373,
+);
 
 #[test]
 fn a_failed_climb_restores_video_on_the_held_tcp_allocation() {

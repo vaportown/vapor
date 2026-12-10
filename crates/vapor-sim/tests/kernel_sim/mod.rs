@@ -35,16 +35,16 @@ const OPS: usize = 300;
 
 /// The timed crash seeds: each crashes once at each crash point it passes, at the
 /// point's `nth` boundary. Between them they reach all forty crash points and every
-/// marker in `REQUIRED_MARKERS`.
+/// marker and transaction category required below.
 ///
 /// How they are chosen, so a re-pin is mechanical: run seeds `0..SEED_SEARCH` with a
-/// crash at each point's first boundary; a set of seeds qualifies when none breaks an
-/// invariant and together they reach every crash point and every required marker;
-/// of the qualifying sets of this many seeds, take the lowest (sorted, compared seed
-/// by seed). `print_seed_search` prints that set, and the lowest seed each named liar
-/// is caught on. Run it by hand after a change to the generator:
+/// crash at each point's first boundary. A qualifying set satisfies the invariants
+/// and reaches every required crash point, marker, and trace category. Take the
+/// lowest qualifying set of this many seeds (sorted, compared seed by seed). `print_seed_search` prints that set, and the lowest seed each named liar
+/// is caught on. Four seeds cannot cover the current requirements in this range.
+/// Run the search by hand after a change to the generator:
 /// `cargo test -p vapor-sim --release --test dst_suite print_seed_search -- --ignored --nocapture`.
-const CRASH_RUNS: [(u64, u32); 4] = [(11, 0), (59, 0), (365, 0), (389, 0)];
+const CRASH_RUNS: [(u64, u32); 5] = [(6, 0), (11, 0), (59, 0), (365, 0), (389, 0)];
 
 /// The seeds the crash-seed search looks at.
 const SEED_SEARCH: u64 = 1_500;
@@ -80,10 +80,9 @@ const REQUIRED_MARKERS: [&str; 25] = [
 ];
 
 /// The kinds of transaction the timed crash seeds must reach between them, read from
-/// their traces by `trace_categories`: what the seeds on main reached before a root
-/// rule's command into a mission became refused, and that refusal and its command
-/// into root after.
-const REQUIRED_CATEGORIES: [&str; 56] = [
+/// their traces by `trace_categories`. Preserve the paths reached both before and
+/// after root-rule commands were restricted to root, except the obsolete admission.
+const REQUIRED_CATEGORIES: [&str; 67] = [
     "admit command via Person into mission: New",
     "admit command via RootRule into mission: Refused",
     "admit command via RootRule into root: New",
@@ -100,17 +99,23 @@ const REQUIRED_CATEGORIES: [&str; 56] = [
     "admit mission.resumed via Person into mission: New",
     "commit Stale",
     "commit Step",
-    "decision none->open",
-    "decision open->answered",
-    "decision open->open",
-    "decision open->withdrawn",
+    "decision none->open/person",
+    "decision none->open/rules",
+    "decision open/person->answered/person by deadline",
+    "decision open/person->answered/person by person",
+    "decision open/person->withdrawn/person",
+    "decision open/rules->answered/rules by deadline",
+    "decision open/rules->answered/rules by rules",
+    "decision open/rules->open/person",
     "effect DecisionAnswer none->failed",
     "effect DecisionAnswer none->ok",
+    "effect MissionFinish none->failed",
     "effect MissionFinish none->ok",
     "effect MissionStart none->failed",
     "effect MissionStart none->ok",
     "effect SessionPrompt none->failed",
     "effect SessionPrompt none->planned",
+    "effect SessionPrompt planned->failed",
     "effect SessionPrompt planned->started",
     "effect SessionPrompt started->failed",
     "effect SessionStart none->failed",
@@ -122,11 +127,16 @@ const REQUIRED_CATEGORIES: [&str; 56] = [
     "effect SessionStop none->planned",
     "effect SessionStop planned->started",
     "effect SessionStop started->failed",
+    "effect SessionStop started->ok",
     "effect SessionStop started->unknown",
     "effect TimerSet none->ok",
     "effect failed \"cancelled\"",
+    "effect failed \"duplicate\"",
     "effect failed \"ending\"",
+    "effect failed \"moved\"",
+    "effect failed \"name_taken\"",
     "effect failed \"reference\"",
+    "effect failed {\"named\":\"ended\"}",
     "effect failed {\"named\":\"no_stage\"}",
     "effect failed {\"named\":\"not_started\"}",
     "effect failed {\"named\":\"notoffered\"}",
@@ -145,7 +155,7 @@ const REQUIRED_CATEGORIES: [&str; 56] = [
 /// Each kind of transaction a trace shows: an admission by kind, path, target, and
 /// outcome; a refusal by reason; a commit by outcome; an effect planned by command,
 /// moved from one state to another, or failed by reason; a Decision moved from one
-/// state to another.
+/// state and stage to another, with the answering stage when present.
 fn trace_categories(trace: &[String]) -> BTreeSet<String> {
     fn state(v: &Value) -> String {
         match v {
@@ -208,10 +218,21 @@ fn trace_categories(trace: &[String]) -> BTreeSet<String> {
         }
         if let Some(ds) = v["diff"]["decisions"].as_array() {
             for d in ds {
+                let position = |value: &Value| {
+                    if value.is_null() {
+                        "none".to_owned()
+                    } else {
+                        format!("{}/{}", state(&value[0]), state(&value[1]))
+                    }
+                };
+                let answered_by = d["answer"][1]
+                    .as_str()
+                    .map(|stage| format!(" by {stage}"))
+                    .unwrap_or_default();
                 out.insert(format!(
-                    "decision {}->{}",
-                    state(&d["from"]),
-                    state(&d["to"])
+                    "decision {}->{}{answered_by}",
+                    position(&d["from"]),
+                    position(&d["to"])
                 ));
             }
         }

@@ -11,6 +11,79 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+mod copy_tree;
+
+/// The outcome of copying regular files without replacing anything.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TreeCopy {
+    pub copied: usize,
+    pub kept: usize,
+    pub skipped: usize,
+}
+
+/// A copy made for a launch that may be declined. Dropping it takes back only
+/// unchanged additions. Keep it after the destination accepts the conversation.
+#[derive(Default)]
+pub struct StagedTreeCopy {
+    report: TreeCopy,
+    #[cfg(unix)]
+    created: Vec<copy_tree::Created>,
+}
+
+impl StagedTreeCopy {
+    pub fn keep(mut self) -> TreeCopy {
+        #[cfg(unix)]
+        self.created.clear();
+        self.report
+    }
+}
+
+impl Drop for StagedTreeCopy {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for entry in self.created.drain(..).rev() {
+            entry.take_back();
+        }
+    }
+}
+
+/// Copies named subtrees between profiles. The roots can be aliases supplied by the
+/// operator. Everything beneath them is opened relative to directory descriptors, so a
+/// symlink or a replaced path cannot redirect reads or writes.
+pub fn copy_subtrees(
+    source: &Path,
+    destination: &Path,
+    source_parts: &[&str],
+    destination_parts: &[&str],
+    folders: &[&str],
+    depth: usize,
+) -> io::Result<StagedTreeCopy> {
+    #[cfg(unix)]
+    {
+        copy_tree::copy_subtrees(
+            source,
+            destination,
+            source_parts,
+            destination_parts,
+            folders,
+            depth,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            source,
+            destination,
+            source_parts,
+            destination_parts,
+            folders,
+            depth,
+        );
+        Err(crate::unsupported("copying private subtrees"))
+    }
+}
+
 /// How [`open`] treats a file that is already there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Create {

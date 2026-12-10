@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
 PLUGINS = {
-    "@vapor/bonsai-namer": ("bonsai-namer.ts", ["name_task", "session.row.leading_visual"], ["session-art"], ["session-art"], ["llm.local", "image.icon"]),
+    "@vapor/bonsai-namer": ("bonsai-namer.ts", ["name_task", "session.row.leading_visual"], ["session-art"], ["session-art"], ["llm.local"]),
     "@vapor/forum": ("forum-plugin.ts", ["workspace.pages"], [], [], []),
 }
 
