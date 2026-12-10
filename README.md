@@ -234,6 +234,8 @@ set_window = "ci"
 
 See [programmable routing](docs/programmable-routing.md) for rule matchers and capability hooks.
 
+Starting `vapord` with `VAPOR_ROUTING_SCOPED=1` turns on the `routing.scoped` switch, which is off by default. With it on, placement and the mission model route read the host's global settings, which `vapord` keeps in `vapor.db` as a versioned copy of `routing.toml`, `mission-routing.json`, and `approvals.json`, and every dispatch records which settings it read. Placement and model choice match what the files give. See [scoped settings](docs/settings-scopes.md#the-routingscoped-switch).
+
 ### Hot-reloading plugins, SQLite workspace, and `.vpkg` bundles
 
 A plugin is a directory under `~/.config/vapor/plugins/` containing a `plugin.toml` manifest and an executable. `vapord` watches the plugins directory and reloads added or edited manifests within 1 to 2 seconds without a daemon restart.

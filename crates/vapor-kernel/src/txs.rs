@@ -267,7 +267,9 @@ pub fn start(
         refusal = Some(Reason::Duplicate);
         first = Some(*claimed);
     }
-    tables.touch(mission);
+    if config.on(Rule::StartRaises) {
+        tables.touch(mission);
+    }
     if let Some(reason) = refusal {
         if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
             row.state = EffectState::Failed;
@@ -370,7 +372,9 @@ pub fn settle(
             Some(EffectResult::Unknown),
         ),
     };
-    tables.touch(mission);
+    if config.on(Rule::SettleRaises) {
+        tables.touch(mission);
+    }
     if let Some(row) = tables.effects.get_mut(&(mission.clone(), key)) {
         row.state = state;
         row.reason = reason;
@@ -404,8 +408,17 @@ pub fn settle(
     }
     if state == EffectState::Unknown {
         let about = key.address(mission);
-        let ask =
+        let mut ask =
             Ask::uncertain_outcome(about.clone(), command.repeat_safe(), now.calendar, config);
+        // Asked after its mission ended, the question is the person's and a record
+        // only: nothing can be started again for an ended mission.
+        if tables
+            .missions
+            .get(mission)
+            .is_none_or(|r| r.status == Status::Ended)
+        {
+            ask.choices.retain(|c| c.id != "retry");
+        }
         let (grants, active) = tables.missions.get(mission).map_or_else(
             || (crate::grants::GrantSet::default(), false),
             |r| (r.held.clone(), r.status == Status::Active),
@@ -497,7 +510,9 @@ pub fn dispatched(
             .reservations
             .insert((row.mission.clone(), session.clone()), reserve);
     }
-    tables.touch(&row.mission);
+    if config.on(Rule::DispatchRaises) {
+        tables.touch(&row.mission);
+    }
     tables.put_child(after);
 }
 
@@ -653,8 +668,10 @@ fn write_answer(tables: &mut Tables, id: &DecisionId, answer: Answer, now: Now, 
     d.answer = Some(answer.clone());
     let d = d.clone();
     let concerns = d.concerns.clone();
-    tables.touch(&d.mission);
-    tables.touch(&concerns);
+    if config.on(Rule::AnswerRaises) {
+        tables.touch(&d.mission);
+        tables.touch(&concerns);
+    }
     let child_name = d
         .about
         .split_once("#child=")
@@ -840,7 +857,9 @@ pub fn fire_timers(tables: &mut Tables, now: Now, config: &Config) {
         .collect();
     for ((mission, key), due) in due {
         tables.timers.remove(&(mission.clone(), key.clone()));
-        tables.touch(&mission);
+        if config.on(Rule::TimerRaises) {
+            tables.touch(&mission);
+        }
         tables.accept(
             arrival(
                 &mission,
@@ -912,12 +931,40 @@ pub fn move_child(
     let target = (to.clone(), row.name.clone());
     let floor = tables.generations.get(&target).copied().unwrap_or(0);
     let floor_taken = config.on(Rule::GenerationFloor) && floor >= row.generation;
-    if tables
-        .children
-        .get(&target)
-        .is_some_and(|r| r.status.live())
-        || floor_taken
-    {
+    let live_name = config.on(Rule::MoveChecksLiveName)
+        && tables
+            .children
+            .get(&target)
+            .is_some_and(|r| r.status.live());
+    if live_name || floor_taken {
+        return Err(MoveRefused::NameTaken);
+    }
+    // What the move carries, decided before anything is written: a key the target
+    // already holds is refused, never overwritten.
+    let carried = if config.on(Rule::MoveCarriesEntries) {
+        waiting_about(tables, &row.name, &from, config.on(Rule::MoveCarriesTimers))
+    } else {
+        Vec::new()
+    };
+    let armed: Vec<String> = if config.on(Rule::MoveCarriesTimers) {
+        tables
+            .timers
+            .keys()
+            .filter(|(m, k)| m == &from && crate::step::timer_about(k, &row.name))
+            .map(|(_, k)| k.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let collides = carried.iter().any(|seq| {
+        tables
+            .mailbox
+            .get(seq)
+            .is_some_and(|e| tables.keys.contains_key(&(to.clone(), e.key.clone())))
+    }) || armed
+        .iter()
+        .any(|k| tables.timers.contains_key(&(to.clone(), k.clone())));
+    if collides {
         return Err(MoveRefused::NameTaken);
     }
     let seq = tables.append_log(
@@ -936,14 +983,34 @@ pub fn move_child(
         start_fx: None,
         ..row.clone()
     });
+    let carries = config.on(Rule::MoveCarriesEntries);
+    // The stay in the target begins at the child's first event the router has not
+    // passed (at the latest the move's own), so every event not yet routed goes
+    // to the mission that now holds the child.
+    let from_seq = if carries {
+        first_unrouted(tables, child).unwrap_or(seq)
+    } else {
+        seq
+    };
+    // Pushed last, this stay wins a tie with an earlier stay at the same boundary.
     tables.stays.push(Stay {
         child: child.clone(),
         mission: to.clone(),
         name: row.name.clone(),
-        from_seq: seq,
+        from_seq,
     });
-    tables.touch(&from);
-    tables.touch(to);
+    carry_entries(tables, carried, &from, to);
+    for key in armed {
+        if let Some(timer) = tables.timers.remove(&(from.clone(), key.clone())) {
+            tables.timers.insert((to.clone(), key), timer);
+        }
+    }
+    if config.on(Rule::MoveRaisesSource) {
+        tables.touch(&from);
+    }
+    if config.on(Rule::MoveRaisesTarget) {
+        tables.touch(to);
+    }
     if config.on(Rule::MoveFailsPlanned) {
         let planned: Vec<EffectKey> = tables
             .effects
@@ -985,6 +1052,59 @@ pub fn move_child(
         }
     }
     Ok(seq)
+}
+
+/// The sequence of the child's first logged event the router has not passed.
+fn first_unrouted(tables: &Tables, child: &ChildRef) -> Option<u64> {
+    let start = usize::try_from(tables.cursor).unwrap_or(usize::MAX);
+    tables
+        .log
+        .iter()
+        .skip(start)
+        .find(|e| e.session.as_ref() == Some(child))
+        .map(|e| e.seq)
+}
+
+/// The child's pending and held entries in `from`: those about it by name, and,
+/// with `timers`, the kernel timers about it that fired and wait. In arrival order,
+/// which is log order for what the router wrote.
+fn waiting_about(tables: &Tables, name: &ChildName, from: &MissionId, timers: bool) -> Vec<u64> {
+    tables
+        .mailbox
+        .values()
+        .filter(|e| {
+            &e.mission == from
+                && matches!(e.state, EntryState::Pending | EntryState::Held)
+                && (matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
+                    || e.held_by.as_ref() == Some(name)
+                    || (timers
+                        && matches!(&e.occurrence, Occurrence::Timer { key, .. }
+                            if crate::step::timer_about(key, name))))
+        })
+        .map(|e| e.seq)
+        .collect()
+}
+
+/// Moves the child's pending and held entries from the old mission to the target,
+/// as the hand-over to root does. Each keeps its key, generation, and log sequence.
+/// The router writes entries in log order, so arrival order is log order; the
+/// carried entries are laid over their own consumption slots in that order, and the
+/// target steps them before anything about the child that arrives after the move.
+fn carry_entries(tables: &mut Tables, carried: Vec<u64>, from: &MissionId, to: &MissionId) {
+    let mut slots: Vec<u64> = carried
+        .iter()
+        .filter_map(|seq| tables.mailbox.get(seq).map(|e| e.ready))
+        .collect();
+    slots.sort_unstable();
+    for (seq, ready) in carried.into_iter().zip(slots) {
+        if let Some(e) = tables.mailbox.get_mut(&seq) {
+            tables.keys.remove(&(from.clone(), e.key.clone()));
+            e.mission = to.clone();
+            e.ready = ready;
+            let taken = tables.keys.insert((to.clone(), e.key.clone()), seq);
+            debug_assert!(taken.is_none(), "a carried key replaced one in the target");
+        }
+    }
 }
 
 /// The Decisions about a moved session follow it: withdrawn under the old parent,

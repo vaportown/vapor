@@ -43,9 +43,18 @@ done
 # The same selection as the timed run, so the binary it built is reused, not rebuilt with
 # other features.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+# The program engine's costly tests (its LONG_RUN list in
+# crates/vapor-program/tests/engine/long_run.rs, whose guard checks this line): the whole
+# hostile corpus, the meter's repeated runs, and the like. Same selection, so no rebuild.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
 
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
+
+# The mission actor kernel's wide simulation: thousands of seeds, a crash at every
+# boundary of whole runs, every rule turned off, and the trace validator. The timed
+# run holds only its small fixed seeds; this is the same test in release.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
 stage="$(mktemp -d)"

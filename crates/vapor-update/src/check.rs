@@ -62,11 +62,11 @@ fn full_rollout() -> u8 {
 /// What the check asks about this install.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query<'a> {
-    pub version: &'a Version,
-    pub channel: Channel,
     pub os: &'a str,
-    pub arch: &'a str,
     pub install: &'a str,
+    pub channel: Channel,
+    pub arch: &'a str,
+    pub version: &'a Version,
 }
 
 /// `GET <base>/api/update/check?...` for this install. Every value is from a fixed set or

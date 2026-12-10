@@ -27,8 +27,13 @@ pub const MAX_MEMBERS: usize = 256;
 pub const MAX_ACTIVE: usize = 64;
 /// The most trail ids one `add` adopts.
 pub const MAX_ADOPTS: usize = 256;
-/// The most bytes one sealed epoch box holds.
-pub const MAX_BOX_BYTES: usize = 512;
+/// The most bytes one sealed epoch box holds (accommodates hybrid X-Wing ciphertext
+/// `1120 B` plus wrapped 32-byte epoch key, AEAD tag, and framing with headroom).
+pub const MAX_BOX_BYTES: usize = 2048;
+/// Byte length of a classical X25519 box public key.
+pub const X25519_BOX_KEY_BYTES: usize = 32;
+/// Byte length of a hybrid X-Wing (`ML-KEM-768 || X25519`) box encapsulation key.
+pub const XWING_BOX_KEY_BYTES: usize = 1216;
 /// The largest millisecond an HLC stamp can carry, and so the largest repair stamp.
 pub const MAX_STAMP_MS: u64 = 9_999_999_999_999;
 
@@ -63,11 +68,46 @@ bytes_type!(
     SignKey,
     32
 );
-bytes_type!(
-    /// An X25519 public key.
-    BoxKey,
-    32
-);
+/// A device or recovery encapsulation key: either a 32-byte classical X25519 public key
+/// or a 1,216-byte hybrid X-Wing (`ML-KEM-768 || X25519`) encapsulation key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoxKey(Vec<u8>);
+
+impl BoxKey {
+    /// Creates a classical 32-byte X25519 box key.
+    pub fn x25519(bytes: [u8; X25519_BOX_KEY_BYTES]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    /// Creates a hybrid 1,216-byte X-Wing (`ML-KEM-768 || X25519`) box encapsulation key.
+    pub fn xwing(bytes: [u8; XWING_BOX_KEY_BYTES]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    /// Validates and wraps a raw box key byte slice (must be 32 or 1,216 bytes).
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        matches!(bytes.len(), X25519_BOX_KEY_BYTES | XWING_BOX_KEY_BYTES).then_some(Self(bytes))
+    }
+
+    /// Raw public key bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns `true` when this key is a hybrid post-quantum X-Wing encapsulation key.
+    pub fn is_post_quantum(&self) -> bool {
+        self.0.len() == XWING_BOX_KEY_BYTES
+    }
+
+    fn read(value: Value, field: &'static str) -> Result<Self, DecodeError> {
+        let bytes = hex_value(value, field)?;
+        Self::from_bytes(bytes).ok_or(DecodeError::Value(field))
+    }
+
+    fn value(&self) -> Value {
+        Value::Str(hex(&self.0))
+    }
+}
 bytes_type!(
     /// A P-256 public key in SEC1 compressed form, which design 16 creates and uses.
     PresenceKey,
@@ -101,7 +141,7 @@ impl DeviceId {
     pub fn from_keys(sign: &SignKey, boxk: &BoxKey) -> DeviceId {
         let mut input = DEVICE_ID_TAG.as_bytes().to_vec();
         input.extend_from_slice(&sign.0);
-        input.extend_from_slice(&boxk.0);
+        input.extend_from_slice(boxk.as_bytes());
         let digest = Hash::of(&input);
         DeviceId(format!("dev_{}", base32(&digest.0[..16], 26)))
     }
@@ -241,10 +281,10 @@ impl Status {
 /// re-founding may bring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Via {
-    Genesis,
-    Code,
     Qr,
+    Genesis,
     Recovery,
+    Code,
 }
 
 impl Via {
@@ -772,8 +812,9 @@ pub(crate) fn decode_unguarded(bytes: &[u8]) -> Result<GroupVersion, DecodeError
     Ok(version)
 }
 
-/// The most bytes the epoch of any version holds: boxes for 64 devices and two recovery keys.
-pub const MAX_EPOCH_BYTES: usize = 70_092;
+/// The most bytes the epoch of any version holds: 2,048-byte hybrid sealed boxes for
+/// 64 active devices and two recovery keys.
+pub const MAX_EPOCH_BYTES: usize = 276_000;
 /// The most bytes the change of any version holds: an `add` adopting 256 trail ids.
 pub const MAX_CHANGE_BYTES: usize = 34_000;
 

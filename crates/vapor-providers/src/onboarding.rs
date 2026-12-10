@@ -14,21 +14,21 @@ pub use crate::managed_codex::ManagedCodexSeat as ManagedCandidate;
 
 #[derive(Default)]
 pub struct LocalAccountInventory {
-    candidates: Vec<Candidate>,
-    claude_baseline: Vec<AccountRecord>,
-    enrollment_revisions: Option<BTreeMap<AccountId, u64>>,
     notices: Vec<ImportInventoryRow>,
-    native_displays: Vec<NativeCodexDisplay>,
     managed_displays: Vec<ManagedCodexDisplay>,
-    missing_managed_reason: Option<&'static str>,
     legacy_managed: Vec<(AccountId, String, Option<AccountId>)>,
+    missing_managed_reason: Option<&'static str>,
+    candidates: Vec<Candidate>,
+    enrollment_revisions: Option<BTreeMap<AccountId, u64>>,
+    native_displays: Vec<NativeCodexDisplay>,
+    claude_baseline: Vec<AccountRecord>,
 }
 
 struct Candidate {
-    record: AccountRecord,
-    source: ImportSource,
-    identity: Option<String>,
     reason: Option<String>,
+    record: AccountRecord,
+    identity: Option<String>,
+    source: ImportSource,
     login: Option<String>,
 }
 

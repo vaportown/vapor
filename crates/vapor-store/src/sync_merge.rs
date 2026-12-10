@@ -86,12 +86,12 @@ pub type Object = BTreeMap<Utf16, Json>;
 /// A JSON value as JavaScript holds one: every number is an `f64`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
+    Object(Object),
+    String(Utf16),
     Null,
     Bool(bool),
     Number(f64),
-    String(Utf16),
     Array(Vec<Json>),
-    Object(Object),
 }
 
 impl Json {
@@ -150,8 +150,8 @@ fn stamp_text(value: Option<&Json>) -> Option<String> {
 struct Reader<'a> {
     b: &'a [u8],
     text: &'a str,
-    i: usize,
     depth: usize,
+    i: usize,
 }
 
 impl Reader<'_> {
@@ -470,23 +470,23 @@ pub fn is_hlc_stamp(value: &str) -> bool {
 /// A stored synced row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
+    pub envelope: Object,
+    pub col_hlcs: BTreeMap<Utf16, String>,
+    pub deleted: bool,
     pub hlc: String,
     pub fence: i64,
-    pub deleted: bool,
-    pub col_hlcs: BTreeMap<Utf16, String>,
-    pub envelope: Object,
 }
 
 /// An incoming change to one row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityChange {
-    pub namespace: String,
     pub table: String,
     pub op: String,
+    pub namespace: String,
     pub hlc: String,
-    pub fence: Option<i64>,
     pub changed_cols: Object,
     pub envelope: Object,
+    pub fence: Option<i64>,
 }
 
 /// Why a change was not applied.

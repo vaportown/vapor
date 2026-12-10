@@ -54,7 +54,7 @@ use std::collections::BTreeSet;
 
 use vapor_proto::{HlcStamp, SyncChange};
 
-use crate::{ApplySyncReport, SqlVal, SqliteConn, VaporStore, apply_change, reserve_stamp};
+use crate::{ApplySyncReport, SqlVal, SqliteConn, VaporStore, apply_change, facets, reserve_stamp};
 
 /// The relay hello feature that turns holding and bounded adoption on.
 pub const CLOCK_BOUND_FEATURE: &str = "clock_bound";
@@ -155,12 +155,12 @@ pub enum HoldState {
 /// applied, the held rows it set aside, how many set-aside rows there are, and what is held.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiveReport {
-    pub applied: ApplySyncReport,
-    pub held: usize,
-    pub released: usize,
-    pub set_aside: usize,
     pub set_aside_total: u64,
+    pub held: usize,
     pub state: HoldState,
+    pub set_aside: usize,
+    pub released: usize,
+    pub applied: ApplySyncReport,
 }
 
 const HELD_SQL: &str = "CREATE TABLE IF NOT EXISTS _vapor_sync_held (
@@ -306,6 +306,7 @@ impl VaporStore {
         }
         let mut report = self.release_held(now)?;
         let plain: Vec<SyncChange> = changes.iter().map(|c| c.change.clone()).collect();
+        // This also rebuilds what the released held changes queued.
         report.applied = self.apply_remote_changes(&plain, now.0)?;
         Ok(report)
     }
@@ -432,7 +433,11 @@ impl VaporStore {
                     (false, _) => HoldState::Holding { rows, bytes },
                 };
                 Ok(())
-            })
+            })?;
+            let rebuilds = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
+            report.applied.rebuilt = rebuilds.rebuilt;
+            report.applied.rebuild_failed = rebuilds.failed;
+            Ok(())
         })?;
         Ok(report)
     }

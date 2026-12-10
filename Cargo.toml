@@ -21,8 +21,10 @@ members = [
     "crates/vapor-view-peers",
     "crates/vapor-os",
     "crates/vapor-device",
+    "crates/vapor-tls",
     "crates/vapor-telemetry",
     "crates/vapor-update",
+    "crates/vapor-program",
     "crates/vapor-test-support",
 ]
 
@@ -46,10 +48,13 @@ vapor-app-core = { version = "0.7.10", path = "crates/vapor-app-core" }
 vapor-tui = { version = "0.7.10", path = "crates/vapor-tui" }
 vapor-view = { version = "0.7.10", path = "crates/vapor-view" }
 vapor-os = { version = "0.7.10", path = "crates/vapor-os" }
+vapor-tls = { version = "0.7.10", path = "crates/vapor-tls" }
 vapor-telemetry = { version = "0.7.10", path = "crates/vapor-telemetry" }
 vapor-update = { version = "0.7.10", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -103,6 +108,12 @@ opt-level = 2
 [profile.dev.package.vapor-sim]
 opt-level = 2
 
+# The mission actor's mutation check runs every scenario once per rule turned off, and
+# the kernel simulation in vapor-sim drives the same transactions; unoptimized, the
+# crate's map and JSON work dominated both. Debug assertions and overflow checks stay.
+[profile.dev.package.vapor-kernel]
+opt-level = 2
+
 # The group record decoder runs once per byte position in its mutation tests, and the
 # group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
 [profile.dev.package.vapor-device]
@@ -110,6 +121,15 @@ opt-level = 2
 
 [profile.dev.package.ring]
 opt-level = 2
+
+# QuickJS-NG's C sources build with the same flags in every profile, the release
+# image's own: how deep a program can recurse within its C stack limit depends on the
+# optimisation level, and debug info would also add frame pointers. vapor-program
+# reports the level in its build id (ENGINE_OPT_LEVEL). Unoptimized, a 256 KiB stack
+# held only about twenty levels of recursion. The engine's assertions stay compiled in.
+[profile.dev.package.rquickjs-sys]
+opt-level = "z"
+debug = false
 
 # Property tests spend most of their time in proptest's own random source and value
 # trees, which are not generic and so build at this crate's level. Every case count,
@@ -139,6 +159,11 @@ strip = "symbols"
 
 [profile.release.package.vapor-core]
 opt-level = 3
+
+# The same flags as dev, written out so both profiles pin them (see the dev entry).
+[profile.release.package.rquickjs-sys]
+opt-level = "z"
+debug = false
 
 [profile.release.package.vapor-vt]
 opt-level = 3

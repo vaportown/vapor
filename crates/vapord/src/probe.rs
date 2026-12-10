@@ -144,10 +144,15 @@ pub async fn probe_local_usage_with_bins(
         accounts, home_dir, now_secs, agy_bin, claude_bin, codex_bin, false,
     )
     .await
+    .0
     .into_iter()
     .map(|(account, ..)| account)
     .collect()
 }
+
+/// What one probe pass read of each local Claude profile's sign-in: the harness and
+/// when its sign-in expires, or `None` when it is signed out or does not say.
+pub(crate) type LoginReadings = Vec<(vapor_proto::AccountId, Option<u64>)>;
 
 /// Only native evidence can link a reading to a billing identity. The legacy capacity
 /// file remains useful to the pool but cannot bind Trail meters to a signed-in seat.
@@ -159,10 +164,11 @@ pub(crate) async fn probe_observations(
     claude_bin: &str,
     codex_bin: &str,
     collect_identity: bool,
-) -> Vec<(AccountRecord, Option<Identity>, bool)> {
+) -> (Vec<(AccountRecord, Option<Identity>, bool)>, LoginReadings) {
     if accounts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let logins: Arc<Mutex<LoginReadings>> = Arc::default();
     let capacity = Arc::new(load_vapor_usage_json(home_dir));
     let mut jobs = JoinSet::new();
     let agy_count = accounts
@@ -238,6 +244,7 @@ pub(crate) async fn probe_observations(
         });
         let local_claude =
             vapor_providers::claude_auth::enrolled_profile(&account, home_dir).is_some();
+        let logins = Arc::clone(&logins);
         jobs.spawn(async move {
             let mut account = account;
             let mut readiness_changed = false;
@@ -254,6 +261,13 @@ pub(crate) async fn probe_observations(
                         Some(path) => crate::trail::claude_status(&bin, path).await,
                         None => None,
                     };
+                    // Only a profile one harness owns can say whose sign-in expires.
+                    if unique_profile && let Some(status) = before.as_ref() {
+                        logins.lock().unwrap_or_else(|e| e.into_inner()).push((
+                            account.id.clone(),
+                            vapor_providers::claude_login::expires_at(status),
+                        ));
+                    }
                     let mut observed = claude_auth::readiness(before.as_ref());
                     let mut usage = None;
                     let mut identity = None;
@@ -376,10 +390,14 @@ pub(crate) async fn probe_observations(
         }
     }
     observations.sort_by_key(|(idx, ..)| *idx);
-    observations
-        .into_iter()
-        .map(|(_, a, i, n)| (a, i, n))
-        .collect()
+    let logins = std::mem::take(&mut *logins.lock().unwrap_or_else(|e| e.into_inner()));
+    (
+        observations
+            .into_iter()
+            .map(|(_, a, i, n)| (a, i, n))
+            .collect(),
+        logins,
+    )
 }
 
 pub(crate) fn resolve_agy_bin() -> String {

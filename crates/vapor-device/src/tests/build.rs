@@ -42,14 +42,14 @@ impl Key {
 }
 
 pub(crate) fn box_key(label: &str) -> BoxKey {
-    BoxKey(Hash::of(format!("vapor-device test box key {label}").as_bytes()).0)
+    BoxKey::x25519(Hash::of(format!("vapor-device test box key {label}").as_bytes()).0)
 }
 
 pub(crate) struct Dev {
-    pub(crate) key: Key,
-    pub(crate) boxk: BoxKey,
-    pub(crate) id: DeviceId,
     pub(crate) host: HostId,
+    pub(crate) key: Key,
+    pub(crate) id: DeviceId,
+    pub(crate) boxk: BoxKey,
 }
 
 impl Dev {
@@ -82,7 +82,7 @@ impl Dev {
             device: self.id.clone(),
             host: self.host.clone(),
             sign: self.key.public(),
-            boxk: self.boxk,
+            boxk: self.boxk.clone(),
             presence: None,
             caps,
             status: Status::Active,
@@ -95,17 +95,17 @@ impl Dev {
 
 /// The people and keys of the fixture.
 pub(crate) struct Cast {
-    pub(crate) mac1: Dev,
-    pub(crate) phone: Dev,
-    pub(crate) mac2: Dev,
-    pub(crate) linux: Dev,
-    pub(crate) fresh: Dev,
-    pub(crate) phone2: Dev,
-    pub(crate) stranger: Dev,
-    pub(crate) recovery: Key,
-    pub(crate) recovery_box: BoxKey,
     pub(crate) recovery2: Key,
+    pub(crate) linux: Dev,
+    pub(crate) stranger: Dev,
+    pub(crate) phone2: Dev,
+    pub(crate) phone: Dev,
+    pub(crate) recovery_box: BoxKey,
     pub(crate) recovery2_box: BoxKey,
+    pub(crate) fresh: Dev,
+    pub(crate) mac2: Dev,
+    pub(crate) mac1: Dev,
+    pub(crate) recovery: Key,
 }
 
 impl Cast {
@@ -129,14 +129,14 @@ impl Cast {
     pub(crate) fn recovery_keys(&self) -> RecoveryKeys {
         RecoveryKeys {
             sign: self.recovery.public(),
-            boxk: self.recovery_box,
+            boxk: self.recovery_box.clone(),
         }
     }
 
     pub(crate) fn recovery2_keys(&self) -> RecoveryKeys {
         RecoveryKeys {
             sign: self.recovery2.public(),
-            boxk: self.recovery2_box,
+            boxk: self.recovery2_box.clone(),
         }
     }
 }

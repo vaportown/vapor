@@ -258,10 +258,10 @@ fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Offer {
+    effort: &'static str,
+    model: String,
     family: ModelFamily,
     version: Vec<u32>,
-    model: String,
-    effort: &'static str,
     managed_identity: Option<String>,
 }
 
@@ -552,7 +552,7 @@ pub fn resolve(
     class: WorkClass,
     accounts: &[AccountRecord],
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_with(home, cwd, class, accounts, false)
+    resolve_with(home, cwd, class, accounts, false, None)
 }
 
 pub fn resolve_for_launch(
@@ -561,7 +561,20 @@ pub fn resolve_for_launch(
     class: WorkClass,
     accounts: &[AccountRecord],
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_with(home, cwd, class, accounts, true)
+    resolve_with(home, cwd, class, accounts, true, None)
+}
+
+/// [`resolve`] or, with `refresh_clients`, [`resolve_for_launch`], over the given
+/// family orders instead of the preferences file's. `None` reads the file.
+pub fn resolve_ordered(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    refresh_clients: bool,
+    prefs: Option<&MissionRoutingPreferences>,
+) -> Result<Vec<ModelRoute>, String> {
+    resolve_with(home, cwd, class, accounts, refresh_clients, prefs)
 }
 
 fn resolve_with(
@@ -570,8 +583,17 @@ fn resolve_with(
     class: WorkClass,
     accounts: &[AccountRecord],
     refresh_clients: bool,
+    prefs: Option<&MissionRoutingPreferences>,
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_using(home, cwd, class, accounts, refresh_clients, executable)
+    resolve_using(
+        home,
+        cwd,
+        class,
+        accounts,
+        refresh_clients,
+        prefs,
+        executable,
+    )
 }
 
 fn resolve_using(
@@ -580,9 +602,13 @@ fn resolve_using(
     class: WorkClass,
     accounts: &[AccountRecord],
     refresh_clients: bool,
+    prefs: Option<&MissionRoutingPreferences>,
     find: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Vec<ModelRoute>, String> {
-    let prefs = load_preferences(home)?;
+    let prefs = match prefs {
+        Some(prefs) => prefs.clone(),
+        None => load_preferences(home)?,
+    };
     let order = prefs.order(class);
     let mut routes = Vec::new();
     let now = SystemTime::now()

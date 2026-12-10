@@ -1104,6 +1104,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
+name = "fips203"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602e37d80ffd53e1b6037a91bbc471d94bd18a6d1f86493b721b7ef4609a013c"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "fips204"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a823e139c2d539b1b735d31cdce8b0b356671585eac3d54dec79d1d15052093b"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1634,6 +1657,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d302fe9761f19c4123edfe82b66be55a08e54012403cd7e27f8a176538737954"
 dependencies = [
  "escape-simd",
+]
+
+[[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
 ]
 
 [[package]]
@@ -2658,6 +2690,12 @@ dependencies = [
 
 [[package]]
 name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rand_core"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
@@ -3205,6 +3243,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak",
+ "zeroize",
+]
+
+[[package]]
 name = "shared_library"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3588,7 +3637,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -4191,6 +4240,7 @@ dependencies = [
  "vapor-core",
  "vapor-proto",
  "vapor-store",
+ "vapor-tls",
  "vapor-view",
  "wasmi",
  "webpki-roots 0.26.11",
@@ -4255,6 +4305,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-program"
+version = "0.7.10"
+dependencies = [
+ "cc",
+ "proptest",
+ "rquickjs",
+ "serde_json",
+ "sha2 0.10.9",
+ "vapor-os",
+]
+
+[[package]]
 name = "vapor-proto"
 version = "0.7.10"
 dependencies = [
@@ -4309,6 +4371,7 @@ dependencies = [
  "serde_json",
  "vapor-core",
  "vapor-events",
+ "vapor-kernel",
  "vapor-proto",
  "vapor-search",
  "vapor-store",
@@ -4322,6 +4385,7 @@ name = "vapor-store"
 version = "0.7.10"
 dependencies = [
  "base64 0.22.1",
+ "fips204",
  "libmimalloc-sys",
  "proptest",
  "ring",
@@ -4350,6 +4414,17 @@ name = "vapor-test-support"
 version = "0.7.10"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "vapor-tls"
+version = "0.7.10"
+dependencies = [
+ "fips203",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4384,6 +4459,7 @@ name = "vapor-update"
 version = "0.7.10"
 dependencies = [
  "base64 0.22.1",
+ "fips204",
  "ring",
  "serde",
  "serde_json",
@@ -4469,6 +4545,7 @@ dependencies = [
  "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
+ "vapor-tls",
  "vapor-triggers",
  "vapor-update",
  "webpki-roots 0.26.11",
@@ -4922,6 +4999,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

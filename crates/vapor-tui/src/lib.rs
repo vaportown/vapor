@@ -32,11 +32,11 @@ pub use graphics::GraphicsMode;
 /// Configuration for launching the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
-    pub initial_snapshot: PoolSnapshot,
-    pub override_graphics: Option<bool>,
+    pub tick_rate: Duration,
     pub rex_summary: String,
     pub daemon_label: String,
-    pub tick_rate: Duration,
+    pub override_graphics: Option<bool>,
+    pub initial_snapshot: PoolSnapshot,
     pub refresh_interval: Duration,
 }
 

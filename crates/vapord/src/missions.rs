@@ -5,6 +5,7 @@
 use crate::DaemonState;
 mod capacity;
 pub(crate) mod forum_wake;
+use crate::scoped_settings::Snapshot;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -446,11 +447,13 @@ fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String
 }
 
 impl DaemonState {
-    async fn mission_provider(
+    /// The harness a mission pass launches with, and the version of the global
+    /// definition whose family orders chose it (`None`: the preferences file did).
+    pub(crate) async fn mission_provider(
         &self,
         record: &StoredMissionRun,
         cwd: PathBuf,
-    ) -> Result<ProviderKind, String> {
+    ) -> Result<(ProviderKind, Option<std::sync::Arc<Snapshot>>), String> {
         let host = self.host_id();
         let accounts: Vec<_> = self
             .snapshot()
@@ -462,43 +465,38 @@ impl DaemonState {
         if accounts.is_empty() {
             return Err("waiting for an eligible local harness".into());
         }
-        let home = self.effective_home_dir();
         let class = record.admission.pass_work_class();
-        let routes = crate::blocking::run(move || {
-            let routes = vapor_providers::mission_routing::resolve(&home, &cwd, class, &accounts);
-            if routes.as_ref().is_ok_and(|r| !r.is_empty()) {
-                return routes;
-            }
-            vapor_providers::mission_routing::resolve_for_launch(&home, &cwd, class, &accounts)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        for route in routes {
+        let (routes, scoped) = self.model_routes(cwd, class, accounts, true).await?;
+        for route in routes? {
             if record.admission.brief.spare_capacity.is_none()
                 || capacity::permitted(self, record, &route.account_id, &route.model, None).await?
             {
-                return Ok(route.provider);
+                return Ok((route.provider, scoped));
             }
         }
         Err("waiting for an eligible model and available fuel".into())
     }
 
-    async fn launch_mission(
+    pub(crate) async fn launch_mission(
         &self,
         db: &VaporStore,
         record: &StoredMissionRun,
     ) -> Result<(), String> {
         let brief = &record.admission.brief;
         let cwd = admitted_directory(brief)?;
-        let provider = self.mission_provider(record, cwd).await?;
-        self.launch_resolved_mission(db, record, provider).await
+        let (provider, scoped) = self.mission_provider(record, cwd).await?;
+        self.launch_resolved_mission(db, record, provider, scoped.as_deref())
+            .await
     }
 
+    /// Launches a pass on `provider`. `scoped` is the version of the global definition
+    /// the provider's model route read, which the session record names.
     async fn launch_resolved_mission(
         &self,
         db: &VaporStore,
         record: &StoredMissionRun,
         provider: ProviderKind,
+        scoped: Option<&Snapshot>,
     ) -> Result<(), String> {
         let brief = &record.admission.brief;
         let req = DispatchRequest {
@@ -510,10 +508,13 @@ impl DaemonState {
         };
         mission_receipts::prepare(&self.effective_home_dir(), &record.run.id)
             .map_err(|e| e.to_string())?;
-        self.dispatch_with_run(req, Some((&record.run, record.admission.pass_work_class())))
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.dispatch_with_run(
+            req,
+            Some((&record.run, record.admission.pass_work_class(), scoped)),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
 
     async fn reconcile_mission(
@@ -857,7 +858,7 @@ mod tests {
         let reserved = db.mission_run(&host, &first.id).unwrap().unwrap();
         assert!(
             state
-                .launch_resolved_mission(&db, &reserved, ProviderKind::Claude)
+                .launch_resolved_mission(&db, &reserved, ProviderKind::Claude, None)
                 .await
                 .is_err()
         );
@@ -915,7 +916,7 @@ mod tests {
             let reserved = db.mission_run(&host, &current.id).unwrap().unwrap();
             assert!(
                 state
-                    .launch_resolved_mission(&db, &reserved, ProviderKind::Claude)
+                    .launch_resolved_mission(&db, &reserved, ProviderKind::Claude, None)
                     .await
                     .is_err()
             );
@@ -990,7 +991,7 @@ mod tests {
         // A definitely missing executable must leave the reservation retryable.
         assert!(
             state
-                .launch_resolved_mission(&db, &r, ProviderKind::Claude)
+                .launch_resolved_mission(&db, &r, ProviderKind::Claude, None)
                 .await
                 .is_err()
         );
@@ -1007,7 +1008,7 @@ exit 1
         );
         assert!(
             state
-                .launch_resolved_mission(&db, &r, ProviderKind::Claude)
+                .launch_resolved_mission(&db, &r, ProviderKind::Claude, None)
                 .await
                 .is_err()
         );

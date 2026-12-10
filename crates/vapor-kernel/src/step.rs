@@ -54,6 +54,14 @@ pub const TIMER_HANDOVER: &str = "kernel.end.handover";
 /// Prefix of a lost child's hand-over timer, `kernel.lost/<name>/g<generation>`.
 pub const TIMER_LOST: &str = "kernel.lost/";
 
+/// Whether a kernel timer's key names child `name` (today, its lost hand-over).
+#[must_use]
+pub fn timer_about(key: &str, name: &ChildName) -> bool {
+    key.strip_prefix(TIMER_LOST)
+        .and_then(|rest| rest.rsplit_once("/g"))
+        .is_some_and(|(n, _)| n == name.as_str())
+}
+
 /// A child as a step sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildView {
@@ -175,10 +183,10 @@ impl Handler {
 /// effect with the stage that asked for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandlerOutput {
-    pub state: Option<Value>,
     pub effects: Vec<(Handler, Request)>,
-    pub note: String,
     pub handler: String,
+    pub note: String,
+    pub state: Option<Value>,
 }
 
 /// The seam for stages 2 to 4: the rule interpreter, the program worker, and the
@@ -239,9 +247,9 @@ impl Proposed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusChange {
     Pause(PauseReason),
-    Resume,
-    BeginEnd(Outcome),
     Reopen,
+    BeginEnd(Outcome),
+    Resume,
 }
 
 /// A child row as the step read it and as it writes it.
@@ -267,25 +275,27 @@ struct Builtin {
     lost_handover: Option<ChildName>,
     /// The reason of a failed start this entry reports.
     failed_start: Option<String>,
+    /// The start whose session reported: its result is written `ok`.
+    settles_start: Option<EffectKey>,
 }
 
 /// A step computed outside the transaction. Its fields are private, so nothing but
 /// [`prepare`] makes one and nothing changes it before [`commit`].
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    mission: MissionId,
-    entry_seq: u64,
-    entry_count: u64,
-    revision: u64,
-    claim: u64,
-    step: u64,
-    input: StepInput,
-    output_state: Option<Value>,
     handler: String,
-    effects: Vec<(EffectKey, Proposed)>,
-    digests: Vec<String>,
-    builtin: Builtin,
+    claim: u64,
     abort: Option<String>,
+    step: u64,
+    output_state: Option<Value>,
+    digests: Vec<String>,
+    entry_seq: u64,
+    input: StepInput,
+    mission: MissionId,
+    effects: Vec<(EffectKey, Proposed)>,
+    revision: u64,
+    builtin: Builtin,
+    entry_count: u64,
 }
 
 impl Prepared {
@@ -473,7 +483,13 @@ fn window_closed(row: &ChildRow, now: Now, config: &Config) -> bool {
     match row.window_start {
         None => true,
         Some(start) => {
-            config.on(Rule::RestartWindow) && now.awake.saturating_sub(start) >= row.window_secs
+            let passed = now.awake.saturating_sub(start);
+            config.on(Rule::RestartWindow)
+                && if config.on(Rule::WindowClosesAtEdge) {
+                    passed >= row.window_secs
+                } else {
+                    passed > row.window_secs
+                }
         }
     }
 }
@@ -570,6 +586,17 @@ fn builtins(
                 return b;
             };
             let mut row = before.clone();
+            if let ChildChange::Started { generation } | ChildChange::Exited { generation } = change
+                && *generation == row.generation
+                && config.on(Rule::ReportSettlesStart)
+            {
+                b.settles_start = row.start_fx.filter(|k| {
+                    tables
+                        .effects
+                        .get(&(mission.clone(), *k))
+                        .is_some_and(|fx| fx.state == EffectState::Started)
+                });
+            }
             match change {
                 ChildChange::Started { generation } if *generation == row.generation => {
                     if let Some(child) = entry
@@ -790,9 +817,14 @@ fn lost(
             }),
             None,
         ));
+        let from = if config.on(Rule::LostTimerFromAwake) {
+            now.awake
+        } else {
+            now.calendar
+        };
         b.timers.push((
             format!("{TIMER_LOST}{}/g{}", row.name, row.generation),
-            now.awake.saturating_add(LOST_HANDOVER_SECS),
+            from.saturating_add(LOST_HANDOVER_SECS),
         ));
     }
     changed(b, before, row);
@@ -811,12 +843,15 @@ pub fn commit(
     let Some(record) = tables.missions.get(&mission) else {
         return Committed::Stale;
     };
-    let entry_unchanged = tables
-        .mailbox
-        .get(&prepared.entry_seq)
-        .is_some_and(|e| e.state == EntryState::Pending && e.count == prepared.entry_count);
     let conditional = config.on(Rule::ConditionalCommit);
-    if !entry_unchanged || (conditional && record.revision != prepared.revision) {
+    // A move may have carried the entry to another mission since the step began.
+    let entry_unchanged = tables.mailbox.get(&prepared.entry_seq).is_some_and(|e| {
+        e.state == EntryState::Pending
+            && (e.mission == mission || !conditional)
+            && (e.count == prepared.entry_count || !config.on(Rule::EntryCountChecked))
+    });
+    let revision_moved = config.on(Rule::RevisionChecked) && record.revision != prepared.revision;
+    if !entry_unchanged || (conditional && revision_moved) {
         return Committed::Stale;
     }
     // Each built-in row is written only over the row it was computed from.
@@ -849,6 +884,14 @@ pub fn commit(
     // Stage 1: the built-ins' changes to children and status.
     for change in &builtin.rows {
         tables.put_child(change.after.clone());
+    }
+    // The session's own report is its start's result.
+    if let Some(key) = builtin.settles_start
+        && let Some(fx) = tables.effects.get_mut(&(mission.clone(), key))
+        && fx.state == EffectState::Started
+    {
+        fx.state = EffectState::Ok;
+        fx.result = Some(serde_json::json!({ "reported": true }));
     }
     match &builtin.status {
         Some(StatusChange::Pause(reason)) => {
@@ -995,6 +1038,10 @@ pub fn commit(
     // entry waiting, or at the hand-over.
     let ends_ephemeral = ends_ephemeral
         || (config.on(Rule::EphemeralEnds) && ephemeral_done(tables, &mission, false, left));
+    // An exit releases the entries held for its child: the end waits for them too.
+    let ends_ephemeral = ends_ephemeral
+        && !(config.on(Rule::EndWaitsForChildEntries)
+            && child_entries_waiting(tables, &mission, prepared.entry_seq));
     let status_now = tables.missions.get(&mission).map(|r| r.status);
     let never_ran = !kept
         && status_now == Some(Status::Active)
@@ -1015,7 +1062,8 @@ pub fn commit(
             .unwrap_or(Outcome::Finished);
         end(tables, &mission, last, config);
     } else if status_now == Some(Status::Ending) {
-        let waiting = child_entries_waiting(tables, &mission, prepared.entry_seq);
+        let waiting = config.on(Rule::EndWaitsForChildEntries)
+            && child_entries_waiting(tables, &mission, prepared.entry_seq);
         if tables.live_children(&mission).next().is_none() && !waiting {
             let outcome = ending_outcome(tables, &mission);
             end(tables, &mission, outcome, config);
@@ -1023,6 +1071,9 @@ pub fn commit(
             if config.on(Rule::HandToRootAtTimeout) {
                 let live: Vec<ChildRow> = tables.live_children(&mission).cloned().collect();
                 hand_to_root(tables, &mission, live, now, prepared.claim, prepared.step);
+                // What still waits is about children that already exited: the end
+                // closes it as done, reason ended, instead of dropping it.
+                close_exited_childrens_entries(tables, &mission, prepared.entry_seq, prepared.step);
             }
             let outcome = ending_outcome(tables, &mission);
             end(tables, &mission, outcome, config);
@@ -1097,6 +1148,27 @@ fn child_entries_waiting(tables: &Tables, mission: &MissionId, except: u64) -> b
             && e.source == Source::Child
             && matches!(e.state, EntryState::Pending | EntryState::Held)
     })
+}
+
+/// Closes the entries still waiting about `mission`'s children (all of them exited,
+/// once the live ones are handed to root) as done by this step, reason ended.
+fn close_exited_childrens_entries(
+    tables: &mut Tables,
+    mission: &MissionId,
+    except: u64,
+    step: u64,
+) {
+    for e in tables.mailbox.values_mut() {
+        if &e.mission == mission
+            && e.seq != except
+            && e.source == Source::Child
+            && matches!(e.state, EntryState::Pending | EntryState::Held)
+        {
+            e.state = EntryState::Done;
+            e.step = Some(step);
+            e.reason = Some("ended".to_owned());
+        }
+    }
 }
 
 /// Whether every child row `mission` ever had (none counts) came from a start that

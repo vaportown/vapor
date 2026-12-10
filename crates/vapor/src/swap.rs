@@ -204,6 +204,11 @@ fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long an attached replacement stays one row short before its size is put back.
+/// Claude Code repaints its whole screen on each size it reads, but two resizes that land
+/// together reach it as no change at all.
+const REDRAW_NUDGE_GAP: Duration = Duration::from_millis(100);
+
 /// Writer half of a child PTY, shared between the session loop and the host-input thread.
 type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -575,10 +580,10 @@ impl RunnerConfig {
 /// Summary returned when a `PtySessionRunner` finishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOutcome {
-    pub exit_code: i32,
+    pub active_provider: ProviderKind,
     pub swap_epoch: SwapEpoch,
     pub active_account_id: AccountId,
-    pub active_provider: ProviderKind,
+    pub exit_code: i32,
     pub handoff_receipts: Vec<HandoffReceipt>,
 }
 
@@ -633,6 +638,8 @@ struct LivePty {
     resumed: Option<String>,
     /// This launch forks `resumed` under its own id (`native_id`).
     forks: bool,
+    /// When a client shrunk by [`LivePty::force_redraw`] gets its size back.
+    redraw_restore: Option<Instant>,
 }
 
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
@@ -642,13 +649,13 @@ const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
 /// The search for the conversation Claude Code made when it copied `original` to this
 /// account's profile.
 struct CopyWatch {
-    profile: PathBuf,
+    found: bool,
+    since: SystemTime,
+    next: Instant,
     original: String,
     known: std::collections::BTreeSet<String>,
-    since: SystemTime,
+    profile: PathBuf,
     until: Instant,
-    next: Instant,
-    found: bool,
 }
 
 impl CopyWatch {
@@ -855,6 +862,7 @@ impl LivePty {
             known_conversations: None,
             login_lookup: None,
             placement: None,
+            redraw_restore: None,
             resumed: None,
             forks: false,
         })
@@ -1289,6 +1297,22 @@ impl LivePty {
             .resize(usize::from(size.rows.max(1)), usize::from(size.cols.max(1)));
     }
 
+    /// Makes the client repaint its whole screen, in colour, over whatever the host shows:
+    /// it shrinks the PTY by one row now, and the session loop puts the size back after
+    /// [`REDRAW_NUDGE_GAP`]. A client redraws in full on each size it reads (Claude Code
+    /// clears the screen and draws every row), and between resizes it draws only what
+    /// changed, against the screen it believes the host shows.
+    fn force_redraw(&mut self, size: TermSize) {
+        if size.rows < 2 {
+            return;
+        }
+        self.resize(TermSize {
+            rows: size.rows - 1,
+            cols: size.cols,
+        });
+        self.redraw_restore = Some(Instant::now() + REDRAW_NUDGE_GAP);
+    }
+
     fn kill_and_reap(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1362,10 +1386,10 @@ fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyT
 /// A copy Vapor made, or had the client of a passed-over launch make, and what became
 /// of it.
 struct CopyTakenBack {
-    from_id: String,
-    to_id: Option<String>,
     copied_at: SystemTime,
     outcome: NativeSessionCopyOutcome,
+    from_id: String,
+    to_id: Option<String>,
 }
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
@@ -1820,12 +1844,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut output_ended = true;
         let exit_code = loop {
             let mut client_reported = false;
+            if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
+                active.redraw_restore = None;
+                active.resize(self.size.get());
+                view = ScreenView::read(&active);
+            }
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
                 if let Some(size) = self.size_source.as_ref().and_then(|source| source())
                     && size != self.size.get()
                 {
                     self.size.set(size);
+                    // The host's own resize makes the client redraw; no nudge is owed.
+                    active.redraw_restore = None;
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
@@ -2735,6 +2766,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             break;
                         }
                     }
+
+                    // The painted screen has no colours, and the host may have been
+                    // resized while the replacement started. Take the host's size as it
+                    // is now and have the client draw every row over it itself.
+                    if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
+                        self.size.set(size);
+                    }
+                    active.force_redraw(self.size.get());
 
                     let receipt = HandoffReceipt {
                         session_id: self.config.session_id.clone(),
@@ -3915,10 +3954,10 @@ fn login_cache() -> &'static LoginCache {
 /// client is asked on its own thread, at most once per harness every
 /// [`LOGIN_STATUS_KEPT`], and given up on after its timeout.
 struct LoginLookup {
+    deadline: Option<Instant>,
+    rx: Option<mpsc::Receiver<StatusLogin>>,
     file: Option<String>,
     client: Option<(LoginKey, Duration)>,
-    rx: Option<mpsc::Receiver<StatusLogin>>,
-    deadline: Option<Instant>,
 }
 
 impl LoginLookup {
@@ -5705,6 +5744,91 @@ fi
                 .iter()
                 .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
             "expected HandoffCommitted PoolEvent: {recorded:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The replacement drew its first frames detached, and Vapor's paint of them has no
+    /// colours, so after the swap the client is made to draw its whole screen itself: one
+    /// row short, then back at the host's size, which it reads as two resizes.
+    #[test]
+    fn an_attached_replacement_is_resized_so_it_redraws_its_whole_screen() {
+        let dir = unique_temp_dir("swap-redraw");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let sizes = dir.join("sizes.log");
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 cat '{limit}'\n\
+                 while IFS= read -r line; do :; done\n",
+                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -echo\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line || exit 1\n\
+                 trap 'stty size >> \"{sizes}\"' WINCH\n\
+                 i=0; while [ $i -lt 100 ] && [ \"$(wc -l < \"{sizes}\" 2>/dev/null || echo 0)\" -lt 2 ]; do sleep 0.02; i=$((i+1)); done\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE),
+                sizes = sizes.display(),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("swap-redraw-sess".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.initial_prompt = Some("keep going".to_string());
+        config.pace.enter_delay = Duration::from_millis(10);
+
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                spec.program = if acc.id.0 == "codex:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .with_size_source(|| {
+                Some(TermSize {
+                    rows: 30,
+                    cols: 100,
+                })
+            })
+            .run_with_writer(BufWriter::default(), None)
+            .expect("runner should complete handoff");
+
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        let log = fs::read_to_string(&sizes).unwrap_or_default();
+        let seen: Vec<&str> = log.lines().collect();
+        let shrunk = seen.iter().position(|s| *s == "29 100");
+        assert!(
+            shrunk.is_some_and(|at| seen[at + 1..].contains(&"30 100")),
+            "replacement must be shrunk a row and given the host size back: {seen:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

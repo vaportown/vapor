@@ -972,13 +972,22 @@ fn child_left_follows_every_earlier_event(config: &Config) -> Check {
     run(&mut t, &a, &NoScript, config);
     while txs::route(&mut t, config) > 0 {}
     run(&mut t, &a, &NoScript, config);
+    run(&mut t, &b, &NoScript, config);
+    // The router had not passed the event at the move, so it reaches the target.
     let q_entry = t
         .mailbox
         .values()
-        .find(|e| e.mission == a && e.log_seq == Some(q));
+        .find(|e| e.mission == b && e.log_seq == Some(q));
     ensure(
         q_entry.is_some_and(|e| e.state == EntryState::Done),
-        "the event before the move reaches the old mission and is handled",
+        "the event before the move reaches the target and is handled",
+    )?;
+    let left = t.mailbox.values().find(|e| {
+        e.mission == a && matches!(e.occurrence, Occurrence::Moved { joined: false, .. })
+    });
+    ensure(
+        left.is_some_and(|e| e.seq > q_entry.map_or(0, |q| q.seq)),
+        "child.left reaches the old mission after every earlier event",
     )?;
     ensure(
         t.missions.get(&a).map(|r| r.status) == Some(Status::Ended),

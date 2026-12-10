@@ -42,8 +42,10 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor-view-peers" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-os" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-device" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-tls" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-telemetry" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-update" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-program" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-test-support" },
 ]
 

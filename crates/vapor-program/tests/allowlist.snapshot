@@ -1,0 +1,1629 @@
+globalThis <proto> object
+globalThis.Object data w-c function
+globalThis.Function data w-c undefined undefined
+globalThis.Error data w-c function
+globalThis.EvalError data w-c function
+globalThis.RangeError data w-c function
+globalThis.ReferenceError data w-c function
+globalThis.SyntaxError data w-c function
+globalThis.TypeError data w-c function
+globalThis.URIError data w-c function
+globalThis.AggregateError data w-c function
+globalThis.SuppressedError data w-c function
+globalThis.Iterator data w-c function
+globalThis.Array data w-c function
+globalThis.parseInt data w-c function
+globalThis.parseFloat data w-c function
+globalThis.isNaN data w-c function
+globalThis.isFinite data w-c function
+globalThis.decodeURI data w-c function
+globalThis.decodeURIComponent data w-c function
+globalThis.encodeURI data w-c function
+globalThis.encodeURIComponent data w-c function
+globalThis.Infinity data --- number Infinity
+globalThis.NaN data --- number NaN
+globalThis.undefined data --- undefined undefined
+globalThis.Number data w-c function
+globalThis.Boolean data w-c function
+globalThis.String data w-c function
+globalThis.Math data w-c object
+globalThis.Reflect data w-c object
+globalThis.Symbol data w-c function
+globalThis.globalThis data w-c object = globalThis
+globalThis.BigInt data w-c function
+globalThis.JSON data w-c object
+globalThis.RegExp data w-c function
+globalThis.Map data w-c function
+globalThis.Set data w-c function
+globalThis.Promise data w-c function
+globalThis.[Symbol(Symbol.toStringTag)] data --c string "global"
+%GeneratorFunction.prototype% <proto> function
+%GeneratorFunction.prototype%.constructor data --- undefined undefined
+%GeneratorFunction.prototype%.prototype data --c object
+%GeneratorFunction.prototype%.[Symbol(Symbol.toStringTag)] data --c string "GeneratorFunction"
+%AsyncFunction.prototype% <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncFunction.prototype%.constructor data --- undefined undefined
+%AsyncFunction.prototype%.[Symbol(Symbol.toStringTag)] data --c string "AsyncFunction"
+%AsyncGeneratorFunction.prototype% <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.constructor data --- undefined undefined
+%AsyncGeneratorFunction.prototype%.prototype data --c object
+%AsyncGeneratorFunction.prototype%.[Symbol(Symbol.toStringTag)] data --c string "AsyncGeneratorFunction"
+%GeneratorPrototype% <proto> object = %GeneratorFunction.prototype%.prototype
+%AsyncGeneratorPrototype% <proto> object = %AsyncGeneratorFunction.prototype%.prototype
+%ArrayIteratorPrototype% <proto> object
+%ArrayIteratorPrototype%.next data w-c function
+%ArrayIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "Array Iterator"
+%MapIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%MapIteratorPrototype%.next data w-c function
+%MapIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "Map Iterator"
+%SetIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%SetIteratorPrototype%.next data w-c function
+%SetIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "Set Iterator"
+%StringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%StringIteratorPrototype%.next data w-c function
+%StringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "String Iterator"
+%RegExpStringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%RegExpStringIteratorPrototype%.next data w-c function
+%RegExpStringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "RegExp String Iterator"
+%IteratorHelperPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%IteratorHelperPrototype%.next data w-c function
+%IteratorHelperPrototype%.return data w-c function
+%IteratorHelperPrototype%.[Symbol(Symbol.toStringTag)] data --c string "Iterator Helper"
+%WrapForValidIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
+%WrapForValidIteratorPrototype%.next data w-c function
+%WrapForValidIteratorPrototype%.return data w-c function
+%ThrowTypeError% <proto> function = %GeneratorFunction.prototype%.<proto>
+%ThrowTypeError%.length data --- number 0
+%ThrowTypeError%.name data --- string ""
+%SloppyArguments% <proto> object = globalThis.<proto>
+%SloppyArguments%.length data w-c number 0
+%SloppyArguments%.callee data w-c function
+%SloppyArguments%.[Symbol(Symbol.iterator)] data w-c function
+%StrictArguments% <proto> object = globalThis.<proto>
+%StrictArguments%.length data w-c number 0
+%StrictArguments%.callee accessor -- get:function = %ThrowTypeError% set:function = %ThrowTypeError%
+%StrictArguments%.[Symbol(Symbol.iterator)] data w-c function = %SloppyArguments%.[Symbol(Symbol.iterator)]
+globalThis.<proto> <proto> null
+globalThis.<proto>.toString data w-c function
+globalThis.<proto>.toLocaleString data w-c function
+globalThis.<proto>.valueOf data w-c function
+globalThis.<proto>.hasOwnProperty data w-c function
+globalThis.<proto>.isPrototypeOf data w-c function
+globalThis.<proto>.propertyIsEnumerable data w-c function
+globalThis.<proto>.__proto__ accessor -c get:function set:function
+globalThis.<proto>.__defineGetter__ data w-c function
+globalThis.<proto>.__defineSetter__ data w-c function
+globalThis.<proto>.__lookupGetter__ data w-c function
+globalThis.<proto>.__lookupSetter__ data w-c function
+globalThis.<proto>.constructor data w-c function = globalThis.Object
+globalThis.Object <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.length data --c number 1
+globalThis.Object.name data --c string "Object"
+globalThis.Object.create data w-c function
+globalThis.Object.getPrototypeOf data w-c function
+globalThis.Object.setPrototypeOf data w-c function
+globalThis.Object.defineProperty data w-c function
+globalThis.Object.defineProperties data w-c function
+globalThis.Object.getOwnPropertyNames data w-c function
+globalThis.Object.getOwnPropertySymbols data w-c function
+globalThis.Object.groupBy data w-c function
+globalThis.Object.keys data w-c function
+globalThis.Object.values data w-c function
+globalThis.Object.entries data w-c function
+globalThis.Object.isExtensible data w-c function
+globalThis.Object.preventExtensions data w-c function
+globalThis.Object.getOwnPropertyDescriptor data w-c function
+globalThis.Object.getOwnPropertyDescriptors data w-c function
+globalThis.Object.is data w-c function
+globalThis.Object.assign data w-c function
+globalThis.Object.seal data w-c function
+globalThis.Object.freeze data w-c function
+globalThis.Object.isSealed data w-c function
+globalThis.Object.isFrozen data w-c function
+globalThis.Object.fromEntries data w-c function
+globalThis.Object.hasOwn data w-c function
+globalThis.Object.prototype data --- object = globalThis.<proto>
+globalThis.Error <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Error.length data --c number 1
+globalThis.Error.name data --c string "Error"
+globalThis.Error.prototype data --- object
+globalThis.Error.isError data w-c function
+globalThis.Error.prepareStackTrace data --- undefined undefined
+globalThis.Error.captureStackTrace data --- undefined undefined
+globalThis.Error.stackTraceLimit data --- undefined undefined
+globalThis.EvalError <proto> function = globalThis.Error
+globalThis.EvalError.length data --c number 1
+globalThis.EvalError.name data --c string "EvalError"
+globalThis.EvalError.prototype data --- object
+globalThis.RangeError <proto> function = globalThis.Error
+globalThis.RangeError.length data --c number 1
+globalThis.RangeError.name data --c string "RangeError"
+globalThis.RangeError.prototype data --- object
+globalThis.ReferenceError <proto> function = globalThis.Error
+globalThis.ReferenceError.length data --c number 1
+globalThis.ReferenceError.name data --c string "ReferenceError"
+globalThis.ReferenceError.prototype data --- object
+globalThis.SyntaxError <proto> function = globalThis.Error
+globalThis.SyntaxError.length data --c number 1
+globalThis.SyntaxError.name data --c string "SyntaxError"
+globalThis.SyntaxError.prototype data --- object
+globalThis.TypeError <proto> function = globalThis.Error
+globalThis.TypeError.length data --c number 1
+globalThis.TypeError.name data --c string "TypeError"
+globalThis.TypeError.prototype data --- object
+globalThis.URIError <proto> function = globalThis.Error
+globalThis.URIError.length data --c number 1
+globalThis.URIError.name data --c string "URIError"
+globalThis.URIError.prototype data --- object
+globalThis.AggregateError <proto> function = globalThis.Error
+globalThis.AggregateError.length data --c number 2
+globalThis.AggregateError.name data --c string "AggregateError"
+globalThis.AggregateError.prototype data --- object
+globalThis.SuppressedError <proto> function = globalThis.Error
+globalThis.SuppressedError.length data --c number 3
+globalThis.SuppressedError.name data --c string "SuppressedError"
+globalThis.SuppressedError.prototype data --- object
+globalThis.Iterator <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Iterator.length data --c number 0
+globalThis.Iterator.name data --c string "Iterator"
+globalThis.Iterator.concat data w-c function
+globalThis.Iterator.from data w-c function
+globalThis.Iterator.prototype data --- object = %ArrayIteratorPrototype%.<proto>
+globalThis.Iterator.zip data w-c function
+globalThis.Iterator.zipKeyed data w-c function
+globalThis.Array <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.length data --c number 1
+globalThis.Array.name data --c string "Array"
+globalThis.Array.isArray data w-c function
+globalThis.Array.from data w-c function
+globalThis.Array.of data w-c function
+globalThis.Array.prototype data --- object
+globalThis.Array.fromAsync data w-c function
+globalThis.Array.[Symbol(Symbol.species)] accessor -c get:function set:undefined
+globalThis.parseInt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.parseInt.length data --c number 2
+globalThis.parseInt.name data --c string "parseInt"
+globalThis.parseFloat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.parseFloat.length data --c number 1
+globalThis.parseFloat.name data --c string "parseFloat"
+globalThis.isNaN <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.isNaN.length data --c number 1
+globalThis.isNaN.name data --c string "isNaN"
+globalThis.isFinite <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.isFinite.length data --c number 1
+globalThis.isFinite.name data --c string "isFinite"
+globalThis.decodeURI <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.decodeURI.length data --c number 1
+globalThis.decodeURI.name data --c string "decodeURI"
+globalThis.decodeURIComponent <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.decodeURIComponent.length data --c number 1
+globalThis.decodeURIComponent.name data --c string "decodeURIComponent"
+globalThis.encodeURI <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.encodeURI.length data --c number 1
+globalThis.encodeURI.name data --c string "encodeURI"
+globalThis.encodeURIComponent <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.encodeURIComponent.length data --c number 1
+globalThis.encodeURIComponent.name data --c string "encodeURIComponent"
+globalThis.Number <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.length data --c number 1
+globalThis.Number.name data --c string "Number"
+globalThis.Number.parseInt data w-c function = globalThis.parseInt
+globalThis.Number.parseFloat data w-c function = globalThis.parseFloat
+globalThis.Number.isNaN data w-c function
+globalThis.Number.isFinite data w-c function
+globalThis.Number.isInteger data w-c function
+globalThis.Number.isSafeInteger data w-c function
+globalThis.Number.MAX_VALUE data --- number 1.7976931348623157e+308
+globalThis.Number.MIN_VALUE data --- number 5e-324
+globalThis.Number.EPSILON data --- number 2.220446049250313e-16
+globalThis.Number.MAX_SAFE_INTEGER data --- number 9007199254740991
+globalThis.Number.MIN_SAFE_INTEGER data --- number -9007199254740991
+globalThis.Number.NaN data --- number NaN
+globalThis.Number.NEGATIVE_INFINITY data --- number -Infinity
+globalThis.Number.POSITIVE_INFINITY data --- number Infinity
+globalThis.Number.prototype data --- object
+globalThis.Boolean <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Boolean.length data --c number 1
+globalThis.Boolean.name data --c string "Boolean"
+globalThis.Boolean.prototype data --- object
+globalThis.String <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.length data --c number 1
+globalThis.String.name data --c string "String"
+globalThis.String.fromCharCode data w-c function
+globalThis.String.fromCodePoint data w-c function
+globalThis.String.raw data w-c function
+globalThis.String.prototype data --- object
+globalThis.Math <proto> object = globalThis.<proto>
+globalThis.Math.min data w-c function
+globalThis.Math.max data w-c function
+globalThis.Math.abs data w-c function
+globalThis.Math.floor data w-c function
+globalThis.Math.ceil data w-c function
+globalThis.Math.round data w-c function
+globalThis.Math.sqrt data w-c function
+globalThis.Math.acos data w-c function
+globalThis.Math.asin data w-c function
+globalThis.Math.atan data w-c function
+globalThis.Math.atan2 data w-c function
+globalThis.Math.cos data w-c function
+globalThis.Math.exp data w-c function
+globalThis.Math.log data w-c function
+globalThis.Math.pow data w-c function
+globalThis.Math.sin data w-c function
+globalThis.Math.tan data w-c function
+globalThis.Math.trunc data w-c function
+globalThis.Math.sign data w-c function
+globalThis.Math.cosh data w-c function
+globalThis.Math.sinh data w-c function
+globalThis.Math.tanh data w-c function
+globalThis.Math.acosh data w-c function
+globalThis.Math.asinh data w-c function
+globalThis.Math.atanh data w-c function
+globalThis.Math.expm1 data w-c function
+globalThis.Math.log1p data w-c function
+globalThis.Math.log2 data w-c function
+globalThis.Math.log10 data w-c function
+globalThis.Math.cbrt data w-c function
+globalThis.Math.hypot data w-c function
+globalThis.Math.f16round data w-c function
+globalThis.Math.fround data w-c function
+globalThis.Math.imul data w-c function
+globalThis.Math.clz32 data w-c function
+globalThis.Math.sumPrecise data w-c function
+globalThis.Math.E data --- number 2.718281828459045
+globalThis.Math.LN10 data --- number 2.302585092994046
+globalThis.Math.LN2 data --- number 0.6931471805599453
+globalThis.Math.LOG2E data --- number 1.4426950408889634
+globalThis.Math.LOG10E data --- number 0.4342944819032518
+globalThis.Math.PI data --- number 3.141592653589793
+globalThis.Math.SQRT1_2 data --- number 0.7071067811865476
+globalThis.Math.SQRT2 data --- number 1.4142135623730951
+globalThis.Math.[Symbol(Symbol.toStringTag)] data --c string "Math"
+globalThis.Reflect <proto> object = globalThis.<proto>
+globalThis.Reflect.apply data w-c function
+globalThis.Reflect.construct data w-c function
+globalThis.Reflect.defineProperty data w-c function
+globalThis.Reflect.deleteProperty data w-c function
+globalThis.Reflect.get data w-c function
+globalThis.Reflect.getOwnPropertyDescriptor data w-c function
+globalThis.Reflect.getPrototypeOf data w-c function
+globalThis.Reflect.has data w-c function
+globalThis.Reflect.isExtensible data w-c function
+globalThis.Reflect.ownKeys data w-c function
+globalThis.Reflect.preventExtensions data w-c function
+globalThis.Reflect.set data w-c function
+globalThis.Reflect.setPrototypeOf data w-c function
+globalThis.Reflect.[Symbol(Symbol.toStringTag)] data --c string "Reflect"
+globalThis.Symbol <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.length data --c number 0
+globalThis.Symbol.name data --c string "Symbol"
+globalThis.Symbol.for data w-c function
+globalThis.Symbol.keyFor data w-c function
+globalThis.Symbol.toPrimitive data --- symbol Symbol(Symbol.toPrimitive)
+globalThis.Symbol.iterator data --- symbol Symbol(Symbol.iterator)
+globalThis.Symbol.match data --- symbol Symbol(Symbol.match)
+globalThis.Symbol.matchAll data --- symbol Symbol(Symbol.matchAll)
+globalThis.Symbol.replace data --- symbol Symbol(Symbol.replace)
+globalThis.Symbol.search data --- symbol Symbol(Symbol.search)
+globalThis.Symbol.split data --- symbol Symbol(Symbol.split)
+globalThis.Symbol.toStringTag data --- symbol Symbol(Symbol.toStringTag)
+globalThis.Symbol.isConcatSpreadable data --- symbol Symbol(Symbol.isConcatSpreadable)
+globalThis.Symbol.hasInstance data --- symbol Symbol(Symbol.hasInstance)
+globalThis.Symbol.species data --- symbol Symbol(Symbol.species)
+globalThis.Symbol.unscopables data --- symbol Symbol(Symbol.unscopables)
+globalThis.Symbol.asyncIterator data --- symbol Symbol(Symbol.asyncIterator)
+globalThis.Symbol.dispose data --- symbol Symbol(Symbol.dispose)
+globalThis.Symbol.asyncDispose data --- symbol Symbol(Symbol.asyncDispose)
+globalThis.Symbol.prototype data --- object
+globalThis.BigInt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.length data --c number 1
+globalThis.BigInt.name data --c string "BigInt"
+globalThis.BigInt.asUintN data w-c function
+globalThis.BigInt.asIntN data w-c function
+globalThis.BigInt.prototype data --- object
+globalThis.JSON <proto> object = globalThis.<proto>
+globalThis.JSON.isRawJSON data w-c function
+globalThis.JSON.parse data w-c function
+globalThis.JSON.rawJSON data w-c function
+globalThis.JSON.stringify data w-c function
+globalThis.JSON.[Symbol(Symbol.toStringTag)] data --c string "JSON"
+globalThis.RegExp <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.length data --c number 2
+globalThis.RegExp.name data --c string "RegExp"
+globalThis.RegExp.prototype data --- object
+globalThis.RegExp.escape data w-c function
+globalThis.RegExp.[Symbol(Symbol.species)] accessor -c get:function set:undefined
+globalThis.Map <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.length data --c number 0
+globalThis.Map.name data --c string "Map"
+globalThis.Map.groupBy data w-c function
+globalThis.Map.prototype data --- object
+globalThis.Map.[Symbol(Symbol.species)] accessor -c get:function set:undefined
+globalThis.Set <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.length data --c number 0
+globalThis.Set.name data --c string "Set"
+globalThis.Set.prototype data --- object
+globalThis.Set.[Symbol(Symbol.species)] accessor -c get:function set:undefined
+globalThis.Promise <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.length data --c number 1
+globalThis.Promise.name data --c string "Promise"
+globalThis.Promise.resolve data w-c function
+globalThis.Promise.reject data w-c function
+globalThis.Promise.all data w-c function
+globalThis.Promise.allSettled data w-c function
+globalThis.Promise.any data w-c function
+globalThis.Promise.try data w-c function
+globalThis.Promise.race data w-c function
+globalThis.Promise.withResolvers data w-c function
+globalThis.Promise.prototype data --- object
+globalThis.Promise.[Symbol(Symbol.species)] accessor -c get:function set:undefined
+%GeneratorFunction.prototype%.<proto> <proto> object = globalThis.<proto>
+%GeneratorFunction.prototype%.<proto>.length data --c number 0
+%GeneratorFunction.prototype%.<proto>.name data --c string ""
+%GeneratorFunction.prototype%.<proto>.caller accessor -c get:function = %ThrowTypeError% set:function = %ThrowTypeError%
+%GeneratorFunction.prototype%.<proto>.arguments accessor -c get:function = %ThrowTypeError% set:function = %ThrowTypeError%
+%GeneratorFunction.prototype%.<proto>.call data w-c function
+%GeneratorFunction.prototype%.<proto>.apply data w-c function
+%GeneratorFunction.prototype%.<proto>.bind data w-c function
+%GeneratorFunction.prototype%.<proto>.toString data w-c function
+%GeneratorFunction.prototype%.<proto>.fileName accessor -c get:function set:undefined
+%GeneratorFunction.prototype%.<proto>.lineNumber accessor -c get:function set:undefined
+%GeneratorFunction.prototype%.<proto>.columnNumber accessor -c get:function set:undefined
+%GeneratorFunction.prototype%.<proto>.constructor data --- undefined undefined
+%GeneratorFunction.prototype%.<proto>.[Symbol(Symbol.hasInstance)] data --- function
+%GeneratorFunction.prototype%.prototype <proto> object = %ArrayIteratorPrototype%.<proto>
+%GeneratorFunction.prototype%.prototype.next data w-c function
+%GeneratorFunction.prototype%.prototype.return data w-c function
+%GeneratorFunction.prototype%.prototype.throw data w-c function
+%GeneratorFunction.prototype%.prototype.constructor data --c object = %GeneratorFunction.prototype%
+%GeneratorFunction.prototype%.prototype.[Symbol(Symbol.toStringTag)] data --c string "Generator"
+%AsyncGeneratorFunction.prototype%.prototype <proto> object
+%AsyncGeneratorFunction.prototype%.prototype.next data w-c function
+%AsyncGeneratorFunction.prototype%.prototype.return data w-c function
+%AsyncGeneratorFunction.prototype%.prototype.throw data w-c function
+%AsyncGeneratorFunction.prototype%.prototype.constructor data --c object = %AsyncGeneratorFunction.prototype%
+%AsyncGeneratorFunction.prototype%.prototype.[Symbol(Symbol.toStringTag)] data --c string "AsyncGenerator"
+%ArrayIteratorPrototype%.<proto> <proto> object = globalThis.<proto>
+%ArrayIteratorPrototype%.<proto>.chunks data w-c function
+%ArrayIteratorPrototype%.<proto>.drop data w-c function
+%ArrayIteratorPrototype%.<proto>.filter data w-c function
+%ArrayIteratorPrototype%.<proto>.flatMap data w-c function
+%ArrayIteratorPrototype%.<proto>.map data w-c function
+%ArrayIteratorPrototype%.<proto>.take data w-c function
+%ArrayIteratorPrototype%.<proto>.windows data w-c function
+%ArrayIteratorPrototype%.<proto>.every data w-c function
+%ArrayIteratorPrototype%.<proto>.find data w-c function
+%ArrayIteratorPrototype%.<proto>.forEach data w-c function
+%ArrayIteratorPrototype%.<proto>.some data w-c function
+%ArrayIteratorPrototype%.<proto>.includes data w-c function
+%ArrayIteratorPrototype%.<proto>.join data w-c function
+%ArrayIteratorPrototype%.<proto>.reduce data w-c function
+%ArrayIteratorPrototype%.<proto>.toArray data w-c function
+%ArrayIteratorPrototype%.<proto>.constructor accessor -c get:function set:function
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.dispose)] data w-c function
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.iterator)] data w-c function
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)] accessor -c get:function set:function
+%ArrayIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.next.length data --c number 0
+%ArrayIteratorPrototype%.next.name data --c string "next"
+%MapIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%MapIteratorPrototype%.next.length data --c number 0
+%MapIteratorPrototype%.next.name data --c string "next"
+%SetIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%SetIteratorPrototype%.next.length data --c number 0
+%SetIteratorPrototype%.next.name data --c string "next"
+%StringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%StringIteratorPrototype%.next.length data --c number 0
+%StringIteratorPrototype%.next.name data --c string "next"
+%RegExpStringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%RegExpStringIteratorPrototype%.next.length data --c number 0
+%RegExpStringIteratorPrototype%.next.name data --c string "next"
+%IteratorHelperPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%IteratorHelperPrototype%.next.length data --c number 0
+%IteratorHelperPrototype%.next.name data --c string "next"
+%IteratorHelperPrototype%.return <proto> function = %GeneratorFunction.prototype%.<proto>
+%IteratorHelperPrototype%.return.length data --c number 0
+%IteratorHelperPrototype%.return.name data --c string "return"
+%WrapForValidIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%WrapForValidIteratorPrototype%.next.length data --c number 0
+%WrapForValidIteratorPrototype%.next.name data --c string "next"
+%WrapForValidIteratorPrototype%.return <proto> function = %GeneratorFunction.prototype%.<proto>
+%WrapForValidIteratorPrototype%.return.length data --c number 0
+%WrapForValidIteratorPrototype%.return.name data --c string "return"
+%SloppyArguments%.callee <proto> function = %GeneratorFunction.prototype%.<proto>
+%SloppyArguments%.callee.length data --c number 0
+%SloppyArguments%.callee.name data --c string ""
+%SloppyArguments%.callee.prototype data w-- object
+%SloppyArguments%.[Symbol(Symbol.iterator)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%SloppyArguments%.[Symbol(Symbol.iterator)].length data --c number 0
+%SloppyArguments%.[Symbol(Symbol.iterator)].name data --c string "values"
+globalThis.<proto>.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.toString.length data --c number 0
+globalThis.<proto>.toString.name data --c string "toString"
+globalThis.<proto>.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.toLocaleString.length data --c number 0
+globalThis.<proto>.toLocaleString.name data --c string "toLocaleString"
+globalThis.<proto>.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.valueOf.length data --c number 0
+globalThis.<proto>.valueOf.name data --c string "valueOf"
+globalThis.<proto>.hasOwnProperty <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.hasOwnProperty.length data --c number 1
+globalThis.<proto>.hasOwnProperty.name data --c string "hasOwnProperty"
+globalThis.<proto>.isPrototypeOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.isPrototypeOf.length data --c number 1
+globalThis.<proto>.isPrototypeOf.name data --c string "isPrototypeOf"
+globalThis.<proto>.propertyIsEnumerable <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.propertyIsEnumerable.length data --c number 1
+globalThis.<proto>.propertyIsEnumerable.name data --c string "propertyIsEnumerable"
+globalThis.<proto>.__proto__.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__proto__.<get>.length data --c number 0
+globalThis.<proto>.__proto__.<get>.name data --c string "get __proto__"
+globalThis.<proto>.__proto__.<set> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__proto__.<set>.length data --c number 1
+globalThis.<proto>.__proto__.<set>.name data --c string "set __proto__"
+globalThis.<proto>.__defineGetter__ <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__defineGetter__.length data --c number 2
+globalThis.<proto>.__defineGetter__.name data --c string "__defineGetter__"
+globalThis.<proto>.__defineSetter__ <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__defineSetter__.length data --c number 2
+globalThis.<proto>.__defineSetter__.name data --c string "__defineSetter__"
+globalThis.<proto>.__lookupGetter__ <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__lookupGetter__.length data --c number 1
+globalThis.<proto>.__lookupGetter__.name data --c string "__lookupGetter__"
+globalThis.<proto>.__lookupSetter__ <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.<proto>.__lookupSetter__.length data --c number 1
+globalThis.<proto>.__lookupSetter__.name data --c string "__lookupSetter__"
+globalThis.Object.create <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.create.length data --c number 2
+globalThis.Object.create.name data --c string "create"
+globalThis.Object.getPrototypeOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.getPrototypeOf.length data --c number 1
+globalThis.Object.getPrototypeOf.name data --c string "getPrototypeOf"
+globalThis.Object.setPrototypeOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.setPrototypeOf.length data --c number 2
+globalThis.Object.setPrototypeOf.name data --c string "setPrototypeOf"
+globalThis.Object.defineProperty <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.defineProperty.length data --c number 3
+globalThis.Object.defineProperty.name data --c string "defineProperty"
+globalThis.Object.defineProperties <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.defineProperties.length data --c number 2
+globalThis.Object.defineProperties.name data --c string "defineProperties"
+globalThis.Object.getOwnPropertyNames <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.getOwnPropertyNames.length data --c number 1
+globalThis.Object.getOwnPropertyNames.name data --c string "getOwnPropertyNames"
+globalThis.Object.getOwnPropertySymbols <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.getOwnPropertySymbols.length data --c number 1
+globalThis.Object.getOwnPropertySymbols.name data --c string "getOwnPropertySymbols"
+globalThis.Object.groupBy <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.groupBy.length data --c number 2
+globalThis.Object.groupBy.name data --c string "groupBy"
+globalThis.Object.keys <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.keys.length data --c number 1
+globalThis.Object.keys.name data --c string "keys"
+globalThis.Object.values <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.values.length data --c number 1
+globalThis.Object.values.name data --c string "values"
+globalThis.Object.entries <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.entries.length data --c number 1
+globalThis.Object.entries.name data --c string "entries"
+globalThis.Object.isExtensible <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.isExtensible.length data --c number 1
+globalThis.Object.isExtensible.name data --c string "isExtensible"
+globalThis.Object.preventExtensions <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.preventExtensions.length data --c number 1
+globalThis.Object.preventExtensions.name data --c string "preventExtensions"
+globalThis.Object.getOwnPropertyDescriptor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.getOwnPropertyDescriptor.length data --c number 2
+globalThis.Object.getOwnPropertyDescriptor.name data --c string "getOwnPropertyDescriptor"
+globalThis.Object.getOwnPropertyDescriptors <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.getOwnPropertyDescriptors.length data --c number 1
+globalThis.Object.getOwnPropertyDescriptors.name data --c string "getOwnPropertyDescriptors"
+globalThis.Object.is <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.is.length data --c number 2
+globalThis.Object.is.name data --c string "is"
+globalThis.Object.assign <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.assign.length data --c number 2
+globalThis.Object.assign.name data --c string "assign"
+globalThis.Object.seal <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.seal.length data --c number 1
+globalThis.Object.seal.name data --c string "seal"
+globalThis.Object.freeze <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.freeze.length data --c number 1
+globalThis.Object.freeze.name data --c string "freeze"
+globalThis.Object.isSealed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.isSealed.length data --c number 1
+globalThis.Object.isSealed.name data --c string "isSealed"
+globalThis.Object.isFrozen <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.isFrozen.length data --c number 1
+globalThis.Object.isFrozen.name data --c string "isFrozen"
+globalThis.Object.fromEntries <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.fromEntries.length data --c number 1
+globalThis.Object.fromEntries.name data --c string "fromEntries"
+globalThis.Object.hasOwn <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Object.hasOwn.length data --c number 2
+globalThis.Object.hasOwn.name data --c string "hasOwn"
+globalThis.Error.prototype <proto> object = globalThis.<proto>
+globalThis.Error.prototype.toString data w-c function
+globalThis.Error.prototype.name data w-c string "Error"
+globalThis.Error.prototype.message data w-c string ""
+globalThis.Error.prototype.stack accessor -c get:function set:function
+globalThis.Error.prototype.constructor data w-c function = globalThis.Error
+globalThis.Error.isError <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Error.isError.length data --c number 1
+globalThis.Error.isError.name data --c string "isError"
+globalThis.EvalError.prototype <proto> object = globalThis.Error.prototype
+globalThis.EvalError.prototype.name data w-c string "EvalError"
+globalThis.EvalError.prototype.message data w-c string ""
+globalThis.EvalError.prototype.constructor data w-c function = globalThis.EvalError
+globalThis.RangeError.prototype <proto> object = globalThis.Error.prototype
+globalThis.RangeError.prototype.name data w-c string "RangeError"
+globalThis.RangeError.prototype.message data w-c string ""
+globalThis.RangeError.prototype.constructor data w-c function = globalThis.RangeError
+globalThis.ReferenceError.prototype <proto> object = globalThis.Error.prototype
+globalThis.ReferenceError.prototype.name data w-c string "ReferenceError"
+globalThis.ReferenceError.prototype.message data w-c string ""
+globalThis.ReferenceError.prototype.constructor data w-c function = globalThis.ReferenceError
+globalThis.SyntaxError.prototype <proto> object = globalThis.Error.prototype
+globalThis.SyntaxError.prototype.name data w-c string "SyntaxError"
+globalThis.SyntaxError.prototype.message data w-c string ""
+globalThis.SyntaxError.prototype.constructor data w-c function = globalThis.SyntaxError
+globalThis.TypeError.prototype <proto> object = globalThis.Error.prototype
+globalThis.TypeError.prototype.name data w-c string "TypeError"
+globalThis.TypeError.prototype.message data w-c string ""
+globalThis.TypeError.prototype.constructor data w-c function = globalThis.TypeError
+globalThis.URIError.prototype <proto> object = globalThis.Error.prototype
+globalThis.URIError.prototype.name data w-c string "URIError"
+globalThis.URIError.prototype.message data w-c string ""
+globalThis.URIError.prototype.constructor data w-c function = globalThis.URIError
+globalThis.AggregateError.prototype <proto> object = globalThis.Error.prototype
+globalThis.AggregateError.prototype.name data w-c string "AggregateError"
+globalThis.AggregateError.prototype.message data w-c string ""
+globalThis.AggregateError.prototype.constructor data w-c function = globalThis.AggregateError
+globalThis.SuppressedError.prototype <proto> object = globalThis.Error.prototype
+globalThis.SuppressedError.prototype.name data w-c string "SuppressedError"
+globalThis.SuppressedError.prototype.message data w-c string ""
+globalThis.SuppressedError.prototype.constructor data w-c function = globalThis.SuppressedError
+globalThis.Iterator.concat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Iterator.concat.length data --c number 0
+globalThis.Iterator.concat.name data --c string "concat"
+globalThis.Iterator.from <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Iterator.from.length data --c number 1
+globalThis.Iterator.from.name data --c string "from"
+globalThis.Iterator.zip <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Iterator.zip.length data --c number 1
+globalThis.Iterator.zip.name data --c string "zip"
+globalThis.Iterator.zip.prototype data w-- object
+globalThis.Iterator.zipKeyed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Iterator.zipKeyed.length data --c number 1
+globalThis.Iterator.zipKeyed.name data --c string "zipKeyed"
+globalThis.Iterator.zipKeyed.prototype data w-- object
+globalThis.Array.isArray <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.isArray.length data --c number 1
+globalThis.Array.isArray.name data --c string "isArray"
+globalThis.Array.from <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.from.length data --c number 1
+globalThis.Array.from.name data --c string "from"
+globalThis.Array.of <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.of.length data --c number 0
+globalThis.Array.of.name data --c string "of"
+globalThis.Array.prototype <proto> object = globalThis.<proto>
+globalThis.Array.prototype.length data w-- number 0
+globalThis.Array.prototype.at data w-c function
+globalThis.Array.prototype.with data w-c function
+globalThis.Array.prototype.concat data w-c function
+globalThis.Array.prototype.every data w-c function
+globalThis.Array.prototype.some data w-c function
+globalThis.Array.prototype.forEach data w-c function
+globalThis.Array.prototype.map data w-c function
+globalThis.Array.prototype.filter data w-c function
+globalThis.Array.prototype.reduce data w-c function
+globalThis.Array.prototype.reduceRight data w-c function
+globalThis.Array.prototype.fill data w-c function
+globalThis.Array.prototype.find data w-c function
+globalThis.Array.prototype.findIndex data w-c function
+globalThis.Array.prototype.findLast data w-c function
+globalThis.Array.prototype.findLastIndex data w-c function
+globalThis.Array.prototype.indexOf data w-c function
+globalThis.Array.prototype.lastIndexOf data w-c function
+globalThis.Array.prototype.includes data w-c function
+globalThis.Array.prototype.join data w-c function
+globalThis.Array.prototype.toString data w-c function
+globalThis.Array.prototype.toLocaleString data w-c function
+globalThis.Array.prototype.pop data w-c function
+globalThis.Array.prototype.push data w-c function
+globalThis.Array.prototype.shift data w-c function
+globalThis.Array.prototype.unshift data w-c function
+globalThis.Array.prototype.reverse data w-c function
+globalThis.Array.prototype.toReversed data w-c function
+globalThis.Array.prototype.sort data w-c function
+globalThis.Array.prototype.toSorted data w-c function
+globalThis.Array.prototype.slice data w-c function
+globalThis.Array.prototype.splice data w-c function
+globalThis.Array.prototype.toSpliced data w-c function
+globalThis.Array.prototype.copyWithin data w-c function
+globalThis.Array.prototype.flatMap data w-c function
+globalThis.Array.prototype.flat data w-c function
+globalThis.Array.prototype.values data w-c function = %SloppyArguments%.[Symbol(Symbol.iterator)]
+globalThis.Array.prototype.keys data w-c function
+globalThis.Array.prototype.entries data w-c function
+globalThis.Array.prototype.constructor data w-c function = globalThis.Array
+globalThis.Array.prototype.[Symbol(Symbol.iterator)] data w-c function = %SloppyArguments%.[Symbol(Symbol.iterator)]
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)] data --c object
+globalThis.Array.fromAsync <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.fromAsync.length data --c number 1
+globalThis.Array.fromAsync.name data --c string "fromAsync"
+globalThis.Array.[Symbol(Symbol.species)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.[Symbol(Symbol.species)].<get>.length data --c number 0
+globalThis.Array.[Symbol(Symbol.species)].<get>.name data --c string "get [Symbol.species]"
+globalThis.Number.isNaN <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.isNaN.length data --c number 1
+globalThis.Number.isNaN.name data --c string "isNaN"
+globalThis.Number.isFinite <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.isFinite.length data --c number 1
+globalThis.Number.isFinite.name data --c string "isFinite"
+globalThis.Number.isInteger <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.isInteger.length data --c number 1
+globalThis.Number.isInteger.name data --c string "isInteger"
+globalThis.Number.isSafeInteger <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.isSafeInteger.length data --c number 1
+globalThis.Number.isSafeInteger.name data --c string "isSafeInteger"
+globalThis.Number.prototype <proto> object = globalThis.<proto>
+globalThis.Number.prototype.toExponential data w-c function
+globalThis.Number.prototype.toFixed data w-c function
+globalThis.Number.prototype.toPrecision data w-c function
+globalThis.Number.prototype.toString data w-c function
+globalThis.Number.prototype.toLocaleString data w-c function
+globalThis.Number.prototype.valueOf data w-c function
+globalThis.Number.prototype.constructor data w-c function = globalThis.Number
+globalThis.Boolean.prototype <proto> object = globalThis.<proto>
+globalThis.Boolean.prototype.toString data w-c function
+globalThis.Boolean.prototype.valueOf data w-c function
+globalThis.Boolean.prototype.constructor data w-c function = globalThis.Boolean
+globalThis.String.fromCharCode <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.fromCharCode.length data --c number 1
+globalThis.String.fromCharCode.name data --c string "fromCharCode"
+globalThis.String.fromCodePoint <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.fromCodePoint.length data --c number 1
+globalThis.String.fromCodePoint.name data --c string "fromCodePoint"
+globalThis.String.raw <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.raw.length data --c number 1
+globalThis.String.raw.name data --c string "raw"
+globalThis.String.prototype <proto> object = globalThis.<proto>
+globalThis.String.prototype.length data --c number 0
+globalThis.String.prototype.at data w-c function
+globalThis.String.prototype.charCodeAt data w-c function
+globalThis.String.prototype.charAt data w-c function
+globalThis.String.prototype.concat data w-c function
+globalThis.String.prototype.codePointAt data w-c function
+globalThis.String.prototype.isWellFormed data w-c function
+globalThis.String.prototype.toWellFormed data w-c function
+globalThis.String.prototype.indexOf data w-c function
+globalThis.String.prototype.lastIndexOf data w-c function
+globalThis.String.prototype.includes data w-c function
+globalThis.String.prototype.endsWith data w-c function
+globalThis.String.prototype.startsWith data w-c function
+globalThis.String.prototype.match data w-c function
+globalThis.String.prototype.matchAll data w-c function
+globalThis.String.prototype.search data w-c function
+globalThis.String.prototype.split data w-c function
+globalThis.String.prototype.substring data w-c function
+globalThis.String.prototype.substr data w-c function
+globalThis.String.prototype.slice data w-c function
+globalThis.String.prototype.repeat data w-c function
+globalThis.String.prototype.replace data w-c function
+globalThis.String.prototype.replaceAll data w-c function
+globalThis.String.prototype.padEnd data w-c function
+globalThis.String.prototype.padStart data w-c function
+globalThis.String.prototype.trim data w-c function
+globalThis.String.prototype.trimEnd data w-c function
+globalThis.String.prototype.trimRight data w-c function = globalThis.String.prototype.trimEnd
+globalThis.String.prototype.trimStart data w-c function
+globalThis.String.prototype.trimLeft data w-c function = globalThis.String.prototype.trimStart
+globalThis.String.prototype.toString data w-c function
+globalThis.String.prototype.valueOf data w-c function
+globalThis.String.prototype.localeCompare data w-c function
+globalThis.String.prototype.normalize data w-c function
+globalThis.String.prototype.toLowerCase data w-c function
+globalThis.String.prototype.toUpperCase data w-c function
+globalThis.String.prototype.toLocaleLowerCase data w-c function
+globalThis.String.prototype.toLocaleUpperCase data w-c function
+globalThis.String.prototype.anchor data w-c function
+globalThis.String.prototype.big data w-c function
+globalThis.String.prototype.blink data w-c function
+globalThis.String.prototype.bold data w-c function
+globalThis.String.prototype.fixed data w-c function
+globalThis.String.prototype.fontcolor data w-c function
+globalThis.String.prototype.fontsize data w-c function
+globalThis.String.prototype.italics data w-c function
+globalThis.String.prototype.link data w-c function
+globalThis.String.prototype.small data w-c function
+globalThis.String.prototype.strike data w-c function
+globalThis.String.prototype.sub data w-c function
+globalThis.String.prototype.sup data w-c function
+globalThis.String.prototype.constructor data w-c function = globalThis.String
+globalThis.String.prototype.[Symbol(Symbol.iterator)] data w-c function
+globalThis.Math.min <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.min.length data --c number 2
+globalThis.Math.min.name data --c string "min"
+globalThis.Math.max <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.max.length data --c number 2
+globalThis.Math.max.name data --c string "max"
+globalThis.Math.abs <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.abs.length data --c number 1
+globalThis.Math.abs.name data --c string "abs"
+globalThis.Math.floor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.floor.length data --c number 1
+globalThis.Math.floor.name data --c string "floor"
+globalThis.Math.ceil <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.ceil.length data --c number 1
+globalThis.Math.ceil.name data --c string "ceil"
+globalThis.Math.round <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.round.length data --c number 1
+globalThis.Math.round.name data --c string "round"
+globalThis.Math.sqrt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.sqrt.length data --c number 1
+globalThis.Math.sqrt.name data --c string "sqrt"
+globalThis.Math.acos <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.acos.length data --c number 1
+globalThis.Math.acos.name data --c string "acos"
+globalThis.Math.asin <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.asin.length data --c number 1
+globalThis.Math.asin.name data --c string "asin"
+globalThis.Math.atan <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.atan.length data --c number 1
+globalThis.Math.atan.name data --c string "atan"
+globalThis.Math.atan2 <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.atan2.length data --c number 2
+globalThis.Math.atan2.name data --c string "atan2"
+globalThis.Math.cos <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.cos.length data --c number 1
+globalThis.Math.cos.name data --c string "cos"
+globalThis.Math.exp <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.exp.length data --c number 1
+globalThis.Math.exp.name data --c string "exp"
+globalThis.Math.log <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.log.length data --c number 1
+globalThis.Math.log.name data --c string "log"
+globalThis.Math.pow <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.pow.length data --c number 2
+globalThis.Math.pow.name data --c string "pow"
+globalThis.Math.sin <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.sin.length data --c number 1
+globalThis.Math.sin.name data --c string "sin"
+globalThis.Math.tan <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.tan.length data --c number 1
+globalThis.Math.tan.name data --c string "tan"
+globalThis.Math.trunc <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.trunc.length data --c number 1
+globalThis.Math.trunc.name data --c string "trunc"
+globalThis.Math.sign <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.sign.length data --c number 1
+globalThis.Math.sign.name data --c string "sign"
+globalThis.Math.cosh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.cosh.length data --c number 1
+globalThis.Math.cosh.name data --c string "cosh"
+globalThis.Math.sinh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.sinh.length data --c number 1
+globalThis.Math.sinh.name data --c string "sinh"
+globalThis.Math.tanh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.tanh.length data --c number 1
+globalThis.Math.tanh.name data --c string "tanh"
+globalThis.Math.acosh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.acosh.length data --c number 1
+globalThis.Math.acosh.name data --c string "acosh"
+globalThis.Math.asinh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.asinh.length data --c number 1
+globalThis.Math.asinh.name data --c string "asinh"
+globalThis.Math.atanh <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.atanh.length data --c number 1
+globalThis.Math.atanh.name data --c string "atanh"
+globalThis.Math.expm1 <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.expm1.length data --c number 1
+globalThis.Math.expm1.name data --c string "expm1"
+globalThis.Math.log1p <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.log1p.length data --c number 1
+globalThis.Math.log1p.name data --c string "log1p"
+globalThis.Math.log2 <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.log2.length data --c number 1
+globalThis.Math.log2.name data --c string "log2"
+globalThis.Math.log10 <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.log10.length data --c number 1
+globalThis.Math.log10.name data --c string "log10"
+globalThis.Math.cbrt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.cbrt.length data --c number 1
+globalThis.Math.cbrt.name data --c string "cbrt"
+globalThis.Math.hypot <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.hypot.length data --c number 2
+globalThis.Math.hypot.name data --c string "hypot"
+globalThis.Math.f16round <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.f16round.length data --c number 1
+globalThis.Math.f16round.name data --c string "f16round"
+globalThis.Math.fround <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.fround.length data --c number 1
+globalThis.Math.fround.name data --c string "fround"
+globalThis.Math.imul <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.imul.length data --c number 2
+globalThis.Math.imul.name data --c string "imul"
+globalThis.Math.clz32 <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.clz32.length data --c number 1
+globalThis.Math.clz32.name data --c string "clz32"
+globalThis.Math.sumPrecise <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Math.sumPrecise.length data --c number 1
+globalThis.Math.sumPrecise.name data --c string "sumPrecise"
+globalThis.Reflect.apply <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.apply.length data --c number 3
+globalThis.Reflect.apply.name data --c string "apply"
+globalThis.Reflect.construct <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.construct.length data --c number 2
+globalThis.Reflect.construct.name data --c string "construct"
+globalThis.Reflect.defineProperty <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.defineProperty.length data --c number 3
+globalThis.Reflect.defineProperty.name data --c string "defineProperty"
+globalThis.Reflect.deleteProperty <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.deleteProperty.length data --c number 2
+globalThis.Reflect.deleteProperty.name data --c string "deleteProperty"
+globalThis.Reflect.get <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.get.length data --c number 2
+globalThis.Reflect.get.name data --c string "get"
+globalThis.Reflect.getOwnPropertyDescriptor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.getOwnPropertyDescriptor.length data --c number 2
+globalThis.Reflect.getOwnPropertyDescriptor.name data --c string "getOwnPropertyDescriptor"
+globalThis.Reflect.getPrototypeOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.getPrototypeOf.length data --c number 1
+globalThis.Reflect.getPrototypeOf.name data --c string "getPrototypeOf"
+globalThis.Reflect.has <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.has.length data --c number 2
+globalThis.Reflect.has.name data --c string "has"
+globalThis.Reflect.isExtensible <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.isExtensible.length data --c number 1
+globalThis.Reflect.isExtensible.name data --c string "isExtensible"
+globalThis.Reflect.ownKeys <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.ownKeys.length data --c number 1
+globalThis.Reflect.ownKeys.name data --c string "ownKeys"
+globalThis.Reflect.preventExtensions <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.preventExtensions.length data --c number 1
+globalThis.Reflect.preventExtensions.name data --c string "preventExtensions"
+globalThis.Reflect.set <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.set.length data --c number 3
+globalThis.Reflect.set.name data --c string "set"
+globalThis.Reflect.setPrototypeOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Reflect.setPrototypeOf.length data --c number 2
+globalThis.Reflect.setPrototypeOf.name data --c string "setPrototypeOf"
+globalThis.Symbol.for <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.for.length data --c number 1
+globalThis.Symbol.for.name data --c string "for"
+globalThis.Symbol.keyFor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.keyFor.length data --c number 1
+globalThis.Symbol.keyFor.name data --c string "keyFor"
+globalThis.Symbol.prototype <proto> object = globalThis.<proto>
+globalThis.Symbol.prototype.toString data w-c function
+globalThis.Symbol.prototype.valueOf data w-c function
+globalThis.Symbol.prototype.description accessor -c get:function set:undefined
+globalThis.Symbol.prototype.constructor data w-c function = globalThis.Symbol
+globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] data --c function
+globalThis.Symbol.prototype.[Symbol(Symbol.toStringTag)] data --c string "Symbol"
+globalThis.BigInt.asUintN <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.asUintN.length data --c number 2
+globalThis.BigInt.asUintN.name data --c string "asUintN"
+globalThis.BigInt.asIntN <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.asIntN.length data --c number 2
+globalThis.BigInt.asIntN.name data --c string "asIntN"
+globalThis.BigInt.prototype <proto> object = globalThis.<proto>
+globalThis.BigInt.prototype.toString data w-c function
+globalThis.BigInt.prototype.valueOf data w-c function
+globalThis.BigInt.prototype.constructor data w-c function = globalThis.BigInt
+globalThis.BigInt.prototype.toLocaleString data w-c function
+globalThis.BigInt.prototype.[Symbol(Symbol.toStringTag)] data --c string "BigInt"
+globalThis.JSON.isRawJSON <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.JSON.isRawJSON.length data --c number 1
+globalThis.JSON.isRawJSON.name data --c string "isRawJSON"
+globalThis.JSON.parse <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.JSON.parse.length data --c number 2
+globalThis.JSON.parse.name data --c string "parse"
+globalThis.JSON.rawJSON <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.JSON.rawJSON.length data --c number 1
+globalThis.JSON.rawJSON.name data --c string "rawJSON"
+globalThis.JSON.stringify <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.JSON.stringify.length data --c number 3
+globalThis.JSON.stringify.name data --c string "stringify"
+globalThis.RegExp.prototype <proto> object = globalThis.<proto>
+globalThis.RegExp.prototype.flags accessor -c get:function set:undefined
+globalThis.RegExp.prototype.source accessor -c get:function set:undefined
+globalThis.RegExp.prototype.global accessor -c get:function set:undefined
+globalThis.RegExp.prototype.ignoreCase accessor -c get:function set:undefined
+globalThis.RegExp.prototype.multiline accessor -c get:function set:undefined
+globalThis.RegExp.prototype.dotAll accessor -c get:function set:undefined
+globalThis.RegExp.prototype.unicode accessor -c get:function set:undefined
+globalThis.RegExp.prototype.unicodeSets accessor -c get:function set:undefined
+globalThis.RegExp.prototype.sticky accessor -c get:function set:undefined
+globalThis.RegExp.prototype.hasIndices accessor -c get:function set:undefined
+globalThis.RegExp.prototype.exec data w-c function
+globalThis.RegExp.prototype.compile data w-c function
+globalThis.RegExp.prototype.test data w-c function
+globalThis.RegExp.prototype.toString data w-c function
+globalThis.RegExp.prototype.constructor data w-c function = globalThis.RegExp
+globalThis.RegExp.prototype.[Symbol(Symbol.replace)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.match)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.search)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.split)] data w-c function
+globalThis.RegExp.escape <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.escape.length data --c number 1
+globalThis.RegExp.escape.name data --c string "escape"
+globalThis.RegExp.[Symbol(Symbol.species)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.[Symbol(Symbol.species)].<get>.length data --c number 0
+globalThis.RegExp.[Symbol(Symbol.species)].<get>.name data --c string "get [Symbol.species]"
+globalThis.Map.groupBy <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.groupBy.length data --c number 2
+globalThis.Map.groupBy.name data --c string "groupBy"
+globalThis.Map.prototype <proto> object = globalThis.<proto>
+globalThis.Map.prototype.set data w-c function
+globalThis.Map.prototype.get data w-c function
+globalThis.Map.prototype.getOrInsert data w-c function
+globalThis.Map.prototype.getOrInsertComputed data w-c function
+globalThis.Map.prototype.has data w-c function
+globalThis.Map.prototype.delete data w-c function
+globalThis.Map.prototype.clear data w-c function
+globalThis.Map.prototype.size accessor -c get:function set:undefined
+globalThis.Map.prototype.forEach data w-c function
+globalThis.Map.prototype.values data w-c function
+globalThis.Map.prototype.keys data w-c function
+globalThis.Map.prototype.entries data w-c function
+globalThis.Map.prototype.constructor data w-c function = globalThis.Map
+globalThis.Map.prototype.[Symbol(Symbol.iterator)] data w-c function = globalThis.Map.prototype.entries
+globalThis.Map.prototype.[Symbol(Symbol.toStringTag)] data --c string "Map"
+globalThis.Map.[Symbol(Symbol.species)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.[Symbol(Symbol.species)].<get>.length data --c number 0
+globalThis.Map.[Symbol(Symbol.species)].<get>.name data --c string "get [Symbol.species]"
+globalThis.Set.prototype <proto> object = globalThis.<proto>
+globalThis.Set.prototype.add data w-c function
+globalThis.Set.prototype.has data w-c function
+globalThis.Set.prototype.delete data w-c function
+globalThis.Set.prototype.clear data w-c function
+globalThis.Set.prototype.size accessor -c get:function set:undefined
+globalThis.Set.prototype.forEach data w-c function
+globalThis.Set.prototype.isDisjointFrom data w-c function
+globalThis.Set.prototype.isSubsetOf data w-c function
+globalThis.Set.prototype.isSupersetOf data w-c function
+globalThis.Set.prototype.intersection data w-c function
+globalThis.Set.prototype.difference data w-c function
+globalThis.Set.prototype.symmetricDifference data w-c function
+globalThis.Set.prototype.union data w-c function
+globalThis.Set.prototype.values data w-c function
+globalThis.Set.prototype.keys data w-c function = globalThis.Set.prototype.values
+globalThis.Set.prototype.entries data w-c function
+globalThis.Set.prototype.constructor data w-c function = globalThis.Set
+globalThis.Set.prototype.[Symbol(Symbol.iterator)] data w-c function = globalThis.Set.prototype.values
+globalThis.Set.prototype.[Symbol(Symbol.toStringTag)] data --c string "Set"
+globalThis.Set.[Symbol(Symbol.species)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.[Symbol(Symbol.species)].<get>.length data --c number 0
+globalThis.Set.[Symbol(Symbol.species)].<get>.name data --c string "get [Symbol.species]"
+globalThis.Promise.resolve <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.resolve.length data --c number 1
+globalThis.Promise.resolve.name data --c string "resolve"
+globalThis.Promise.reject <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.reject.length data --c number 1
+globalThis.Promise.reject.name data --c string "reject"
+globalThis.Promise.all <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.all.length data --c number 1
+globalThis.Promise.all.name data --c string "all"
+globalThis.Promise.allSettled <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.allSettled.length data --c number 1
+globalThis.Promise.allSettled.name data --c string "allSettled"
+globalThis.Promise.any <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.any.length data --c number 1
+globalThis.Promise.any.name data --c string "any"
+globalThis.Promise.try <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.try.length data --c number 1
+globalThis.Promise.try.name data --c string "try"
+globalThis.Promise.race <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.race.length data --c number 1
+globalThis.Promise.race.name data --c string "race"
+globalThis.Promise.withResolvers <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.withResolvers.length data --c number 0
+globalThis.Promise.withResolvers.name data --c string "withResolvers"
+globalThis.Promise.prototype <proto> object = globalThis.<proto>
+globalThis.Promise.prototype.then data w-c function
+globalThis.Promise.prototype.catch data w-c function
+globalThis.Promise.prototype.finally data w-c function
+globalThis.Promise.prototype.constructor data w-c function = globalThis.Promise
+globalThis.Promise.prototype.[Symbol(Symbol.toStringTag)] data --c string "Promise"
+globalThis.Promise.[Symbol(Symbol.species)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.[Symbol(Symbol.species)].<get>.length data --c number 0
+globalThis.Promise.[Symbol(Symbol.species)].<get>.name data --c string "get [Symbol.species]"
+%GeneratorFunction.prototype%.<proto>.call <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.call.length data --c number 1
+%GeneratorFunction.prototype%.<proto>.call.name data --c string "call"
+%GeneratorFunction.prototype%.<proto>.apply <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.apply.length data --c number 2
+%GeneratorFunction.prototype%.<proto>.apply.name data --c string "apply"
+%GeneratorFunction.prototype%.<proto>.bind <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.bind.length data --c number 1
+%GeneratorFunction.prototype%.<proto>.bind.name data --c string "bind"
+%GeneratorFunction.prototype%.<proto>.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.toString.length data --c number 0
+%GeneratorFunction.prototype%.<proto>.toString.name data --c string "toString"
+%GeneratorFunction.prototype%.<proto>.fileName.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.fileName.<get>.length data --c number 0
+%GeneratorFunction.prototype%.<proto>.fileName.<get>.name data --c string "get fileName"
+%GeneratorFunction.prototype%.<proto>.lineNumber.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.lineNumber.<get>.length data --c number 0
+%GeneratorFunction.prototype%.<proto>.lineNumber.<get>.name data --c string "get lineNumber"
+%GeneratorFunction.prototype%.<proto>.columnNumber.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.columnNumber.<get>.length data --c number 0
+%GeneratorFunction.prototype%.<proto>.columnNumber.<get>.name data --c string "get columnNumber"
+%GeneratorFunction.prototype%.<proto>.[Symbol(Symbol.hasInstance)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.<proto>.[Symbol(Symbol.hasInstance)].length data --c number 1
+%GeneratorFunction.prototype%.<proto>.[Symbol(Symbol.hasInstance)].name data --c string "[Symbol.hasInstance]"
+%GeneratorFunction.prototype%.prototype.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.prototype.next.length data --c number 1
+%GeneratorFunction.prototype%.prototype.next.name data --c string "next"
+%GeneratorFunction.prototype%.prototype.return <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.prototype.return.length data --c number 1
+%GeneratorFunction.prototype%.prototype.return.name data --c string "return"
+%GeneratorFunction.prototype%.prototype.throw <proto> function = %GeneratorFunction.prototype%.<proto>
+%GeneratorFunction.prototype%.prototype.throw.length data --c number 1
+%GeneratorFunction.prototype%.prototype.throw.name data --c string "throw"
+%AsyncGeneratorFunction.prototype%.prototype.<proto> <proto> object = globalThis.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncIterator)] data w-c function
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncDispose)] data w-c function
+%AsyncGeneratorFunction.prototype%.prototype.next <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.next.length data --c number 1
+%AsyncGeneratorFunction.prototype%.prototype.next.name data --c string "next"
+%AsyncGeneratorFunction.prototype%.prototype.return <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.return.length data --c number 1
+%AsyncGeneratorFunction.prototype%.prototype.return.name data --c string "return"
+%AsyncGeneratorFunction.prototype%.prototype.throw <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.throw.length data --c number 1
+%AsyncGeneratorFunction.prototype%.prototype.throw.name data --c string "throw"
+%ArrayIteratorPrototype%.<proto>.chunks <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.chunks.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.chunks.name data --c string "chunks"
+%ArrayIteratorPrototype%.<proto>.drop <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.drop.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.drop.name data --c string "drop"
+%ArrayIteratorPrototype%.<proto>.filter <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.filter.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.filter.name data --c string "filter"
+%ArrayIteratorPrototype%.<proto>.flatMap <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.flatMap.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.flatMap.name data --c string "flatMap"
+%ArrayIteratorPrototype%.<proto>.map <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.map.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.map.name data --c string "map"
+%ArrayIteratorPrototype%.<proto>.take <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.take.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.take.name data --c string "take"
+%ArrayIteratorPrototype%.<proto>.windows <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.windows.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.windows.name data --c string "windows"
+%ArrayIteratorPrototype%.<proto>.every <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.every.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.every.name data --c string "every"
+%ArrayIteratorPrototype%.<proto>.find <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.find.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.find.name data --c string "find"
+%ArrayIteratorPrototype%.<proto>.forEach <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.forEach.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.forEach.name data --c string "forEach"
+%ArrayIteratorPrototype%.<proto>.some <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.some.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.some.name data --c string "some"
+%ArrayIteratorPrototype%.<proto>.includes <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.includes.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.includes.name data --c string "includes"
+%ArrayIteratorPrototype%.<proto>.join <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.join.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.join.name data --c string "join"
+%ArrayIteratorPrototype%.<proto>.reduce <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.reduce.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.reduce.name data --c string "reduce"
+%ArrayIteratorPrototype%.<proto>.toArray <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.toArray.length data --c number 0
+%ArrayIteratorPrototype%.<proto>.toArray.name data --c string "toArray"
+%ArrayIteratorPrototype%.<proto>.constructor.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.constructor.<get>.length data --c number 0
+%ArrayIteratorPrototype%.<proto>.constructor.<get>.name data --c string ""
+%ArrayIteratorPrototype%.<proto>.constructor.<set> <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.constructor.<set>.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.constructor.<set>.name data --c string ""
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.dispose)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.dispose)].length data --c number 0
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.dispose)].name data --c string "[Symbol.dispose]"
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.iterator)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.iterator)].length data --c number 0
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.iterator)].name data --c string "[Symbol.iterator]"
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<get>.length data --c number 0
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<get>.name data --c string "get [Symbol.toStringTag]"
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<set> <proto> function = %GeneratorFunction.prototype%.<proto>
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<set>.length data --c number 1
+%ArrayIteratorPrototype%.<proto>.[Symbol(Symbol.toStringTag)].<set>.name data --c string "set [Symbol.toStringTag]"
+%SloppyArguments%.callee.prototype <proto> object = globalThis.<proto>
+%SloppyArguments%.callee.prototype.constructor data w-c function = %SloppyArguments%.callee
+globalThis.Error.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Error.prototype.toString.length data --c number 0
+globalThis.Error.prototype.toString.name data --c string "toString"
+globalThis.Error.prototype.stack.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Error.prototype.stack.<get>.length data --c number 0
+globalThis.Error.prototype.stack.<get>.name data --c string "get stack"
+globalThis.Error.prototype.stack.<set> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Error.prototype.stack.<set>.length data --c number 1
+globalThis.Error.prototype.stack.<set>.name data --c string "set stack"
+globalThis.Iterator.zip.prototype <proto> object = globalThis.<proto>
+globalThis.Iterator.zip.prototype.constructor data w-c function = globalThis.Iterator.zip
+globalThis.Iterator.zipKeyed.prototype <proto> object = globalThis.<proto>
+globalThis.Iterator.zipKeyed.prototype.constructor data w-c function = globalThis.Iterator.zipKeyed
+globalThis.Array.prototype.at <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.at.length data --c number 1
+globalThis.Array.prototype.at.name data --c string "at"
+globalThis.Array.prototype.with <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.with.length data --c number 2
+globalThis.Array.prototype.with.name data --c string "with"
+globalThis.Array.prototype.concat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.concat.length data --c number 1
+globalThis.Array.prototype.concat.name data --c string "concat"
+globalThis.Array.prototype.every <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.every.length data --c number 1
+globalThis.Array.prototype.every.name data --c string "every"
+globalThis.Array.prototype.some <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.some.length data --c number 1
+globalThis.Array.prototype.some.name data --c string "some"
+globalThis.Array.prototype.forEach <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.forEach.length data --c number 1
+globalThis.Array.prototype.forEach.name data --c string "forEach"
+globalThis.Array.prototype.map <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.map.length data --c number 1
+globalThis.Array.prototype.map.name data --c string "map"
+globalThis.Array.prototype.filter <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.filter.length data --c number 1
+globalThis.Array.prototype.filter.name data --c string "filter"
+globalThis.Array.prototype.reduce <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.reduce.length data --c number 1
+globalThis.Array.prototype.reduce.name data --c string "reduce"
+globalThis.Array.prototype.reduceRight <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.reduceRight.length data --c number 1
+globalThis.Array.prototype.reduceRight.name data --c string "reduceRight"
+globalThis.Array.prototype.fill <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.fill.length data --c number 1
+globalThis.Array.prototype.fill.name data --c string "fill"
+globalThis.Array.prototype.find <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.find.length data --c number 1
+globalThis.Array.prototype.find.name data --c string "find"
+globalThis.Array.prototype.findIndex <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.findIndex.length data --c number 1
+globalThis.Array.prototype.findIndex.name data --c string "findIndex"
+globalThis.Array.prototype.findLast <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.findLast.length data --c number 1
+globalThis.Array.prototype.findLast.name data --c string "findLast"
+globalThis.Array.prototype.findLastIndex <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.findLastIndex.length data --c number 1
+globalThis.Array.prototype.findLastIndex.name data --c string "findLastIndex"
+globalThis.Array.prototype.indexOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.indexOf.length data --c number 1
+globalThis.Array.prototype.indexOf.name data --c string "indexOf"
+globalThis.Array.prototype.lastIndexOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.lastIndexOf.length data --c number 1
+globalThis.Array.prototype.lastIndexOf.name data --c string "lastIndexOf"
+globalThis.Array.prototype.includes <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.includes.length data --c number 1
+globalThis.Array.prototype.includes.name data --c string "includes"
+globalThis.Array.prototype.join <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.join.length data --c number 1
+globalThis.Array.prototype.join.name data --c string "join"
+globalThis.Array.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.toString.length data --c number 0
+globalThis.Array.prototype.toString.name data --c string "toString"
+globalThis.Array.prototype.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.toLocaleString.length data --c number 0
+globalThis.Array.prototype.toLocaleString.name data --c string "toLocaleString"
+globalThis.Array.prototype.pop <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.pop.length data --c number 0
+globalThis.Array.prototype.pop.name data --c string "pop"
+globalThis.Array.prototype.push <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.push.length data --c number 1
+globalThis.Array.prototype.push.name data --c string "push"
+globalThis.Array.prototype.shift <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.shift.length data --c number 0
+globalThis.Array.prototype.shift.name data --c string "shift"
+globalThis.Array.prototype.unshift <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.unshift.length data --c number 1
+globalThis.Array.prototype.unshift.name data --c string "unshift"
+globalThis.Array.prototype.reverse <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.reverse.length data --c number 0
+globalThis.Array.prototype.reverse.name data --c string "reverse"
+globalThis.Array.prototype.toReversed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.toReversed.length data --c number 0
+globalThis.Array.prototype.toReversed.name data --c string "toReversed"
+globalThis.Array.prototype.sort <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.sort.length data --c number 1
+globalThis.Array.prototype.sort.name data --c string "sort"
+globalThis.Array.prototype.toSorted <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.toSorted.length data --c number 1
+globalThis.Array.prototype.toSorted.name data --c string "toSorted"
+globalThis.Array.prototype.slice <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.slice.length data --c number 2
+globalThis.Array.prototype.slice.name data --c string "slice"
+globalThis.Array.prototype.splice <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.splice.length data --c number 2
+globalThis.Array.prototype.splice.name data --c string "splice"
+globalThis.Array.prototype.toSpliced <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.toSpliced.length data --c number 2
+globalThis.Array.prototype.toSpliced.name data --c string "toSpliced"
+globalThis.Array.prototype.copyWithin <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.copyWithin.length data --c number 2
+globalThis.Array.prototype.copyWithin.name data --c string "copyWithin"
+globalThis.Array.prototype.flatMap <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.flatMap.length data --c number 1
+globalThis.Array.prototype.flatMap.name data --c string "flatMap"
+globalThis.Array.prototype.flat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.flat.length data --c number 0
+globalThis.Array.prototype.flat.name data --c string "flat"
+globalThis.Array.prototype.keys <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.keys.length data --c number 0
+globalThis.Array.prototype.keys.name data --c string "keys"
+globalThis.Array.prototype.entries <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Array.prototype.entries.length data --c number 0
+globalThis.Array.prototype.entries.name data --c string "entries"
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)] <proto> null
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].at data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].copyWithin data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].entries data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].fill data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].find data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].findIndex data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].findLast data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].findLastIndex data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].flat data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].flatMap data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].includes data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].keys data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].toReversed data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].toSorted data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].toSpliced data wec boolean true
+globalThis.Array.prototype.[Symbol(Symbol.unscopables)].values data wec boolean true
+globalThis.Number.prototype.toExponential <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.toExponential.length data --c number 1
+globalThis.Number.prototype.toExponential.name data --c string "toExponential"
+globalThis.Number.prototype.toFixed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.toFixed.length data --c number 1
+globalThis.Number.prototype.toFixed.name data --c string "toFixed"
+globalThis.Number.prototype.toPrecision <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.toPrecision.length data --c number 1
+globalThis.Number.prototype.toPrecision.name data --c string "toPrecision"
+globalThis.Number.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.toString.length data --c number 1
+globalThis.Number.prototype.toString.name data --c string "toString"
+globalThis.Number.prototype.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.toLocaleString.length data --c number 0
+globalThis.Number.prototype.toLocaleString.name data --c string "toLocaleString"
+globalThis.Number.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Number.prototype.valueOf.length data --c number 0
+globalThis.Number.prototype.valueOf.name data --c string "valueOf"
+globalThis.Boolean.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Boolean.prototype.toString.length data --c number 0
+globalThis.Boolean.prototype.toString.name data --c string "toString"
+globalThis.Boolean.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Boolean.prototype.valueOf.length data --c number 0
+globalThis.Boolean.prototype.valueOf.name data --c string "valueOf"
+globalThis.String.prototype.at <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.at.length data --c number 1
+globalThis.String.prototype.at.name data --c string "at"
+globalThis.String.prototype.charCodeAt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.charCodeAt.length data --c number 1
+globalThis.String.prototype.charCodeAt.name data --c string "charCodeAt"
+globalThis.String.prototype.charAt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.charAt.length data --c number 1
+globalThis.String.prototype.charAt.name data --c string "charAt"
+globalThis.String.prototype.concat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.concat.length data --c number 1
+globalThis.String.prototype.concat.name data --c string "concat"
+globalThis.String.prototype.codePointAt <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.codePointAt.length data --c number 1
+globalThis.String.prototype.codePointAt.name data --c string "codePointAt"
+globalThis.String.prototype.isWellFormed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.isWellFormed.length data --c number 0
+globalThis.String.prototype.isWellFormed.name data --c string "isWellFormed"
+globalThis.String.prototype.toWellFormed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toWellFormed.length data --c number 0
+globalThis.String.prototype.toWellFormed.name data --c string "toWellFormed"
+globalThis.String.prototype.indexOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.indexOf.length data --c number 1
+globalThis.String.prototype.indexOf.name data --c string "indexOf"
+globalThis.String.prototype.lastIndexOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.lastIndexOf.length data --c number 1
+globalThis.String.prototype.lastIndexOf.name data --c string "lastIndexOf"
+globalThis.String.prototype.includes <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.includes.length data --c number 1
+globalThis.String.prototype.includes.name data --c string "includes"
+globalThis.String.prototype.endsWith <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.endsWith.length data --c number 1
+globalThis.String.prototype.endsWith.name data --c string "endsWith"
+globalThis.String.prototype.startsWith <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.startsWith.length data --c number 1
+globalThis.String.prototype.startsWith.name data --c string "startsWith"
+globalThis.String.prototype.match <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.match.length data --c number 1
+globalThis.String.prototype.match.name data --c string "match"
+globalThis.String.prototype.matchAll <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.matchAll.length data --c number 1
+globalThis.String.prototype.matchAll.name data --c string "matchAll"
+globalThis.String.prototype.search <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.search.length data --c number 1
+globalThis.String.prototype.search.name data --c string "search"
+globalThis.String.prototype.split <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.split.length data --c number 2
+globalThis.String.prototype.split.name data --c string "split"
+globalThis.String.prototype.substring <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.substring.length data --c number 2
+globalThis.String.prototype.substring.name data --c string "substring"
+globalThis.String.prototype.substr <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.substr.length data --c number 2
+globalThis.String.prototype.substr.name data --c string "substr"
+globalThis.String.prototype.slice <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.slice.length data --c number 2
+globalThis.String.prototype.slice.name data --c string "slice"
+globalThis.String.prototype.repeat <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.repeat.length data --c number 1
+globalThis.String.prototype.repeat.name data --c string "repeat"
+globalThis.String.prototype.replace <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.replace.length data --c number 2
+globalThis.String.prototype.replace.name data --c string "replace"
+globalThis.String.prototype.replaceAll <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.replaceAll.length data --c number 2
+globalThis.String.prototype.replaceAll.name data --c string "replaceAll"
+globalThis.String.prototype.padEnd <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.padEnd.length data --c number 1
+globalThis.String.prototype.padEnd.name data --c string "padEnd"
+globalThis.String.prototype.padStart <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.padStart.length data --c number 1
+globalThis.String.prototype.padStart.name data --c string "padStart"
+globalThis.String.prototype.trim <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.trim.length data --c number 0
+globalThis.String.prototype.trim.name data --c string "trim"
+globalThis.String.prototype.trimEnd <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.trimEnd.length data --c number 0
+globalThis.String.prototype.trimEnd.name data --c string "trimEnd"
+globalThis.String.prototype.trimStart <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.trimStart.length data --c number 0
+globalThis.String.prototype.trimStart.name data --c string "trimStart"
+globalThis.String.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toString.length data --c number 0
+globalThis.String.prototype.toString.name data --c string "toString"
+globalThis.String.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.valueOf.length data --c number 0
+globalThis.String.prototype.valueOf.name data --c string "valueOf"
+globalThis.String.prototype.localeCompare <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.localeCompare.length data --c number 0
+globalThis.String.prototype.localeCompare.name data --c string "localeCompare"
+globalThis.String.prototype.normalize <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.normalize.length data --c number 0
+globalThis.String.prototype.normalize.name data --c string "normalize"
+globalThis.String.prototype.toLowerCase <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toLowerCase.length data --c number 0
+globalThis.String.prototype.toLowerCase.name data --c string "toLowerCase"
+globalThis.String.prototype.toUpperCase <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toUpperCase.length data --c number 0
+globalThis.String.prototype.toUpperCase.name data --c string "toUpperCase"
+globalThis.String.prototype.toLocaleLowerCase <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toLocaleLowerCase.length data --c number 0
+globalThis.String.prototype.toLocaleLowerCase.name data --c string "toLocaleLowerCase"
+globalThis.String.prototype.toLocaleUpperCase <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.toLocaleUpperCase.length data --c number 0
+globalThis.String.prototype.toLocaleUpperCase.name data --c string "toLocaleUpperCase"
+globalThis.String.prototype.anchor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.anchor.length data --c number 1
+globalThis.String.prototype.anchor.name data --c string "anchor"
+globalThis.String.prototype.big <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.big.length data --c number 0
+globalThis.String.prototype.big.name data --c string "big"
+globalThis.String.prototype.blink <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.blink.length data --c number 0
+globalThis.String.prototype.blink.name data --c string "blink"
+globalThis.String.prototype.bold <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.bold.length data --c number 0
+globalThis.String.prototype.bold.name data --c string "bold"
+globalThis.String.prototype.fixed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.fixed.length data --c number 0
+globalThis.String.prototype.fixed.name data --c string "fixed"
+globalThis.String.prototype.fontcolor <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.fontcolor.length data --c number 1
+globalThis.String.prototype.fontcolor.name data --c string "fontcolor"
+globalThis.String.prototype.fontsize <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.fontsize.length data --c number 1
+globalThis.String.prototype.fontsize.name data --c string "fontsize"
+globalThis.String.prototype.italics <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.italics.length data --c number 0
+globalThis.String.prototype.italics.name data --c string "italics"
+globalThis.String.prototype.link <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.link.length data --c number 1
+globalThis.String.prototype.link.name data --c string "link"
+globalThis.String.prototype.small <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.small.length data --c number 0
+globalThis.String.prototype.small.name data --c string "small"
+globalThis.String.prototype.strike <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.strike.length data --c number 0
+globalThis.String.prototype.strike.name data --c string "strike"
+globalThis.String.prototype.sub <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.sub.length data --c number 0
+globalThis.String.prototype.sub.name data --c string "sub"
+globalThis.String.prototype.sup <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.sup.length data --c number 0
+globalThis.String.prototype.sup.name data --c string "sup"
+globalThis.String.prototype.[Symbol(Symbol.iterator)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.String.prototype.[Symbol(Symbol.iterator)].length data --c number 0
+globalThis.String.prototype.[Symbol(Symbol.iterator)].name data --c string "[Symbol.iterator]"
+globalThis.Symbol.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.prototype.toString.length data --c number 0
+globalThis.Symbol.prototype.toString.name data --c string "toString"
+globalThis.Symbol.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.prototype.valueOf.length data --c number 0
+globalThis.Symbol.prototype.valueOf.name data --c string "valueOf"
+globalThis.Symbol.prototype.description.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.prototype.description.<get>.length data --c number 0
+globalThis.Symbol.prototype.description.<get>.name data --c string "get description"
+globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].length data --c number 1
+globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].name data --c string "[Symbol.toPrimitive]"
+globalThis.BigInt.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.prototype.toString.length data --c number 0
+globalThis.BigInt.prototype.toString.name data --c string "toString"
+globalThis.BigInt.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.prototype.valueOf.length data --c number 0
+globalThis.BigInt.prototype.valueOf.name data --c string "valueOf"
+globalThis.BigInt.prototype.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.BigInt.prototype.toLocaleString.length data --c number 0
+globalThis.BigInt.prototype.toLocaleString.name data --c string "toLocaleString"
+globalThis.RegExp.prototype.flags.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.flags.<get>.length data --c number 0
+globalThis.RegExp.prototype.flags.<get>.name data --c string "get flags"
+globalThis.RegExp.prototype.source.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.source.<get>.length data --c number 0
+globalThis.RegExp.prototype.source.<get>.name data --c string "get source"
+globalThis.RegExp.prototype.global.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.global.<get>.length data --c number 0
+globalThis.RegExp.prototype.global.<get>.name data --c string "get global"
+globalThis.RegExp.prototype.ignoreCase.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.ignoreCase.<get>.length data --c number 0
+globalThis.RegExp.prototype.ignoreCase.<get>.name data --c string "get ignoreCase"
+globalThis.RegExp.prototype.multiline.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.multiline.<get>.length data --c number 0
+globalThis.RegExp.prototype.multiline.<get>.name data --c string "get multiline"
+globalThis.RegExp.prototype.dotAll.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.dotAll.<get>.length data --c number 0
+globalThis.RegExp.prototype.dotAll.<get>.name data --c string "get dotAll"
+globalThis.RegExp.prototype.unicode.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.unicode.<get>.length data --c number 0
+globalThis.RegExp.prototype.unicode.<get>.name data --c string "get unicode"
+globalThis.RegExp.prototype.unicodeSets.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.unicodeSets.<get>.length data --c number 0
+globalThis.RegExp.prototype.unicodeSets.<get>.name data --c string "get unicodeSets"
+globalThis.RegExp.prototype.sticky.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.sticky.<get>.length data --c number 0
+globalThis.RegExp.prototype.sticky.<get>.name data --c string "get sticky"
+globalThis.RegExp.prototype.hasIndices.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.hasIndices.<get>.length data --c number 0
+globalThis.RegExp.prototype.hasIndices.<get>.name data --c string "get hasIndices"
+globalThis.RegExp.prototype.exec <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.exec.length data --c number 1
+globalThis.RegExp.prototype.exec.name data --c string "exec"
+globalThis.RegExp.prototype.compile <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.compile.length data --c number 2
+globalThis.RegExp.prototype.compile.name data --c string "compile"
+globalThis.RegExp.prototype.test <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.test.length data --c number 1
+globalThis.RegExp.prototype.test.name data --c string "test"
+globalThis.RegExp.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.toString.length data --c number 0
+globalThis.RegExp.prototype.toString.name data --c string "toString"
+globalThis.RegExp.prototype.[Symbol(Symbol.replace)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.[Symbol(Symbol.replace)].length data --c number 2
+globalThis.RegExp.prototype.[Symbol(Symbol.replace)].name data --c string "[Symbol.replace]"
+globalThis.RegExp.prototype.[Symbol(Symbol.match)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.[Symbol(Symbol.match)].length data --c number 1
+globalThis.RegExp.prototype.[Symbol(Symbol.match)].name data --c string "[Symbol.match]"
+globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)].length data --c number 1
+globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)].name data --c string "[Symbol.matchAll]"
+globalThis.RegExp.prototype.[Symbol(Symbol.search)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.[Symbol(Symbol.search)].length data --c number 1
+globalThis.RegExp.prototype.[Symbol(Symbol.search)].name data --c string "[Symbol.search]"
+globalThis.RegExp.prototype.[Symbol(Symbol.split)] <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.RegExp.prototype.[Symbol(Symbol.split)].length data --c number 2
+globalThis.RegExp.prototype.[Symbol(Symbol.split)].name data --c string "[Symbol.split]"
+globalThis.Map.prototype.set <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.set.length data --c number 2
+globalThis.Map.prototype.set.name data --c string "set"
+globalThis.Map.prototype.get <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.get.length data --c number 1
+globalThis.Map.prototype.get.name data --c string "get"
+globalThis.Map.prototype.getOrInsert <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.getOrInsert.length data --c number 2
+globalThis.Map.prototype.getOrInsert.name data --c string "getOrInsert"
+globalThis.Map.prototype.getOrInsertComputed <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.getOrInsertComputed.length data --c number 2
+globalThis.Map.prototype.getOrInsertComputed.name data --c string "getOrInsertComputed"
+globalThis.Map.prototype.has <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.has.length data --c number 1
+globalThis.Map.prototype.has.name data --c string "has"
+globalThis.Map.prototype.delete <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.delete.length data --c number 1
+globalThis.Map.prototype.delete.name data --c string "delete"
+globalThis.Map.prototype.clear <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.clear.length data --c number 0
+globalThis.Map.prototype.clear.name data --c string "clear"
+globalThis.Map.prototype.size.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.size.<get>.length data --c number 0
+globalThis.Map.prototype.size.<get>.name data --c string "get size"
+globalThis.Map.prototype.forEach <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.forEach.length data --c number 1
+globalThis.Map.prototype.forEach.name data --c string "forEach"
+globalThis.Map.prototype.values <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.values.length data --c number 0
+globalThis.Map.prototype.values.name data --c string "values"
+globalThis.Map.prototype.keys <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.keys.length data --c number 0
+globalThis.Map.prototype.keys.name data --c string "keys"
+globalThis.Map.prototype.entries <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Map.prototype.entries.length data --c number 0
+globalThis.Map.prototype.entries.name data --c string "entries"
+globalThis.Set.prototype.add <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.add.length data --c number 1
+globalThis.Set.prototype.add.name data --c string "add"
+globalThis.Set.prototype.has <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.has.length data --c number 1
+globalThis.Set.prototype.has.name data --c string "has"
+globalThis.Set.prototype.delete <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.delete.length data --c number 1
+globalThis.Set.prototype.delete.name data --c string "delete"
+globalThis.Set.prototype.clear <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.clear.length data --c number 0
+globalThis.Set.prototype.clear.name data --c string "clear"
+globalThis.Set.prototype.size.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.size.<get>.length data --c number 0
+globalThis.Set.prototype.size.<get>.name data --c string "get size"
+globalThis.Set.prototype.forEach <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.forEach.length data --c number 1
+globalThis.Set.prototype.forEach.name data --c string "forEach"
+globalThis.Set.prototype.isDisjointFrom <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.isDisjointFrom.length data --c number 1
+globalThis.Set.prototype.isDisjointFrom.name data --c string "isDisjointFrom"
+globalThis.Set.prototype.isSubsetOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.isSubsetOf.length data --c number 1
+globalThis.Set.prototype.isSubsetOf.name data --c string "isSubsetOf"
+globalThis.Set.prototype.isSupersetOf <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.isSupersetOf.length data --c number 1
+globalThis.Set.prototype.isSupersetOf.name data --c string "isSupersetOf"
+globalThis.Set.prototype.intersection <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.intersection.length data --c number 1
+globalThis.Set.prototype.intersection.name data --c string "intersection"
+globalThis.Set.prototype.difference <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.difference.length data --c number 1
+globalThis.Set.prototype.difference.name data --c string "difference"
+globalThis.Set.prototype.symmetricDifference <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.symmetricDifference.length data --c number 1
+globalThis.Set.prototype.symmetricDifference.name data --c string "symmetricDifference"
+globalThis.Set.prototype.union <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.union.length data --c number 1
+globalThis.Set.prototype.union.name data --c string "union"
+globalThis.Set.prototype.values <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.values.length data --c number 0
+globalThis.Set.prototype.values.name data --c string "values"
+globalThis.Set.prototype.entries <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Set.prototype.entries.length data --c number 0
+globalThis.Set.prototype.entries.name data --c string "entries"
+globalThis.Promise.prototype.then <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.prototype.then.length data --c number 2
+globalThis.Promise.prototype.then.name data --c string "then"
+globalThis.Promise.prototype.catch <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.prototype.catch.length data --c number 1
+globalThis.Promise.prototype.catch.name data --c string "catch"
+globalThis.Promise.prototype.finally <proto> function = %GeneratorFunction.prototype%.<proto>
+globalThis.Promise.prototype.finally.length data --c number 1
+globalThis.Promise.prototype.finally.name data --c string "finally"
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncIterator)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncIterator)].length data --c number 0
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncIterator)].name data --c string "[Symbol.asyncIterator]"
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncDispose)] <proto> function = %GeneratorFunction.prototype%.<proto>
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncDispose)].length data --c number 0
+%AsyncGeneratorFunction.prototype%.prototype.<proto>.[Symbol(Symbol.asyncDispose)].name data --c string "[Symbol.asyncDispose]"

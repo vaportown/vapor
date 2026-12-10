@@ -9,11 +9,11 @@ use std::path::Path;
 /// Typed SQLite parameter or column value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlVal {
-    Null,
-    Int(i64),
     Real(f64),
-    Text(String),
+    Int(i64),
     Blob(Vec<u8>),
+    Null,
+    Text(String),
 }
 
 impl SqlVal {

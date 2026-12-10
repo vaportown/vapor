@@ -34,27 +34,19 @@ enum Address {
 }
 
 pub(super) struct Endpoint {
-    address: Address,
     authority: String,
-    prefix: String,
+    address: Address,
     authorization: Option<HeaderValue>,
+    prefix: String,
 }
 
 fn tls() -> Result<&'static Arc<rustls::ClientConfig>, &'static str> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, &'static str>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            // Use the same pinned TLS provider as the packaged daemon and CLI helper.
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|_| "TLS configuration unavailable")?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(Arc::new(config))
+            // Use the same hybrid post-quantum TLS 1.3 provider (`X25519MLKEM768` over `ring`)
+            // as the packaged daemon and CLI helper.
+            vapor_tls::client_config().map_err(|_| "TLS configuration unavailable")
         })
         .as_ref()
         .map_err(|e| *e)

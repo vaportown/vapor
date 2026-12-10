@@ -37,9 +37,9 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Person,
-    ProgramFailed,
-    StepLimit,
     Supervision,
+    StepLimit,
+    ProgramFailed,
     Vocabulary,
 }
 
@@ -183,13 +183,11 @@ pub struct Stay {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogKind {
-    SessionStarted {
-        generation: u32,
-    },
     NeedsYou {
         on: bool,
         generation: u32,
     },
+    Other(String),
     SessionEnded {
         generation: u32,
         reason: Outcome,
@@ -199,7 +197,9 @@ pub enum LogKind {
         from: MissionId,
         to: MissionId,
     },
-    Other(String),
+    SessionStarted {
+        generation: u32,
+    },
 }
 
 /// A row of the shared event log, as far as the router reads it.

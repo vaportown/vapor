@@ -875,6 +875,13 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if state.routing_scoped() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    meta.routing_scoped_fallback = state.routing_scoped_fallback();
     meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
     meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
     meta.update_pending =
@@ -1278,10 +1285,10 @@ pub(crate) mod tests {
     /// A clock that moves only when a wait pauses on it, by the pause's step, until
     /// it reaches `stop`; there it runs `at_stop` once and stands still.
     pub(crate) struct Stepping {
-        start: std::time::Instant,
         moved: StdMutex<Duration>,
-        stop: Option<Duration>,
         at_stop: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        stop: Option<Duration>,
+        start: std::time::Instant,
     }
 
     impl Stepping {

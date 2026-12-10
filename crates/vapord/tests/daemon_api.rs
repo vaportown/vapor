@@ -4431,7 +4431,7 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     assert_eq!(status, 200, "{body}");
     let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
     assert_eq!(again.task.id, resumed.id);
-    let (status, _) = http_request(
+    let (status, body) = http_request(
         addr,
         "POST",
         &format!("/v1/tasks/{}/resume", plain.id),
@@ -4439,6 +4439,11 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     )
     .await;
     assert_eq!(status, 409);
+    // The refusal names the way to open that conversation anyway.
+    assert!(
+        body.contains("vapor claude --resume <conversation-id>"),
+        "{body}"
+    );
     let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/resume", None).await;
     assert_eq!(status, 404);
     assert_eq!(
@@ -4517,5 +4522,172 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     assert_eq!(ended.state, TaskState::Failed);
     assert_eq!(ended.resumable_conversation(), None);
     server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With `routing.scoped` on, the daemon seeds the global definition from the files and
+/// places every dispatch where the daemon with the switch off places it, records which
+/// settings it read, follows an edited file with a new version, and announces the
+/// switch in `/v2/meta`. Off, it records nothing new and announces nothing.
+#[tokio::test]
+async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_read() {
+    use vapor_store::definitions::GLOBAL_OWNER;
+
+    let dir = unique_temp_dir("routing-scoped");
+    let home = dir.join("home");
+    for project in ["vapor", "billing"] {
+        std::fs::create_dir_all(home.join("src").join(project).join(".git")).unwrap();
+    }
+    let config = home.join(".config").join("vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    let routing = config.join("routing.toml");
+    std::fs::write(
+        &routing,
+        "max_panes_per_window = 2\n[buckets]\nops = [\"deploy\", \"helm\"]\n\
+         [[rules]]\nproject = \"billing\"\nprompt_contains = [\"migration\"]\n\
+         set_window = \"db\"\nset_pane = \"migrate\"\nset_provider = \"codex\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("mission-routing.json"),
+        r#"{"version":1,"taste":["opus"],"complex":["sol","opus"],"routine":["neon"]}"#,
+    )
+    .unwrap();
+    std::fs::write(config.join("approvals.json"), r#"{"mode":"review"}"#).unwrap();
+
+    let daemon = |on: bool| {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.clone())
+            .with_plugins(PluginRegistry::default())
+            .with_rex_client(Arc::new(MockRexClient::new()));
+        state.set_routing_scoped(on);
+        state
+    };
+    let (off, on) = (daemon(false), daemon(true));
+    let prompts = [
+        "@billing run the migration",
+        "deploy the helm chart",
+        "@vapor fix the flaky test",
+        "@billing write the release notes",
+        "helm upgrade",
+        "@billing migration rollback",
+        "deploy again",
+        "@vapor investigate the race",
+    ];
+    let place = |t: &vapor_proto::TaskRecord| {
+        (
+            t.provider,
+            t.project.clone(),
+            t.cwd.clone(),
+            t.rex_session.clone(),
+            t.rex_window.clone(),
+            t.rex_block.clone(),
+            t.title.clone(),
+            t.facets.get("vapor.routing").cloned(),
+        )
+    };
+    let dispatch_both = |prompt: &'static str| {
+        let (off, on) = (off.clone(), on.clone());
+        async move {
+            let req = || DispatchRequest {
+                host_id: None,
+                prompt: prompt.into(),
+                project: None,
+                cwd: None,
+                provider: None,
+            };
+            let a = off.dispatch_task(req()).await.unwrap().task;
+            let b = on.dispatch_task(req()).await.unwrap().task;
+            (a, b)
+        }
+    };
+    let mut global = None;
+    for prompt in prompts {
+        let (a, b) = dispatch_both(prompt).await;
+        assert_eq!(place(&a), place(&b), "{prompt}");
+        assert!(!a.facets.contains_key("vapor.settings"), "{prompt}");
+        let record = &b.facets["vapor.settings"];
+        assert_eq!(
+            record["set_by"],
+            serde_json::json!({
+                "/placement/buckets": "global",
+                "/placement/default_provider": "default",
+                "/placement/max_panes_per_window": "global",
+                "/placement/rules": "global",
+            }),
+            "{prompt}"
+        );
+        global = Some(record["config"]["global"].as_str().unwrap().to_owned());
+    }
+    let db = on.vapor_store().unwrap();
+    let head = db.definition_head(GLOBAL_OWNER).unwrap().unwrap();
+    assert_eq!((head.revision, head.cause.as_str()), (1, "convert"));
+    assert_eq!(Some(head.hash.clone()), global);
+    let document: serde_json::Value = serde_json::from_slice(&head.body).unwrap();
+    assert_eq!(document["settings"]["approvals"]["mode"], "review");
+    assert_eq!(
+        document["settings"]["route"]["class_orders"]["complex"],
+        serde_json::json!(["sol", "opus"])
+    );
+    assert!(
+        off.vapor_store()
+            .unwrap()
+            .definition_head(GLOBAL_OWNER)
+            .unwrap()
+            .is_none()
+    );
+
+    // An edited file is carried as the next version and both daemons follow it.
+    std::fs::write(&routing, "default_provider = \"antigravity\"\n").unwrap();
+    let (a, b) = dispatch_both("@vapor polish the docs").await;
+    assert_eq!(place(&a), place(&b));
+    assert_eq!(b.provider, ProviderKind::Antigravity);
+    let head = db.definition_head(GLOBAL_OWNER).unwrap().unwrap();
+    assert_eq!(head.revision, 2);
+    assert_eq!(b.facets["vapor.settings"]["config"]["global"], head.hash);
+    assert_eq!(
+        b.facets["vapor.settings"]["set_by"]["/placement/rules"],
+        "default"
+    );
+
+    // The record is stored with the session record.
+    let stored = db.list_tasks().unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|t| t.id == b.id && t.facets.contains_key("vapor.settings"))
+    );
+
+    // A file the seeding refuses is read as it always was: here a preferences file
+    // today's model route cannot use.
+    std::fs::write(config.join("mission-routing.json"), "{ not json").unwrap();
+    let (a, b) = dispatch_both("deploy the docs").await;
+    assert_eq!(place(&a), place(&b));
+    assert!(!b.facets.contains_key("vapor.settings"));
+    assert_eq!(
+        db.definition_head(GLOBAL_OWNER).unwrap().unwrap().revision,
+        2
+    );
+
+    for (state, listed) in [(off, false), (on, true)] {
+        let (addr, server) = spawn_test_server(state).await;
+        let (status, body) = http_request(addr, "GET", "/v2/meta", None).await;
+        assert_eq!(status, 200, "{body}");
+        let meta: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = meta["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.contains(&"routing.scoped"), listed, "{names:?}");
+        // While the switch is on, the fallback is shown by file, without its contents.
+        assert_eq!(
+            meta.get("routingScopedFallback").and_then(|v| v.as_str()),
+            listed.then_some("mission-routing.json cannot be read"),
+            "{meta}"
+        );
+        server.abort();
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -184,15 +184,15 @@ pub(crate) fn executable() -> Option<std::path::PathBuf> {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
-    pub revision: u64,
+    pub originating_host: Option<vapor_proto::HostId>,
     pub runway: Option<Value>,
-    pub profile_key: Option<String>,
     pub key: String,
+    pub profile_key: Option<String>,
     pub at: u64,
+    pub pinned_host: Option<vapor_proto::HostId>,
+    pub revision: u64,
     pub profile: Option<String>,
     pub provider: ProviderKind,
-    pub originating_host: Option<vapor_proto::HostId>,
-    pub pinned_host: Option<vapor_proto::HostId>,
 }
 
 impl Binding {
