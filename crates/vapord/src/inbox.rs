@@ -19,6 +19,12 @@
 //! Delivery is at least once. A claim the wrapper never settles returns to the
 //! queue after two minutes, and a key is stored once, so a sender that repeats
 //! itself after a restart sends one message.
+//!
+//! A message waits until the session is idle, which can be hours, so a landing's
+//! lines are checked when they are claimed, not when they are queued
+//! ([`crate::landing::plan_inbox`]): a line that is no longer true, or that a
+//! newer line of its landing supersedes, is settled untyped, and several merges
+//! are typed as one line.
 
 use std::io;
 
@@ -87,7 +93,7 @@ impl DaemonState {
     /// next empty prompt.
     ///
     /// `key` names the event the message reports, such as
-    /// `landing/<id>/failed/<sha>/1`: a second call with the same key stores
+    /// `landing/<id>/failed/<sha>`: a second call with the same key stores
     /// nothing. Its first segment is recorded as the message's source. The text is
     /// stored as one line with no control characters.
     pub fn queue_session_message(
@@ -194,7 +200,11 @@ impl DaemonState {
         self.note_inbox_reader(wrapper_session);
         let claimed = self
             .vapor_store()?
-            .inbox_claim(wrapper_session, Self::now_secs())
+            .inbox_claim_with(
+                wrapper_session,
+                Self::now_secs(),
+                crate::landing::plan_inbox,
+            )
             .map_err(io::Error::other)?;
         Ok(claimed.map(|(id, text)| InboxMessage { id, text }))
     }
@@ -271,7 +281,8 @@ mod tests {
         SessionId,
     };
 
-    const KEY: &str = "landing/l1/failed/aaa1/1";
+    /// A sender other than a landing, whose messages are typed as they were queued.
+    const KEY: &str = "notice/l1/failed/aaa1/1";
 
     /// A daemon with one harness and one session adopted from wrapper `wrapper`.
     async fn adopted(wrapper: &str) -> (DaemonState, String) {
@@ -367,7 +378,7 @@ mod tests {
         // The same event again, as after a daemon restart: still one message.
         let again = state.queue_session_message(&record, KEY, "A check failed again.");
         assert_eq!(again.unwrap(), Queued::AlreadyQueued);
-        let second = state.queue_session_message(&record, "landing/l1/merged", "Merged.");
+        let second = state.queue_session_message(&record, "notice/l1/merged", "Merged.");
         assert_eq!(second.unwrap(), Queued::Queued);
 
         // Another wrapper session gets nothing.
@@ -386,7 +397,7 @@ mod tests {
         assert_eq!(held, (StatusCode::OK, "null".into()));
 
         // The key holds slashes, so the wrapper sends it as one encoded segment.
-        let settle_path = "/v1/sessions/wrapper-1/inbox/landing%2Fl1%2Ffailed%2Faaa1%2F1";
+        let settle_path = "/v1/sessions/wrapper-1/inbox/notice%2Fl1%2Ffailed%2Faaa1%2F1";
         for (path, body, status) in [
             (settle_path, r#"{"outcome":""}"#, StatusCode::BAD_REQUEST),
             (
@@ -395,7 +406,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                "/v1/sessions/wrapper-2/inbox/landing%2Fl1%2Ffailed%2Faaa1%2F1",
+                "/v1/sessions/wrapper-2/inbox/notice%2Fl1%2Ffailed%2Faaa1%2F1",
                 r#"{"outcome":"sent"}"#,
                 StatusCode::NOT_FOUND,
             ),
@@ -419,7 +430,7 @@ mod tests {
         let message: InboxMessage = serde_json::from_str(&body).unwrap();
         assert_eq!(message.text, "Merged.");
         let left = post(
-            "/v1/sessions/wrapper-1/inbox/landing%2Fl1%2Fmerged",
+            "/v1/sessions/wrapper-1/inbox/notice%2Fl1%2Fmerged",
             r#"{"outcome":"left_in_editor"}"#,
         );
         assert_eq!(call(&router, left).await.0, StatusCode::NO_CONTENT);
@@ -439,10 +450,10 @@ mod tests {
         assert_eq!(
             seen,
             [
-                (KEY, "landing", "delivered", Some("sent")),
+                (KEY, "notice", "delivered", Some("sent")),
                 (
-                    "landing/l1/merged",
-                    "landing",
+                    "notice/l1/merged",
+                    "notice",
                     "failed",
                     Some("left_in_editor")
                 ),
@@ -479,6 +490,28 @@ mod tests {
                 .inbox(&record)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_of_a_landing_that_is_gone_is_settled_untyped() {
+        let (state, record) = adopted("wrapper-1").await;
+        let router = crate::http::router(state.clone());
+        let gone = "landing/l-pruned/failed/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        state
+            .queue_session_message(&record, gone, "A check failed.")
+            .unwrap();
+        state
+            .queue_session_message(&record, KEY, "A notice.")
+            .unwrap();
+        // The notice behind it is typed, and the line about a pruned landing is not.
+        let (_, body) = call(&router, get("/v1/sessions/wrapper-1/inbox")).await;
+        let message: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(message.id, KEY);
+        let rows = state.vapor_store().unwrap().inbox(&record).unwrap();
+        assert_eq!(
+            (rows[0].state.as_str(), rows[0].outcome.as_deref()),
+            ("failed", Some("stale"))
         );
     }
 

@@ -17,6 +17,13 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 pub const INBOX_CLAIM_SECS: u64 = 120;
 /// Messages older than this are deleted, whatever became of them.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+/// The outcome of a message settled untyped because a newer message of the same
+/// sender says more.
+pub const INBOX_SUPERSEDED: &str = "superseded";
+/// The outcome of a message settled untyped because it is no longer true.
+pub const INBOX_STALE: &str = "stale";
+/// The outcome of a message whose news another message's typed line carried.
+pub const INBOX_COALESCED: &str = "coalesced";
 /// A wrapper session recorded as asking for its messages is forgotten after this
 /// long. The daemon records each one again when it next starts and the session asks.
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
@@ -24,14 +31,23 @@ pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, phase, head_sha, merge_sha, \
     state_json, created, updated, next_poll, cancel_requested";
 
-/// Adds the `cancel_requested` column to a `landings` table made before it.
+/// Adds the `cancel_requested` column to a `landings` table and the `carrier`
+/// column to a `session_inbox` table made before them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
-    match conn.exec_batch("ALTER TABLE landings ADD COLUMN cancel_requested INTEGER") {
-        Err(err) if err.contains("duplicate column") => Ok(()),
-        other => other,
+    for column in [
+        "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
+        // The message whose typed line carries this one's news: set while both
+        // are claimed, so settling that message settles this one.
+        "ALTER TABLE session_inbox ADD COLUMN carrier TEXT",
+    ] {
+        match conn.exec_batch(column) {
+            Err(err) if err.contains("duplicate column") => {}
+            other => other?,
+        }
     }
+    Ok(())
 }
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
@@ -117,6 +133,28 @@ pub struct InboxPut<'a> {
     pub source: &'a str,
 }
 
+/// What to do with the messages that wait for one wrapper session, decided by
+/// the caller of [`VaporStore::inbox_claim_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxPlan {
+    /// Messages to settle untyped, each with its outcome. They end `failed`.
+    pub drop: Vec<(String, String)>,
+    /// The message to hand to the wrapper, if any.
+    pub claim: Option<InboxClaim>,
+}
+
+/// The message a wrapper session is handed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxClaim {
+    pub id: String,
+    /// The line to type, which may differ from the stored text: it can carry the
+    /// news of other messages too.
+    pub text: String,
+    /// The other messages whose news `text` carries. They are claimed with `id`,
+    /// settled with it as [`INBOX_COALESCED`], and return to the queue with it.
+    pub carries: Vec<String>,
+}
+
 /// One stored message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxRow {
@@ -125,7 +163,8 @@ pub struct InboxRow {
     pub wrapper_session: String,
     pub text: String,
     pub source: String,
-    /// `queued`, `claimed`, `delivered`, or `failed`.
+    /// `queued`, `claimed`, `delivered`, or `failed`. A message settled untyped
+    /// is `failed` with [`INBOX_SUPERSEDED`] or [`INBOX_STALE`] as its outcome.
     pub state: String,
     pub created: u64,
     pub claimed_at: Option<u64>,
@@ -473,31 +512,111 @@ impl VaporStore {
         wrapper_session: &str,
         now: u64,
     ) -> Result<Option<(String, String)>, String> {
+        self.inbox_claim_with(wrapper_session, now, |waiting, _| {
+            Ok(InboxPlan {
+                drop: Vec::new(),
+                claim: waiting.first().map(|first| InboxClaim {
+                    id: first.id.clone(),
+                    text: first.text.clone(),
+                    carries: Vec::new(),
+                }),
+            })
+        })
+    }
+
+    /// Claims a message for a wrapper session as `plan` decides, and returns the
+    /// id and the line to type.
+    ///
+    /// In one transaction: a claim older than [`INBOX_CLAIM_SECS`] returns to the
+    /// queue, with the messages it carried; a wrapper that holds a claim gets
+    /// nothing; and otherwise `plan` is given the queued messages, the oldest
+    /// first, and a way to read a landing, and says which messages to settle
+    /// untyped and which to hand over. A message `plan` names that is not queued
+    /// for this session is left alone, and a claim of one is no claim.
+    pub fn inbox_claim_with<F>(
+        &self,
+        wrapper_session: &str,
+        now: u64,
+        plan: F,
+    ) -> Result<Option<(String, String)>, String>
+    where
+        F: FnOnce(
+            &[InboxRow],
+            &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
+        ) -> Result<InboxPlan, String>,
+    {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             conn.execute(
-                "UPDATE session_inbox SET state = 'queued', claimed_at = NULL \
+                "UPDATE session_inbox SET state = 'queued', claimed_at = NULL, carrier = NULL \
                  WHERE wrapper_session = ?1 AND state = 'claimed' AND claimed_at <= ?2",
                 &[
                     wrapper_session.into(),
                     SqlVal::Int(now as i64 - INBOX_CLAIM_SECS as i64),
                 ],
             )?;
-            let waiting = conn.query(
-                "SELECT id, text, state FROM session_inbox \
-                 WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed') \
-                 ORDER BY state = 'queued', created, rowid LIMIT 1",
+            let held = conn.query(
+                "SELECT 1 FROM session_inbox WHERE wrapper_session = ?1 AND state = 'claimed' \
+                 LIMIT 1",
                 &[wrapper_session.into()],
             )?;
-            let Some(row) = waiting.first().filter(|row| row.get_string(2) == "queued") else {
+            if !held.is_empty() {
+                return Ok(None);
+            }
+            let waiting: Vec<InboxRow> = conn
+                .query(
+                    &format!(
+                        "SELECT {INBOX_COLUMNS} FROM session_inbox \
+                         WHERE wrapper_session = ?1 AND state = 'queued' ORDER BY created, rowid"
+                    ),
+                    &[wrapper_session.into()],
+                )?
+                .iter()
+                .map(inbox_row)
+                .collect();
+            if waiting.is_empty() {
+                return Ok(None);
+            }
+            let mut landing = |id: &str| -> Result<Option<LandingRow>, String> {
+                Ok(landing_rows(conn, "WHERE id = ?1", &[id.into()])?.pop())
+            };
+            let decided = plan(&waiting, &mut landing)?;
+            for (id, outcome) in &decided.drop {
+                conn.execute(
+                    "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
+                     WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
+                    &[
+                        id.as_str().into(),
+                        wrapper_session.into(),
+                        outcome.as_str().into(),
+                        now.into(),
+                    ],
+                )?;
+            }
+            let Some(claim) = decided.claim else {
                 return Ok(None);
             };
-            let id = row.get_string(0);
-            conn.execute(
-                "UPDATE session_inbox SET state = 'claimed', claimed_at = ?2 WHERE id = ?1",
-                &[id.as_str().into(), now.into()],
+            let claimed = conn.execute(
+                "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = NULL \
+                 WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
+                &[claim.id.as_str().into(), wrapper_session.into(), now.into()],
             )?;
-            Ok(Some((id, row.get_string(1))))
+            if claimed == 0 {
+                return Ok(None);
+            }
+            for carried in claim.carries.iter().filter(|id| **id != claim.id) {
+                conn.execute(
+                    "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = ?4 \
+                     WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
+                    &[
+                        carried.as_str().into(),
+                        wrapper_session.into(),
+                        now.into(),
+                        claim.id.as_str().into(),
+                    ],
+                )?;
+            }
+            Ok(Some((claim.id, claim.text)))
         })
     }
 
@@ -507,7 +626,8 @@ impl VaporStore {
     /// message that sits unsent in the composer has reached nobody. The outcome is
     /// kept beside the state. Returns `false` when that session has no such message
     /// waiting. A claim that timed out can still be settled, so a slow wrapper
-    /// does not type its message twice.
+    /// does not type its message twice. The messages the claim carried end in the
+    /// same state, as [`INBOX_COALESCED`].
     pub fn inbox_settle(
         &self,
         wrapper_session: &str,
@@ -521,18 +641,34 @@ impl VaporStore {
             "failed"
         };
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = guard.conn.execute(
-            "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5 \
-             WHERE id = ?1 AND wrapper_session = ?2 AND state IN ('queued', 'claimed')",
-            &[
-                id.into(),
-                wrapper_session.into(),
-                state.into(),
-                outcome.into(),
-                now.into(),
-            ],
-        )?;
-        Ok(changed > 0)
+        guard.conn.with_tx(|conn| {
+            let changed = conn.execute(
+                "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5 \
+                 WHERE id = ?1 AND wrapper_session = ?2 AND state IN ('queued', 'claimed')",
+                &[
+                    id.into(),
+                    wrapper_session.into(),
+                    state.into(),
+                    outcome.into(),
+                    now.into(),
+                ],
+            )?;
+            if changed > 0 {
+                conn.execute(
+                    "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5, \
+                     carrier = NULL WHERE carrier = ?1 AND wrapper_session = ?2 \
+                     AND state = 'claimed'",
+                    &[
+                        id.into(),
+                        wrapper_session.into(),
+                        state.into(),
+                        INBOX_COALESCED.into(),
+                        now.into(),
+                    ],
+                )?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     /// Records that a wrapper session asks for its messages, and forgets those
@@ -870,6 +1006,158 @@ mod tests {
         assert_eq!(
             store.inbox_claim("wrapper-1", 500).unwrap().unwrap().0,
             "k/2"
+        );
+    }
+
+    fn states(store: &VaporStore) -> Vec<(String, String, Option<String>)> {
+        store
+            .inbox("record-1")
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.state, r.outcome))
+            .collect()
+    }
+
+    fn row(id: &str, state: &str, outcome: Option<&str>) -> (String, String, Option<String>) {
+        (id.to_owned(), state.to_owned(), outcome.map(str::to_owned))
+    }
+
+    #[test]
+    fn a_plan_drops_messages_untyped_and_one_line_carries_others() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .landing_register(&new("l1", 84, "record-1"), 90)
+            .unwrap();
+        for (id, at) in [("k/1", 100), ("k/2", 101), ("k/3", 102), ("k/4", 103)] {
+            store.inbox_put(&put(id, id), at).unwrap();
+        }
+        let plan =
+            |waiting: &[InboxRow],
+             landing: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>| {
+                // The plan sees the queued messages, the oldest first, and the landings.
+                let ids: Vec<&str> = waiting.iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["k/1", "k/2", "k/3", "k/4"]);
+                assert_eq!(landing("l1")?.unwrap().repo, "o/r");
+                assert!(landing("l9")?.is_none());
+                Ok(InboxPlan {
+                    drop: vec![("k/1".into(), INBOX_STALE.into())],
+                    claim: Some(InboxClaim {
+                        id: "k/2".into(),
+                        text: "k/2 and k/4".into(),
+                        carries: vec!["k/4".into(), "k/1".into()],
+                    }),
+                })
+            };
+        let claimed = store.inbox_claim_with("wrapper-1", 200, plan).unwrap();
+        assert_eq!(claimed, Some(("k/2".into(), "k/2 and k/4".into())));
+        // Held: nothing more until it is settled, and the plan is not asked.
+        let held = store.inbox_claim_with("wrapper-1", 201, |_, _| unreachable!());
+        assert_eq!(held.unwrap(), None);
+        assert!(store.inbox_settle("wrapper-1", "k/2", "sent", 202).unwrap());
+        assert_eq!(
+            states(&store),
+            [
+                row("k/1", "failed", Some(INBOX_STALE)),
+                row("k/2", "delivered", Some("sent")),
+                row("k/3", "queued", None),
+                row("k/4", "delivered", Some(INBOX_COALESCED)),
+            ]
+        );
+        // A carried message cannot be settled on its own once its carrier was.
+        assert!(!store.inbox_settle("wrapper-1", "k/4", "sent", 203).unwrap());
+        assert_eq!(
+            store.inbox_claim("wrapper-1", 204).unwrap().unwrap().0,
+            "k/3"
+        );
+        // A claim of a message that is not queued claims nothing.
+        assert!(
+            store
+                .inbox_settle("wrapper-1", "k/3", "left_in_editor", 205)
+                .unwrap()
+        );
+        store.inbox_put(&put("k/5", "k/5"), 206).unwrap();
+        let stale = store.inbox_claim_with("wrapper-1", 207, |_, _| {
+            Ok(InboxPlan {
+                drop: Vec::new(),
+                claim: Some(InboxClaim {
+                    id: "k/3".into(),
+                    text: "again".into(),
+                    carries: Vec::new(),
+                }),
+            })
+        });
+        assert_eq!(stale.unwrap(), None);
+        assert_eq!(
+            states(&store)[2],
+            row("k/3", "failed", Some("left_in_editor"))
+        );
+    }
+
+    #[test]
+    fn a_carrier_that_is_never_settled_returns_with_what_it_carried() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store.inbox_put(&put("k/1", "first"), 100).unwrap();
+        store.inbox_put(&put("k/2", "second"), 101).unwrap();
+        let carry =
+            |_: &[InboxRow], _: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>| {
+                Ok(InboxPlan {
+                    drop: Vec::new(),
+                    claim: Some(InboxClaim {
+                        id: "k/1".into(),
+                        text: "both".into(),
+                        carries: vec!["k/2".into()],
+                    }),
+                })
+            };
+        assert!(
+            store
+                .inbox_claim_with("wrapper-1", 200, carry)
+                .unwrap()
+                .is_some()
+        );
+        // Both return to the queue together, and the next plan sees both.
+        let back = store
+            .inbox_claim("wrapper-1", 200 + INBOX_CLAIM_SECS)
+            .unwrap();
+        assert_eq!(back.unwrap().0, "k/1");
+        assert!(store.inbox_settle("wrapper-1", "k/1", "sent", 400).unwrap());
+        // The second was not carried this time: it waits for its own turn.
+        assert_eq!(states(&store)[1], row("k/2", "queued", None));
+        assert!(
+            store
+                .inbox_settle("wrapper-1", "k/1", "sent", 401)
+                .is_ok_and(|s| !s)
+        );
+        // A carrier that reached nobody fails what it carried.
+        store.inbox_put(&put("k/3", "third"), 450).unwrap();
+        let carry =
+            |_: &[InboxRow], _: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>| {
+                Ok(InboxPlan {
+                    drop: Vec::new(),
+                    claim: Some(InboxClaim {
+                        id: "k/2".into(),
+                        text: "both".into(),
+                        carries: vec!["k/3".into()],
+                    }),
+                })
+            };
+        assert!(
+            store
+                .inbox_claim_with("wrapper-1", 500, carry)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .inbox_settle("wrapper-1", "k/2", "left_in_editor", 501)
+                .unwrap()
+        );
+        assert_eq!(
+            states(&store)[1..],
+            [
+                row("k/2", "failed", Some("left_in_editor")),
+                row("k/3", "failed", Some(INBOX_COALESCED)),
+            ]
         );
     }
 

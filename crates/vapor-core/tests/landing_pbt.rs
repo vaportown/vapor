@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use vapor_core::landing::{
-    Bucket, CHECK_NAME_MAX, Check, Effect, LandingState, MERGE_ATTEMPTS, NotifyKind, Observation,
-    PrState, PrView, job_ref, next_poll_secs, required_set, sanitize_check_name, step, verify_step,
+    Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
+    MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, job_ref, judge_lines, next_poll_secs,
+    required_set, sanitize_check_name, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -284,6 +285,102 @@ proptest! {
                     prop_assert!(members.all(|c| matches!(c.bucket, Bucket::Pass | Bucket::Skipping)));
                 }
             }
+        }
+    }
+
+    /// A session's wrapper asks for a line between any two steps, and the daemon
+    /// may stop after it queued a step's lines and before it stored the step. Every
+    /// line typed is true of the landing when it is typed, no two lines typed
+    /// contradict each other, and a landing that merged tells the session so.
+    #[test]
+    fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
+        run in prop::collection::vec(
+            (arb_observation(), prop::bool::weighted(0.15), prop::bool::weighted(0.4)),
+            0..60,
+        ),
+    ) {
+        let mut now = 10_000u64;
+        let mut state = LandingState::new("o/r", 84, "u", true, now);
+        // The inbox keeps the first line under a key, whatever became of it.
+        let mut queued: Vec<String> = Vec::new();
+        let mut settled: BTreeSet<String> = BTreeSet::new();
+        let mut typed: Vec<String> = Vec::new();
+        let ask = |state: &LandingState,
+                       queued: &mut Vec<String>,
+                       typed: &mut Vec<String>|
+         -> Result<(), TestCaseError> {
+            let waiting: Vec<&str> = queued.iter().map(String::as_str).collect();
+            let fates = judge_lines(&waiting, LandingNow::Stored(state));
+            prop_assert_eq!(fates.iter().filter(|f| **f == LineFate::Type).count() <= 1, true);
+            let mut done = Vec::new();
+            for (key, fate) in waiting.iter().zip(&fates) {
+                match fate {
+                    LineFate::Wait => prop_assert!(!state.notified(key) && !state.phase.is_final()),
+                    LineFate::Type => {
+                        match Line::parse(key) {
+                            Some(Line::Failed { sha }) => {
+                                prop_assert_eq!(state.phase, LandingPhase::Failed);
+                                prop_assert_eq!(&state.head_sha, sha);
+                            }
+                            Some(Line::MergeFailed { sha }) => {
+                                prop_assert_eq!(state.phase, LandingPhase::Checking);
+                                prop_assert_eq!(&state.head_sha, sha);
+                            }
+                            Some(Line::Merged | Line::AdvisoryFailed) => prop_assert!(matches!(
+                                state.phase,
+                                LandingPhase::Merged | LandingPhase::Advisory
+                            )),
+                            Some(Line::NoChecks) => {
+                                prop_assert_eq!(state.phase, LandingPhase::Abandoned);
+                            }
+                            None => prop_assert!(false, "a key no landing sends: {}", key),
+                        }
+                        // Nothing typed after a merge says a check failed before it.
+                        let after_merge = typed.iter().any(|t| t == "merged" || t == "advisory_failed");
+                        prop_assert!(!after_merge || !key.starts_with("failed/"), "{} after a merge", key);
+                        typed.push((*key).to_owned());
+                        done.push((*key).to_owned());
+                    }
+                    LineFate::Superseded | LineFate::Stale => done.push((*key).to_owned()),
+                }
+            }
+            queued.retain(|key| !done.contains(key));
+            Ok(())
+        };
+        for (seen, crash, asks) in run {
+            now += 20;
+            let before = state.clone();
+            for effect in step(&mut state, seen, now) {
+                if let Effect::Notify { key, .. } = effect
+                    && settled.insert(key.clone())
+                {
+                    queued.push(key);
+                }
+            }
+            if asks {
+                // The lines are queued and the step is not stored yet.
+                ask(&before, &mut queued, &mut typed)?;
+            }
+            if crash {
+                // The step is lost: the daemon starts again from the stored state.
+                state = before;
+            }
+            if asks {
+                ask(&state, &mut queued, &mut typed)?;
+            }
+        }
+        // The wrapper keeps asking once the landing is quiet.
+        ask(&state, &mut queued, &mut typed)?;
+        let waits = queued.iter().all(|key| !state.notified(key) && !state.phase.is_final());
+        prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
+        if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
+            prop_assert!(
+                typed.iter().any(|t| t == "merged" || t == "advisory_failed"),
+                "merged, and the session never heard: {:?}", typed
+            );
+        }
+        if let Some(last) = typed.last() {
+            prop_assert_eq!(typed.iter().filter(|t| *t == last).count(), 1);
         }
     }
 

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
-    ADVISORY_SECS, Bucket, Check, Effect, LandingState, MAX_AGE_SECS, NotifyKind, Observation,
-    PrState, PrView, next_poll_secs, step, verify_step,
+    ADVISORY_SECS, Bucket, Check, Effect, LandingNow, LandingState, Line, LineFate, MAX_AGE_SECS,
+    NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -97,6 +97,10 @@ pub struct LandingReport {
     pub crashes: u32,
     /// The messages the session received, by key.
     pub inbox: BTreeMap<String, NotifyKind>,
+    /// The keys of the lines the session's wrapper typed, in order. The wrapper
+    /// asks at random moments, a step's lines can wait in the inbox through any
+    /// number of later steps, and each is judged when it is asked for.
+    pub typed: Vec<String>,
     /// One line per step, for comparing two runs of a seed.
     pub trace: Vec<String>,
 }
@@ -321,8 +325,14 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         forge_errors: 0,
         crashes: 0,
         inbox: BTreeMap::new(),
+        typed: Vec::new(),
         trace: Vec::new(),
     };
+    // The session's wrapper asks on its own clock, apart from the forge's dice, and
+    // seldom: a busy session leaves its lines waiting through many steps.
+    let mut asks = ChaCha8Rng::seed_from_u64(seed ^ 0x5E55_1011);
+    // The lines that wait in the inbox, oldest first.
+    let mut queued: Vec<String> = Vec::new();
     // A refusal the forge gave, handed to the reducer on the next step.
     let mut refused: Option<String> = None;
     // The head and complete set of the poll before this one, when it had one.
@@ -446,6 +456,9 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         NotifyKind::MergeFailed => {}
                     }
                     // The inbox keeps the first message under a key, as the store does.
+                    if !report.inbox.contains_key(key) {
+                        queued.push(key.clone());
+                    }
                     let kept = *report.inbox.entry(key.clone()).or_insert(*kind);
                     assert_eq!(kept, *kind, "seed {seed}: {key} changed its kind");
                 }
@@ -458,6 +471,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         }
         report.was_advisory |= state.phase == LandingPhase::Advisory;
 
+        // The wrapper asks between carrying the effects out and storing the step.
+        if asks.random_bool(0.04) {
+            ask_for_line(seed, &before, forge.state, &mut queued, &mut report.typed);
+        }
         // The daemon died before it stored the step: it starts again from `before`,
         // and what it already carried out happens a second time.
         if !stopped && forge.hit(faults.crash) {
@@ -467,6 +484,9 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             recall = None;
         }
         state.merge_queued = queued_stored;
+        if asks.random_bool(0.06) {
+            ask_for_line(seed, &state, forge.state, &mut queued, &mut report.typed);
+        }
         let Some(wait) = next_poll_secs(&state, now) else {
             assert!(stopped, "seed {seed}: no next poll for a running landing");
             break;
@@ -523,9 +543,80 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         }
         other => panic!("seed {seed}: ended in {other:?}"),
     }
+    // The session is idle at last: it asks until nothing is left.
+    while !queued.is_empty() {
+        let left = queued.len();
+        ask_for_line(seed, &state, forge.state, &mut queued, &mut report.typed);
+        assert!(
+            queued.len() < left,
+            "seed {seed}: {queued:?} wait on an ended landing"
+        );
+    }
+    // A pull request that merged tells the session, whatever was lost on the way.
+    if state.phase == LandingPhase::Merged {
+        assert!(
+            report
+                .typed
+                .iter()
+                .any(|k| k == "merged" || k == "advisory_failed"),
+            "seed {seed}: merged, and the session never heard: {:?}",
+            report.typed
+        );
+    }
     report.final_phase = state.phase;
     report.detail = state.detail.clone();
     report.forge_merged = forge.state == PrState::Merged;
     report.pushes = forge.pushes;
     report
+}
+
+/// The wrapper asks for a line: the queued lines are judged against `stored`, the
+/// state the daemon has stored, as the daemon does. Each line typed must be true
+/// of the landing, and of the forge where the forge settles it.
+fn ask_for_line(
+    seed: u64,
+    stored: &LandingState,
+    forge: PrState,
+    queued: &mut Vec<String>,
+    typed: &mut Vec<String>,
+) {
+    let keys: Vec<&str> = queued.iter().map(String::as_str).collect();
+    let fates = judge_lines(&keys, LandingNow::Stored(stored));
+    let mut done = Vec::new();
+    let mut picked = false;
+    for (key, fate) in keys.iter().zip(fates) {
+        match fate {
+            LineFate::Wait => {}
+            LineFate::Superseded | LineFate::Stale => done.push((*key).to_owned()),
+            LineFate::Type => {
+                assert!(
+                    !picked,
+                    "seed {seed}: two lines of one landing typed at once"
+                );
+                picked = true;
+                match Line::parse(key) {
+                    Some(Line::Failed { sha }) => assert!(
+                        stored.phase == LandingPhase::Failed && stored.head_sha == sha,
+                        "seed {seed}: {key} typed in {:?} at {}",
+                        stored.phase,
+                        stored.head_sha
+                    ),
+                    Some(Line::Merged | Line::AdvisoryFailed) => {
+                        assert_eq!(forge, PrState::Merged, "seed {seed}: {key} typed unmerged");
+                    }
+                    _ => {}
+                }
+                let merged = typed
+                    .iter()
+                    .any(|k| k == "merged" || k == "advisory_failed");
+                assert!(
+                    !(merged && key.starts_with("failed/")),
+                    "seed {seed}: {key} typed after the merge"
+                );
+                typed.push((*key).to_owned());
+                done.push((*key).to_owned());
+            }
+        }
+    }
+    queued.retain(|key| !done.contains(key));
 }
