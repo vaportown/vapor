@@ -33,11 +33,15 @@ traces, so "checked against the models" means against this restatement:
     withdrawn one is never answered, and an open one only moves to later stages.
   - PersonOnlyChoices: an answer at the person stage comes only from the person's
     answer or a step that applies one.
+  - MoveCarriesEntries: a move carries every waiting entry about the child to the
+    target, in log order, and no step consumes an entry about a child its mission does
+    not hold (a carried entry is never consumed by the mission it left).
   - Crash: a crash is followed by a restart.
   - SupervisionAwake: awake time never runs backwards.
 
 What the trace cannot show, and so is not checked here: the content of mailbox
-entries and the issuer each carries, the grants and fuel fields, which choices are
+entries (it shows only the key of the entry each step consumes and the keys a
+move carries) and the issuer each carries, the grants and fuel fields, which choices are
 person-only, timer due times, and the step's view. The simulation checks those
 itself after every transaction.
 """
@@ -87,6 +91,8 @@ class State:
         self.awake = header.get("now", [0, 0])[0]
         self.n = header.get("n", 0)
         self.crashed = False
+        # Keys of entries a move carried out of a mission, by that mission.
+        self.carried_out: set[tuple[str, str]] = set()
 
 
 def _req_state(value: Any) -> str:
@@ -127,6 +133,11 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
                     "NoStaleWriteBack",
                     f"committed at revision {ev.get('rev_at_commit')} a step prepared at {ev.get('prepared_rev')}",
                 )
+
+    if tx in ("commit", "locked") and isinstance(out, str) and out.startswith("Step("):
+        _consumed(st, n, ev.get("m"), ev.get("entry"))
+    if tx == "move" and isinstance(out, str) and out.startswith("Ok("):
+        _carried(st, n, ev)
 
     for m in diff.get("missions", []):
         mid = m["m"]
@@ -253,6 +264,32 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
             if answer[1] == "person" and tx not in ("answer", "commit", "locked"):
                 raise Violation(n, "PersonOnlyChoices", f"decision {did} answered as the person by {tx}")
         st.decisions[did] = {"state": state, "stage": stage}
+
+
+def _consumed(st: State, n: Any, m: Any, key: Any) -> None:
+    """A step consumes an entry about a child only while its mission holds the child."""
+    if not isinstance(key, str) or not isinstance(m, str) or m == "root":
+        return
+    if (m, key) in st.carried_out:
+        raise Violation(n, "MoveCarriesEntries", f"{m} consumed {key} after a move carried it away")
+    parts = key.split("/")
+    if len(parts) > 2 and parts[0] == "child" and (m, parts[1]) not in st.rows:
+        raise Violation(n, "MoveCarriesEntries", f"{m} consumed {key} about a child it does not hold")
+
+
+def _carried(st: State, n: Any, ev: dict[str, Any]) -> None:
+    """A move carries the child's waiting entries from its old mission in log order."""
+    frm = ev.get("from")
+    waiting = sorted(c["seq"] for c in ev.get("waiting", []))
+    seqs = [c["seq"] for c in ev.get("carried", [])]
+    if sorted(seqs) != waiting:
+        raise Violation(n, "MoveCarriesEntries", f"the child's waiting entries {waiting} moved as {seqs}")
+    if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
+        raise Violation(n, "MoveCarriesEntries", f"the move carried entries {seqs} out of log order")
+    for c in ev.get("carried", []):
+        st.carried_out.add((frm, c["key"]))
+        # Carried back to a mission it once left, the entry is that mission's again.
+        st.carried_out.discard((ev.get("to"), c["key"]))
 
 
 def validate_events(events: Iterable[dict[str, Any]]) -> int:
@@ -382,6 +419,38 @@ def self_test() -> int:
         {"n": 2, "tx": "report", "now": [10, 10], "diff": {"decisions": [dec(["open", "person"], ["answered", "person"], ["yes", "person"])]}},
     ]
     _expect(forged, 2, "PersonOnlyChoices")
+    tests += 1
+
+    b = "m_2"
+    moved_row = {"m": m, "name": "a", "from": {"child": "session/s_1", "gen": 1, "status": "running"}, "to": None}
+    joined_row = {"m": b, "name": "a", "from": None, "to": {"child": "session/s_1", "gen": 1, "status": "running"}}
+    started = [
+        header,
+        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+         "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "running")]}},
+        {"n": 2, "tx": "move", "out": "Ok(5)", "from": m, "to": b, "now": [10, 10],
+         "waiting": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
+         "carried": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
+         "diff": {"rows": [moved_row, joined_row]}},
+    ]
+    validate_events(started)
+    tests += 1
+
+    unordered = [dict(e) for e in started]
+    unordered[2] = {**started[2], "carried": list(reversed(started[2]["carried"]))}
+    _expect(unordered, 2, "MoveCarriesEntries")
+    tests += 1
+
+    kept_back = [dict(e) for e in started]
+    kept_back[2] = {**started[2], "carried": []}
+    _expect(kept_back, 2, "MoveCarriesEntries")
+    tests += 1
+
+    left_behind = started + [
+        {"n": 3, "tx": "commit", "m": m, "entry": "child/a/exited/g1", "out": "Step(2)", "prepared_rev": 2,
+         "rev_at_commit": 2, "now": [10, 10], "diff": {}},
+    ]
+    _expect(left_behind, 3, "MoveCarriesEntries")
     tests += 1
 
     back_in_time = good[:2] + [{"n": 2, "tx": "time", "now": [9, 20]}]

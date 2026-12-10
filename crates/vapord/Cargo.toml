@@ -19,6 +19,7 @@ vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
 vapor-os = { workspace = true }
+vapor-tls = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
 axum = { workspace = true, features = ["query"] }

@@ -31,7 +31,7 @@ use vapor_kernel::effects::{
     Class, Command, EffectState, Intent, Judgement, Outcome, Probe, PromptRef, Settle, after_fence,
     judge,
 };
-use vapor_kernel::ids::{ChildRef, EffectKey, MissionId};
+use vapor_kernel::ids::{ChildName, ChildRef, EffectKey, MissionId};
 use vapor_kernel::mailbox::{
     Admission, Arrival, Control, DecisionEvent, EntryState, Issuer, Lane, Occurrence,
 };
@@ -450,9 +450,20 @@ struct Sim {
     reached: BTreeMap<&'static str, usize>,
     /// Decisions the person answered, by the person's own route.
     person_answers: BTreeSet<vapor_kernel::ids::DecisionId>,
-    /// Sessions moved while an earlier event of theirs was not yet routed or not yet
-    /// stepped by their parent: the stated limit a move has today.
-    overtaken: BTreeSet<ChildRef>,
+    /// Each moved session's latest move: the old mission, the name it had there, the
+    /// move's log sequence, and the first mailbox sequence after the move.
+    pub(crate) moved: BTreeMap<ChildRef, (MissionId, ChildName, u64, u64)>,
+}
+
+/// A waiting entry as a move sees it: sequence, key, log sequence, and state.
+type Waiting = (u64, String, Option<u64>, EntryState);
+
+/// Whether the log holds an event of `child` the router has not passed.
+fn unrouted_of(t: &Tables, child: &ChildRef) -> bool {
+    t.log
+        .iter()
+        .skip(usize::try_from(t.cursor).unwrap_or(usize::MAX))
+        .any(|e| e.session.as_ref() == Some(child))
 }
 
 /// Runs one seed for `ops` scheduler actions, then brings everything to rest and
@@ -544,7 +555,7 @@ impl Sim {
             violation: None,
             reached: BTreeMap::new(),
             person_answers: BTreeSet::new(),
-            overtaken: BTreeSet::new(),
+            moved: BTreeMap::new(),
         };
         sim.checks.observe_timers(&sim.store.t, sim.now);
         let missions: Vec<Value> = sim
@@ -762,7 +773,7 @@ impl Sim {
 
     fn act(&mut self) {
         type Action = fn(&mut Sim);
-        const ACTIONS: [(u32, Action); 25] = [
+        const ACTIONS: [(u32, Action); 26] = [
             (10, Sim::admit_message),
             (2, Sim::admit_command),
             (2, Sim::admit_control),
@@ -780,6 +791,7 @@ impl Sim {
             (1, Sim::lose_one),
             (2, Sim::reconcile_some),
             (3, Sim::move_one),
+            (2, Sim::move_lost),
             (3, Sim::person_answer),
             (1, Sim::ask_one),
             (2, Sim::time),
@@ -1197,9 +1209,11 @@ impl Sim {
                 return (None, json!({"out": "nothing"}));
             };
             let read = ReadSet::of(&s.store.t, m, p.input()).with_now(s.now);
+            let entry = p.input().entry.key.clone();
             let out = commit(&mut s.store.t, p, &mut RecordOnly, s.now, &s.config);
             s.store.lock = None;
-            let line = json!({"out": format!("{out:?}"), "prepared_rev": read.revision()});
+            let line =
+                json!({"out": format!("{out:?}"), "prepared_rev": read.revision(), "entry": entry});
             (Some((read, out)), line)
         });
         self.daemon.losses.remove(m);
@@ -1904,10 +1918,83 @@ impl Sim {
 
     // ---- the person, moves, questions ---------------------------------------------------
 
+    /// The child's entries that wait in `m`: sequence, key, log sequence, and state.
+    fn waiting_about(t: &Tables, m: &MissionId, name: &ChildName) -> Vec<Waiting> {
+        t.mailbox
+            .values()
+            .filter(|e| {
+                &e.mission == m
+                    && matches!(e.state, EntryState::Pending | EntryState::Held)
+                    && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
+            })
+            .map(|e| (e.seq, e.key.clone(), e.log_seq, e.state))
+            .collect()
+    }
+
+    /// Moves a child. Half the time it is one with something not yet acted on (an
+    /// event the router has not passed, or an entry its parent has not stepped), and
+    /// sometimes its session reports a burst of changes just before the move.
     fn move_one(&mut self) {
-        let rows: Vec<(ChildRef, MissionId)> = self
-            .store
-            .t
+        self.move_from(false);
+    }
+
+    /// Moves a lost child, whose mission armed its hand-over timer, if there is one.
+    /// Moves a lost child. With none, a running child's wrapper first loses its
+    /// connection, and the child is reported lost and stepped, so its mission arms
+    /// the hand-over timer before the move.
+    fn move_lost(&mut self) {
+        let t = &self.store.t;
+        let any_lost = t
+            .children
+            .values()
+            .any(|r| !r.mission.is_root() && r.status == ChildStatus::Lost);
+        if !any_lost {
+            let running: Vec<(MissionId, ChildName)> = t
+                .children
+                .values()
+                .filter(|r| {
+                    !r.mission.is_root()
+                        && r.kind == ChildKind::Session
+                        && matches!(r.status, ChildStatus::Running | ChildStatus::Paused)
+                        && self.world.procs.get(&r.child).is_some_and(|p| p.alive)
+                })
+                .map(|r| (r.mission.clone(), r.name.clone()))
+                .collect();
+            let Some((m, name)) = self.pick(&running) else {
+                return;
+            };
+            // Its wrapper loses the connection; the session keeps running.
+            if let Some(child) = self
+                .store
+                .t
+                .children
+                .get(&(m.clone(), name.clone()))
+                .map(|r| r.child.clone())
+                && let Some(p) = self.world.procs.get_mut(&child)
+            {
+                p.connected = false;
+            }
+            self.reconcile_one(&m, &name);
+            for _ in 0..16 {
+                let lost = self
+                    .store
+                    .t
+                    .children
+                    .get(&(m.clone(), name.clone()))
+                    .is_none_or(|r| {
+                        r.status != ChildStatus::Running && r.status != ChildStatus::Paused
+                    });
+                if lost || self.violation.is_some() || !self.step_now(&m) {
+                    break;
+                }
+            }
+        }
+        self.move_from(true);
+    }
+
+    fn move_from(&mut self, lost_only: bool) {
+        let t = &self.store.t;
+        let rows: Vec<(ChildRef, MissionId, bool)> = t
             .children
             .values()
             .filter(|r| {
@@ -1916,11 +2003,46 @@ impl Sim {
                     && r.status.live()
                     && r.status != ChildStatus::Starting
             })
-            .map(|r| (r.child.clone(), r.mission.clone()))
+            .map(|r| {
+                let busy = unrouted_of(t, &r.child)
+                    || !Self::waiting_about(t, &r.mission, &r.name).is_empty();
+                (r.child.clone(), r.mission.clone(), busy)
+            })
             .collect();
-        let Some((child, parent)) = self.pick(&rows) else {
+        let busy: Vec<_> = rows.iter().filter(|r| r.2).cloned().collect();
+        let lost: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                t.parent_of(&r.0)
+                    .is_some_and(|row| row.status == ChildStatus::Lost)
+            })
+            .cloned()
+            .collect();
+        let pool = if lost_only {
+            if lost.is_empty() {
+                return;
+            }
+            lost
+        } else if !busy.is_empty() && self.rng.random_bool(0.5) {
+            busy
+        } else {
+            rows
+        };
+        let Some((child, parent, _)) = self.pick(&pool) else {
             return;
         };
+        let chatty = self
+            .world
+            .procs
+            .get(&child)
+            .is_some_and(|p| p.alive && p.connected && p.started_reported);
+        if chatty && self.rng.random_bool(0.3) {
+            self.reach("move_chatty");
+            for _ in 0..self.rng.random_range(1..=3) {
+                let on = self.rng.random_bool(0.5);
+                self.report(&child, Report::NeedsYou(on));
+            }
+        }
         let ms = self.missions();
         let Some(to) = self.pick(&ms) else {
             return;
@@ -1937,47 +2059,113 @@ impl Sim {
             let parent = t
                 .parent_of(&child)
                 .map(|r| (r.mission.clone(), r.name.clone()));
-            let unrouted = t
-                .log
-                .iter()
-                .skip(usize::try_from(t.cursor).unwrap_or(usize::MAX))
-                .any(|e| e.session.as_ref() == Some(&child));
-            let unstepped = parent.as_ref().is_some_and(|(pm, pn)| {
-                t.mailbox.values().any(|e| {
-                    &e.mission == pm
-                        && matches!(e.state, EntryState::Pending | EntryState::Held)
-                        && matches!(&e.occurrence, Occurrence::Child { name, .. } if name == pn)
-                })
-            });
-            let joins = |t: &Tables| {
-                t.mailbox
-                    .values()
-                    .filter(|e| matches!(e.occurrence, Occurrence::Moved { .. }))
-                    .count()
-            };
-            let joins_before = joins(t);
+            let waiting = parent
+                .as_ref()
+                .map(|(pm, pn)| Self::waiting_about(t, pm, pn))
+                .unwrap_or_default();
+            let overtakes = unrouted_of(t, &child);
+            let was_lost = t
+                .parent_of(&child)
+                .is_some_and(|r| r.status == ChildStatus::Lost);
             let out = txs::move_child(&mut s.store.t, &child, &from, &to, s.now, &s.config);
-            if out.is_ok() {
+            let mut carried: Vec<Value> = Vec::new();
+            if let (Ok(seq), Some((pm, pn))) = (&out, &parent) {
                 s.reach("moved");
-                if parent.as_ref().is_none_or(|(pm, _)| *pm != from) {
+                if *pm != from {
                     s.fail(
                         "MoveFromNamedParent",
                         format!("{child} moved from {from}, which was not its parent"),
                     );
                 }
-                if joins(&s.store.t) != joins_before {
+                if overtakes {
+                    s.reach("move_overtook_events");
+                }
+                if !waiting.is_empty() {
+                    s.reach("move_carried_entries");
+                }
+                if was_lost {
+                    s.reach("moved_lost");
+                }
+                if let Err(detail) = s.carried(&waiting, pm, pn, &to) {
                     s.fail(
-                        "MoveWritesNoEntry",
-                        format!("the move of {child} wrote child.left or child.joined itself"),
+                        "MoveCarriesEntries",
+                        format!("the move of {child}: {detail}"),
                     );
                 }
-                if unrouted || unstepped {
-                    s.reach("move_overtook_events");
-                    s.overtaken.insert(child.clone());
+                // What the target now holds of them, in the order it will consume them.
+                let mut now_in: Vec<(u64, u64, String)> = waiting
+                    .iter()
+                    .filter_map(|(seq, ..)| s.store.t.mailbox.get(seq))
+                    .filter(|e| e.mission == to)
+                    .map(|e| (e.ready, e.seq, e.key.clone()))
+                    .collect();
+                now_in.sort_unstable();
+                carried = now_in
+                    .into_iter()
+                    .map(|(_, seq, key)| json!({"seq": seq, "key": key}))
+                    .collect();
+                let carried_timers: Vec<(String, u64)> = s
+                    .store
+                    .t
+                    .timers
+                    .iter()
+                    .filter(|((m, k), _)| *m == to && vapor_kernel::step::timer_about(k, pn))
+                    .map(|((_, k), timer)| (k.clone(), timer.due))
+                    .collect();
+                for (key, due) in carried_timers {
+                    s.checks.carry_timer(pm, &to, &key, due);
                 }
+                let mark = s.store.t.next_seq;
+                s.moved
+                    .insert(child.clone(), (pm.clone(), pn.clone(), *seq, mark));
             }
-            ((), json!({"out": format!("{out:?}")}))
+            let waiting: Vec<Value> = waiting
+                .iter()
+                .map(|(seq, key, ..)| json!({"seq": seq, "key": key}))
+                .collect();
+            (
+                (),
+                json!({"out": format!("{out:?}"), "waiting": waiting, "carried": carried}),
+            )
         });
+    }
+
+    /// What a move's transaction must have done with the child's waiting entries:
+    /// each is now the target's, still waiting, with its key and log sequence, none is
+    /// left with the old mission, and the target consumes them in log order.
+    fn carried(
+        &self,
+        waiting: &[Waiting],
+        from: &MissionId,
+        name: &ChildName,
+        to: &MissionId,
+    ) -> Result<(), String> {
+        let t = &self.store.t;
+        if let Some(left) = Self::waiting_about(t, from, name).first() {
+            return Err(format!("entry {} still waits in {from}", left.1));
+        }
+        let mut readies = Vec::new();
+        for (seq, key, log_seq, state) in waiting {
+            let Some(e) = t.mailbox.get(seq) else {
+                return Err(format!("entry {key} is gone"));
+            };
+            if &e.mission != to || &e.key != key || e.log_seq != *log_seq || e.state != *state {
+                return Err(format!(
+                    "entry {key} is in {} as {:?} under {}, not waiting in {to}",
+                    e.mission, e.state, e.key
+                ));
+            }
+            if t.keys.get(&(to.clone(), key.clone())) != Some(seq) {
+                return Err(format!("{to} does not find entry {key} by its key"));
+            }
+            readies.push(e.ready);
+        }
+        if readies.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!(
+                "{to} would consume the carried entries out of log order"
+            ));
+        }
+        Ok(())
     }
 
     /// The person answers an open Decision at the person stage. For an uncertain
