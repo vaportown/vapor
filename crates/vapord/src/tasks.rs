@@ -1305,8 +1305,10 @@ mod tests {
     #[test]
     fn legacy_import_preserves_source_and_only_runs_once() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("vapor-legacy-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // A fresh folder each run: one named by the process id alone could hold the
+        // database a killed earlier run with the same id left, where the import ran.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let source = dir.join("tasks.json");
         let path = dir.join("vapor.db");
         let original =
@@ -1332,6 +1334,5 @@ mod tests {
         );
         assert_eq!(std::fs::read(source).unwrap(), original);
         drop(db);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
