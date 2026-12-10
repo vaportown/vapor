@@ -6,12 +6,15 @@ license.workspace = true
 
 # The mission actor without I/O: the state record, the mailbox and its keys, the
 # step, the effect journal's protocol, supervision of children, the Decision as
-# far as the step needs it, and grant containment. Nothing links it yet: the
-# store will keep the rows and the daemon will run the loop.
+# far as the step needs it, and grant containment.
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+
+[features]
+# Only vapor-sim constructs synthetic arrivals from arbitrary issuers.
+simulation = []
 
 [dev-dependencies]
 proptest = { workspace = true }

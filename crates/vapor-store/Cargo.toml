@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 vapor-proto = { workspace = true }
+vapor-kernel = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
 serde = { workspace = true }
@@ -14,19 +15,17 @@ sha2 = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
 fips204 = { workspace = true }
-rusqlite = { version = "0.41", features = ["blob"] }
+vapor-os = { workspace = true, features = ["sqlite"] }
 
-# The static Linux release carries its own SQLite. GNU/Linux and Apple use the system library.
-# There SQLite allocates through mimalloc (src/sqlite_alloc.rs).
+# The static Linux build gives SQLite its own allocator (see src/sqlite_alloc.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
-rusqlite = { version = "0.41", features = ["bundled"] }
 # Pinned: src/sqlite_alloc.rs names a mimalloc option by its index in this release.
 libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [features]
 # Test builds only: every new store is a copy of one migrated database (see `template`).
-test-template = ["rusqlite/backup"]
+test-template = ["vapor-os/sqlite-backup"]
 
 [dev-dependencies]
 proptest = { workspace = true }
-rusqlite = { version = "0.41", features = ["backup"] }
+vapor-os = { workspace = true, features = ["sqlite-backup"] }

@@ -6,11 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick = { version = "1", default-features = false, features = ["std"] }
 sha2.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 base64.workspace = true
 vapor-store.workspace = true
+vapor-kernel.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
@@ -18,7 +20,7 @@ vapor-notify = { workspace = true }
 vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
-vapor-os = { workspace = true }
+vapor-os = { workspace = true, features = ["secrets"] }
 vapor-tls = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
@@ -43,6 +45,9 @@ vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
 vapor-store = { workspace = true, features = ["test-template"] }
+# Every workspace test build keeps connections in memory and cannot open a platform
+# secret store (the feature reaches every crate built for `cargo test --workspace`).
+vapor-os = { workspace = true, features = ["secrets", "test-store"] }
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Run the CI path filter against divergent base/head and an actual integration commit."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk"}
+
+
+def filter_step():
+    step = WORKFLOW.read_text().split("      - id: filter\n", 1)[1]
+    lines = step.split("        run: |\n", 1)[1].splitlines()
+    end = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith("          "))
+    return textwrap.dedent("\n".join(lines[:end]))
+
+
+class IntegrationScopes(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.output = self.root / ".git/scopes"
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.add("docs/note.md", "old")
+        self.add("specs/unchanged.cfg", "stays in this directory")
+        self.add("specs/RemovalFixture.cfg", "model")
+        self.add("proofs/fixture.lean", "proof")
+        self.commit()
+        self.original = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "topic")
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.check_output(["git", *args], cwd=self.root, env=env, text=True).strip()
+
+    def add(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.git("add", "--", name)
+
+    def commit(self, message="fixture"):
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def integrate(self):
+        head = self.commit()
+        self.git("switch", "-q", "main")
+        self.add("specs/GroupChainOther.cfg", "base-only")
+        self.add("crates/vapor-vt/src/base.rs", "base-only")
+        base = self.commit("independent base")
+        self.git("merge", "-q", "--no-ff", "--no-edit", "topic")
+        return base, head
+
+    def scopes(self, base, head, *, event="pull_request", integration=None):
+        self.output.write_text("")
+        env = {**os.environ, "EVENT": event, "PR_BASE": base, "PR_HEAD": head,
+               "GITHUB_SHA": integration or self.git("rev-parse", "HEAD"), "GITHUB_OUTPUT": str(self.output)}
+        subprocess.run(["bash", "-eo", "pipefail", "-c", filter_step()], cwd=self.root, env=env, check=True)
+        values = dict(s.split("=", 1) for s in self.output.read_text().splitlines())
+        self.assertEqual(values.keys(), ALL)
+        self.assertTrue(all(v in ("true", "false") for v in values.values()))
+        return {scope for scope, value in values.items() if value == "true"}
+
+    def test_base_only_model_and_crate_changes_do_not_expand_a_documentation_pr(self):
+        self.add("docs/note.md", "changed on PR")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_deletions_and_both_sides_of_renames_retain_their_gates(self):
+        self.git("mv", "specs/RemovalFixture.cfg", "docs/model.md")
+        self.git("rm", "-q", "proofs/fixture.lean")
+        self.add("crates/vapor-providers/src/fixture.rs", "PR code")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release"})
+
+    def test_import_helper_selects_file_qualification(self):
+        self.add("crates/vapor-os/src/import_file.rs", "fixture")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_follower_uses_its_dedicated_conformance_job(self):
+        self.add("crates/vapor-client/src/http.rs", "client change")
+        scopes = self.scopes(*self.integrate())
+        self.assertIn("client", scopes)
+        self.assertNotIn("shadow", scopes)
+
+    def test_apple_dependency_change_qualifies_the_sdk_and_packages(self):
+        self.add("crates/vapor-store/Cargo.toml", "[package]")
+        self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
+
+    def test_no_change_in_the_merged_tree_skips_pr_gates(self):
+        self.add("crates/vapor-vt/src/base.rs", "base-only")
+        self.add("specs/GroupChainOther.cfg", "base-only")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_option_shaped_name_is_literal_input(self):
+        self.add("-n", "a filename, independent of shell options")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_quoted_paths_choose_full_checks(self):
+        self.add("docs/two\nlines.md", "valid Git pathname")
+        self.assertEqual(self.scopes(*self.integrate()), ALL)
+
+    def test_unverified_integration_runs_every_pr_gate(self):
+        self.add("docs/note.md", "topic")
+        base, head = self.integrate()
+        for wrong_base, wrong_head, wrong_tree in [(self.original, head, None), (base, self.original, None),
+                                                   (base, head, self.original)]:
+            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
+        merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--detach", head)
+        self.assertEqual(self.scopes(base, head), ALL)
+        # Like a depth-one Actions checkout, Git cannot traverse either merge parent.
+        self.git("switch", "-q", "--detach", merge)
+        (self.root / ".git/shallow").write_text(merge + "\n")
+        self.assertEqual(self.scopes(base, head), ALL)
+        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk"})
+
+if __name__ == "__main__":
+    unittest.main()

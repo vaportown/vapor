@@ -3205,6 +3205,76 @@ async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts
     let _ = std::fs::remove_dir_all(home);
 }
 
+// spec[test forum.human.starts-session]
+#[tokio::test]
+async fn confirmed_forum_start_uses_the_post_reference_and_checks_final_route_before_spawn() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("src/demo");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.path().into())
+        .with_rex_client(rex.clone());
+    let (thread, post) = state
+        .vapor_store()
+        .unwrap()
+        .forum_post(
+            "demo",
+            None,
+            "Subject",
+            "sample author",
+            "Only in the Forum",
+            10,
+        )
+        .unwrap();
+    let app = vapord::http::router_with_auth(state.clone(), Some("fixture-person".into()));
+    let body = serde_json::json!({"thread_id": thread.id, "host_id":state.host_id().0, "project":"demo", "cwd":cwd});
+    let make_request = || {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/v1/forum/posts/{}/dispatch", post.id))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-person")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let config = home.path().join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    let routing = config.join("routing.json");
+    std::fs::write(
+        &routing,
+        serde_json::json!({"rules":[{"set_cwd":home.path()}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        app.clone().oneshot(make_request()).await.unwrap().status(),
+        409
+    );
+    assert!(rex.list_sessions().unwrap().is_empty());
+    assert!(state.list_tasks().is_empty());
+    std::fs::write(routing, "{}").unwrap();
+    let response = app.oneshot(make_request()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let receipt: DispatchResponse = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        receipt.task.prompt,
+        format!(
+            "The person asked for this in Forum: run `vapor forum show post/{}`",
+            post.id
+        )
+    );
+    assert_eq!(receipt.task.cwd, cwd.to_str().unwrap());
+    assert_eq!(receipt.task.project, "demo");
+    assert_eq!(rex.list_sessions().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_open() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -3943,6 +4013,68 @@ esac"#,
         "{failed:?}"
     );
 
+    // On an opted-in host both inputs to a real hook and its independently authored
+    // reply are checked. The missing data folder and test feature select memory.
+    state.set_local_token("naming-fixture".into());
+    state.set_connections(true);
+    let marker = "synthetic-naming-canary";
+    let body = serde_json::json!({
+        "name":"forge","kind":"bearer","hosts":["api.example.com"],
+        "about":"","extra_headers":[],
+        "value_b64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, marker)
+    });
+    let request = axum::http::Request::post("/v2/connections/add")
+        .header("authorization", "Bearer naming-fixture")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(vapord::http::router(state.clone()), request)
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        r#"cat > request.json
+printf '%s' "$VAPOR_TERMINAL_TITLE" > environment.txt
+printf '%s' 'independent synthetic-naming-canary answer'"#,
+    );
+    report_title(&state, "sess-plugin", &format!("inspect {marker}"));
+    wait_for_title(&state, &task.id, "independent [connection forge] answer").await;
+    let seen = std::fs::read_to_string(plugin_dir.join("request.json")).unwrap();
+    assert!(!seen.contains(marker));
+    let request: serde_json::Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!(
+        request["signals"]["terminal_title"],
+        "inspect [connection forge]"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin_dir.join("environment.txt")).unwrap(),
+        "inspect [connection forge]"
+    );
+
+    assert_eq!(
+        seen.trim_end(),
+        serde_json::to_string(&request).unwrap(),
+        "the hook receives exactly the checked JSON field order"
+    );
+    let prefix = "x".repeat(65);
+    let encoded = marker
+        .bytes()
+        .map(|b| format!("\\u{:04x}", b))
+        .collect::<String>();
+    let reply = format!(r#"{{"title":"{prefix}{encoded}"}}"#);
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        &format!("cat >/dev/null\nprintf '%s' '{reply}'"),
+    );
+    report_title(&state, "sess-plugin", "Another naming signal");
+    let visible = vapor_core::tidy_title(&format!("{prefix}[connection forge]")).unwrap();
+    wait_for_title(&state, &task.id, &visible).await;
+
     // Removing the plugin's folder hands naming back to the built-in.
     std::fs::remove_dir_all(plugins.join("my-namer")).unwrap();
     let after = state.reload_plugins();
@@ -4674,16 +4806,18 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
         assert_eq!(place(&a), place(&b), "{prompt}");
         assert!(!a.facets.contains_key("vapor.settings"), "{prompt}");
         let record = &b.facets["vapor.settings"];
-        assert_eq!(
-            record["set_by"],
-            serde_json::json!({
-                "/placement/buckets": "global",
-                "/placement/default_provider": "default",
-                "/placement/max_panes_per_window": "global",
-                "/placement/rules": "global",
-            }),
-            "{prompt}"
-        );
+        let mut expected = serde_json::json!({
+            "/placement/buckets": "global",
+            "/placement/default_provider": "default",
+            "/placement/max_panes_per_window": "global",
+            "/placement/rules": "global",
+        });
+        // The billing migration rule pins Codex. All other prompts in this
+        // corpus use the classifier and need the version's family orders.
+        if !prompt.contains("migration") {
+            expected["/route/class_orders"] = serde_json::json!("global");
+        }
+        assert_eq!(record["set_by"], expected, "{prompt}");
         global = Some(record["config"]["global"].as_str().unwrap().to_owned());
     }
     let db = on.vapor_store().unwrap();

@@ -16,6 +16,8 @@
 //! keys, so a request already admitted gets its first answer and no issuer can take
 //! or probe another's id.
 
+mod wire_schema;
+
 use serde::Serialize;
 
 use crate::decisions::DecisionKind;
@@ -311,7 +313,75 @@ const CHECK_SLICE: Status = Status::NotBuilt("the work-until-check slice");
 const DECISION_SLICE: Status = Status::NotBuilt("the Decisions slice");
 const REQUEST_SLICE: Status = Status::NotBuilt("request keys and the start route");
 
-#[allow(clippy::too_many_arguments)]
+/// The authority row used in the catalogue and by command admission.
+#[must_use]
+pub const fn who_may_issue(command: Command) -> WhoMayIssue {
+    use Command as C;
+    match command {
+        C::SessionStart => row(
+            Yes,
+            WithGrant,
+            Limited("run, or a named mission's verb; permissions at most reviewed"),
+            Yes,
+            Yes,
+            ViaManagerAnswer,
+        ),
+        C::SessionPrompt => row(
+            Yes,
+            WithGrant,
+            Limited("a named mission's verb; turn_end only; target at most reviewed"),
+            Yes,
+            Yes,
+            ViaManagerAnswer,
+        ),
+        C::SessionAnswer => row(Yes, WithDecide, No, WithDecide, WithDecide, No),
+        C::SessionStop => row(
+            Yes,
+            WithGrant,
+            Limited("its own runs' sessions; turn_end only"),
+            Yes,
+            Yes,
+            No,
+        ),
+        C::MissionFinish => row(No, WithGrant, No, Yes, Yes, ViaManagerAnswer),
+        C::MissionStart
+        | C::MissionAdopt
+        | C::EventEmit
+        | C::StateSet
+        | C::TimerCancel
+        | C::RecordWrite => MISSION_OWN,
+        C::Notify => row(
+            Yes,
+            WithGrant,
+            Limited("a named mission's verb"),
+            Yes,
+            Yes,
+            No,
+        ),
+        C::DecisionAsk => row(
+            Yes,
+            WithGrant,
+            Limited("a named mission's verb"),
+            Yes,
+            Yes,
+            ViaManagerAnswer,
+        ),
+        C::DecisionAnswer => row(
+            Yes,
+            WithDecide,
+            Limited("a named mission's verb; decide at most question"),
+            WithDecide,
+            WithDecide,
+            ViaStage,
+        ),
+        C::DecisionWithdraw => row(No, No, No, Yes, Yes, No),
+        C::TimerSet => row(Yes, WithGrant, No, Yes, Yes, ViaManagerAnswer),
+        C::DefinitionChange => row(Yes, WithGrant, No, No, No, No),
+        C::MissionSend | C::NotificationDeliver => GLOBAL_ONLY,
+        C::ManagerAsk | C::HelperCall => KERNEL_ONLY,
+    }
+}
+
 const fn effect(
     name: &'static str,
     command: Command,
@@ -320,7 +390,6 @@ const fn effect(
     subject: &'static [&'static str],
     args: &'static [&'static str],
     reasons: &'static [&'static str],
-    issue: WhoMayIssue,
 ) -> Entry {
     Entry {
         name,
@@ -333,7 +402,7 @@ const fn effect(
         subject,
         args,
         reasons,
-        issue,
+        issue: who_may_issue(command),
         status: Status::Built,
     }
 }
@@ -403,14 +472,6 @@ fn build() -> Vec<Entry> {
                 "name_taken",
                 "ephemeral_done",
             ],
-            row(
-                Yes,
-                WithGrant,
-                Limited("run, or a named mission's verb; permissions at most reviewed"),
-                Yes,
-                Yes,
-                ViaManagerAnswer,
-            ),
         ),
         effect(
             "session.prompt",
@@ -426,14 +487,6 @@ fn build() -> Vec<Entry> {
                 "refused",
                 "cancelled",
             ],
-            row(
-                Yes,
-                WithGrant,
-                Limited("a named mission's verb; turn_end only; target at most reviewed"),
-                Yes,
-                Yes,
-                ViaManagerAnswer,
-            ),
         ),
         effect(
             "session.answer",
@@ -443,7 +496,6 @@ fn build() -> Vec<Entry> {
             &["session"],
             &["session", "request", "choice"],
             &["gone", "person_typed", "not_offered"],
-            row(Yes, WithDecide, No, WithDecide, WithDecide, No),
         ),
         Entry {
             repeat_safe: true,
@@ -455,14 +507,6 @@ fn build() -> Vec<Entry> {
                 &["session"],
                 &["session", "mode", "reason"],
                 &["ended"],
-                row(
-                    Yes,
-                    WithGrant,
-                    Limited("its own runs' sessions; turn_end only"),
-                    Yes,
-                    Yes,
-                    No,
-                ),
             )
         },
         effect(
@@ -473,7 +517,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["outcome", "summary"],
             &["ended"],
-            row(No, WithGrant, No, Yes, Yes, ViaManagerAnswer),
         ),
         effect(
             "mission.start",
@@ -489,7 +532,6 @@ fn build() -> Vec<Entry> {
                 "client_origin",
                 "name_taken",
             ],
-            MISSION_OWN,
         ),
         effect(
             "mission.adopt",
@@ -499,7 +541,6 @@ fn build() -> Vec<Entry> {
             &["child"],
             &["child", "from"],
             &["moved", "ancestor"],
-            MISSION_OWN,
         ),
         effect(
             "notify",
@@ -509,14 +550,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["kind", "need", "text", "urgency", "key"],
             &["closed"],
-            row(
-                Yes,
-                WithGrant,
-                Limited("a named mission's verb"),
-                Yes,
-                Yes,
-                No,
-            ),
         ),
         effect(
             "event.emit",
@@ -526,7 +559,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["type", "subject", "data"],
             &["type"],
-            MISSION_OWN,
         ),
         effect(
             "state.set",
@@ -536,7 +568,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["path", "value", "remove"],
             &["size"],
-            MISSION_OWN,
         ),
         effect(
             "decision.ask",
@@ -554,14 +585,6 @@ fn build() -> Vec<Entry> {
                 "stages",
             ],
             &["choices", "deadline"],
-            row(
-                Yes,
-                WithGrant,
-                Limited("a named mission's verb"),
-                Yes,
-                Yes,
-                ViaManagerAnswer,
-            ),
         ),
         effect(
             "decision.answer",
@@ -578,14 +601,6 @@ fn build() -> Vec<Entry> {
                 "no_decide_grant",
                 "stage",
             ],
-            row(
-                Yes,
-                WithDecide,
-                Limited("a named mission's verb; decide at most question"),
-                WithDecide,
-                WithDecide,
-                ViaStage,
-            ),
         ),
         Entry {
             status: DECISION_SLICE,
@@ -597,7 +612,6 @@ fn build() -> Vec<Entry> {
                 &[],
                 &["once", "reason"],
                 &["not_found", "answered", "not_own"],
-                row(No, No, No, Yes, Yes, No),
             )
         },
         effect(
@@ -608,7 +622,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["key", "at", "after_secs", "every_secs", "body"],
             &["range"],
-            row(Yes, WithGrant, No, Yes, Yes, ViaManagerAnswer),
         ),
         effect(
             "timer.cancel",
@@ -618,7 +631,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["key"],
             &[],
-            MISSION_OWN,
         ),
         effect(
             "record.write",
@@ -628,7 +640,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["record", "value", "from"],
             &["size"],
-            MISSION_OWN,
         ),
         effect(
             "definition.change",
@@ -638,7 +649,6 @@ fn build() -> Vec<Entry> {
             &[],
             &["patch", "body", "reason", "base"],
             &["base", "invalid", "rate", "issuer"],
-            row(Yes, WithGrant, No, No, No, No),
         ),
         Entry {
             kind: Kind::Global,
@@ -650,7 +660,6 @@ fn build() -> Vec<Entry> {
                 &[],
                 &["mission", "body"],
                 &[],
-                GLOBAL_ONLY,
             )
         },
         Entry {
@@ -663,7 +672,6 @@ fn build() -> Vec<Entry> {
                 &["key"],
                 &["key"],
                 &[],
-                GLOBAL_ONLY,
             )
         },
         Entry {
@@ -676,7 +684,6 @@ fn build() -> Vec<Entry> {
                 &[],
                 &["packet"],
                 &[],
-                KERNEL_ONLY,
             )
         },
         Entry {
@@ -689,7 +696,6 @@ fn build() -> Vec<Entry> {
                 &[],
                 &["packet"],
                 &[],
-                KERNEL_ONLY,
             )
         },
     ];
@@ -1243,6 +1249,7 @@ pub fn fixture() -> serde_json::Value {
             "client_ceiling": CLIENT_PERMISSION_CEILING,
         },
         "shapes": crate::shapes::examples(),
+        "wire_schema": {"$defs": wire_schema::definitions()},
         "request_keys": {
             "command": ["mission", "issuer", "request_id"],
             "mission_create": ["root", "issuer", "request_id"],

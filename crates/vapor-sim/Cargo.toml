@@ -8,7 +8,7 @@ license.workspace = true
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-vt = { workspace = true }
-vapor-kernel = { workspace = true }
+vapor-kernel = { workspace = true, features = ["simulation"] }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 serde = { workspace = true }

@@ -117,6 +117,18 @@ fn scoped_router(
     } else {
         get(snapshot)
     };
+    let forum_posts = if rule == HostRule::Remote {
+        Router::new()
+    } else {
+        crate::workspace_http::forum_action(state.clone(), rule, auth_token.clone()).merge(
+            crate::events_v2::guarded_read(
+                crate::workspace_http::forum_post_reader(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ),
+        )
+    };
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
@@ -146,6 +158,7 @@ fn scoped_router(
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
+        .merge(forum_posts)
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -168,6 +181,10 @@ fn scoped_router(
 
     if local {
         protected = protected
+            .route(
+                "/v1/routing/launch/{id}",
+                get(crate::routing_preview::launch_orders),
+            )
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route(
                 "/v1/accounts/{id}/qualify",
@@ -265,6 +282,30 @@ use ApiListener::Tcp as tcp_listener;
 #[cfg(not(unix))]
 use std::convert::identity as tcp_listener;
 
+/// What the daemon knows of the other end of a request's connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Peer {
+    /// A TCP connection: the daemon's address and the client's.
+    Tcp {
+        server: std::net::SocketAddr,
+        client: std::net::SocketAddr,
+    },
+    /// The process on the other end of a Unix socket.
+    Process(u32),
+    /// Not known.
+    Unknown,
+}
+
+// Where the API listener is a plain TCP listener, it learns only the client's address.
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for Peer
+{
+    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self::Unknown
+    }
+}
+
 // One HTTP/1 and WebSocket server serves both transports. The signal is boxed only
 // at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
 // When the signal fires, open `/v2` page waits and streams end too, so graceful
@@ -275,12 +316,15 @@ async fn serve_listener(
     state: DaemonState,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            state.event_log().close();
-        })
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<Peer>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        state.event_log().close();
+    })
+    .await
 }
 
 /// Serves `vapord` over a bound TCP listener.
@@ -289,7 +333,8 @@ pub async fn serve_tcp(listener: tokio::net::TcpListener, state: DaemonState) ->
     let local = addr.ip().is_loopback();
     axum::serve(
         tcp_listener(listener),
-        scoped_router(state, None, local, tcp_rule(addr)),
+        scoped_router(state, None, local, tcp_rule(addr))
+            .into_make_service_with_connect_info::<Peer>(),
     )
     .await
 }
@@ -330,7 +375,11 @@ where
 /// Serves `vapord` over a bound Unix domain socket listener.
 #[cfg(unix)]
 pub async fn serve_unix(listener: tokio::net::UnixListener, state: DaemonState) -> io::Result<()> {
-    axum::serve(ApiListener::Unix(listener), router(state)).await
+    axum::serve(
+        ApiListener::Unix(listener),
+        router(state).into_make_service_with_connect_info::<Peer>(),
+    )
+    .await
 }
 
 /// Serves `vapord` over a bound Unix domain socket listener with graceful shutdown.
@@ -934,6 +983,33 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {
+        use tower::ServiceExt;
+        let app = scoped_router(
+            DaemonState::new(Default::default(), None, None),
+            Some("fixture".into()),
+            false,
+            HostRule::Remote,
+        );
+        for (method, path) in [
+            ("GET", "/v1/forum/posts/old"),
+            ("POST", "/v1/forum/posts/old/dispatch"),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .method(method)
+                .header("authorization", "Bearer fixture")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
 
     #[test]
     fn only_a_claim_that_says_a_person_asked_and_names_no_session_is_a_persons() {

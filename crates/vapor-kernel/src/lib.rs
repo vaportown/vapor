@@ -11,8 +11,8 @@
 //! `failed` needs a fence, and only the person says an unknown did not happen.
 //!
 //! This crate holds the rules, the tables as values, and vocabulary 1's catalogue
-//! ([`vocabulary`]), which its fixtures are generated from; nothing links it yet. The
-//! store, the daemon's loop, the rule
+//! ([`vocabulary`]), which its fixtures are generated from. The shadow store shares its child
+//! occurrence keys. The effect executor, the rule
 //! interpreter, definitions, and the self-change checks arrive in later slices, at
 //! the seams named in [`step::Handlers`], [`step::LocalSink`], and
 //! [`grants::self_change_within`]. No function here reads a clock, randomness, the

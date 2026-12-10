@@ -147,6 +147,9 @@ pub const FAMILIES: &[Family] = &[
         producer: "The mission store",
         types: &[
             fact("mission.created"),
+            live(fact("mission.started")),
+            live(fact("mission.ending")),
+            live(fact("mission.moved")),
             fact("mission.updated"),
             fact("mission.woken"),
             fact("mission.run.started"),
@@ -157,7 +160,7 @@ pub const FAMILIES: &[Family] = &[
             fact("mission.session.ended"),
             fact("mission.paused"),
             fact("mission.resumed"),
-            fact("mission.ended"),
+            live(fact("mission.ended")),
         ],
     },
     Family {
@@ -455,8 +458,33 @@ mod tests {
             .iter()
             .map(|(alias, types)| serde_json::json!({ "alias": alias, "types": types }))
             .collect();
+        let text = || serde_json::json!({"type":"string"});
+        let unsigned = || serde_json::json!({"type":"integer","minimum":0});
+        // A recorded event's data is an open JSON object. Registry names and event
+        // families impose no narrower payload schema on older or newer producers.
+        let event_schema = serde_json::json!({"$defs": {
+            "EventType": {"type":"string"},
+            "EventRefs": {"type":"object","required":[], "properties":{
+                "session": text(), "mission": text(), "harness": text(), "project": text()
+            }},
+            "Event": {"type":"object","required":["seq","id","source","type","time","received","host","subject","trust"],"properties":{
+                "seq":unsigned(), "id":text(), "source":text(), "type":{"$ref":"#/$defs/EventType"},
+                "time":text(), "received":text(), "host":text(), "subject":text(),
+                "refs":{"$ref":"#/$defs/EventRefs","default":{}}, "cause":{"anyOf":[unsigned(),{"type":"null"}],"default":null},
+                "depth":{"type":"integer","minimum":0,"maximum":4294967295u64,"default":0}, "trust":{"type":"string","enum":["internal","declared","detected","external","legacy"]},
+                "verified":{"anyOf":[text(),{"type":"null"}],"default":null}, "data":{"type":"object","default":{}}
+            }}
+        }});
+        let event: crate::Event = serde_json::from_value(serde_json::json!({
+            "seq":1, "id":"event-1", "source":"daemon","type":"session.started",
+            "time":"2026-01-01T00:00:00.000Z","received":"2026-01-01T00:00:00.000Z",
+            "host":"example","subject":"session/example","trust":"internal","data":{"generation":1}
+        }))
+        .unwrap();
         sorted(serde_json::json!({
             "registry": 1,
+            "wire_schema": event_schema,
+            "event_example": event,
             "families": FAMILIES,
             "open_families": OPEN_FAMILIES,
             "reserved_prefixes": RESERVED_PREFIXES,

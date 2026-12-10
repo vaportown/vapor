@@ -102,6 +102,33 @@ struct BlockedHandoff {
     message: String,
 }
 
+impl BlockedHandoff {
+    fn note_skipped_prompts(&mut self, prompts: &[QueuedPrompt], first: usize) {
+        if prompts.is_empty() {
+            return;
+        }
+        let mut names = Vec::new();
+        for (offset, prompt) in prompts.iter().take(4).enumerate() {
+            let id = &prompt.id;
+            let printable = !id.is_empty()
+                && id.len() <= 40
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            names.push(if printable {
+                id.clone()
+            } else {
+                format!("#{}", first + offset)
+            });
+        }
+        if prompts.len() > names.len() {
+            names.push(format!("{} more", prompts.len() - names.len()));
+        }
+        self.message
+            .push_str(&format!(". Skipped queued prompts {}", names.join(", ")));
+    }
+}
+
 impl PromptDelivery {
     fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
         let (kind, message) = match self {
@@ -514,6 +541,7 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub mission_class: Option<WorkClass>,
+    pub launch_orders: Option<vapor_core::mission_routing::MissionRoutingPreferences>,
     pub mission_run_id: Option<String>,
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
@@ -565,6 +593,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             mission_class: None,
+            launch_orders: None,
             mission_run_id: None,
             spare_capacity: false,
             extra_args: Vec::new(),
@@ -2773,7 +2802,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         last_osc_status,
                     )?;
 
-                    for prompt in &deliver_prompts {
+                    for (index, prompt) in deliver_prompts.iter().enumerate() {
                         let delivery = active.deliver_prompt(
                             &prompt.text,
                             host_out,
@@ -2785,10 +2814,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 })
                             },
                         )?;
-                        if let Some(blocked) = delivery.blocked(
+                        if let Some(mut blocked) = delivery.blocked(
                             &active.account.label,
                             active.screen.frame_complete() && offers_paid_usage(&active.screen),
                         ) {
+                            blocked.note_skipped_prompts(&deliver_prompts[index + 1..], index + 2);
                             // A native status from admission predates the failed delivery.
                             active.reported = None;
                             active.blocked_handoff = Some(blocked);
@@ -2885,11 +2915,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let routes = mission_routing::resolve_for_launch(
+        let routes = mission_routing::resolve_ordered(
             &home,
             Path::new(&self.config.cwd),
             class,
             &eligible,
+            true,
+            self.config.launch_orders.as_ref(),
         )?;
         let former = self.mission_route.replace(None);
         for route in routes {
@@ -5167,10 +5199,24 @@ mod tests {
         assert!(took < Duration::from_secs(1), "the refusal waited {took:?}");
         assert!(host.is_empty(), "nothing was waited for or drawn");
 
-        let blocked = PromptDelivery::Refused(TypedTextRefused::Control)
+        let mut blocked = PromptDelivery::Refused(TypedTextRefused::Control)
             .blocked("Account B", false)
             .expect("a refusal is reported");
         assert_eq!(blocked.kind, AttentionKind::Error);
+        let skipped =
+            ["next-pass", "bad\nlabel", "third", "fourth", "fifth"].map(|id| QueuedPrompt {
+                id: id.to_owned(),
+                text: "private prompt body".into(),
+                has_images: false,
+                queued_at_secs: 0,
+            });
+        blocked.note_skipped_prompts(&skipped, 2);
+        assert!(
+            blocked
+                .message
+                .ends_with("next-pass, #3, third, fourth, 1 more")
+        );
+        assert!(!blocked.message.contains("private prompt") && !blocked.message.contains('\n'));
         assert!(
             blocked.message.contains(TypedTextRefused::Control.reason())
                 && blocked.message.contains("handoff file"),
@@ -5549,6 +5595,16 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         store.upsert_account(second).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
+        config.launch_orders =
+            Some(vapor_core::mission_routing::MissionRoutingPreferences::default());
+        // The admitted order still picks Fable, then Carbon on rotation. The file offers neither.
+        let preferences = vapor_providers::mission_routing::preference_path(&home);
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(
+            preferences,
+            r#"{"version":1,"taste":["opus"],"complex":["opus"],"routine":["opus"]}"#,
+        )
+        .unwrap();
         let run = "mission-1234567890abcdef1234567890abcdef";
         vapor_providers::mission_receipts::prepare(&home, run).unwrap();
         config.mission_run_id = Some(run.into());
@@ -5890,6 +5946,17 @@ fi
 
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("prompt-handoff-sess".to_string());
+        let reviewed = [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            r#"approvals_reviewer="auto_review""#,
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.extra_args = reviewed.clone();
         config.handoff_dir = dir.join("handoffs");
         config.initial_prompt = Some("--flag-like prompt text".to_string());
         config.pace.enter_delay = Duration::from_millis(10);
@@ -5933,20 +6000,21 @@ fi
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // Both clients get the primer, the replacement after the switch included.
-        let primer = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and the primer follow the user to the replacement account.
+        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
             [
-                primer.clone(),
+                options.clone(),
                 vec!["--".to_string(), "--flag-like prompt text".to_string()]
             ]
             .concat(),
-            "initial spawn must receive [primer, --, initial_prompt]"
+            "initial spawn must include the selected review options and initial prompt"
         );
         assert_eq!(
-            argvs[1].1, primer,
-            "replacement spawn gets the primer and must NEVER receive initial_prompt"
+            argvs[1].1, options,
+            "replacement spawn keeps the review options and omits the initial prompt"
         );
 
         let recorded = events.lock().unwrap();

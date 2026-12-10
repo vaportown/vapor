@@ -198,15 +198,12 @@ fn words(input: &str) -> String {
         if let Some(key) = word.strip_suffix(':').or_else(|| word.strip_suffix('='))
             && is_key_name(key)
         {
-            out.push_str(&aws_keys(word));
+            out.push_str(&redact_word(key));
+            out.push_str(&word[key.len()..]);
             *redact_next = true;
             return;
         }
-        if is_key_name(word) {
-            out.push_str(&aws_keys(word));
-            *key_pending = true;
-            return;
-        }
+        *key_pending = is_key_name(word);
         out.push_str(&redact_word(word));
     };
     for (i, c) in input.char_indices() {
@@ -454,6 +451,10 @@ mod tests {
                 "Authorization: Bearer <redacted>",
             ),
             ("key sk-ant-api03-abcdefgh used", "key <redacted> used"),
+            ("sk-aA00aAAaAPwD", "<redacted>"),
+            ("sk-aA00aAAaAPwD: example", "<redacted>: <redacted>"),
+            ("sk-aA00aAAaAPwD = example", "<redacted> = <redacted>"),
+            ("sk-aA00aAAaAPwD=example", "<redacted>=<redacted>"),
             ("GET /x?token=abc123&page=2", "GET [path]"),
             ("password=hunter2", "password=<redacted>"),
             (

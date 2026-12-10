@@ -12,13 +12,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Keep rustdoc validation outside the warm-runtime metric: --no-run does not
 # precompile doc tests, so timing default `cargo test` includes compiler work.
 # Documentation examples retain their own mandatory gate.
-# vapor-view-peers holds test-only crypto and has its own job and budget
-# (scripts/check-view-peers.sh); this run never builds it.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --doc --quiet
+# The peer tests and the client vocabulary each have a dedicated job and budget.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --doc --quiet
 RUN_FILE="$(mktemp)"
 TARGETS_FILE="$(mktemp)"
 trap 'rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --message-format=json-render-diagnostics > "$TARGETS_FILE"
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets --no-run --message-format=json-render-diagnostics > "$TARGETS_FILE"
 
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
@@ -38,7 +37,7 @@ sync
 ELAPSED_MS=""
 for _ in 1 2 3; do
   python3 "$ROOT_DIR/scripts/time-workspace.py" "$RUN_FILE" "$TARGETS_FILE" \
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client
   RUN_MS="$(cat "$RUN_FILE")"
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"
   if [[ -z "$ELAPSED_MS" || "$RUN_MS" -lt "$ELAPSED_MS" ]]; then ELAPSED_MS="$RUN_MS"; fi
@@ -62,7 +61,7 @@ printf '%s\n' "$PERF_OUT"
 # run holds only its small fixed seeds; this is the same test in release.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
 
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --workspace --exclude vapor-vocab --exclude vapor-client --bins --quiet
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"; rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
 release="$stage/release"
@@ -99,7 +98,7 @@ rows = []
 failures = []
 ratchets = []
 
-known = {"linux", "macos", "linux-peers", "linux-static"}
+known = {"linux", "macos", "linux-peers", "linux-static", "linux-shadow", "linux-vocab", "linux-client"}
 for key, spec in budgets.items():
     runner = spec.get("runner", "linux")
     if runner not in known:

@@ -1,0 +1,309 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::rex_client::{RexClient, RexSpawnResult};
+use vapor_core::{RexSessionInfo, SplitDirection};
+use vapor_proto::{AdoptSessionRequest, DispatchRequest, FocusTaskResponse, ProviderKind};
+
+fn adoption(cwd: &str) -> AdoptSessionRequest {
+    serde_json::from_value(json!({
+        "session_id":"stable-wrapper", "cwd":cwd, "pid":0,
+        "account_id":"codex:fixture", "provider":"codex", "rex_block":"stable-block"
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn adoption_checks_its_first_persisted_and_returned_title_but_retains_routing_identity() {
+    let state = daemon(true);
+    assert!(
+        person(&state, "add", add_body("forge"))
+            .await
+            .0
+            .is_success()
+    );
+    let cwd = format!("/fixture/{VALUE}");
+    let request = adoption(&cwd);
+    let mut published = state.subscribe();
+    let task = state.adopt_session(request.clone()).await.unwrap();
+    assert_eq!(task.title, "[connection forge]");
+    assert!(
+        matches!(published.try_recv().unwrap(), vapor_proto::PoolEvent::TaskUpdated(first) if first.title == task.title)
+    );
+    assert_eq!(task.cwd, cwd);
+    assert_eq!(task.project, VALUE);
+    assert_eq!(task.rex_block.as_deref(), Some("stable-block"));
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .get_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .title,
+        task.title
+    );
+    state
+        .rename_task(&task.id, Some("Pinned name"))
+        .await
+        .unwrap();
+    let refreshed = state.adopt_session(request).await.unwrap();
+    assert_eq!(refreshed.id, task.id);
+    assert_eq!(refreshed.title, "Pinned name");
+    assert!(refreshed.title_pinned);
+}
+
+struct InspectLaunch {
+    renames: std::sync::Mutex<Vec<String>>,
+    db: vapor_store::VaporStore,
+    prompt: String,
+    cwd: String,
+    expected_label: String,
+    expected_provider: ProviderKind,
+}
+
+impl RexClient for InspectLaunch {
+    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+        Ok(Vec::new())
+    }
+
+    fn create_session(
+        &self,
+        _: &str,
+        cwd: &str,
+        _: &str,
+        pane: &str,
+        task_id: &str,
+        provider: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        let intent = self
+            .db
+            .get_task(task_id)?
+            .expect("intent precedes Rex launch");
+        assert_eq!(pane, self.expected_label, "initial Rex pane");
+        assert_eq!(intent.title, self.expected_label, "first durable title");
+        assert_eq!(intent.prompt, self.prompt, "actual provider prompt");
+        assert_eq!(cwd, self.cwd);
+        assert_eq!(intent.cwd, self.cwd);
+        assert_eq!(provider, self.expected_provider);
+        Ok(RexSpawnResult {
+            session_id: "rex-stable".into(),
+            window_id: None,
+            block_id: None,
+        })
+    }
+
+    fn create_window(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        unreachable!()
+    }
+    fn split_block(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: SplitDirection,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        unreachable!()
+    }
+    fn rename_block(&self, _: &str, block: &str, _: &str) -> Result<(), String> {
+        self.renames.lock().unwrap().push(block.into());
+        Ok(())
+    }
+    fn focus_block(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<FocusTaskResponse, String> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn dispatch_checks_display_sources_before_pane_slugging_and_preserves_the_real_route() {
+    for rule in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_str().unwrap().to_owned();
+        let prompt = format!("Investigate {VALUE}");
+        let expected_label = if rule {
+            "job-connection-forge"
+        } else {
+            "investigate-connection-forge"
+        };
+        let expected_provider = if rule {
+            ProviderKind::Codex
+        } else {
+            ProviderKind::Claude
+        };
+        if rule {
+            let config = home.path().join(".config/vapor");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("routing.toml"), format!("[[rules]]\nprompt_contains = [\"{VALUE}\"]\nset_provider = \"codex\"\nset_pane = \"job {VALUE}\"\n")).unwrap();
+        }
+        let state = daemon(true).with_home_dir(home.path().into());
+        let rex = InspectLaunch {
+            renames: Default::default(),
+            db: state.vapor_store().unwrap(),
+            prompt: prompt.clone(),
+            cwd: cwd.clone(),
+            expected_label: expected_label.into(),
+            expected_provider,
+        };
+        let state = state.with_rex_client(Arc::new(rex));
+        assert!(
+            person(&state, "add", add_body("forge"))
+                .await
+                .0
+                .is_success()
+        );
+        let task = state
+            .dispatch_task(DispatchRequest {
+                prompt: prompt.clone(),
+                cwd: Some(cwd),
+                provider: None,
+                project: Some("fixture".into()),
+                host_id: None,
+            })
+            .await
+            .unwrap()
+            .task;
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.title, expected_label);
+        assert_eq!(task.provider, expected_provider);
+        assert_eq!(task.rex_session, "rex-stable");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_registry_keeps_an_initial_name_out_of_rex_events_and_the_store() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(true).with_home_dir(home.path().into());
+    let db = state.vapor_store().unwrap();
+    let rex = InspectLaunch {
+        renames: Default::default(),
+        db: db.clone(),
+        prompt: String::new(),
+        cwd: String::new(),
+        expected_label: String::new(),
+        expected_provider: ProviderKind::Claude,
+    };
+    let state = state.with_rex_client(Arc::new(rex));
+    assert!(
+        person(&state, "add", add_body("forge"))
+            .await
+            .0
+            .is_success()
+    );
+    let store = store_of(&state);
+    let key = store
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.starts_with(LIVE_PREFIX))
+        .unwrap();
+    store
+        .put(&key, &SecretBytes::copy_of(b"invalid-fixture-item"))
+        .unwrap();
+    let mut published = state.subscribe();
+    let request = adoption(&format!("/fixture/{VALUE}"));
+    assert!(state.adopt_session(request).await.is_err());
+    let request = DispatchRequest {
+        prompt: VALUE.into(),
+        cwd: None,
+        provider: None,
+        project: None,
+        host_id: None,
+    };
+    assert!(
+        matches!(state.dispatch_task(request).await, Err(crate::state::DispatchError::Failed(message)) if message=="Session name redaction is unavailable.")
+    );
+    assert!(db.list_tasks().unwrap().is_empty());
+    assert!(matches!(
+        published.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+struct HeldRead {
+    inner: Arc<dyn SecretStore>,
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl SecretStore for HeldRead {
+    fn backend(&self) -> vapor_os::secrets::Backend {
+        self.inner.backend()
+    }
+    fn keys(&self) -> std::io::Result<Vec<String>> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            tx.send(()).unwrap();
+            self.proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        self.inner.keys()
+    }
+    fn get(&self, key: &str) -> std::io::Result<Option<SecretBytes>> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, v: &SecretBytes) -> std::io::Result<()> {
+        self.inner.put(key, v)
+    }
+    fn delete(&self, key: &str) -> std::io::Result<bool> {
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn a_rebound_task_while_its_label_is_checked_cannot_rename_the_previous_block() {
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let store = Arc::new(HeldRead {
+        inner: store_of(&daemon(true)),
+        entered: std::sync::Mutex::new(Some(entered)),
+        proceed: std::sync::Mutex::new(proceed),
+    });
+    let state = restarted(store);
+    let rex = Arc::new(InspectLaunch {
+        renames: Default::default(),
+        db: state.vapor_store().unwrap(),
+        prompt: String::new(),
+        cwd: String::new(),
+        expected_label: String::new(),
+        expected_provider: ProviderKind::Codex,
+    });
+    let state = state.with_rex_client(rex.clone());
+    let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":"rebound", "title":"Rename me", "prompt":"", "provider":"codex", "cwd":"/fixture",
+        "project":"fixture","rex_session":"old-session","rex_block":"old-block", "state":"working",
+        "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"dispatch"
+    }))
+    .unwrap();
+    state.hold_tasks().upsert(task.clone());
+    let working = state.clone();
+    let original = task.clone();
+    let rename = tokio::spawn(async move { working.relabel_rex_block(&original).await });
+    wait.await.unwrap();
+    let mut bound = task;
+    bound.rex_session = "new-session".into();
+    bound.rex_block = Some("new-block".into());
+    state.hold_tasks().upsert(bound);
+    release.send(()).unwrap();
+    rename.await.unwrap();
+    assert!(rex.renames.lock().unwrap().is_empty());
+}

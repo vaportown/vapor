@@ -5,11 +5,14 @@ members = [
     "crates/vapor-events",
     "crates/vapor-triggers",
     "crates/vapor-kernel",
+    "crates/vapor-vocab",
+    "crates/vapor-client",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
+    "crates/vapor-files",
     "crates/vapor-search",
     "crates/vapor-app-core",
     "crates/vapor-tui",
@@ -29,28 +32,29 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.10"
+version = "0.7.12"
 edition = "2024"
 license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.7.10", path = "crates/vapor-proto" }
-vapor-events = { version = "0.7.10", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.10", path = "crates/vapor-triggers" }
-vapor-kernel = { version = "0.7.10", path = "crates/vapor-kernel" }
-vapor-notify = { version = "0.7.10", path = "crates/vapor-notify" }
-vapor-core = { version = "0.7.10", path = "crates/vapor-core" }
-vapor-vt = { version = "0.7.10", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.7.10", path = "crates/vapor-providers" }
-vapor-store = { version = "0.7.10", path = "crates/vapor-store" }
-vapor-search = { version = "0.7.10", path = "crates/vapor-search" }
-vapor-app-core = { version = "0.7.10", path = "crates/vapor-app-core" }
-vapor-tui = { version = "0.7.10", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.10", path = "crates/vapor-view" }
-vapor-os = { version = "0.7.10", path = "crates/vapor-os" }
-vapor-tls = { version = "0.7.10", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.7.10", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.7.10", path = "crates/vapor-update" }
+vapor-proto = { version = "0.7.12", path = "crates/vapor-proto" }
+vapor-events = { version = "0.7.12", path = "crates/vapor-events" }
+vapor-triggers = { version = "0.7.12", path = "crates/vapor-triggers" }
+vapor-kernel = { version = "0.7.12", path = "crates/vapor-kernel" }
+vapor-notify = { version = "0.7.12", path = "crates/vapor-notify" }
+vapor-core = { version = "0.7.12", path = "crates/vapor-core" }
+vapor-vt = { version = "0.7.12", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.7.12", path = "crates/vapor-providers" }
+vapor-store = { version = "0.7.12", path = "crates/vapor-store" }
+vapor-files = { version = "0.7.12", path = "crates/vapor-files" }
+vapor-search = { version = "0.7.12", path = "crates/vapor-search" }
+vapor-app-core = { version = "0.7.12", path = "crates/vapor-app-core" }
+vapor-tui = { version = "0.7.12", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.12", path = "crates/vapor-view" }
+vapor-os = { version = "0.7.12", path = "crates/vapor-os" }
+vapor-tls = { version = "0.7.12", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.7.12", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.7.12", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -77,6 +81,7 @@ libc = "0.2"
 proptest = "1"
 rand = "0.9"
 rand_chacha = "0.9"
+zeroize = "1"
 
 [profile.dev]
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
