@@ -98,6 +98,19 @@ pub enum Create {
     Append,
 }
 
+/// Supply this mode when a caller chooses the directory name through a temporary-file builder.
+pub fn directory_permissions() -> io::Result<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(crate::unsupported("creating a private folder"))
+    }
+}
+
 /// Creates the folder `path` readable only by this user. With `recursive`, missing parent
 /// folders are created the same way and a folder that is already there is accepted, as
 /// [`std::fs::DirBuilder::recursive`] does; folders that already existed keep their mode.

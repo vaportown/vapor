@@ -12,6 +12,8 @@ tokio-rustls.workspace = true
 webpki-roots.workspace = true
 base64.workspace = true
 vapor-store.workspace = true
+vapor-files.workspace = true
+ring.workspace = true
 vapor-kernel.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }

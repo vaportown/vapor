@@ -133,9 +133,22 @@ pub fn trash(
     by: TrashBy<'_>,
     now: i64,
 ) -> io::Result<TrashEntry> {
+    trash_with(db, id, by, now, |_| Ok(()))
+}
+
+/// Recheck a request's authenticated owner in the same write transaction as the
+/// reversible trash entry, live-reference check and captured mass-deletion batch.
+pub fn trash_with(
+    db: &mut Connection,
+    id: &FileId,
+    by: TrashBy<'_>,
+    now: i64,
+    authorized: impl FnOnce(&Connection) -> io::Result<()>,
+) -> io::Result<TrashEntry> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    authorized(&tx)?;
     let row = add_trash(&tx, id, &by, now)?;
     tx.commit().map_err(sql)?;
     Ok(row)
@@ -342,9 +355,18 @@ impl PurgeNotice {
     /// The caller shows this exact entry in a durable local notification. A newer trip
     /// through the trash always creates another key.
     pub fn for_file(file: &FileMeta) -> Option<Self> {
+        Self::for_attempt(file, 0)
+    }
+
+    /// A conflicting, unverifiable receipt gets a new report for the same cycle.
+    pub fn for_attempt(file: &FileMeta, attempt: u32) -> Option<Self> {
         let trash = file.trash.as_ref()?;
+        let mut key = format!("files.purge.{}.{}", file.id, trash.cycle);
+        if attempt != 0 {
+            key.push_str(&format!("/replacement/{attempt}"));
+        }
         Some(Self {
-            key: format!("files.purge.{}.{}", file.id, trash.cycle),
+            key,
             title: "File scheduled for removal".into(),
             body: format!(
                 "{} ({}) is in the trash. It can be removed after 30 days in the trash and 7 days after this notice.",
@@ -362,6 +384,16 @@ pub fn record_notice(
     expected_cycle: i64,
     notification_id: &str,
 ) -> io::Result<bool> {
+    record_notice_attempt(db, id, expected_cycle, notification_id, 0)
+}
+
+pub fn record_notice_attempt(
+    db: &mut Connection,
+    id: &FileId,
+    expected_cycle: i64,
+    notification_id: &str,
+    attempt: u32,
+) -> io::Result<bool> {
     label(notification_id)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -373,7 +405,7 @@ pub fn record_notice(
     if trash.cycle != expected_cycle {
         return Ok(false);
     }
-    let notice = PurgeNotice::for_file(&file).expect("trash was checked");
+    let notice = PurgeNotice::for_attempt(&file, attempt).expect("trash was checked");
     let updated: Option<i64> = tx
         .query_row(
             "SELECT updated FROM notifications WHERE id=?1 AND key=?2 AND

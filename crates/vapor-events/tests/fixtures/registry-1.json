@@ -350,6 +350,48 @@
       ]
     },
     {
+      "guarantee": "keyed",
+      "name": "files",
+      "producer": "The local file manifest",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "file.added"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "file.available"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "file.trashed"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "file.restored"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "file.removed"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "files.purge.paused"
+        },
+        {
+          "class": "state",
+          "emitted": true,
+          "name": "files.quota.changed"
+        }
+      ]
+    },
+    {
       "guarantee": "atomic",
       "name": "forum",
       "producer": "The record engine, from Forum's declarations",
@@ -644,6 +686,8 @@
     "routing.",
     "mission.",
     "fuel.",
+    "file.",
+    "files.",
     "forum.",
     "plugin.",
     "schedule.",

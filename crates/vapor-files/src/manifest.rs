@@ -330,6 +330,19 @@ pub fn get(db: &Connection, id: &FileId) -> io::Result<Option<FileMeta>> {
 }
 
 pub fn list(db: &Connection, query: &ListQuery<'_>) -> io::Result<Vec<FileMeta>> {
+    list_rows(db, query, Some(query.trash))
+}
+
+/// A single ordered page spanning live and trashed rows for local export.
+pub fn list_including_trash(db: &Connection, query: &ListQuery<'_>) -> io::Result<Vec<FileMeta>> {
+    list_rows(db, query, None)
+}
+
+fn list_rows(
+    db: &Connection,
+    query: &ListQuery<'_>,
+    trash: Option<bool>,
+) -> io::Result<Vec<FileMeta>> {
     if !(1..=MAX_PAGE).contains(&query.limit) {
         return Err(invalid("file page limit must be between 1 and 200"));
     }
@@ -338,13 +351,13 @@ pub fn list(db: &Connection, query: &ListQuery<'_>) -> io::Result<Vec<FileMeta>>
     }
     let kind = query.kind.map(enum_name).transpose()?;
     let mut stmt = db.prepare("SELECT id FROM file_manifest f WHERE purged_at IS NULL AND
-       (trash_cycle IS NOT NULL)=?1 AND id>?2 AND (?3 IS NULL OR kind=?3) AND
+       (?1 IS NULL OR (trash_cycle IS NOT NULL)=?1) AND id>?2 AND (?3 IS NULL OR kind=?3) AND
        (?4 IS NULL OR EXISTS(SELECT 1 FROM file_holder h WHERE h.file_id=f.id AND h.holder=?4 AND h.active=1))
        ORDER BY id LIMIT ?5").map_err(sql)?;
     let rows = stmt
         .query_map(
             params![
-                query.trash,
+                trash,
                 query.after.unwrap_or(""),
                 kind,
                 query.held_by,

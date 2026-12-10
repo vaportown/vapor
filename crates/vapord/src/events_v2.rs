@@ -572,6 +572,7 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 state.event_log().keep_sessions(&records);
             }
             let closing = state.event_log().closing.subscribe();
+            let file_state = state.clone();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
                 let stop = || *closing.borrow();
@@ -593,6 +594,9 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                     .map_err(|e| format!("report id retention failed: {e}")),
                     db.prune_mission_journal_until(at / 1000, &stop)
                         .map_err(|e| format!("mission journal retention failed: {e}")),
+                    crate::files::maintenance(&file_state)
+                        .map(|()| 0)
+                        .map_err(|e| format!("file retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
                 ]
@@ -700,6 +704,24 @@ pub(crate) fn check_page_headers(
     method: &Method,
     headers: &HeaderMap,
 ) -> Result<(), Refused> {
+    check_transport_headers(rule, headers)?;
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
+    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        let json = header("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
+        }
+    }
+    Ok(())
+}
+
+/// HTTP origin and Host guards shared with the one binary upload endpoint.
+pub(crate) fn check_transport_headers(rule: HostRule, headers: &HeaderMap) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
     if headers.contains_key(ORIGIN) {
@@ -719,17 +741,6 @@ pub(crate) fn check_page_headers(
     };
     if !host_allowed(rule, host) {
         return Err(forbidden);
-    }
-    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
-        let json = header("content-type").is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-        });
-        if !json {
-            return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
-        }
     }
     Ok(())
 }
@@ -760,6 +771,10 @@ fn bearer_writer(
 }
 
 impl Guard {
+    pub(crate) fn daemon_state(&self) -> &DaemonState {
+        &self.state
+    }
+
     pub(crate) fn authenticated_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
         bearer_writer(
             headers,
@@ -833,7 +848,12 @@ pub(crate) fn routes(
     } else {
         routes
     };
-    routes.layer(middleware::from_fn_with_state(guard, page_guard))
+    let routes = routes.layer(middleware::from_fn_with_state(guard.clone(), page_guard));
+    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        routes.merge(crate::files::routes(guard, rule))
+    } else {
+        routes
+    }
 }
 
 /// Puts `routes` behind the page guard: a request from a web page is refused,
