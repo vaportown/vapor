@@ -165,6 +165,15 @@ pub fn update(
     change: impl FnOnce(&mut Consent) -> bool,
 ) -> io::Result<Option<Consent>> {
     let _lock = lock(path)?;
+    update_locked(path, mode, change)
+}
+
+/// [`update`] for a caller already holding [`lock`].
+pub fn update_locked(
+    path: &Path,
+    mode: Mode,
+    change: impl FnOnce(&mut Consent) -> bool,
+) -> io::Result<Option<Consent>> {
     let mut consent = match load(path) {
         Loaded::Found(c) if c.schema <= SCHEMA || mode == Mode::Force => c,
         Loaded::Missing if mode == Mode::Existing => return Ok(None),

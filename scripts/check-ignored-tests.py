@@ -24,6 +24,8 @@ GUARDED = {
     "crates/vapord/src/": "crates/vapord/src/long_run.rs",
     "crates/vapord/tests/daemon_api.rs": "crates/vapord/tests/long_run/mod.rs",
     "crates/vapor-program/tests/engine/": "crates/vapor-program/tests/engine/long_run.rs",
+    # The engine's unit tests that need its test probe; the same guard lists them.
+    "crates/vapor-program/src/engine_probe/": "crates/vapor-program/tests/engine/long_run.rs",
 }
 # Files under a guarded prefix that belong to another binary.
 NOT_GUARDED = ("crates/vapord/src/bin/", "crates/vapord/src/main.rs")
