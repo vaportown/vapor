@@ -534,10 +534,10 @@ async fn handle_incoming_text(rpc_router: &Router, text: &str) -> Option<String>
     serialize_remote_message(&resp).ok()
 }
 
-// Keep TLS's vetted ring implementation without an additional C++ toolchain.
-#[allow(deprecated)]
+// Install Vapor's hybrid post-quantum TLS 1.3 provider (`X25519MLKEM768` over `ring`)
+// without adding a C/C++ toolchain dependency.
 pub fn install_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    vapor_tls::install_default_provider();
 }
 
 /// Redact private host paths from events, snapshots and general RPC payloads.

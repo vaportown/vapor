@@ -29,10 +29,7 @@ pub(super) fn run() -> Result<(), String> {
     let name =
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
     vapord::relay::install_tls_provider();
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = vapor_tls::client_config().map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -41,7 +38,7 @@ pub(super) fn run() -> Result<(), String> {
         .block_on(async {
             let socket =
                 tokio::net::TcpStream::connect((host, uri.port_u16().unwrap_or(443))).await?;
-            let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            let stream = tokio_rustls::TlsConnector::from(config)
                 .connect(name, socket)
                 .await?;
             let (mut rx, mut tx) = tokio::io::split(stream);

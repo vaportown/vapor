@@ -48,10 +48,23 @@ fn sig() -> impl Strategy<Value = Signature> {
     })
 }
 
+fn box_key() -> impl Strategy<Value = BoxKey> {
+    prop_oneof![
+        any::<[u8; 32]>().prop_map(BoxKey::x25519),
+        any::<[u8; 32]>().prop_map(|seed| {
+            let mut buf = [0u8; XWING_BOX_KEY_BYTES];
+            for chunk in buf.chunks_mut(32) {
+                chunk.copy_from_slice(&seed[..chunk.len()]);
+            }
+            BoxKey::xwing(buf)
+        }),
+    ]
+}
+
 fn keys() -> impl Strategy<Value = RecoveryKeys> {
-    (any::<[u8; 32]>(), any::<[u8; 32]>()).prop_map(|(s, b)| RecoveryKeys {
+    (any::<[u8; 32]>(), box_key()).prop_map(|(s, b)| RecoveryKeys {
         sign: SignKey(s),
-        boxk: BoxKey(b),
+        boxk: b,
     })
 }
 
@@ -96,7 +109,7 @@ fn member() -> impl Strategy<Value = Member> {
                 device: dev.id.clone(),
                 host: dev.host.clone(),
                 sign: dev.key.public(),
-                boxk: dev.boxk,
+                boxk: dev.boxk.clone(),
                 presence: presence.map(|p| {
                     let mut key = [3u8; 33];
                     key[1..].copy_from_slice(&p);
@@ -291,7 +304,7 @@ pub(crate) fn record() -> impl Strategy<Value = GroupVersion> {
                     }),
                     recovery_prev: prev.map(|(sign, boxk, confirm, members)| RecoveryPrev {
                         sign: SignKey(sign),
-                        boxk: BoxKey(boxk),
+                        boxk: BoxKey::x25519(boxk),
                         confirm,
                         members,
                     }),
