@@ -21,6 +21,6 @@ BEGIN
       changed_cols_json=(SELECT json_group_array(field) FROM _vapor_forum_fields
         WHERE table_name=NEW.table_name AND pk=NEW.pk AND stamp=NEW.hlc),
       envelope_json=json_set(NEW.envelope_json,'$._col_hlcs',
-        (SELECT json_group_object(field,stamp) FROM _vapor_forum_fields WHERE table_name=NEW.table_name AND pk=NEW.pk))
+        json((SELECT json_group_object(field,stamp) FROM _vapor_forum_fields WHERE table_name=NEW.table_name AND pk=NEW.pk)))
       WHERE local_seq=NEW.local_seq;
 END;

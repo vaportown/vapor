@@ -212,7 +212,8 @@ pub enum RemoveAccountStateError {
 
 /// Writes a keyed dispatch's session record durably, answering `false` when a
 /// record already holds the key.
-pub(crate) type RecordKeyed = Arc<dyn Fn(&TaskRecord) -> Result<bool, String> + Send + Sync>;
+pub(crate) type RecordKeyed =
+    Arc<dyn Fn(&TaskRecord, &[ProjectInfo]) -> Result<bool, String> + Send + Sync>;
 
 /// A dispatch whose session record carries a caller's key: its id derives from the
 /// key, and `record` writes it durably, with the key, before the launch, on the
@@ -2001,6 +2002,22 @@ impl DaemonState {
         self.dispatch_with_run(req, None).await
     }
 
+    pub(crate) async fn dispatch_forum(
+        &self,
+        id: &str,
+        confirmed: vapor_proto::ForumDispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
+        let req = DispatchRequest {
+            prompt: format!("The person asked for this in Forum: run `vapor forum show post/{id}`"),
+            host_id: Some(confirmed.host_id.clone()),
+            cwd: Some(confirmed.cwd.clone()),
+            project: Some(confirmed.project.clone()),
+            provider: None,
+        };
+        self.dispatch_checked(req, None, None, Some(&confirmed))
+            .await
+    }
+
     pub(crate) async fn dispatch_with_run(
         &self,
         req: DispatchRequest,
@@ -2025,6 +2042,20 @@ impl DaemonState {
             Option<&crate::scoped_settings::Snapshot>,
         )>,
         keyed: Option<&Keyed>,
+    ) -> Result<DispatchResponse, DispatchError> {
+        self.dispatch_checked(req, mission, keyed, None).await
+    }
+
+    async fn dispatch_checked(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
     ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
@@ -2087,6 +2118,24 @@ impl DaemonState {
             crate::blocking::run(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
                 .await
                 .unwrap_or_default();
+        if let Some(confirmed) = forum {
+            // The menu catalogue deduplicates names. Reject two places with the
+            // same name before that projection can discard one of them.
+            let name = &confirmed.project;
+            let ambiguous_scan = scanned.iter().any(|p| {
+                p.info.name.eq_ignore_ascii_case(name)
+                    && (p.info.name != *name || p.info.path != confirmed.cwd)
+            });
+            let ambiguous_session = rex_sessions.iter().any(|s| {
+                s.label.eq_ignore_ascii_case(name)
+                    && s.cwd.as_deref().is_some_and(|cwd| cwd != confirmed.cwd)
+            });
+            if ambiguous_scan || ambiguous_session {
+                return Err(DispatchError::BadRequest(
+                    "The project name resolves to more than one folder.".into(),
+                ));
+            }
+        }
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
@@ -2233,6 +2282,22 @@ impl DaemonState {
                 None => {}
             }
         }
+        if let Some(confirmed) = forum {
+            let matches = known_projects.iter().any(|p| {
+                p.host_id.as_ref() == Some(&confirmed.host_id)
+                    && p.name == confirmed.project
+                    && p.path == confirmed.cwd
+            });
+            if !matches
+                || !Path::new(&confirmed.cwd).is_absolute()
+                || plan.project != confirmed.project
+                || plan.cwd != confirmed.cwd
+            {
+                return Err(DispatchError::BadRequest(
+                    "The project folder or its routing has changed.".into(),
+                ));
+            }
+        }
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
@@ -2325,7 +2390,7 @@ impl DaemonState {
             // The store's transaction runs on the blocking pool, never on this
             // worker.
             let (record, initial) = (Arc::clone(&keyed.record), initial_record.clone());
-            let written = crate::blocking::run(move || record(&initial))
+            let written = crate::blocking::run(move || record(&initial, &known_projects))
                 .await
                 .map_err(|e| DispatchError::Failed(format!("writing the record failed: {e}")))?;
             if !written.map_err(DispatchError::Failed)? {
@@ -2749,7 +2814,7 @@ impl DaemonState {
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), lost.cwd.clone());
-            Arc::new(move |task: &TaskRecord| {
+            Arc::new(move |task: &TaskRecord, _| {
                 // The conversation lives under its folder and runs on Claude: a launch
                 // anywhere else could not find it.
                 if task.cwd != cwd || task.provider != ProviderKind::Claude {

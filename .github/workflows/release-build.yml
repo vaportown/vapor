@@ -9,6 +9,10 @@ name: Release build
 on:
   workflow_call:
     inputs:
+      check_apple_sdk:
+        description: Build and verify every static SDK slice for changed native dependencies and packaging inputs
+        type: boolean
+        default: false
       tag:
         description: "Release tag (e.g. v0.1.1); defaults to git ref name"
         required: false
@@ -122,12 +126,28 @@ jobs:
           bash scripts/check-static-perf.sh "${{ matrix.target }}"
 
       - name: Upload release archive artifact
-        if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-')
+        if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-') || matrix.target == 'aarch64-apple-darwin'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  apple-consumer:
+    name: Run the Apple archive on macOS 15
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist
+      - run: python3 scripts/test-release-archive.py aarch64-apple-darwin
 
   linux-consumer:
     name: Run the GNU archive on Ubuntu 26.04
@@ -167,14 +187,14 @@ jobs:
         run: sh scripts/test-install-containers.sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz dist/vapor-*-x86_64-unknown-linux-musl.tar.gz
 
   apple-framework:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || inputs.check_apple_sdk
     name: Build Apple app-core XCFramework
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || inputs.tag || github.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
