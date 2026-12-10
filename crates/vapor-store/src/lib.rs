@@ -10,6 +10,7 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
+pub mod connections;
 pub mod definitions;
 pub mod events;
 pub mod facets;

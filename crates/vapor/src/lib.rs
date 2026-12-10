@@ -12,6 +12,7 @@ pub mod approvals;
 pub mod autopilot;
 pub mod client;
 pub mod cloud;
+pub mod connection_cli;
 pub mod daemon;
 pub mod doctor;
 pub mod event_cli;

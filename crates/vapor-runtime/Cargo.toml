@@ -8,3 +8,7 @@ publish = false
 [dependencies]
 vapor = { path = "../vapor" }
 vapord = { path = "../vapord" }
+
+[dev-dependencies]
+# `cargo test -p vapor-runtime` builds the daemon; its tests keep connections in memory.
+vapor-os = { workspace = true, features = ["secrets", "test-store"] }

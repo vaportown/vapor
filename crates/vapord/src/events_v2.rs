@@ -822,6 +822,8 @@ pub(crate) fn routes(
         .merge(crate::triggers_v2::routes())
         // So do the notification routes.
         .merge(crate::notifications_v2::routes())
+        // So do the connection routes, which also check the `connections` switch.
+        .merge(crate::connections::routes())
         .fallback(not_found);
     guarded(routes, state, rule, auth_token)
 }
@@ -926,6 +928,12 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
     if state.routing_scoped() {
         meta.features.push(vapor_events::Feature {
             name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    if state.connections_on() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::connections::CONNECTIONS_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }

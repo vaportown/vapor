@@ -22,7 +22,7 @@ A heuristic over the text. It fails:
   the lines of any other file from the first `#[cfg(test)]` or `#[cfg(all(test` that
   opens a module (`mod name {`), where Rust code keeps its test module. A `#[cfg(test)]`
   on anything else, such as a test-only function or field, does not start test code.
-Lines that make folders are skipped, and so is `plugin_scaffold.rs`, which writes a
+Read-only opens and lines that make folders are skipped, and so is `plugin_scaffold.rs`, which writes a
 plugin's files for a person and runs none.
 
 Known limits of a text heuristic, none of which the tree holds: a mode set more than 40
@@ -35,6 +35,12 @@ import sys
 
 ALLOWED = {"crates/vapor/src/plugin_scaffold.rs"}
 WRITES = re.compile(r"\bfs::write\(|\bFile::create\(|\bOpenOptions\b")
+# Only remove a constructor when its whole builder chain proves it opens read-only.
+# Keep all newlines and every other write site for the diagnostic below.
+READ_ONLY_OPEN = re.compile(
+    r"\bOpenOptions(?=::new\(\)\s*\.read\(true\)\s*"
+    r"(?:\.custom_flags\(libc::O_DIRECTORY\s*\|\s*libc::O_NOFOLLOW\)\s*)?\.open\()"
+)
 MODE_CALL = re.compile(r"(?:\bset_mode|\bfrom_mode|\.mode)\(\s*(?:&mut\s+\w+\s*,\s*)?([^()]*?(?:\(.*\))?[^()]*?)\s*\)")
 PERMISSIONS_OF = re.compile(r"\bset_permissions\(.*\bmetadata\(")
 COPY = re.compile(r"\bfs::copy\(")
@@ -79,7 +85,7 @@ def problems(root, files):
             continue
         text = open(f"{root}/{path}", encoding="utf-8").read()
         constants = dict(CONSTANT.findall(text))
-        lines = text.split("\n")
+        lines = READ_ONLY_OPEN.sub("ReadOnlyOpen", text).split("\n")
         tests_from = test_code_from(path, lines)
         for i, line in enumerate(lines):
             if WRITES.search(line) and any(

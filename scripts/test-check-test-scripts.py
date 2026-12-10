@@ -23,6 +23,9 @@ for name, body in (
         ("a data file", 'fs::write(&p, "x").unwrap();\nfs::set_permissions(&p, Permissions::from_mode(0o644)).unwrap();\n'),
         ("a mode read back", 'fs::write(&p, "x").unwrap();\nlet m = fs::metadata(&p).unwrap().mode();\n'),
         ("a private folder", 'fs::write(&p, "x").unwrap();\nDirBuilder::new().mode(0o700).create(&d).unwrap();\n'),
+        ("a read-only directory descriptor", 'let dir = OpenOptions::new()\n    .read(true)\n'
+         '    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)\n    .open(&root);\n'
+         'dir.set_permissions(Permissions::from_mode(0o700));\n'),
         ("the shared writer", 'vapor_test_support::write_executable(&p, "#!/bin/sh\\n", 0o755);\n'),
         ("the shared copy", 'vapor_test_support::copy_executable(&src, &p);\n'),
         ("fs::copy in production code",
@@ -39,6 +42,8 @@ for name, body in (
 for name, body in (
         ("fs::write then chmod", 'fs::write(&p, "x").unwrap();\nfs::set_permissions(&p, Permissions::from_mode(0o755)).unwrap();\n'),
         ("OpenOptions with a mode", 'let f = OpenOptions::new().write(true).create(true).mode(0o755).open(&p);\n'),
+        ("a write next to a read-only open", 'let d = OpenOptions::new().read(true).open(&dir);\n'
+         'fs::write(&p, "x");\nfs::set_permissions(&p, Permissions::from_mode(0o700));\n'),
         ("File::create then chmod", 'let mut f = File::create(&p).unwrap();\nf.write_all(b"x").unwrap();\nfs::set_permissions(&p, Permissions::from_mode(0o700)).unwrap();\n'),
         ("a four-digit mode", 'fs::write(&p, "x").unwrap();\nfs::set_permissions(&p, Permissions::from_mode(0o0755)).unwrap();\n'),
         ("a mode in a constant", 'const EXEC: u32 = 0o711;\nfs::write(&p, "x").unwrap();\nperms.set_mode(EXEC);\n'),
