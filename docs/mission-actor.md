@@ -10,6 +10,8 @@ At level `on`, `POST /v2/missions` creates an actor with an optional first start
 
 The executor uses the local keyed dispatcher and the wrapper's durable inbox. A session launch accepts an inline prompt, a project, an absolute working directory, a harness and a logical child name. Unsupported launch constraints are refused. A prompt with an uncertain outcome opens a passive problem notification. The executor observes its existing receipt and leaves the action unrepeated. Session identities can read their own receipts. Session-issued actions depend on the later grant supply.
 
+A person can submit a scoped table read and retrieve its recorded result after a browser or host restart. [Browser Mission commands and invoice fixture](browser-missions.md)
+
 The following sections describe the full actor design, including later supervision, rule, program and grant slices.
 
 A mission is one unit of work that Vapor runs for you: it starts sessions, watches them, reacts to what they do, and asks you when it cannot decide. The mission actor is the part that makes this survive a crash. Every reason for a mission to act is written down before anything acts on it, every action is written down before it touches anything, and every result is written down with what follows from it, so a daemon that stops at any point and starts again carries on without doing anything twice and without losing anything.

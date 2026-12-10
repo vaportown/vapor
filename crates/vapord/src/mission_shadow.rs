@@ -32,6 +32,7 @@ pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandl
     let mut head = state.event_log().follow();
     Ok(Some(crate::spawn_background(async move {
         let mut repair = Some(0);
+        let mut reads = tokio::task::JoinSet::new();
         loop {
             let result = crate::blocking::run(move || {
                 let round = (|| -> Result<bool, String> {
@@ -69,7 +70,7 @@ pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandl
                         }
                         observed.map(|_| true)
                     } else {
-                        executor::round(&state, &db, boot)
+                        executor::round(&state, &db, boot, &mut reads)
                             .await
                             .map(|executed| executed || did_work)
                     }

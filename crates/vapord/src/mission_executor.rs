@@ -4,6 +4,9 @@
 //! Carries out only work already recorded by the mission actor at level on.
 //! A missing acknowledgement after a keyed dispatch goes through observation.
 
+#[path = "mission_browser.rs"]
+mod browser;
+
 use crate::state::{DaemonState, Keyed};
 use std::{path::Path, sync::Arc};
 use vapor_proto::{DispatchRequest, HostId, ProjectInfo, TaskState};
@@ -12,10 +15,19 @@ use vapor_store::{
     mission_effects::{LaunchRefusal, MissionEffect},
 };
 
-pub(super) async fn round(state: &DaemonState, db: &VaporStore, boot: u64) -> Result<bool, String> {
+pub(super) async fn round(
+    state: &DaemonState,
+    db: &VaporStore,
+    boot: u64,
+    reads: &mut tokio::task::JoinSet<Result<bool, String>>,
+) -> Result<bool, String> {
+    while let Some(done) = reads.try_join_next() {
+        done.map_err(|e| e.to_string())??;
+    }
+    let slots = 2u32.saturating_sub(reads.len() as u32);
     let at = DaemonState::now_secs();
     let store = db.clone();
-    let (observed, planned, stops) = crate::blocking::run(move || -> Result<_, String> {
+    let (observed, planned, stops, calls) = crate::blocking::run(move || -> Result<_, String> {
         let changed = store.observe_mission_prompts(false, at)?
             + store.observe_mission_sessions(boot, at)?
             + store.fire_mission_timers(at)?;
@@ -23,11 +35,19 @@ pub(super) async fn round(state: &DaemonState, db: &VaporStore, boot: u64) -> Re
             changed,
             store.planned_mission_effects_at(16, at)?,
             store.claim_idle_stops(at)?,
+            store
+                .ready_browser_reads(slots, at)?
+                .iter()
+                .filter_map(|e| store.claim_browser_read(e, at).transpose())
+                .collect::<Result<Vec<_>, _>>()?,
         ))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let mut progress = observed > 0 || !stops.is_empty();
+    let mut progress = observed > 0 || !stops.is_empty() || !calls.is_empty();
+    for call in calls {
+        reads.spawn(browser::run(db.clone(), call));
+    }
     for (id, seen) in stops {
         let _ = state.close_task(&id, Some(seen)).await;
     }
@@ -472,7 +492,11 @@ mod tests {
                     .status,
                 201
             );
-            assert!(round(&state, &store, 1).await.unwrap());
+            assert!(
+                round(&state, &store, 1, &mut tokio::task::JoinSet::new())
+                    .await
+                    .unwrap()
+            );
             let receipt = store
                 .mission_request("root", CommandWriter::Person, id)
                 .unwrap();
