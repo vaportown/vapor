@@ -5,6 +5,7 @@
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OpenFlags, ToSql, params_from_iter};
 use std::path::Path;
+use vapor_os::rusqlite;
 
 /// Typed SQLite parameter or column value.
 #[derive(Debug, Clone, PartialEq)]

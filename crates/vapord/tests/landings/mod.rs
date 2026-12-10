@@ -1364,6 +1364,37 @@ async fn a_cancel_while_the_merge_is_being_queued_recalls_it_at_once() {
     );
 }
 
+#[tokio::test]
+async fn a_refused_check_message_is_visible_in_the_landing_detail() {
+    let mut world = World::new("delivery-detail").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    let (key, _) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/failed/{SHA_A}"));
+    let listed = || async {
+        let (status, body) = world.call("GET", "/v1/landings", None).await;
+        assert_eq!(status, 200);
+        serde_json::from_str::<Vec<Value>>(&body).unwrap().remove(0)
+    };
+    let before = listed().await;
+    world.settle("w1", &key, "refused").await;
+    let after = listed().await;
+    assert_eq!(after["phase"], before["phase"]);
+    let detail = after["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(before["detail"].as_str().unwrap()),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("Check failure message") && detail.contains("refused"),
+        "{detail}"
+    );
+    assert!(!detail.contains(".local/"), "{detail}");
+    assert!(world.claim("w1").await.is_none());
+}
+
 // The bug: a session whose wrapper predates the inbox registered a landing, was
 // told a line would arrive, and never heard of a failed check. A landing says
 // that its session cannot be messaged until that session's wrapper asked for a

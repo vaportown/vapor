@@ -15,6 +15,7 @@
 
 use std::ffi::{c_int, c_long, c_void};
 use std::sync::OnceLock;
+use vapor_os::rusqlite;
 
 use rusqlite::ffi;
 

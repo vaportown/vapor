@@ -3205,6 +3205,76 @@ async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts
     let _ = std::fs::remove_dir_all(home);
 }
 
+// spec[test forum.human.starts-session]
+#[tokio::test]
+async fn confirmed_forum_start_uses_the_post_reference_and_checks_final_route_before_spawn() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("src/demo");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.path().into())
+        .with_rex_client(rex.clone());
+    let (thread, post) = state
+        .vapor_store()
+        .unwrap()
+        .forum_post(
+            "demo",
+            None,
+            "Subject",
+            "sample author",
+            "Only in the Forum",
+            10,
+        )
+        .unwrap();
+    let app = vapord::http::router_with_auth(state.clone(), Some("fixture-person".into()));
+    let body = serde_json::json!({"thread_id": thread.id, "host_id":state.host_id().0, "project":"demo", "cwd":cwd});
+    let make_request = || {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/v1/forum/posts/{}/dispatch", post.id))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-person")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let config = home.path().join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    let routing = config.join("routing.json");
+    std::fs::write(
+        &routing,
+        serde_json::json!({"rules":[{"set_cwd":home.path()}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        app.clone().oneshot(make_request()).await.unwrap().status(),
+        409
+    );
+    assert!(rex.list_sessions().unwrap().is_empty());
+    assert!(state.list_tasks().is_empty());
+    std::fs::write(routing, "{}").unwrap();
+    let response = app.oneshot(make_request()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let receipt: DispatchResponse = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        receipt.task.prompt,
+        format!(
+            "The person asked for this in Forum: run `vapor forum show post/{}`",
+            post.id
+        )
+    );
+    assert_eq!(receipt.task.cwd, cwd.to_str().unwrap());
+    assert_eq!(receipt.task.project, "demo");
+    assert_eq!(rex.list_sessions().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_open() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);

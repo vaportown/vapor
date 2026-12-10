@@ -20,6 +20,7 @@ mod forum_merge;
 mod forum_prime;
 pub mod hlc;
 pub mod landings;
+pub mod mission_effects;
 pub mod mission_shadow;
 pub mod missions;
 pub mod notifications;
@@ -135,12 +136,37 @@ struct StoreInner {
     /// records them (the daemon's, with `forum.wake_by_event` on); `None` records none.
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
+    mission_effects_enabled: bool,
+}
+
+// Replace the original trigger once, atomically, so reopening an existing database
+// writes JSON objects even when SQLite drops a subquery's JSON subtype.
+fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
+    const CLOCKS: &str = include_str!("forum_clocks.sql");
+    if conn
+        .query(
+            "SELECT 1 FROM _vapor_meta WHERE key='forum_clock_json_v2'",
+            &[],
+        )?
+        .is_empty()
+    {
+        return conn.with_tx(|tx| {
+            tx.exec_batch("DROP TRIGGER IF EXISTS trg_forum_change_clocks")?;
+            tx.exec_batch(CLOCKS)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('forum_clock_json_v2','1')",
+                &[],
+            )?;
+            Ok(())
+        });
+    }
+    conn.exec_batch(CLOCKS)
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
 fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
-    conn.exec_batch(include_str!("forum_clocks.sql"))?;
+    migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("missions.sql"))?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
@@ -615,6 +641,18 @@ fn now_ms_system() -> u64 {
         .as_millis() as u64
 }
 
+fn forum_post_from_row(r: sqlite_ffi::SqlRow) -> ForumPost {
+    ForumPost {
+        facets: Default::default(),
+        id: r.get_string(0),
+        thread_id: r.get_string(1),
+        project: r.get_string(2),
+        author: r.get_string(3),
+        body: r.get_string(4),
+        created_at_secs: r.get_u64(5),
+    }
+}
+
 fn forum_question_from_row(r: sqlite_ffi::SqlRow) -> ForumQuestion {
     ForumQuestion {
         id: r.get_string(0),
@@ -677,6 +715,7 @@ impl VaporStore {
                 fts5_enabled,
                 forum_events: None,
                 mission_shadow_host: None,
+                mission_effects_enabled: false,
             })),
         }
     }
@@ -947,22 +986,35 @@ impl VaporStore {
         for row in rows {
             let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
             let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
+            let namespace = row.get_string(1);
+            let op = row.get_string(4);
+            // Older Forum triggers on newer SQLite stored the per-field clock object
+            // as JSON text. Preserve already queued edits without rewriting the outbox.
+            if namespace == "plugin:forum"
+                && op == "upsert"
+                && let Some(clocks) = envelope.get_mut("_col_hlcs")
+                && let Some(raw) = clocks.as_str()
+                && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
+                && fields.values().all(Value::is_string)
+            {
+                *clocks = Value::Object(fields);
+            }
             scrub_secrets(&mut envelope);
             // Every push reads its ops here, so this is where a session record and a
             // session facet row take their sent form. It also covers rows queued by a
             // build that sent them readable.
             blank_sent_envelope(
-                &row.get_string(1),
+                &namespace,
                 &row.get_string(2),
                 &row.get_string(3),
                 &mut envelope,
             );
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
-                namespace: row.get_string(1),
+                namespace,
                 table: row.get_string(2),
                 pk: row.get_string(3),
-                op: row.get_string(4),
+                op,
                 hlc: HlcStamp(row.get_string(5)),
                 fence: row.get_i64(6),
                 changed_cols: changed_cols
@@ -1641,6 +1693,24 @@ impl VaporStore {
         )?.pop().map(forum_question_from_row))
     }
 
+    /// Reads one stored post with the project of its existing parent thread.
+    /// Independent of the snapshot's page limit and of optional plugin facets.
+    pub fn forum_post_by_id(&self, id: &str) -> Result<Option<ForumPost>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query_cached(
+            "SELECT p.id, p.thread_id, t.project, p.author, p.body, p.created_at_secs
+             FROM plugin_forum__posts p JOIN plugin_forum__threads t
+             ON t.id = p.thread_id AND t.project = p.project WHERE p.id = ?1",
+            &[id.into()],
+        )?;
+        Ok(rows.into_iter().next().map(|row| {
+            let mut post = forum_post_from_row(row);
+            // Imported posts may predate the local writer's text scrubber.
+            post.body = scrub_text_secrets(&post.body).0;
+            post
+        }))
+    }
+
     /// Loads the complete [`ForumSnapshot`] for `project` (or all projects when `project` is empty).
     pub fn forum_snapshot(&self, project: &str) -> Result<ForumSnapshot, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1685,18 +1755,7 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
-        let mut posts: Vec<ForumPost> = post_rows
-            .into_iter()
-            .map(|r| ForumPost {
-                facets: Default::default(),
-                id: r.get_string(0),
-                thread_id: r.get_string(1),
-                project: r.get_string(2),
-                author: r.get_string(3),
-                body: r.get_string(4),
-                created_at_secs: r.get_u64(5),
-            })
-            .collect();
+        let mut posts: Vec<ForumPost> = post_rows.into_iter().map(forum_post_from_row).collect();
 
         let mut facets = facets::read_many(&guard.conn, "forum_post", posts.iter().map(|p| &p.id))?;
         for post in &mut posts {
@@ -3750,6 +3809,61 @@ mod tests {
         assert_eq!(row.status, before.envelope["status"]);
         drop(db);
         std::fs::remove_file(temp).unwrap();
+    }
+
+    #[test]
+    fn upgrading_an_existing_forum_trigger_writes_clock_objects_in_place() {
+        let conn = SqliteConn::open_in_memory().unwrap();
+        conn.exec_batch(SCHEMA_SQL).unwrap();
+        conn.exec_batch(
+            "CREATE TRIGGER trg_forum_change_clocks AFTER INSERT ON _vapor_outbox
+             WHEN NEW.namespace='plugin:forum' AND NEW.op='upsert' BEGIN
+             UPDATE _vapor_outbox SET envelope_json=json_set(NEW.envelope_json,'$._col_hlcs','{}')
+             WHERE local_seq=NEW.local_seq; END;",
+        )
+        .unwrap();
+        let store = VaporStore::from_conn(conn, "upgrade").unwrap();
+        store
+            .forum_post("project", None, "Thread", "author", "post", 1)
+            .unwrap();
+        let guard = store.inner.lock().unwrap();
+        let rows = guard
+            .conn
+            .query(
+                "SELECT json_type(envelope_json,'$._col_hlcs') FROM _vapor_outbox
+             WHERE namespace='plugin:forum' AND table_name='threads'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_string(0), "object");
+    }
+
+    #[test]
+    fn queued_forum_field_clocks_from_an_older_trigger_remain_objects_on_the_wire() {
+        let db = VaporStore::open_in_memory("legacy").unwrap();
+        db.forum_post("project", None, "Thread", "author", "body", 1)
+            .unwrap();
+        let clocks = r#"{"title":"20000000000000001-0000000000000002"}"#;
+        let guard = db.inner.lock().unwrap();
+        guard
+            .conn
+            .execute(
+                "UPDATE _vapor_outbox SET envelope_json=json_set(envelope_json,'$._col_hlcs',?1)
+             WHERE namespace='plugin:forum' AND table_name='threads'",
+                &[SqlVal::from(clocks)],
+            )
+            .unwrap();
+        drop(guard);
+        let thread = db
+            .pending_outbox_ops(10)
+            .unwrap()
+            .into_iter()
+            .find(|op| op.table == "threads")
+            .unwrap();
+        assert_eq!(
+            thread.envelope["_col_hlcs"],
+            serde_json::from_str::<Value>(clocks).unwrap()
+        );
     }
 
     #[test]

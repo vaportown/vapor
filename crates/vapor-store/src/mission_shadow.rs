@@ -38,7 +38,7 @@ impl VaporStore {
 }
 
 /// A ULID carries the launch time in its first 48 bits and 80 fresh random bits.
-fn mint_id(now_secs: u64) -> Result<String, String> {
+pub(super) fn mint_id(now_secs: u64) -> Result<String, String> {
     let mut bytes = [0; 16];
     bytes[..6].copy_from_slice(
         &now_secs
@@ -423,6 +423,7 @@ const OWN_LIVE: &str = "t.deleted=0 AND (json_extract(t.record_json,'$.host_id')
 pub struct ShadowWorker {
     conn: SqliteConn,
     host: String,
+    execute_commands: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +451,12 @@ impl ShadowWorker {
         Ok(Self {
             conn,
             host: host.to_owned(),
+            execute_commands: false,
         })
+    }
+
+    pub fn enable_command_steps(&mut self) {
+        self.execute_commands = true;
     }
 
     /// Visits at most 500 rows, returning the last rowid for the next batch.
@@ -619,7 +625,7 @@ impl ShadowWorker {
         let start = std::time::Instant::now();
         self.conn.with_tx(|conn| {
             let rows = conn.query_cached(
-                "SELECT seq,type,subject,data,time,host FROM events
+                "SELECT seq,type,subject,data,time,host,source,trust FROM events
                 WHERE seq>coalesce((SELECT seq FROM event_cursors
                 WHERE consumer='kernel'),0) ORDER BY seq LIMIT 16",
                 &[],
@@ -629,7 +635,20 @@ impl ShadowWorker {
             for row in rows {
                 let seq = row.get_u64(0);
                 let at = row.get_u64(4) / 1000;
-                if row.get_string(5) == self.host {
+                if self.execute_commands
+                    && row.get_string(5) == self.host
+                    && row.get_string(1) == "mission.moved"
+                    && row.get_string(7) == "internal"
+                {
+                    super::mission_effects::adopt::route_move(
+                        conn,
+                        seq,
+                        &row.get_string(2),
+                        &row.get_string(3),
+                        &row.get_string(6),
+                        at,
+                    )?;
+                } else if row.get_string(5) == self.host {
                     route_child(
                         conn,
                         seq,
@@ -661,21 +680,26 @@ impl ShadowWorker {
     // spec[ref mission.step.atomic]
     pub fn step_one(&self) -> Result<bool, String> {
         for _ in 0..3 {
-            let Some(step) = PendingStep::oldest(&self.conn)? else {
+            let Some(step) = PendingStep::oldest(&self.conn, self.execute_commands, &self.host)?
+            else {
                 return Ok(false);
             };
             if self.conn.with_tx(|conn| step.commit(conn))? {
                 return Ok(true);
             }
         }
-        self.conn.with_tx(|conn| match PendingStep::oldest(conn)? {
-            Some(step) => step.commit(conn),
-            None => Ok(false),
+        self.conn.with_tx(|conn| {
+            match PendingStep::oldest(conn, self.execute_commands, &self.host)? {
+                Some(step) => step.commit(conn),
+                None => Ok(false),
+            }
         })
     }
 }
 
 struct PendingStep {
+    effects_enabled: bool,
+    host: String,
     seq: u64,
     mission: String,
     kind: String,
@@ -692,23 +716,29 @@ struct PendingStep {
 }
 
 impl PendingStep {
-    fn oldest(conn: &SqliteConn) -> Result<Option<Self>, String> {
+    fn oldest(
+        conn: &SqliteConn,
+        execute_commands: bool,
+        host: &str,
+    ) -> Result<Option<Self>, String> {
         let started = std::time::Instant::now();
         let rows = conn.query_cached(
             "SELECT b.seq,b.mission,b.kind,b.key,b.subject,b.body,b.last_at,a.claim,a.step,
                     a.revision,a.definition_hash,b.count
                FROM mission_mailbox b JOIN mission_actors a ON a.id=b.mission
-              WHERE b.state='pending' AND a.status!='paused'
+              WHERE b.state='pending' AND a.status!='paused' AND a.claim_state='held' AND a.origin_host=?2
                 AND ((b.source='kernel' AND b.kind='mission.started') OR
-                     (b.source='child' AND b.kind IN
-                         ('child.started','child.lost','child.paused','child.resumed','child.exited')))
+                     (b.source='child' AND b.kind IN ('child.started','child.lost','child.paused','child.resumed','child.exited'))
+                     OR (?1=1 AND ((b.source='command' AND b.kind='command') OR b.source='effect' OR (b.source='child' AND b.kind IN ('child.left','child.joined')) OR (b.source='timer' AND b.kind='timer.fired'))))
               ORDER BY b.seq LIMIT 1",
-            &[],
+            &[i64::from(execute_commands).into(),host.into()],
         )?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         Ok(Some(Self {
+            effects_enabled: execute_commands,
+            host: host.to_owned(),
             seq: row.get_u64(0),
             mission: row.get_string(1),
             kind: row.get_string(2),
@@ -730,14 +760,31 @@ impl PendingStep {
         let Some(body) = self.body.as_ref().filter(|value| value.is_object()) else {
             return self.abort(conn, "invalid_entry");
         };
+        let command =
+            (self.kind == "command").then_some(crate::mission_effects::step::CommandStep {
+                mission: &self.mission,
+                entry: self.seq,
+                claim: self.claim,
+                step: self.number,
+                at: self.at,
+                body,
+            });
+        if let Some(step) = &command
+            && !step.authorized(conn)?
+        {
+            return self.abort(conn, "invalid_arrival");
+        }
         let changed = conn.execute_cached(
             "UPDATE mission_actors SET revision=revision+1,step=?2,updated=max(updated,?3)
-              WHERE id=?1 AND claim=?4 AND revision=?5
+              WHERE id=?1 AND claim=?4 AND revision=?5 AND claim_state='held' AND origin_host=?8
                 AND EXISTS (SELECT 1 FROM mission_mailbox WHERE seq=?6 AND state='pending' AND count=?7)",
             &[self.mission.as_str().into(), self.number.into(), self.at.into(), self.claim.into(),
-              self.revision.into(), self.seq.into(), self.count.into()])?;
+              self.revision.into(), self.seq.into(), self.count.into(),self.host.as_str().into()])?;
         if changed == 0 {
             return Ok(false);
+        }
+        if let Some(command) = command {
+            command.apply(conn)?;
         }
         let status = match self.kind.as_str() {
             "child.started" | "child.resumed" => Some("running"),
@@ -764,7 +811,7 @@ impl PendingStep {
             "UPDATE mission_mailbox SET state='done',step=?2 WHERE seq=?1",
             &[self.seq.into(), self.number.into()],
         )?;
-        conn.execute_cached(
+        let ended=conn.execute_cached(
             "UPDATE mission_actors SET status='ended',ended_at=?2,
                     outcome=(SELECT exit_reason FROM mission_children WHERE mission=?1 ORDER BY generation DESC LIMIT 1)
               WHERE id=?1 AND kept=0 AND status!='ended'
@@ -772,13 +819,33 @@ impl PendingStep {
                 AND NOT EXISTS (SELECT 1 FROM mission_children WHERE mission=?1 AND status!='exited')
                 AND NOT EXISTS (SELECT 1 FROM mission_mailbox WHERE mission=?1 AND kind LIKE 'child.%'
                                     AND state IN ('pending','held'))", &[self.mission.as_str().into(), self.at.into()])?;
+        if self.effects_enabled {
+            if self.kind == "mission.started" {
+                super::mission_effects::local::lifecycle(
+                    conn,
+                    &self.mission,
+                    "mission.started",
+                    &format!("{}:{}/started", self.claim, self.number),
+                    self.at,
+                )?;
+            }
+            if ended > 0 {
+                super::mission_effects::local::lifecycle(
+                    conn,
+                    &self.mission,
+                    "mission.ended",
+                    &format!("{}:{}/ended", self.claim, self.number),
+                    self.at,
+                )?;
+            }
+        }
         let micros = |start: std::time::Instant| {
             u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
         };
         conn.execute_cached(
             "INSERT INTO mission_steps(mission,claim,step,entry,entry_kind,entry_key,definition,
                     revision_before,revision_after,handler,outcome,took_us,tx_us,at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'kernel','committed',?10,?11,?12)",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,(SELECT revision FROM mission_actors WHERE id=?1),'kernel','committed',?9,?10,?11)",
             &[
                 self.mission.as_str().into(),
                 self.claim.into(),
@@ -788,7 +855,6 @@ impl PendingStep {
                 self.key.as_str().into(),
                 self.definition.as_str().into(),
                 self.revision.into(),
-                (self.revision + 1).into(),
                 micros(self.started).into(),
                 micros(tx_start).into(),
                 self.at.into(),
@@ -1001,16 +1067,36 @@ fn admit_child(
     Ok(())
 }
 
-/// The first rollout only recognises the explicit shadow level. An unknown value
-/// fails closed, including a future configuration read by an older build.
-pub fn configured(home: &std::path::Path) -> bool {
-    if let Some(level) = std::env::var_os("VAPOR_KERNEL") {
-        return level == "shadow";
+/// The persisted schema never opts a daemon into a new execution level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelLevel {
+    Off,
+    Shadow,
+    On,
+}
+
+impl KernelLevel {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("shadow") => Self::Shadow,
+            Some("on") => Self::On,
+            _ => Self::Off,
+        }
     }
-    std::fs::read(home.join(".config/vapor/kernel.json"))
-        .ok()
-        .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok())
-        .is_some_and(|config| config.get("kernel").and_then(|v| v.as_str()) == Some("shadow"))
+
+    pub fn configured(home: &std::path::Path) -> Self {
+        if let Some(level) = std::env::var_os("VAPOR_KERNEL") {
+            return Self::parse(level.to_str());
+        }
+        let config = std::fs::read(home.join(".config/vapor/kernel.json"))
+            .ok()
+            .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok());
+        Self::parse(config.as_ref().and_then(|value| value["kernel"].as_str()))
+    }
+}
+
+pub fn configured(home: &std::path::Path) -> bool {
+    KernelLevel::configured(home) != KernelLevel::Off
 }
 
 impl VaporStore {
@@ -1025,4 +1111,4 @@ impl VaporStore {
 
 #[cfg(test)]
 #[path = "mission_shadow_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1883,7 +1883,7 @@ impl DaemonState {
             let (state, db, claim) = (self.clone(), at.db.clone(), Arc::clone(&claim));
             let (firing, written) = (at.firing.id.clone(), Value::Array(results.clone()));
             let effects = effects.clone();
-            Arc::new(move |task: &vapor_proto::TaskRecord| {
+            Arc::new(move |task: &vapor_proto::TaskRecord, _| {
                 let found = with_fault(|| {
                     #[cfg(test)]
                     state.triggers().runs.injected(FailAt::SessionRecord)?;
@@ -2132,6 +2132,9 @@ impl DaemonState {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::FakeRex;
 
 #[cfg(test)]
 mod tests {
@@ -3737,7 +3740,7 @@ mod tests {
     const PROMPT: &str = "Read the failing test's output and fix the cause.";
 
     #[derive(Default)]
-    struct FakeRex {
+    pub(crate) struct FakeRex {
         launched: StdMutex<Vec<String>>,
         fail: std::sync::atomic::AtomicBool,
     }
@@ -3755,7 +3758,7 @@ mod tests {
             })
         }
 
-        fn launched(&self) -> Vec<String> {
+        pub(crate) fn launched(&self) -> Vec<String> {
             self.launched.lock().unwrap().clone()
         }
     }
@@ -4538,7 +4541,7 @@ mod tests {
         let seen: Arc<StdMutex<Option<std::thread::ThreadId>>> = Arc::default();
         let record: crate::state::RecordKeyed = {
             let seen = Arc::clone(&seen);
-            Arc::new(move |_: &vapor_proto::TaskRecord| {
+            Arc::new(move |_: &vapor_proto::TaskRecord, _| {
                 *seen.lock().unwrap() = Some(std::thread::current().id());
                 Ok(false)
             })
