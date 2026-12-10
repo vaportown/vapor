@@ -129,7 +129,7 @@ def setup(home):
     client=home/'client';client.write_text('''#!/usr/bin/env python3
 import json,os,sys
 from pathlib import Path
-h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;print('BOUND-PTY-OK');
+h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;(h/'native-argv.json').write_text(json.dumps(sys.argv[1:]));print('BOUND-PTY-OK');
 ''');client.chmod(0o700)
 
 
@@ -262,6 +262,30 @@ def main(binary):
                                     {**os.environ, 'VAPOR_MANAGED_CODEX_MODEL_BINDING':read('models',KEY)['identity']})
         assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
         assert not (home/'record').exists()
+        native_args = home / 'native-argv.json'
+        default_args = json.loads(native_args.read_text())
+        assert not any('approvals_reviewer' in arg for arg in default_args)
+        reviewed = ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request',
+                    '-c', 'approvals_reviewer="auto_review"']
+        status, output = run_on_pty(command('launch', KEY, binary, *reviewed))
+        assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
+        assert json.loads(native_args.read_text())[-len(reviewed):] == reviewed
+        assert not (home / 'record').exists()
+        # Flags in the prompt do not establish the selected sandbox or approval policy.
+        for options in [
+            reviewed[:2] + reviewed[4:], reviewed[2:], reviewed[4:] + ['--'] + reviewed[:4],
+            reviewed + ['-a', 'untrusted'], reviewed + ['-s', 'read-only'],
+            reviewed + ['--full-auto'], ['--dangerously-bypass-approvals-and-sandbox'] + reviewed,
+            reviewed[:4] + ['-c', 'approvals_reviewer=unknown'],
+        ]:
+            native_args.unlink(missing_ok=True)
+            refused = subprocess.run(command('launch', KEY, binary, *options), capture_output=True, timeout=5)
+            assert refused.returncode and b'unavailable' in refused.stderr
+            assert not native_args.exists() and not (home / 'record').exists()
+        aliases = ['-a', 'on-request', '-s', 'workspace-write', '--config', 'approvals_reviewer=auto_review']
+        status, output = run_on_pty(command('launch', KEY, binary, *aliases, '--', 'fixture prompt'))
+        assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
+        assert json.loads(native_args.read_text())[-len(aliases)-2:] == aliases + ['--', 'fixture prompt']
         print('Managed work seat identity, assignment, denied override, quota, PTY foreground group and custody cleanup passed.')
 
 if __name__=='__main__':

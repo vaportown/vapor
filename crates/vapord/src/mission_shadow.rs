@@ -6,10 +6,14 @@
 
 use crate::state::DaemonState;
 use std::time::Duration;
-use vapor_store::mission_shadow::{ShadowWorker, configured};
+use vapor_store::mission_shadow::{KernelLevel, ShadowWorker};
+
+#[path = "mission_executor.rs"]
+mod executor;
 
 pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
-    if !configured(&state.effective_home_dir()) {
+    let level = KernelLevel::configured(&state.effective_home_dir());
+    if level == KernelLevel::Off {
         return Ok(None);
     }
     let path = state
@@ -18,6 +22,13 @@ pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandl
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     db.enable_mission_shadow(&state.host_id().0)?;
     let mut worker = ShadowWorker::open(&path, &state.host_id().0)?;
+    if level == KernelLevel::On {
+        db.enable_mission_effects()?;
+        worker.enable_command_steps();
+    }
+    let state = state.clone();
+    let boot = DaemonState::now_secs();
+    let mut restart = true;
     let mut head = state.event_log().follow();
     Ok(Some(crate::spawn_background(async move {
         let mut repair = Some(0);
@@ -43,6 +54,28 @@ pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandl
             };
             worker = next;
             repair = position;
+            let round = match round {
+                Ok(did_work) if level == KernelLevel::On && repair.is_none() => {
+                    if restart {
+                        let store = db.clone();
+                        let observed = crate::blocking::run(move || {
+                            store.observe_mission_prompts(true, DaemonState::now_secs())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|result| result);
+                        if let Ok(count) = observed {
+                            restart = count >= 16;
+                        }
+                        observed.map(|_| true)
+                    } else {
+                        executor::round(&state, &db, boot)
+                            .await
+                            .map(|executed| executed || did_work)
+                    }
+                }
+                other => other,
+            };
             match round {
                 Ok(true) => tokio::task::yield_now().await,
                 Ok(false) => {

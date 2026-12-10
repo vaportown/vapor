@@ -9,15 +9,15 @@ use vapor_proto::HostId;
 
 const HOST: &str = "aabbccddeeff0123";
 
-struct Fixture(PathBuf);
+pub(crate) struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir =
             std::env::temp_dir().join(format!("vapor-mission-shadow-{}", mint_id(1).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         Self(dir)
     }
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.0.join("vapor.db")
     }
     fn store(&self) -> VaporStore {
@@ -310,7 +310,9 @@ fn a_changed_snapshot_and_an_interrupted_step_leave_the_entry_pending() {
     db.enable_mission_shadow(HOST).unwrap();
     db.upsert_task(&sample_task("a", "test", 1)).unwrap();
     let worker = file.worker();
-    let prepared = PendingStep::oldest(&worker.conn).unwrap().unwrap();
+    let prepared = PendingStep::oldest(&worker.conn, false, HOST)
+        .unwrap()
+        .unwrap();
     worker
         .conn
         .execute("UPDATE mission_actors SET revision=revision+1", &[])

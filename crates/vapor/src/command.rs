@@ -42,6 +42,11 @@ enum Command {
     Ask(Vec<String>),
     Report(Vec<String>),
     Land(Vec<String>),
+    ForumShow {
+        id: String,
+        location_only: bool,
+    },
+    ForumStart(String),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
     Mission(Vec<String>),
@@ -177,6 +182,36 @@ where
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
+        "forum" => {
+            let usage = "usage: vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
+            let action = iter.next().ok_or(usage)?;
+            let reference = iter.next().ok_or(usage)?;
+            let id = reference
+                .strip_prefix("post/")
+                .filter(|id| vapor_proto::valid_forum_post_id(id))
+                .ok_or(usage)?;
+            if action == "start"
+                && iter.next().as_deref() == Some("--json-stdin")
+                && iter.next().is_none()
+            {
+                return Ok(Command::ForumStart(id.to_owned()));
+            }
+            if action != "show" {
+                return Err(usage.into());
+            }
+            let location_only = match iter.next().as_deref() {
+                None | Some("--json") => false,
+                Some("--location-json") => true,
+                _ => return Err(usage.into()),
+            };
+            if iter.next().is_some() {
+                return Err(usage.into());
+            }
+            Ok(Command::ForumShow {
+                id: id.to_owned(),
+                location_only,
+            })
+        }
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -1026,6 +1061,8 @@ USAGE:
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
+  vapor forum show post/<id>              Read an attributed Forum post on its host
+  vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
@@ -1139,6 +1176,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
+        Command::ForumStart(id) => {
+            let result = crate::client::start_forum_session(&id).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        Command::ForumShow { id, location_only } => {
+            let result = crate::client::read_forum_post(&id, location_only).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
         Command::Guide => {
             print!("{GUIDE}");
             Ok(0)
@@ -3041,6 +3094,31 @@ mod tests {
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
         assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
         assert!(parse_args(vec_s(&["doctor", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn forum_show_accepts_one_post_reference_and_an_optional_projection() {
+        for (args, location_only) in [
+            (vec!["forum", "show", "post/p_123"], false),
+            (vec!["forum", "show", "post/p_123", "--json"], false),
+            (vec!["forum", "show", "post/p_123", "--location-json"], true),
+        ] {
+            assert_eq!(
+                parse_args(vec_s(&args)).unwrap(),
+                Command::ForumShow {
+                    id: "p_123".into(),
+                    location_only
+                }
+            );
+        }
+        for args in [
+            vec!["forum", "show", "p_123"],
+            vec!["forum", "show", "post/"],
+            vec!["forum", "show", "post/nested/id"],
+            vec!["forum", "show", "post/p_123", "--json", "extra"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
     }
 
     #[test]

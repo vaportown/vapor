@@ -591,6 +591,8 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
+                    db.prune_mission_journal_until(at / 1000, &stop)
+                        .map_err(|e| format!("mission journal retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
                 ]
@@ -680,6 +682,24 @@ pub(crate) fn refusal(
     auth_token: Option<&str>,
     issued: &dyn Fn(&str) -> Option<Writer>,
 ) -> Result<Option<Writer>, Refused> {
+    check_page_headers(rule, method, headers)?;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(None);
+    }
+    if rule == HostRule::Relay {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this route does not accept changes through Cloud Relay",
+        ));
+    }
+    bearer_writer(headers, token, auth_token, issued).map(Some)
+}
+
+pub(crate) fn check_page_headers(
+    rule: HostRule,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
     if headers.contains_key(ORIGIN) {
@@ -700,9 +720,6 @@ pub(crate) fn refusal(
     if !host_allowed(rule, host) {
         return Err(forbidden);
     }
-    if matches!(*method, Method::GET | Method::HEAD) {
-        return Ok(None);
-    }
     if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
         let json = header("content-type").is_some_and(|value| {
             value
@@ -714,13 +731,19 @@ pub(crate) fn refusal(
             return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
         }
     }
-    if rule == HostRule::Relay {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "this route does not accept changes through Cloud Relay",
-        ));
-    }
-    let presented = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
+    Ok(())
+}
+
+fn bearer_writer(
+    headers: &HeaderMap,
+    token: Option<&str>,
+    auth_token: Option<&str>,
+    issued: &dyn Fn(&str) -> Option<Writer>,
+) -> Result<Writer, Refused> {
+    let presented = headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
     let matches = |expected: Option<&str>| {
         expected
             .filter(|expected| !expected.trim().is_empty())
@@ -728,12 +751,31 @@ pub(crate) fn refusal(
             .is_some_and(|(e, p)| crate::http::constant_time_eq(e.as_bytes(), p.as_bytes()))
     };
     if matches(token) || matches(auth_token) {
-        return Ok(Some(Writer::Person));
+        return Ok(Writer::Person);
     }
-    presented.and_then(issued).map(Some).ok_or((
+    presented.and_then(issued).ok_or((
         StatusCode::UNAUTHORIZED,
         "send the local token from the daemon's local-token file",
     ))
+}
+
+impl Guard {
+    pub(crate) fn authenticated_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
+        bearer_writer(
+            headers,
+            self.state.event_log().local_token().as_deref(),
+            self.auth_token.as_deref().map(String::as_str),
+            &|presented| self.state.tokens().resolve(presented),
+        )
+    }
+
+    fn new(state: DaemonState, rule: HostRule, token: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            rule,
+            state,
+            auth_token: token.filter(|token| !token.trim().is_empty()).map(Arc::new),
+        })
+    }
 }
 
 async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
@@ -785,7 +827,13 @@ pub(crate) fn routes(
         // So do the connection routes, which also check the `connections` switch.
         .merge(crate::connections::routes())
         .fallback(not_found);
-    guarded(routes, state, rule, auth_token)
+    let guard = Guard::new(state, rule, auth_token);
+    let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        routes.merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+    } else {
+        routes
+    };
+    routes.layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 /// Puts `routes` behind the page guard: a request from a web page is refused,
@@ -797,14 +845,22 @@ pub(crate) fn guarded(
     rule: HostRule,
     auth_token: Option<String>,
 ) -> Router<DaemonState> {
-    let guard = Arc::new(Guard {
-        rule,
-        state,
-        auth_token: auth_token
-            .filter(|token| !token.trim().is_empty())
-            .map(Arc::new),
-    });
+    let guard = Guard::new(state, rule, auth_token);
     routes.layer(middleware::from_fn_with_state(guard, page_guard))
+}
+
+/// Runs the page and host checks and supplies the credential checker to
+/// read handlers that also require an authenticated principal.
+pub(crate) fn guarded_read(
+    routes: Router<DaemonState>,
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let guard = Guard::new(state, rule, auth_token);
+    routes
+        .layer(axum::Extension(guard.clone()))
+        .layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 async fn not_found() -> Response {

@@ -1285,10 +1285,36 @@ impl DaemonState {
 
     /// A stored landing as the routes list it, with whether a running landing's
     /// lines would go to a session that reads none.
-    fn landing_record(&self, row: &LandingRow) -> LandingRecord {
+    fn landing_record(
+        &self,
+        db: &VaporStore,
+        row: &LandingRow,
+    ) -> Result<LandingRecord, LandError> {
         let mut record = record(row);
         record.cannot_message = row.next_poll.is_some() && self.landing_reader(row) == Some(false);
-        record
+        for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
+            let label = match split_message_key(&id).and_then(|(_, key)| Line::parse(key)) {
+                Some(Line::Failed { .. }) => "Check failure message",
+                Some(Line::MergeFailed { .. }) => "Merge failure message",
+                Some(Line::Merged) => "Merge message",
+                Some(Line::AdvisoryFailed) => "Advisory check message",
+                Some(Line::NoChecks) => "No-checks message",
+                None => "Landing message",
+            };
+            let reason = match outcome.as_str() {
+                "refused" => "was refused by the session",
+                "write_failed" => "could not be typed",
+                "session_ended" => "could not be sent before the session ended",
+                "left_in_editor" => "was left in the session editor",
+                "unconfirmed" => "has unconfirmed delivery",
+                _ => "could not be delivered",
+            };
+            if !record.detail.is_empty() {
+                record.detail.push_str(" · ");
+            }
+            record.detail.push_str(&format!("{label} {reason}"));
+        }
+        Ok(record)
     }
 
     /// Whether a session registered on the landing still runs and can be messaged.
@@ -1380,8 +1406,8 @@ impl DaemonState {
         };
         // A cancel that waits to be carried out wins: nothing joins that landing,
         // and the pull request is landed again once it ended.
-        let (row, created) = self
-            .landing_store()?
+        let db = self.landing_store()?;
+        let (row, created) = db
             .landing_join(&new, now)
             .map_err(store_error)?
             .ok_or(LandError::Cancelling)?;
@@ -1394,7 +1420,7 @@ impl DaemonState {
         self.landing_notes().wake.notify_one();
         // The answer is about the session that asked: it gets no line when its
         // own wrapper types none, although another session on the landing may.
-        let mut landing = record(&row);
+        let mut landing = self.landing_record(&db, &row)?;
         landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w));
         Ok(LandResponse { landing, created })
     }
@@ -1402,15 +1428,14 @@ impl DaemonState {
     /// The newest [`LIST_LIMIT`] landings of this host, running or over, that
     /// `filter` takes, the newest first.
     pub fn list_landings(&self, filter: &ListFilter) -> Result<Vec<LandingRecord>, LandError> {
-        let rows = self
-            .landing_store()?
+        let db = self.landing_store()?;
+        let rows = db
             .landings(&self.host_id().0, LIST_LIMIT)
             .map_err(store_error)?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .filter(|row| filter.takes(row))
-            .map(|row| self.landing_record(row))
-            .collect())
+            .map(|row| self.landing_record(&db, row))
+            .collect()
     }
 
     /// Ends a landing: the daemon stops reading the forge for it and queues no
@@ -1434,21 +1459,21 @@ impl DaemonState {
         };
         let row = find()?;
         if row.next_poll.is_none() {
-            return Ok(record(&row));
+            return self.landing_record(&db, &row);
         }
         let notes = self.landing_notes();
         let now = Self::now_secs();
         let later = || -> Result<LandingRecord, LandError> {
             db.landing_cancel(id, now).map_err(store_error)?;
             notes.wake.notify_one();
-            find().map(|row| self.landing_record(&row))
+            self.landing_record(&db, &find()?)
         };
         let Some(held) = notes.hold(id) else {
             return later();
         };
         let row = find()?;
         if row.next_poll.is_none() {
-            return Ok(record(&row));
+            return self.landing_record(&db, &row);
         }
         let mut state: LandingState = serde_json::from_str(&row.state_json)
             .unwrap_or_else(|_| LandingState::new(&row.repo, row.pr, &row.url, row.merge, now));
@@ -1466,7 +1491,7 @@ impl DaemonState {
         self.save_landing(&db, &row, &state, row.merge_sha.as_deref(), now)
             .map_err(store_error)?;
         notes.forget(id);
-        find().map(|row| record(&row))
+        self.landing_record(&db, &find()?)
     }
 
     /// Stores a landing as a step left it, due again after the reducer's wait

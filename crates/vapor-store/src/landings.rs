@@ -465,6 +465,30 @@ impl VaporStore {
         Ok(landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop())
     }
 
+    /// Recent delivery failures for a landing's detail. The range is its exact
+    /// slash-terminated key prefix in the inbox's binary primary-key index.
+    /// Deliberately retired and coalesced lines are already accounted for.
+    pub fn landing_failed_lines(&self, id: &str) -> Result<Vec<(String, String)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query_cached(
+            "SELECT id, outcome FROM session_inbox
+             WHERE id >= ?1 AND id < ?2 AND source = 'landing' AND state = 'failed'
+               AND outcome NOT IN (?3, ?4, ?5)
+             ORDER BY settled_at DESC, id DESC LIMIT 3",
+            &[
+                format!("landing/{id}/").into(),
+                format!("landing/{id}0").into(),
+                INBOX_STALE.into(),
+                INBOX_SUPERSEDED.into(),
+                INBOX_COALESCED.into(),
+            ],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get_string(0), row.get_string(1)))
+            .collect())
+    }
+
     /// Deletes a landing and its registrations. Returns whether it was there.
     /// Messages already queued for its sessions stay: a merge among them is still
     /// typed, since it stays true, and the rest are settled untyped when they are
@@ -562,8 +586,11 @@ impl VaporStore {
             )?;
             let held = conn.query(
                 "SELECT 1 FROM session_inbox WHERE wrapper_session = ?1 AND state = 'claimed' \
-                 LIMIT 1",
-                &[wrapper_session.into()],
+                 AND claimed_at > ?2 LIMIT 1",
+                &[
+                    wrapper_session.into(),
+                    SqlVal::Int(now as i64 - INBOX_CLAIM_SECS as i64),
+                ],
             )?;
             if !held.is_empty() {
                 return Ok(None);
