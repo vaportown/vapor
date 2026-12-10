@@ -1,0 +1,2 @@
+# Wire-format fixtures are compared byte for byte on every host.
+*.json text eol=lf
