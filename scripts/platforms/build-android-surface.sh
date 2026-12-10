@@ -19,7 +19,8 @@ if grep -E '(rquickjs|wasmi|oxc_[a-z_]+) v[0-9]' "$out/dependencies"; then
   echo "The Android surface unexpectedly includes a plugin engine." >&2
   exit 1
 fi
-cargo rustc "${args[@]}" --release --lib --crate-type cdylib
+# UniFFI 0.33 reads the ELF symbol table. Keep it until the bindings have been generated.
+CARGO_PROFILE_RELEASE_STRIP=none cargo rustc "${args[@]}" --release --lib --crate-type cdylib
 library="${CARGO_TARGET_DIR:-target}/$target/release/libvapor_app_core.so"
 "$bin/llvm-readelf" --file-header "$library" > "$out/header"
 grep 'Machine:.*AArch64' "$out/header"
@@ -36,4 +37,8 @@ fun forum(replica: SurfaceReplica): String = replica.forum("sample")
 KOTLIN
 kotlinc -cp /usr/share/java/jna.jar "${sources[@]}" "$out/Consumer.kt" -d "$out/consumer.jar"
 test -s "$out/consumer.jar"
-wc -c "$library" "$out/consumer.jar"
+"$bin/llvm-strip" --strip-unneeded -o "$out/libvapor_app_core.so" "$library"
+"$bin/llvm-nm" --dynamic --defined-only "$out/libvapor_app_core.so" > "$out/exports"
+grep -F 'uniffi_vapor_app_core_fn_method_surfacecore_sessions' "$out/exports"
+grep -F 'uniffi_vapor_app_core_fn_method_surfacereplica_forum' "$out/exports"
+wc -c "$out/libvapor_app_core.so" "$out/consumer.jar"
