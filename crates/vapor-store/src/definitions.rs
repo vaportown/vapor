@@ -97,6 +97,24 @@ impl VaporStore {
         Ok(rows.first().map(|r| r.get_string(0)))
     }
 
+    /// Reads the canonical body of a version this owner actually used, including an old head.
+    pub fn definition_body_at(&self, owner: &str, hash: &str) -> Result<Option<Vec<u8>>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT d.body FROM definitions d WHERE d.hash=?2 AND EXISTS
+             (SELECT 1 FROM definition_versions v WHERE v.owner=?1 AND v.hash=d.hash)",
+            &[owner.into(), hash.into()],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let body = row.get_blob(0);
+        if definition_hash(&body) != hash {
+            return Err("stored definition body differs from its recorded hash".into());
+        }
+        Ok(Some(body))
+    }
+
     /// Appends a version and makes it the owner's newest, in one transaction. Returns
     /// `None`, and writes nothing, when the owner's newest revision is no longer
     /// `expected_revision`: another writer got there first, and the caller reads again.
@@ -178,6 +196,38 @@ mod tests {
             decision: None,
             created: 7,
         }
+    }
+
+    #[test]
+    fn a_pinned_body_belongs_to_the_owner_and_matches_its_content_hash() {
+        let db = VaporStore::open_in_memory("test").unwrap();
+        let first = db
+            .definition_append(&version(None, b"{}"))
+            .unwrap()
+            .unwrap();
+        db.definition_append(&version(Some(1), br#"{"revision":2}"#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.definition_body_at(GLOBAL_OWNER, &first.hash)
+                .unwrap()
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            db.definition_body_at("another-owner", &first.hash).unwrap(),
+            None
+        );
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE definitions SET body=?1 WHERE hash=?2",
+                &[b"[]".to_vec().into(), first.hash.as_str().into()],
+            )
+            .unwrap();
+        assert!(db.definition_body_at(GLOBAL_OWNER, &first.hash).is_err());
     }
 
     #[test]

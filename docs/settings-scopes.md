@@ -77,7 +77,7 @@ With the switch on, each dispatch and each mission's model choice first carries 
 
 No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
 
-Two more limits hold until commands that write the definition exist. A version from another writer that cannot be read (its settings do not resolve to a placement or a family order) falls back to the files it replaced. And the session wrapper picks a mission's model, inside the harness the definition chose, from `mission-routing.json`; that choice must read the resolved orders, or a mission must fall back while another writer's version is the newest and its record must say so, before any such command ships.
+An unreadable version from another writer falls back to the files for a new dispatch. Once dispatch records a version, the session wrapper asks the local daemon for that version’s family orders at `GET /v1/routing/launch/{id}` and keeps them across account rotations. A missing recorded version stops launch. A session admitted without a settings record, and a wrapper running against a daemon from before this endpoint, use the preferences file.
 
 Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
 

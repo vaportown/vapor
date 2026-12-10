@@ -1964,6 +1964,13 @@ async fn run_provider(
                     .into(),
             );
         }
+        config.launch_orders = match client.launch_orders(run, false).await {
+            Ok(orders) => orders,
+            Err(err) => {
+                crate::mission_checkpoint::wrapper_finished(run, false)?;
+                return Err(err);
+            }
+        };
         config.mission_class = Some(class);
         config.spare_capacity = spare;
         config.session_id = vapor_proto::SessionId(run.to_owned());
@@ -1976,6 +1983,9 @@ async fn run_provider(
             .get("vapor.routing")
             .and_then(|v| v.get("work_class"))
         {
+            if task.facets.contains_key("vapor.settings") {
+                config.launch_orders = client.launch_orders(tid, true).await?;
+            }
             config.mission_class = Some(
                 serde_json::from_value(class.clone())
                     .map_err(|_| "Unknown work class in dispatched session")?,
