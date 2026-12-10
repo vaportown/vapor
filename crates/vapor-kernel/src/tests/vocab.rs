@@ -564,6 +564,23 @@ fn a_root_rule_commands_only_root(config: &Config) -> Check {
         "a root rule's command into another mission is refused `grant`",
     )?;
     ensure(t == before, "the refusal changes nothing")?;
+    // Its control entry is still refused as a control entry: `person_only`.
+    let pause = Occurrence::Control {
+        request: "pause".to_owned(),
+        command: crate::mailbox::Control::Paused,
+    };
+    ensure(
+        offer(
+            &mut t,
+            &m,
+            admission().root_rule("g"),
+            pause,
+            Value::Null,
+            config,
+        ) == Accepted::Refused(Reason::PersonOnly),
+        "a root rule's control entry into another mission is refused `person_only`",
+    )?;
+    ensure(t == before, "the control refusal changes nothing")?;
     let root = MissionId::root();
     ensure(
         matches!(

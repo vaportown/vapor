@@ -884,11 +884,20 @@ impl Sim {
             "kind": arrival.occurrence.kind(), "path": path});
         self.tx(Tx::Admit, event, |s| {
             let seq_before = s.store.t.next_seq;
+            let message = matches!(arrival.occurrence, Occurrence::Message { .. });
+            let control = matches!(arrival.occurrence, Occurrence::Control { .. });
             let accepted = s.store.t.accept(arrival, &s.config);
-            if let vapor_kernel::mailbox::Accepted::New(seq) = accepted
-                && seq >= seq_before
-            {
-                s.store.paths.insert(seq, path);
+            match accepted {
+                vapor_kernel::mailbox::Accepted::New(seq) if seq >= seq_before => {
+                    s.store.paths.insert(seq, path);
+                }
+                vapor_kernel::mailbox::Accepted::Duplicate if message => {
+                    s.reach("message_duplicate");
+                }
+                vapor_kernel::mailbox::Accepted::Dropped(_) if control => {
+                    s.reach("control_dropped");
+                }
+                _ => {}
             }
             ((), json!({ "accepted": format!("{accepted:?}") }))
         });
@@ -1218,6 +1227,14 @@ impl Sim {
         self.commit_prepared(&m);
     }
 
+    /// How many `decision.answer` effects have applied.
+    fn answers_applied(t: &Tables) -> usize {
+        t.effects
+            .values()
+            .filter(|r| r.command == Command::DecisionAnswer && r.state == EffectState::Ok)
+            .count()
+    }
+
     /// Commits the step prepared for `m`. A stale commit counts a loss and prepares
     /// again; after three losses the step takes the lock.
     fn commit_prepared(&mut self, m: &MissionId) -> bool {
@@ -1232,7 +1249,11 @@ impl Sim {
         let Some((out, at_commit)) = self.tx(Tx::Commit, event, |s| {
             let rev = s.store.t.missions.get(m).map_or(0, |r| r.revision);
             let at_commit = ReadSet::at(&s.store.t, m, read.entry_seq(), read.now());
+            let answers = Self::answers_applied(&s.store.t);
             let out = commit(&mut s.store.t, step.p, &mut RecordOnly, s.now, &s.config);
+            if Self::answers_applied(&s.store.t) > answers {
+                s.reach("answer_applied");
+            }
             (
                 (out.clone(), at_commit),
                 json!({"rev_at_commit": rev, "out": format!("{out:?}")}),
