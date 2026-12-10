@@ -1,0 +1,390 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""
+Trace checks for the mission actor kernel, against the five mission models
+(`MissionActorStep`, `MissionActorSupervision`, `MissionActorMove`,
+`MissionActorCommit`, `MissionActorDecision`).
+
+`validate_trace.py` hands a trace here when its first line is the header
+`{"trace": "mission-actor", ...}` that `vapor-sim`'s kernel simulation writes.
+Every later line is one transaction (or a crash, a restart, or time passing) with
+the rows it changed. The checks restate in Python, action by action, the models'
+guards and safety invariants over what the trace shows; TLC does not run on the
+traces, so "checked against the models" means against this restatement:
+
+  - Continuity: each line's `from` values are the state the trace left.
+  - NoStaleWriteBack: a stale commit writes nothing; a commit writes only
+    against the revision it was prepared on; a commit under the lock is never stale.
+  - RevisionMonotonic, GenerationMonotonic: revisions and generations never fall.
+  - IntentBeforeEffect: effect rows appear only in a step's commit, and the outside
+    acts only on a row that is started (or unknown).
+  - OperationOnce: the outside carries out each effect address at most once.
+  - EffectOrder: planned -> started only by the executor's start; ok and failed
+    are final.
+  - FailedIsFinal: a failed row's request can no longer be taken, and a row whose
+    effect ran is never failed by the kernel's own word.
+  - Fence: a fence that cancelled a request fails its row `cancelled`; one that
+    found the request taken never does.
+  - NoStartWhileEnding: no start leaves `planned` while its mission is ending.
+  - OneParent: a session is a live child of at most one row.
+  - NoOrphan: a mission that ends has no live child row.
+  - AnsweredOnce, WithdrawnNeverApplies, StageOrder: a Decision closes once, a
+    withdrawn one is never answered, and an open one only moves to later stages.
+  - PersonOnlyChoices: an answer at the person stage comes only from the person's
+    answer or a step that applies one.
+  - Crash: a crash is followed by a restart.
+  - SupervisionAwake: awake time never runs backwards.
+
+What the trace cannot show, and so is not checked here: the content of mailbox
+entries and the issuer each carries, the grants and fuel fields, which choices are
+person-only, timer due times, and the step's view. The simulation checks those
+itself after every transaction.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+LIVE = frozenset({"starting", "running", "paused", "stopping", "lost"})
+STAGES = ["rules", "program", "manager", "person", "deadline"]
+START_BEARING = frozenset({"SessionStart", "MissionStart"})
+TXS = frozenset(
+    {
+        "admit", "route", "commit", "locked", "start", "spawn", "claim", "perform",
+        "reply", "observe", "dispatch", "report", "reconcile", "move", "answer", "ask",
+        "timers", "deadlines", "spend", "import", "time", "crash", "restart", "prepare",
+    }
+)
+# The transactions that create effect rows: a step's commit.
+WRITES_INTENT = frozenset({"commit", "locked"})
+# The ones that may settle a started or unknown row.
+SETTLES = frozenset({"reply", "observe", "commit", "locked", "answer", "start", "move", "report", "reconcile"})
+
+
+class Violation(Exception):
+    def __init__(self, step: Any, invariant: str, detail: str) -> None:
+        self.step = step
+        self.invariant = invariant
+        self.detail = detail
+        super().__init__(f"step {step}: invariant {invariant} violated: {detail}")
+
+
+def _address(m: str, key: str) -> str:
+    return f"mission/{m}#fx={key}"
+
+
+class State:
+    def __init__(self, header: dict[str, Any]) -> None:
+        self.missions: dict[str, dict[str, Any]] = {
+            row["m"]: {"rev": row["rev"], "status": row["status"]} for row in header.get("missions", [])
+        }
+        self.fx: dict[str, dict[str, Any]] = {}
+        self.rows: dict[tuple[str, str], dict[str, Any]] = {}
+        self.decisions: dict[str, dict[str, Any]] = {}
+        self.performed: dict[str, int] = {}
+        self.requests: dict[str, str] = {}
+        self.awake = header.get("now", [0, 0])[0]
+        self.n = header.get("n", 0)
+        self.crashed = False
+
+
+def _req_state(value: Any) -> str:
+    if isinstance(value, dict):
+        return "done"
+    return value
+
+
+def validate_step(st: State, ev: dict[str, Any]) -> None:
+    n = ev.get("n")
+    if n != st.n + 1:
+        raise Violation(n, "TypeOK", f"line number {n} follows {st.n}")
+    st.n = n
+    tx = ev.get("tx")
+    if tx not in TXS:
+        raise Violation(n, "TypeOK", f"unknown transaction {tx!r}")
+    if st.crashed and tx != "restart":
+        raise Violation(n, "Crash", f"{tx} after a crash, before the restart")
+    st.crashed = tx == "crash"
+    now = ev.get("now")
+    if now is not None:
+        if now[0] < st.awake:
+            raise Violation(n, "SupervisionAwake", f"awake time fell from {st.awake} to {now[0]}")
+        st.awake = now[0]
+    diff = ev.get("diff", {})
+    out = ev.get("out")
+
+    if tx in ("commit", "locked"):
+        if out == "Stale":
+            if tx == "locked":
+                raise Violation(n, "NoStaleWriteBack", "a step under the mission's lock was stale")
+            if diff:
+                raise Violation(n, "NoStaleWriteBack", f"a stale commit wrote {sorted(diff)}")
+        elif isinstance(out, str) and out.startswith("Step(") and tx == "commit":
+            if ev.get("prepared_rev") != ev.get("rev_at_commit"):
+                raise Violation(
+                    n,
+                    "NoStaleWriteBack",
+                    f"committed at revision {ev.get('rev_at_commit')} a step prepared at {ev.get('prepared_rev')}",
+                )
+
+    for m in diff.get("missions", []):
+        mid = m["m"]
+        before, after = m["rev"]
+        sb, sa = m["status"]
+        known = st.missions.get(mid)
+        if known is None:
+            if before is not None:
+                raise Violation(n, "Continuity", f"{mid} appears with revision {before}")
+            if tx not in WRITES_INTENT:
+                raise Violation(n, "IntentBeforeEffect", f"{mid} created by {tx}")
+        else:
+            if before != known["rev"] or sb != known["status"]:
+                raise Violation(n, "Continuity", f"{mid} was {known}, the line says {before}/{sb}")
+            if after < before:
+                raise Violation(n, "RevisionMonotonic", f"{mid} from {before} to {after}")
+        st.missions[mid] = {"rev": after, "status": sa}
+
+    for f in diff.get("fx", []):
+        addr = _address(f["m"], f["key"])
+        known = st.fx.get(addr)
+        was = known["state"] if known else None
+        if f["from"] != was:
+            raise Violation(n, "Continuity", f"{addr} was {was}, the line says {f['from']}")
+        to = f["to"]
+        if was is None:
+            if tx not in WRITES_INTENT:
+                raise Violation(n, "IntentBeforeEffect", f"{addr} written by {tx}, not a step")
+            if to not in ("planned", "ok", "failed"):
+                raise Violation(n, "EffectOrder", f"{addr} created {to}")
+        elif was in ("ok", "failed"):
+            raise Violation(n, "EffectOrder", f"{addr} left {was} for {to}")
+        elif was == "planned":
+            if to == "started" and tx != "start":
+                raise Violation(n, "EffectOrder", f"{addr} started by {tx}")
+            if to not in ("started", "failed"):
+                raise Violation(n, "EffectOrder", f"{addr} from planned to {to}")
+            if to == "started" and f.get("cmd") in START_BEARING:
+                status = st.missions.get(f["m"], {}).get("status")
+                if status in ("ending", "ended"):
+                    raise Violation(n, "NoStartWhileEnding", f"{addr} started while {f['m']} is {status}")
+        elif was == "started":
+            if to not in ("ok", "failed", "unknown") or tx not in SETTLES:
+                raise Violation(n, "EffectOrder", f"{addr} from started to {to} by {tx}")
+        elif was == "unknown":
+            if to not in ("ok", "failed") or tx not in SETTLES:
+                raise Violation(n, "EffectOrder", f"{addr} from unknown to {to} by {tx}")
+        st.fx[addr] = {"state": to, "cmd": f.get("cmd"), "reason": f.get("reason")}
+
+    for r in diff.get("requests", []):
+        addr = r["address"]
+        if _req_state(r["from"]) != _req_state(st.requests.get(addr)):
+            raise Violation(n, "Continuity", f"request {addr}")
+        st.requests[addr] = _req_state(r["to"])
+
+    for p in diff.get("performed", []):
+        addr = p["address"]
+        count = p["count"]
+        if count > 1:
+            raise Violation(n, "OperationOnce", f"{addr} carried out {count} times")
+        state = st.fx.get(addr, {}).get("state")
+        if state not in ("started", "unknown"):
+            raise Violation(n, "IntentBeforeEffect", f"{addr} carried out while its row is {state}")
+        st.performed[addr] = count
+
+    if ev.get("fence") is True:
+        cancelled = [r for r in diff.get("requests", []) if r["to"] == "cancelled"]
+        failed = [f for f in diff.get("fx", []) if f["to"] == "failed" and f.get("reason") == "cancelled"]
+        if not cancelled or not failed:
+            raise Violation(n, "Fence", "a fence that cancelled its request did not fail its row")
+    if ev.get("fence") is False:
+        if any(f["to"] == "failed" and f.get("reason") == "cancelled" for f in diff.get("fx", [])):
+            raise Violation(n, "Fence", "a fence that found its request taken failed its row")
+
+    for addr, row in st.fx.items():
+        if row["state"] != "failed":
+            continue
+        if st.requests.get(addr) in ("queued", "claimed"):
+            raise Violation(n, "FailedIsFinal", f"{addr} is failed and its request can still be taken")
+        if st.performed.get(addr) and row.get("reason") not in ({"named": "refused"},) and tx != "commit" and tx != "locked" and tx != "answer":
+            raise Violation(n, "FailedIsFinal", f"{addr} ran and was failed by {tx}")
+
+    for r in diff.get("rows", []):
+        key = (r["m"], r["name"])
+        if r["from"] != st.rows.get(key):
+            raise Violation(n, "Continuity", f"row {key}: was {st.rows.get(key)}, the line says {r['from']}")
+        if r["to"] is None:
+            st.rows.pop(key, None)
+            continue
+        if r["from"] is not None and r["to"]["gen"] < r["from"]["gen"]:
+            raise Violation(n, "GenerationMonotonic", f"row {key} from {r['from']['gen']} to {r['to']['gen']}")
+        st.rows[key] = r["to"]
+    parents: dict[str, list[tuple[str, str]]] = {}
+    for key, row in st.rows.items():
+        if row["status"] in LIVE:
+            parents.setdefault(row["child"], []).append(key)
+    for child, keys in parents.items():
+        if len(keys) > 1:
+            raise Violation(n, "OneParent", f"{child} is a live child of {keys}")
+    for m in diff.get("missions", []):
+        if m["status"][1] == "ended" and m["status"][0] != "ended":
+            live = [k for k, row in st.rows.items() if k[0] == m["m"] and row["status"] in LIVE]
+            if live:
+                raise Violation(n, "NoOrphan", f"{m['m']} ended with live children {live}")
+
+    for d in diff.get("decisions", []):
+        did = d["id"]
+        known = st.decisions.get(did)
+        was = [known["state"], known["stage"]] if known else None
+        if (d["from"] or None) != was:
+            raise Violation(n, "Continuity", f"decision {did}: was {was}, the line says {d['from']}")
+        state, stage = d["to"]
+        if known:
+            if known["state"] != "open":
+                raise Violation(
+                    n,
+                    "WithdrawnNeverApplies" if known["state"] == "withdrawn" else "AnsweredOnce",
+                    f"decision {did} left {known['state']} for {state}",
+                )
+            if STAGES.index(stage) < STAGES.index(known["stage"]):
+                raise Violation(n, "StageOrder", f"decision {did} went back from {known['stage']} to {stage}")
+        if state == "answered":
+            answer = d.get("answer") or [None, None]
+            if answer[1] == "person" and tx not in ("answer", "commit", "locked"):
+                raise Violation(n, "PersonOnlyChoices", f"decision {did} answered as the person by {tx}")
+        st.decisions[did] = {"state": state, "stage": stage}
+
+
+def validate_events(events: Iterable[dict[str, Any]]) -> int:
+    it = iter(events)
+    header = next(it, None)
+    if not header or header.get("trace") != "mission-actor":
+        raise Violation(0, "TypeOK", "a mission trace starts with its header")
+    st = State(header)
+    count = 0
+    for ev in it:
+        validate_step(st, ev)
+        count += 1
+    return count
+
+
+def _expect(events: list[dict[str, Any]], step: int, invariant: str) -> None:
+    try:
+        validate_events(events)
+    except Violation as exc:
+        if exc.step != step or exc.invariant != invariant:
+            raise AssertionError(
+                f"expected ({step}, {invariant}), got ({exc.step}, {exc.invariant}): {exc.detail}"
+            ) from exc
+        return
+    raise AssertionError(f"expected a {invariant} violation at step {step}, but the trace passed")
+
+
+def self_test() -> int:
+    m = "m_1"
+    header = {"trace": "mission-actor", "n": 0, "missions": [{"m": m, "rev": 1, "status": "active"}], "now": [10, 10]}
+
+    def fx(key: str, frm: Any, to: str, cmd: str = "SessionStop", reason: Any = None) -> dict[str, Any]:
+        return {"m": m, "key": key, "cmd": cmd, "from": frm, "to": to, "reason": reason}
+
+    def rev(a: int, b: int, sa: str = "active", sb: str = "active") -> dict[str, Any]:
+        return {"m": m, "rev": [a, b], "status": [sa, sb]}
+
+    addr = _address(m, "1:1.0")
+    good = [
+        header,
+        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+         "diff": {"missions": [rev(1, 2)], "fx": [fx("1:1.0", None, "planned")]}},
+        {"n": 2, "tx": "start", "now": [11, 11],
+         "diff": {"missions": [rev(2, 3)], "fx": [fx("1:1.0", "planned", "started")],
+                  "requests": [{"address": addr, "from": None, "to": "queued"}]}},
+        {"n": 3, "tx": "commit", "out": "Stale", "prepared_rev": 2, "rev_at_commit": 3, "now": [11, 11], "diff": {}},
+        {"n": 4, "tx": "crash", "now": [11, 11]},
+        {"n": 5, "tx": "restart"},
+        {"n": 6, "tx": "observe", "fence": True, "now": [11, 11],
+         "diff": {"missions": [rev(3, 4)], "fx": [fx("1:1.0", "started", "failed", reason="cancelled")],
+                  "requests": [{"address": addr, "from": "queued", "to": "cancelled"}]}},
+    ]
+    validate_events(good)
+    tests = 1
+
+    stale_write = [dict(e) for e in good]
+    stale_write[3] = {**good[3], "diff": {"missions": [rev(3, 4)]}}
+    _expect(stale_write, 3, "NoStaleWriteBack")
+    tests += 1
+
+    old_revision = [dict(e) for e in good]
+    old_revision[1] = {**good[1], "prepared_rev": 0}
+    _expect(old_revision, 1, "NoStaleWriteBack")
+    tests += 1
+
+    twice = good[:3] + [
+        {"n": 3, "tx": "perform", "now": [11, 11], "diff": {"performed": [{"address": addr, "count": 2}]}},
+    ]
+    _expect(twice, 3, "OperationOnce")
+    tests += 1
+
+    before_intent = good[:2] + [
+        {"n": 2, "tx": "perform", "now": [11, 11], "diff": {"performed": [{"address": addr, "count": 1}]}},
+    ]
+    _expect(before_intent, 2, "IntentBeforeEffect")
+    tests += 1
+
+    reopened = good + [
+        {"n": 7, "tx": "reply", "now": [12, 12], "diff": {"fx": [fx("1:1.0", "failed", "ok")]}},
+    ]
+    _expect(reopened, 7, "EffectOrder")
+    tests += 1
+
+    unfenced = [dict(e) for e in good]
+    unfenced[6] = {**good[6], "diff": {"missions": [rev(3, 4)], "fx": [fx("1:1.0", "started", "failed", reason="cancelled")]}}
+    _expect(unfenced, 6, "Fence")
+    tests += 1
+
+    ending_start = [
+        header,
+        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+         "diff": {"missions": [rev(1, 2, "active", "ending")], "fx": [fx("1:1.0", None, "planned", cmd="SessionStart")]}},
+        {"n": 2, "tx": "start", "now": [10, 10],
+         "diff": {"missions": [rev(2, 3, "ending", "ending")], "fx": [fx("1:1.0", "planned", "started", cmd="SessionStart")]}},
+    ]
+    _expect(ending_start, 2, "NoStartWhileEnding")
+    tests += 1
+
+    no_restart = good[:5] + [{"n": 5, "tx": "observe", "now": [11, 11], "diff": {}}]
+    _expect(no_restart, 5, "Crash")
+    tests += 1
+
+    def row(name: str, child: str, status: str, mission: str = m) -> dict[str, Any]:
+        return {"m": mission, "name": name, "from": None, "to": {"child": child, "gen": 1, "status": status}}
+
+    two_parents = [
+        header,
+        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+         "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "starting"), row("b", "session/s_1", "running")]}},
+    ]
+    _expect(two_parents, 1, "OneParent")
+    tests += 1
+
+    def dec(frm: Any, to: list[str], answer: Any = None) -> dict[str, Any]:
+        return {"id": "dc_1", "from": frm, "to": to, "answer": answer}
+
+    answered_twice = [
+        header,
+        {"n": 1, "tx": "ask", "now": [10, 10], "diff": {"missions": [rev(1, 2)], "decisions": [dec(None, ["open", "person"])]}},
+        {"n": 2, "tx": "answer", "now": [10, 10], "diff": {"decisions": [dec(["open", "person"], ["answered", "person"], ["yes", "person"])]}},
+        {"n": 3, "tx": "deadlines", "now": [10, 10], "diff": {"decisions": [dec(["answered", "person"], ["answered", "deadline"], ["no", "deadline"])]}},
+    ]
+    _expect(answered_twice, 3, "AnsweredOnce")
+    tests += 1
+
+    forged = answered_twice[:2] + [
+        {"n": 2, "tx": "report", "now": [10, 10], "diff": {"decisions": [dec(["open", "person"], ["answered", "person"], ["yes", "person"])]}},
+    ]
+    _expect(forged, 2, "PersonOnlyChoices")
+    tests += 1
+
+    back_in_time = good[:2] + [{"n": 2, "tx": "time", "now": [9, 20]}]
+    _expect(back_in_time, 2, "SupervisionAwake")
+    tests += 1
+    return tests

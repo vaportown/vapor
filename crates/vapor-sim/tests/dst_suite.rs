@@ -3,6 +3,8 @@
 
 //! Deterministic Simulation Testing (DST) integration suite for `vapor-sim`.
 
+mod kernel_sim;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
