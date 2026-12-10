@@ -14,12 +14,13 @@ sha2 = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
 fips204 = { workspace = true }
-rusqlite = { version = "0.41", features = ["blob"] }
+# Later bindings require SQLite 3.45.3; macOS 14 and iOS 17 use older system libraries.
+rusqlite = { version = "0.40.2", features = ["blob"] }
 
 # The static Linux release carries its own SQLite. GNU/Linux and Apple use the system library.
 # There SQLite allocates through mimalloc (src/sqlite_alloc.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 # Pinned: src/sqlite_alloc.rs names a mimalloc option by its index in this release.
 libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
@@ -29,4 +30,4 @@ test-template = ["rusqlite/backup"]
 
 [dev-dependencies]
 proptest = { workspace = true }
-rusqlite = { version = "0.41", features = ["backup"] }
+rusqlite = { version = "0.40.2", features = ["backup"] }
