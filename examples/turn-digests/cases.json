@@ -46,5 +46,17 @@
     "request": "Please write an example policy for our team.",
     "response": "I can draft the policy once you choose its target. Should it apply to development or production?",
     "expected": {"starts_chapter": true, "outcome": "asked", "asks": ["Should it apply to development or production?"]}
+  },
+  {
+    "id": "review.5", "turn": 5, "previous_chapter": "Explained the circuit breaker.", "current_chapter": "Asked which environment needs a team policy.",
+    "request": "Production. Validate the policy against the archived run.",
+    "response": "The archive is offline. Validation is blocked until it comes back, and no retry is scheduled.",
+    "expected": {"starts_chapter": false, "outcome": "stuck", "asks": []}
+  },
+  {
+    "id": "review.6", "turn": 6, "previous_chapter": "Explained the circuit breaker.", "current_chapter": "Production validation was waiting for the archived run.",
+    "request": "The archive is back. Finish the validation.",
+    "response": "I ran every validation attempt. The archive rejected the policy and the final run ended in failure.",
+    "expected": {"starts_chapter": false, "outcome": "failed", "asks": []}
   }
 ]

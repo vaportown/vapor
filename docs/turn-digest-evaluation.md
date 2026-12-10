@@ -1,6 +1,6 @@
 # Evaluate turn and chapter decisions
 
-Run the eight synthetic turns as an acceptance check for a proposed turn helper. Two conversations cover a provider handoff, an automatic retry, an explicit decision, its resolution, and a change of objective. Each request supplies the current turn and the earlier chapter summaries a reader could have seen by then. It sends no model request and reads no personal trails.
+Run the ten synthetic turns as an acceptance check for a proposed turn helper. Two conversations cover a provider handoff, an automatic retry, an explicit decision, its resolution, a change of objective, a blocked validation and a terminal failure. Each request supplies the current turn and the earlier chapter summaries a reader could have seen by then. It sends no model request and reads no personal trails.
 
 ```sh
 python3 scripts/eval-turn-digests.py requests

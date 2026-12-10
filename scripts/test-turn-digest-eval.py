@@ -21,7 +21,8 @@ class TurnDigestEvaluation(unittest.TestCase):
 
     def test_requests_expose_only_the_context_available_at_the_turn(self):
         requests = list(EVAL["requests"](self.cases))
-        self.assertEqual(len(requests), 8)
+        self.assertEqual(len(requests), 10)
+        self.assertEqual({c["expected"]["outcome"] for c in self.cases}, EVAL["OUTCOMES"])
         for request in requests:
             self.assertEqual(set(request["input"]), {"turn", "previous_chapter", "current_chapter", "request", "response"})
             self.assertNotIn("expected", request)
@@ -29,14 +30,14 @@ class TurnDigestEvaluation(unittest.TestCase):
 
     def test_two_compulsory_openings_do_not_inflate_boundary_accuracy(self):
         score = EVAL["evaluate"](self.cases, self.outputs)
-        self.assertEqual(score["chapter_decisions"], 6)
-        self.assertEqual(score["boundaries_correct"], 6)
+        self.assertEqual(score["chapter_decisions"], 8)
+        self.assertEqual(score["boundaries_correct"], 8)
         self.assertEqual(score["asks_matched"], 2)
         self.outputs["guide.2"]["starts_chapter"] = True
         self.outputs["guide.3"]["asks"] = []
         self.outputs["review.2"]["asks"] = ["Vapor has queued the retry."]
         score = EVAL["evaluate"](self.cases, self.outputs)
-        self.assertEqual(score["boundaries_correct"], 5)
+        self.assertEqual(score["boundaries_correct"], 7)
         self.assertEqual((score["false_asks"], score["missed_asks"]), (1, 1))
         self.assertEqual(score["failed_cases"], ["guide.2", "guide.3", "review.2"])
 
