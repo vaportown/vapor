@@ -32,7 +32,7 @@ const LONG_RUN: &[&str] = &[
     "meter::without_a_cpu_backstop_no_clock_is_read",
     "stack::each_recorded_depth_is_what_a_program_observes",
     "stretch::a_charged_step_costs_about_as_much_as_a_step_of_bytecode",
-    "stretch::each_uncounted_operation_stays_within_its_stated_time_between_polls",
+    "stretch::each_uncounted_operation_grows_no_faster_than_its_operand",
 ];
 
 /// The command in `scripts/long-tests.sh` that runs them, as the whole line.
