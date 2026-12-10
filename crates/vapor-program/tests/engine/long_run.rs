@@ -5,11 +5,12 @@
 //! more than about 20 ms of CPU: the whole hostile corpus, the meter's repeated runs, the
 //! allowlist walk, full-size compiles, the property test, and the child that the compile
 //! ceiling aborts. They run after the timed run, in the same required CI job
-//! (`scripts/check-budgets.sh`, with `--ignored`). A small subset still runs in the timed
+//! (`scripts/check-budgets.sh` runs `scripts/long-tests.sh`, with `--ignored`). A small subset still runs in the timed
 //! run, so a broken engine fails early.
 //!
 //! The guard below fails while an ignored test is missing from [`LONG_RUN`], a name
-//! there has no ignored test, or the budget script no longer runs them.
+//! there has no ignored test, or `scripts/long-tests.sh` no longer runs them
+//! (the command must be the whole line, so nothing can make its failure pass).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -31,7 +32,7 @@ const LONG_RUN: &[&str] = &[
     "stack::each_recorded_depth_is_what_a_program_observes",
 ];
 
-/// The command in `scripts/check-budgets.sh` that runs them, as the whole line.
+/// The command in `scripts/long-tests.sh` that runs them, as the whole line.
 const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored";
 
 /// `module::name` for every test marked `#[ignore` in the `.rs` files of `dir`.
@@ -71,11 +72,9 @@ fn every_test_left_out_of_the_timed_run_is_named_and_still_runs() {
     // The crate's own unit tests are not run after the timed run, so none may be ignored.
     let unit = ignored_in(&root.join("src"), |_| "src".to_owned());
     assert!(unit.is_empty(), "{unit:?} would never run in CI");
-    let script = std::fs::read_to_string(root.join("../../scripts/check-budgets.sh")).unwrap();
+    let script = std::fs::read_to_string(root.join("../../scripts/long-tests.sh")).unwrap();
     assert!(
-        script
-            .lines()
-            .any(|line| !line.trim_start().starts_with('#') && line.contains(RUN_LINE)),
-        "scripts/check-budgets.sh no longer runs the engine's ignored tests ({RUN_LINE})"
+        script.lines().any(|line| line.trim() == RUN_LINE),
+        "scripts/long-tests.sh no longer runs the engine's ignored tests ({RUN_LINE})"
     );
 }

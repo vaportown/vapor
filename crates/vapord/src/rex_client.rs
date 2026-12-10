@@ -1853,7 +1853,7 @@ esac
     /// first would give up and the sessions would come back without their windows.
     #[cfg(unix)]
     #[test]
-    #[ignore = "after the timed run: polls until three script processes overlap (scripts/check-budgets.sh)"]
+    #[ignore = "after the timed run: polls until three script processes overlap (scripts/long-tests.sh)"]
     fn list_sessions_inspects_sessions_together() {
         let (dir, bin) = fake_rex(
             "together",

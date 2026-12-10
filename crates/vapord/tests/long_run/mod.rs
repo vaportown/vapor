@@ -4,10 +4,11 @@
 //! Tests the timed run leaves out, as libtest leaves out an ignored test. Each one spends
 //! most of its time on processes rather than on the daemon's own code: plugin processes, a
 //! copy of this binary laid out as installed, or real rename pauses. They run after the
-//! timed run, in the same required CI job (`scripts/check-budgets.sh`, with `--ignored`).
+//! timed run, in the same required CI job (`scripts/long-tests.sh`, with `--ignored`).
 //!
 //! The guard below fails while an ignored test is missing from [`LONG_RUN`], a name there
-//! has no ignored test, or the budget script no longer runs them.
+//! has no ignored test, or `scripts/long-tests.sh` no longer runs them (the
+//! command must be the whole line, so nothing can make its failure pass).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -26,7 +27,7 @@ const LONG_RUN: &[&str] = &[
     "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
 ];
 
-/// The command in `scripts/check-budgets.sh` that runs them, as the whole line.
+/// The command in `scripts/long-tests.sh` that runs them, as the whole line.
 const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored";
 
 /// The ignored tests of the running test binary, as libtest lists them.
@@ -54,11 +55,9 @@ fn every_test_left_out_of_the_timed_run_is_named_and_still_runs() {
         "the ignored tests and LONG_RUN differ: name each ignored test there, and ignore each one named"
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let script = std::fs::read_to_string(root.join("../../scripts/check-budgets.sh")).unwrap();
+    let script = std::fs::read_to_string(root.join("../../scripts/long-tests.sh")).unwrap();
     assert!(
-        script
-            .lines()
-            .any(|line| !line.trim_start().starts_with('#') && line.contains(RUN_LINE)),
-        "scripts/check-budgets.sh no longer runs daemon_api's ignored tests ({RUN_LINE})"
+        script.lines().any(|line| line.trim() == RUN_LINE),
+        "scripts/long-tests.sh no longer runs daemon_api's ignored tests ({RUN_LINE})"
     );
 }

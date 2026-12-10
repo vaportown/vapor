@@ -29,7 +29,7 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 # Runs the command after the file name, writes its time in milliseconds to that file, and
 # then lists the slowest test binaries of the run, so a slow run names what was slow.
 # Cargo's quiet flag would hide the "Running" line that names each binary, so only the
-# test binaries are told to be quiet; their output is passed through as it comes.
+# test binaries are told to be quiet; all output is passed through as it comes.
 timed_run() {
   python3 - "$@" <<'PY'
 import re, subprocess, sys, time
@@ -41,12 +41,12 @@ for raw in proc.stdout:
     now = time.monotonic()
     line = raw.decode("utf-8", "replace")
     # CI sets CARGO_TERM_COLOR=always, which wraps the word in colour codes.
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-    if plain.startswith("Running "):
+    # Only cargo's own form, indented, names a binary; every line is passed through.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+    if re.match(r"\s+Running ", plain):
         if current is not None:
             binaries.append((now - mark, current))
-        current, mark = plain[len("Running "):], now
-        continue
+        current, mark = plain.strip()[len("Running "):], now
     sys.stdout.write(line)
     sys.stdout.flush()
 code = proc.wait()
@@ -72,35 +72,10 @@ for _ in 1 2 3; do
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
 
-# The PTY tests that `e2e_pty_rotation` leaves out of the timed run (its LONG_RUN list):
-# the slowest of them, each about a second or more waiting on the session's pacing windows. They run here, in
-# the same job, after the timed run.
-# The same selection as the timed run, so the binary it built is reused, not rebuilt with
-# other features.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
-# The program engine's costly tests (its LONG_RUN list in
-# crates/vapor-program/tests/engine/long_run.rs, whose guard checks this line): the whole
-# hostile corpus, the meter's repeated runs, and the like. Same selection, so no rebuild.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
-# The daemon API tests that run plugin processes, an installed copy, or real rename pauses
-# (the LONG_RUN list in crates/vapord/tests/long_run/mod.rs, whose guard checks this line).
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored
-# The daemon's unit tests that wait on script runtimes, timeouts, polls on processes, or a
-# second run of their own binary. The guard in crates/vapord/src/long_run.rs checks that
-# this list is exactly the ignored unit tests (but one needing a Rex install) and this line.
-VAPORD_LONG_RUN=(
-  auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
-  auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
-  auto_claim::tests::uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown
-  plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
-  plugins::tests::max_concurrency_serializes_parallel_invocations
-  plugins::tests::routing_timeout_stops_descendant_after_its_parent_exits
-  plugins::tests::slow_plugin_is_killed_on_timeout
-  probe::tests::probes_multiple_accounts_concurrently
-  probe::tests::refresh_respects_native_claude_signout_and_profile_scope
-  rex_client::tests::list_sessions_inspects_sessions_together
-)
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+# The tests the timed run leaves out (ignored, or in the PTY harness's LONG_RUN list) run
+# here, in the same job, right after it. scripts/long-tests.sh holds their lists and the
+# commands their guards check, and prints each step's time.
+bash "$ROOT_DIR/scripts/long-tests.sh"
 
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"

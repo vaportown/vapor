@@ -15,15 +15,15 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends about a second
-//! or more waiting. Do not mark it `#[test]`: this harness would never run it, so the harness
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends about 0.7 s or
+//! more waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
 //! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
 //! function, or a test named in both lists.
 //!
 //! The harness treats `LONG_RUN` as libtest treats ignored tests: a plain run leaves
 //! those tests out and counts them as ignored, `--ignored` runs them alone, and
 //! `--include-ignored` runs every test. CI's timed run is a plain run; the same jobs run
-//! `--ignored` right after it, in `scripts/check-budgets.sh` and the macOS smoke job.
+//! `--ignored` right after it, through `scripts/long-tests.sh`.
 
 /// `(name, function)` pairs whose names cannot drift from the functions they run.
 #[cfg(unix)]
@@ -3720,7 +3720,7 @@ mod unix_e2e {
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
-        // Under a second each, but together about half of the timed run's PTY waiting:
+        // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,

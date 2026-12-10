@@ -1326,7 +1326,7 @@ exit 1
 
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "after the timed run: re-runs this binary as a child (scripts/check-budgets.sh)"]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
     async fn refresh_respects_native_claude_signout_and_profile_scope() {
         use crate::state::DaemonState;
         use std::env;
@@ -1923,7 +1923,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "after the timed run: polls until six script processes overlap (scripts/check-budgets.sh)"]
+    #[ignore = "after the timed run: polls until six script processes overlap (scripts/long-tests.sh)"]
     async fn probes_multiple_accounts_concurrently() {
         let home = unique_temp_dir("concurrent-probe");
         let slow_claude = home.join("slow-claude");
