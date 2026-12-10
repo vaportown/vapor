@@ -29,6 +29,7 @@ pub enum Class {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Command {
     BrowserRead,
+    TurnSummarize,
     SessionStart,
     SessionPrompt,
     SessionAnswer,
@@ -58,6 +59,7 @@ impl Command {
     pub fn name(self) -> &'static str {
         match self {
             Self::BrowserRead => "browser.read",
+            Self::TurnSummarize => "turn.summarize",
             Self::SessionStart => "session.start",
             Self::SessionPrompt => "session.prompt",
             Self::SessionAnswer => "session.answer",
@@ -91,7 +93,7 @@ impl Command {
             | Self::SessionAnswer
             | Self::SessionStop
             | Self::NotificationDeliver => Class::Outside,
-            Self::ManagerAsk | Self::HelperCall => Class::Model,
+            Self::ManagerAsk | Self::HelperCall | Self::TurnSummarize => Class::Model,
             _ => Class::Local,
         }
     }
@@ -106,12 +108,16 @@ impl Command {
     /// It starts work, so it needs an active mission at plan time and at start.
     #[must_use]
     pub fn start_bearing(self) -> bool {
-        matches!(self, Self::SessionStart | Self::MissionStart)
+        matches!(
+            self,
+            Self::SessionStart | Self::MissionStart | Self::TurnSummarize
+        )
     }
 
     /// Every effect command, in catalogue order.
-    pub const ALL: [Command; 22] = [
+    pub const ALL: [Command; 23] = [
         Self::BrowserRead,
+        Self::TurnSummarize,
         Self::SessionStart,
         Self::SessionPrompt,
         Self::SessionAnswer,

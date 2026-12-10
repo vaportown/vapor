@@ -7,7 +7,7 @@
 use crate::{DaemonState, events_v2::Guard, tokens::Writer};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -158,8 +158,25 @@ async fn command(
     Path(mission): Path<String>,
     Query(target): Query<Target>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     Json(body): Json<CommandRequest>,
 ) -> Response {
+    if matches!(body.command.as_str(), "turn.summarize" | "turn.summarize@1") {
+        if !matches!(guard.authenticated_writer(&headers), Ok(Writer::Person)) {
+            return refused(StatusCode::FORBIDDEN, "grant");
+        }
+        let caller = state.clone();
+        if !matches!(
+            crate::blocking::run(move || crate::connections::not_from_a_session(
+                &caller,
+                peer.map(|p| p.0.0)
+            ))
+            .await,
+            Ok(Ok(()))
+        ) {
+            return refused(StatusCode::FORBIDDEN, "grant");
+        }
+    }
     respond(
         state,
         guard,

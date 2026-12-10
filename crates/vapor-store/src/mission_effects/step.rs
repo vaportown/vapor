@@ -66,6 +66,19 @@ impl CommandStep<'_> {
             }
         }
         let (target, generation, subject) = match command {
+            Command::TurnSummarize => {
+                if super::digest::request(args).is_none() {
+                    refusal = Some("invalid");
+                }
+                (
+                    None,
+                    None,
+                    request_digest(
+                        "turn.summarize.scope",
+                        &json!([args["session_id"], args["exchange_id"]]),
+                    )?,
+                )
+            }
             Command::BrowserRead => {
                 if !super::browser::valid_request(args) {
                     refusal = Some("invalid");

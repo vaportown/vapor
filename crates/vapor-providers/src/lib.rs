@@ -13,6 +13,7 @@ pub mod claude_usage;
 pub mod codex;
 pub mod codex_rpc;
 pub mod conversation;
+pub mod digest;
 pub mod host_identity;
 pub mod import;
 pub mod interrupted;

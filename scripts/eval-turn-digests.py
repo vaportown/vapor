@@ -11,18 +11,7 @@ from pathlib import Path
 CASES = Path(__file__).resolve().parents[1] / "examples/turn-digests/cases.json"
 FIELDS = {"turn_summary", "chapter_summary", "starts_chapter", "outcome", "asks"}
 OUTCOMES = {"done", "partial", "asked", "stuck", "failed", "answered"}
-INSTRUCTION = """Summarize this completed turn in one short line (up to 40 words).
-Decide whether the turn starts a new chapter by the objective it advances.
-A continuation on another provider can advance the same objective. Return the
-running summary for the chapter this turn belongs to (up to 120 words). Keep
-the latest completed chapter separate from the chapter in progress.
-Use done for a completed task, partial for progress, asked for a decision from
-the person, stuck for a blocker, failed for an unsuccessful attempt, or answered
-when the task was to answer a question. In asks, copy the exact question text
-from the response for each outstanding decision that needs the person. A retry
-already queued by Vapor needs no answer. Return one JSON object with turn_summary
-and chapter_summary as strings, starts_chapter as a boolean, outcome as a string,
-and asks as a list of quoted strings."""
+INSTRUCTION = (Path(__file__).resolve().parents[1] / "examples/turn-digests/instruction.txt").read_text().strip()
 
 
 def requests(cases):
