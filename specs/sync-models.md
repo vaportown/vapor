@@ -236,6 +236,8 @@ Every property a heavy configuration checks is also guarded in the required run 
 
 ### Counterexamples: where the design as written fails
 
+Round five's device rule now fails `PreviousKeyHonoured` sooner than traces A and B, since the property asks for acceptance and not only the key: the thief proposes and confirms, the lying relay serves the confirmation early, P refuses it and stops, and P then refuses the person's re-founding with K0, whose fields the person's client built from the relay's head and which round five's rule does not recompute. With the recomputation (the current rule) P accepts it: the same configuration without `single_prev` passes (`GroupRecoveryLiarSecondPending`'s bounds, 12,526,577 states). So `GroupRecoveryOldFinalRefound`, `GroupRecoveryOldFinalSecond`, `GroupRecoveryOldFinalSecondPrefix`, and `GroupRecoveryLiarSecondPending` now find this shorter trace, and `check.sh` matches it; traces A and B below are kept as round five's record. Under round six's statement (the key alone) TLC found them.
+
 | Configuration | Fails | Trace | What would fix it |
 | --- | --- | --- | --- |
 | `GroupChainPuppetRecovery` | `AlwaysRecoverable` | The earlier rule (`Mutant = "two_signers"`): the thief, holding the sole genesis member R, adds its puppet X with `approves`, then R and X sign `recovery_set` | Made: the immediate `recovery_set` needs the current recovery key, and the members-only one waits (`GroupRecovery`) |
