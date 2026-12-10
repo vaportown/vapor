@@ -1,6 +1,6 @@
 # Search local prompt history
 
-The History reader finds human prompts and retained turn or chapter summaries on the computer that ran their sessions. Each result identifies its session and source exchange. Search indexes the whole admitted prompt in overlapping passages and shows an excerpt from the best match. A blank query returns the newest entries first. SQLite full-text search is the default. To also search by meaning, request `"hybrid":true` on a machine with the verified local embedding model. A result page reports whether it used vectors.
+The History reader finds human prompts and retained turn or chapter summaries on the computer that ran their sessions. Each result identifies its session and source exchange. Search indexes the whole admitted prompt in overlapping passages and shows an excerpt from the best match. A blank query returns the newest entries first. SQLite full-text search is the default. To also search by meaning, request `"hybrid":true` on a machine with the verified local embedding model. A direct local host advertises this request in `/v2/meta` as `history-hybrid-v1`. A result page reports whether it used vectors.
 
 ## Read a page
 

@@ -276,12 +276,6 @@ async fn embed_next(
     let Some(path) = state.database_path().map(|p| history::path(&p)) else {
         return Json(json!({"status":"no_index","embedded":0})).into_response();
     };
-    let ready = crate::blocking::run(vapor_os::embedding_power::may_backfill)
-        .await
-        .unwrap_or(false);
-    if !ready {
-        return Json(json!({"status":"deferred_power","embedded":0})).into_response();
-    }
     let host = state.host_id().0.clone();
     let (candidate_path, candidate_host) = (path.clone(), host.clone());
     let pending = crate::blocking::run(move || {
@@ -289,16 +283,27 @@ async fn embed_next(
             .try_exists()
             .map_err(|_| vapor_search::SearchError::Index("Prompt history unavailable".into()))?
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        SearchIndex::open_history(&candidate_path, false)?.pending_history_passages(&candidate_host)
+        SearchIndex::open_history(&candidate_path, false)?
+            .pending_history_passages(&candidate_host)
+            .map(Some)
     })
     .await;
     let Ok(Ok(passages)) = pending else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let Some(passages) = passages else {
+        return Json(json!({"status":"no_index","embedded":0})).into_response();
+    };
     if passages.is_empty() {
         return Json(json!({"status":"current","examined":0,"embedded":0})).into_response();
+    }
+    let ready = crate::blocking::run(vapor_os::embedding_power::may_backfill)
+        .await
+        .unwrap_or(false);
+    if !ready {
+        return Json(json!({"status":"deferred_power","embedded":0})).into_response();
     }
     let mut texts = Vec::with_capacity(passages.len());
     for passage in &passages {
@@ -363,6 +368,15 @@ mod tests {
             app.clone().oneshot(req)
         };
         let target = history::path(&state.database_path().unwrap());
+        let reply = send("/v1/history/embed", "owner-fixture", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
+            "no_index"
+        );
         assert_eq!(
             send("/v1/history/apply", &token, body.clone())
                 .await
@@ -423,6 +437,34 @@ mod tests {
                 .items
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn hybrid_capability_is_advertised_on_the_local_transport_only() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        for (router, expected) in [
+            (crate::http::router(state.clone()), true),
+            (crate::http::relay_router(state.clone()), false),
+        ] {
+            let reply = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/meta")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+                .await
+                .unwrap();
+            let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

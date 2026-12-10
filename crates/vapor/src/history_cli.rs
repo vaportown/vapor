@@ -88,7 +88,7 @@ fn run_import(args: &[&str]) -> Result<i32, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history prompts --query-stdin | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history prompts --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["import", "--help"] {
         println!("{IMPORT_HELP}");

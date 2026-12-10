@@ -951,6 +951,12 @@ async fn meta(
             levels: Vec::new(),
         });
     }
+    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_proto::search::HISTORY_HYBRID_FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);
     }

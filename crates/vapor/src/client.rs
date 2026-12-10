@@ -52,6 +52,21 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
 const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
+fn actor_io_timeout(method: &str, path: &str) -> Duration {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let embeds = match (method, route) {
+        ("POST", "/v1/history/embed") => true,
+        ("GET", "/v1/history/prompts") => query.split('&').any(|param| param == "hybrid=true"),
+        _ => false,
+    };
+    if embeds {
+        // A cold local model can use the host's whole 60-second inference budget.
+        Duration::from_secs(70)
+    } else {
+        IO_TIMEOUT
+    }
+}
+
 /// Parsed daemon transport endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonEndpoint {
@@ -1776,9 +1791,14 @@ impl VaporClient {
             let request = validate_http_request(method, path, Some(token))
                 .map(|_| build_http_request(endpoint, method, path, body, Some(token), session));
             async move {
-                send_prepared_http(endpoint, request?, CONNECT_TIMEOUT, IO_TIMEOUT)
-                    .await
-                    .map_err(RequestFailure::message)
+                send_prepared_http(
+                    endpoint,
+                    request?,
+                    CONNECT_TIMEOUT,
+                    actor_io_timeout(method, path),
+                )
+                .await
+                .map_err(RequestFailure::message)
             }
         };
         let response = if let Some(token) = session_token {
@@ -3294,6 +3314,62 @@ exit 1
                 expected,
                 "{target}"
             );
+        }
+    }
+
+    #[test]
+    fn local_history_inference_allows_the_model_deadline_only_for_explicit_requests() {
+        let cold_load = Duration::from_secs(65);
+        assert!(
+            actor_io_timeout("GET", "/v1/history/prompts?q=words&hybrid=true&limit=5") >= cold_load
+        );
+        assert!(actor_io_timeout("POST", "/v1/history/embed") >= cold_load);
+        for (method, path) in [
+            ("GET", "/v1/history/prompts?q=hybrid%3Dtrue"),
+            ("GET", "/v1/history/prompts?hybrid=false"),
+            ("GET", "/v1/history/embed"),
+            ("GET", "/v2/missions?hybrid=true"),
+            ("POST", "/v1/history/prompts?hybrid=true"),
+        ] {
+            assert_eq!(actor_io_timeout(method, path), IO_TIMEOUT);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_client_waits_for_a_cold_local_model() {
+        use tokio::io::AsyncBufReadExt;
+        for (method, path) in [
+            ("POST", "/v1/history/embed"),
+            ("GET", "/v1/history/prompts?hybrid=true&q=phrase"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
+                    .unwrap();
+            let call = tokio::spawn(async move {
+                client
+                    .actor_request(method, path, None, None, None, || {
+                        Ok("fixture-person".into())
+                    })
+                    .await
+            });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = String::new();
+            tokio::io::BufReader::new(&mut stream)
+                .read_line(&mut header)
+                .await
+                .unwrap();
+            assert_eq!(header, format!("{method} {path} HTTP/1.1\r\n"));
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(59)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            drop(stream);
+            assert_eq!(call.await.unwrap().unwrap(), serde_json::json!({}));
         }
     }
 
