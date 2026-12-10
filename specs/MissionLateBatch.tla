@@ -44,13 +44,16 @@
  *      did not come in the displaced holder's batch (a report that arrived
  *      before the force, or the person's `it_happened`) and that batch is
  *      not complete, an outward step waits for the complete batch or asks
- *      the person (`apply_here`); an inward step proceeds; a clean park by
- *      the displaced holder releases the wait. If that holder never
- *      returns, the person is asked, so nothing waits for ever (liveness,
- *      not checked here).
+ *      the person (`apply_here`); an inward step proceeds. The wait is
+ *      released only when every holder displaced since the fenced carry
+ *      has parked clean or delivered its complete batch (one clean park is
+ *      not enough after two forces). If a displaced holder never returns,
+ *      the person is asked, so nothing waits for ever (liveness, not
+ *      checked here).
  *   R2 In flight. The end mark is sent when the batch is built; an item sent
- *      without a result may get its result once afterwards from the same
- *      device under the same claim.
+ *      without a result may get its result once afterwards. The relay
+ *      checks it: it accepts one update per item, from the device that held
+ *      the claim, and refuses a second one or one from another device.
  *   R3 Consumed. What stops the dependent step being planned twice is the
  *      batch's record of the step that consumed x's result. The dependent
  *      effect's own row is a second line of defence, and only as strong as
@@ -83,7 +86,10 @@
  * twice is checked in the carry model by its serve_after_force liar). The
  * end mark's count and early resolution are checked by real properties as
  * well: "no_count_check" and "resolve_from_held" also fail ResultNotLost,
- * since items that arrive after the holder applied are never applied.
+ * since items that arrive after the holder applied are never applied. The
+ * relay's refusal of an update for an item that already had a result is
+ * defence only: such an update reaches a row that is no longer unknown, so
+ * it goes to claim_fork.
  *
  * Known surviving mutants, each passing every configuration:
  *   - The own-row guard dropped, with `consumed_by` kept: rule R3 makes
@@ -93,9 +99,13 @@
  *     stops at the notice and a start in flight always has an item. A
  *     complete batch from every displaced holder proves absence, so the
  *     design could resolve such a row by itself; that is a product choice.
+ *   - A step on an updated x despite `consumed_by`: equivalent, since an
+ *     item in flight at the notice was never stepped on.
  *
- * Limits: one dependent pair and one child; the park and the inward step
- * are checked with one force only; A is the only displaced holder
+ * Limits: one dependent pair and one child; the inward step is checked with
+ * one force only; A's park and B's acts under two forces are checked in
+ * MissionLateBatchRelease.cfg, without the child; B releases a wait only by
+ * its batch (it does not park); A is the only displaced holder
  * that acted (after a second force, B is forced away before it acts
  * unattended, so its own batch is empty and is not modelled); the end
  * mark's hash is not modelled (items are not altered); a prompt reference
@@ -113,6 +123,11 @@
  *   "step_on_import"        an outward step on a result from outside the
  *                           batch runs without the batch (R1)
  *   "park_releases_unclean" any park releases the wait of R1, clean or not
+ *   "first_park_releases"   the first displaced holder's clean park releases
+ *                           the wait, whatever later holders did
+ *   "second_update"         the relay accepts a second result update
+ *   "foreign_update"        the relay accepts a result update from another
+ *                           device
  *   "no_consumed_by"        the new holder ignores `consumed_by` (R3)
  *   "resolve_from_held"     the new holder applies a held, incomplete batch
  *   "no_count_check"        the relay completes a batch on its end mark
@@ -138,6 +153,8 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS
     MaxForces, \* 1 or 2
+    BActs,     \* after a second force, B may act and A may park first
+    WithChild, \* the child start is in the model
     Flaw
 
 Effects == {"x", "y", "ch"}
@@ -162,6 +179,11 @@ VARIABLES
     complete,  \* the relay marked the batch complete
     forged,    \* an unsigned batch completed (liar only)
     lone,      \* lone reports the relay accepted (liar only)
+    relU,      \* the relay's one accepted result update per item: "none" or the outcome
+    bDone,     \* after a second force: B's batch for claim 2 is complete
+    bY,        \* B's batch holds y, which B ran (x consumed under claim 2)
+    bApp,      \* C applied B's batch
+    bCons,     \* C learned from it that B consumed x
     imported,  \* per holder
     row,       \* per holder, per effect
     cons,      \* per holder: the batch marks x consumed
@@ -178,12 +200,13 @@ VARIABLES
     bad
 
 vars == <<head, knows, parked, pclean, aX, aY, aCh, relX, bI, updA, held, endCnt,
-          complete, forged, lone, imported, row, cons, applied, seen, fork, ua, ok2, inw,
+          complete, forged, lone, relU, bDone, bY, bApp, bCons, imported, row, cons, applied, seen, fork, ua, ok2, inw,
           perf, allow, obs, pf, bad>>
 
 aV == <<knows, parked, pclean, aX, aY, aCh, relX, bI, updA>>
 holderV == <<imported, row, cons, applied, seen, fork, ua, ok2, inw>>
-relayV == <<held, endCnt, complete, forged, lone>>
+\* (B's batch, after a second force, and C's use of it, are kept here too.)
+relayV == <<held, endCnt, complete, forged, lone, relU, bDone, bY, bApp, bCons>>
 ghostV == <<perf, allow, obs, pf, bad>>
 
 Init ==
@@ -191,6 +214,8 @@ Init ==
     /\ aX = "planned" /\ aY = "none" /\ aCh = "planned" /\ relX = "none"
     /\ bI = [e \in Effects |-> "none"]
     /\ updA = [e \in Effects |-> "none"]
+    /\ relU = [e \in Effects |-> "none"]
+    /\ bDone = FALSE /\ bY = FALSE /\ bApp = FALSE /\ bCons = FALSE
     /\ held = {} /\ endCnt = -1 /\ complete = FALSE /\ forged = FALSE /\ lone = {}
     /\ imported = [h \in Holders |-> FALSE]
     /\ row = [h \in Holders |-> [e \in Effects |-> "none"]]
@@ -209,7 +234,7 @@ Items == {e \in Effects : bI[e] # "none"}
 TrulyComplete == knows /\ endCnt >= 0 /\ held = Items
 \* A holder acting unattended. After a second force, B is forced away before
 \* it acts unattended (a limit).
-Acts(h) == head = h /\ imported[h] /\ (MaxForces = 1 \/ h = "C")
+Acts(h) == head = h /\ imported[h] /\ (MaxForces = 1 \/ h = "C" \/ BActs)
 \* What the holder knows of A's batch, when it is not all of it.
 Partial(h) ==
     LET k == seen[h] \cup fork[h] \cup lone IN k # {} /\ ~(Items \subseteq k)
@@ -258,7 +283,7 @@ AStepX ==
 
 \* A's step starts the child k: the start is in flight at the wrapper.
 AStartCh ==
-    /\ AActs /\ aCh = "planned"
+    /\ AActs /\ aCh = "planned" /\ WithChild
     /\ aCh' = "flying"
     /\ UNCHANGED <<head, knows, parked, pclean, aX, aY, relX, bI, updA>>
     /\ UNCHANGED relayV /\ UNCHANGED holderV /\ UNCHANGED ghostV
@@ -266,7 +291,7 @@ AStartCh ==
 \* A parks before the force. The park is clean when nothing is unsynced and
 \* A stepped nothing after its carry (its carry is pushed at the park).
 APark ==
-    /\ head = "A" /\ AActs /\ MaxForces = 1
+    /\ head = "A" /\ AActs /\ (MaxForces = 1 \/ BActs)
     /\ parked' = TRUE
     /\ pclean' = (aY = "none" /\ aCh = "planned"
                   /\ (aX = "planned" \/ (aX = "ok" /\ relX = "ok")))
@@ -305,42 +330,76 @@ Notice(r) ==
             /\ bI' = [e \in Effects |-> ItemAt(e)]
             /\ UNCHANGED <<bad, lone, row>>
     /\ UNCHANGED <<head, parked, pclean, aX, aY, aCh, relX, updA, held, endCnt, complete,
-                   forged, imported, cons, applied, seen, fork, ua, ok2, inw, perf, allow,
+                   forged, relU, bDone, bY, bApp, bCons, imported, cons, applied, seen, fork,
+                   ua, ok2, inw, perf, allow,
                    obs, pf>>
 
 SendItem(e) ==
     /\ knows /\ bI[e] # "none" /\ e \notin held
     /\ held' = held \cup {e}
-    /\ UNCHANGED <<head, endCnt, complete, forged, lone>>
+    /\ UNCHANGED <<head, endCnt, complete, forged, lone, relU, bDone, bY, bApp, bCons>>
     /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
 
 \* The end mark, with the count, sent when the batch is built (rule R2).
 SendEnd ==
     /\ knows /\ endCnt = -1
     /\ endCnt' = Cardinality(Items)
-    /\ UNCHANGED <<head, held, complete, forged, lone>>
+    /\ UNCHANGED <<head, held, complete, forged, lone, relU, bDone, bY, bApp, bCons>>
     /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
 
 \* An item's one result update, from the same device under the same claim.
+\* The relay accepts one update per item, only from that device under that
+\* claim, and only for an item sent without a result.
 SendUpdate(e) ==
-    /\ updA[e] = "ready"
+    /\ updA[e] = "ready" /\ relU[e] = "none" /\ bI[e] = "open"
     /\ updA' = [updA EXCEPT ![e] = "sent"]
+    /\ relU' = [relU EXCEPT ![e] = CASE e = "x" -> aX [] e = "y" -> aY [] OTHER -> aCh]
     /\ UNCHANGED <<head, knows, parked, pclean, aX, aY, aCh, relX, bI>>
-    /\ UNCHANGED relayV /\ UNCHANGED holderV /\ UNCHANGED ghostV
+    /\ UNCHANGED <<held, endCnt, complete, forged, lone, bDone, bY, bApp, bCons>>
+    /\ UNCHANGED holderV /\ UNCHANGED ghostV
+
+\* Under "second_update": the relay accepts a second update for the child
+\* start, with the other outcome. Under "foreign_update": it accepts one from
+\* another device, reporting the start failed.
+BadUpdate ==
+    /\ \/ Flaw = "second_update" /\ relU["ch"] \in {"ok", "failed"}
+          /\ relU' = [relU EXCEPT !["ch"] = IF @ = "ok" THEN "failed" ELSE "ok"]
+       \/ Flaw = "foreign_update" /\ bI["ch"] = "open" /\ relU["ch"] = "none"
+          /\ relU' = [relU EXCEPT !["ch"] = "failed"]
+    /\ UNCHANGED <<head, held, endCnt, complete, forged, lone, bDone, bY, bApp, bCons>>
+    /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
+
+\* After a second force, B's batch for claim 2 completes (built at its
+\* notice; it holds y when B ran it, with x consumed under claim 2).
+BBatch ==
+    /\ MaxForces = 2 /\ head = "C" /\ imported["B"] /\ ~bDone
+    /\ bDone' = TRUE /\ bY' = (row["B"]["y"] = "done")
+    /\ UNCHANGED <<head, held, endCnt, complete, forged, lone, relU, bApp, bCons>>
+    /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
+
+\* C applies B's complete batch in one transaction.
+ApplyB ==
+    /\ head = "C" /\ imported["C"] /\ bDone /\ ~bApp
+    /\ bApp' = TRUE /\ bCons' = bY
+    /\ row' = IF bY /\ row["C"]["y"] \in {"none", "unknown"}
+              THEN [row EXCEPT !["C"]["y"] = "ok"] ELSE row
+    /\ UNCHANGED <<head, held, endCnt, complete, forged, lone, relU, bDone, bY>>
+    /\ UNCHANGED <<imported, cons, applied, seen, fork, ua, ok2, inw>>
+    /\ UNCHANGED aV /\ UNCHANGED ghostV
 
 \* The relay completes the batch when the items it holds match the count.
 Complete ==
     /\ endCnt >= 0 /\ ~complete
     /\ Cardinality(held) = endCnt \/ Flaw = "no_count_check"
     /\ complete' = TRUE
-    /\ UNCHANGED <<head, held, endCnt, forged, lone>>
+    /\ UNCHANGED <<head, held, endCnt, forged, lone, relU, bDone, bY, bApp, bCons>>
     /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
 
 \* Under "unsigned_batch" only: another device's empty batch for claim 1.
 Forge ==
     /\ Flaw = "unsigned_batch" /\ head # "A" /\ ~complete
     /\ complete' = TRUE /\ forged' = TRUE
-    /\ UNCHANGED <<head, held, endCnt, lone>>
+    /\ UNCHANGED <<head, held, endCnt, lone, relU, bDone, bY, bApp, bCons>>
     /\ UNCHANGED aV /\ UNCHANGED holderV /\ UNCHANGED ghostV
 
 -----------------------------------------------------------------------------
@@ -364,7 +423,9 @@ Import(h) ==
                           [] relX = "none" /\ Flaw = "carry_planned_stays" -> "planned"
                           [] OTHER -> "unknown",
                   y |-> "none",
-                  ch |-> IF Flaw = "carry_planned_stays" THEN "planned" ELSE "unknown"]]
+                  ch |-> CASE ~WithChild -> "none"
+                           [] Flaw = "carry_planned_stays" -> "planned"
+                           [] OTHER -> "unknown"]]
     /\ UNCHANGED <<head, cons, applied, seen, fork, ua, ok2, inw>>
     /\ UNCHANGED aV /\ UNCHANGED relayV /\ UNCHANGED ghostV
 
@@ -411,8 +472,8 @@ ApplyItem(h, e) ==
 \* A result update the relay accepted, applied after the batch: it resolves
 \* the unknown row, or is listed in claim_fork.
 ApplyUpdate(h, e) ==
-    /\ head = h /\ applied[h] /\ updA[e] = "sent" /\ e \notin ua[h] /\ ~forged
-    /\ LET v == CASE e = "x" -> aX [] e = "y" -> aY [] OTHER -> aCh
+    /\ head = h /\ applied[h] /\ relU[e] # "none" /\ e \notin ua[h] /\ ~forged
+    /\ LET v == relU[e]
        IN IF row[h][e] = "unknown"
           THEN /\ row' = [row EXCEPT ![h][e] = RowOf(e, v)]
                /\ UNCHANGED fork
@@ -422,6 +483,16 @@ ApplyUpdate(h, e) ==
     /\ UNCHANGED <<head, imported, cons, applied, seen, ok2, inw, perf, allow, obs, pf, bad>>
     /\ UNCHANGED aV /\ UNCHANGED relayV
 
+\* Every holder displaced since the fenced carry has parked clean or
+\* delivered its complete batch, which does not mark x consumed (rules R1,
+\* R3). B delivers only its batch here (it does not park).
+ClearA(h) ==
+    \/ pclean
+    \/ Flaw = "park_releases_unclean" /\ parked
+    \/ applied[h] /\ (~cons[h] \/ Flaw = "no_consumed_by")
+ClearB == bApp /\ (~bCons \/ Flaw = "no_consumed_by")
+Released(h) == ClearA(h) /\ (h = "C" => ClearB)
+
 \* The holder's outward step on x's result: it plans y, and y is carried
 \* out. Rule R1 holds it on a result from outside the batch until the
 \* complete batch, a clean park, or the person's apply_here; rule R3 holds
@@ -430,11 +501,9 @@ ApplyUpdate(h, e) ==
 StepY(h) ==
     /\ Acts(h) /\ row[h]["x"] \in OkX /\ row[h]["y"] \notin {"unknown", "done"}
     /\ \/ ok2[h]
-       \/ applied[h] /\ (~cons[h] \/ Flaw = "no_consumed_by")
-       \/ row[h]["x"] \in Outside
-          /\ \/ pclean
-             \/ Flaw = "park_releases_unclean" /\ parked
-             \/ Flaw = "step_on_import"
+       \/ Released(h)
+       \/ row[h]["x"] \in Outside /\ Flaw = "step_on_import"
+       \/ Flaw = "first_park_releases" /\ pclean
     /\ row' = [row EXCEPT ![h]["y"] = "done"]
     /\ perf' = [perf EXCEPT !["y"] = @ + 1]
     /\ bad' = IF Partial(h) THEN bad \cup {"partial"} ELSE bad
@@ -491,6 +560,7 @@ ApplyHere(h) ==
 
 Next ==
     \/ AStartX \/ APushX \/ AStepX \/ AStartCh \/ APark \/ SendEnd \/ Complete \/ Forge
+    \/ BadUpdate \/ BBatch \/ ApplyB
     \/ \E e \in Effects : \/ SendItem(e) \/ SendUpdate(e)
                           \/ \E o \in {"ok", "failed"} : Land(e, o)
     \/ \E r \in Routes : Notice(r)
@@ -574,6 +644,11 @@ WitnessUpdateAfterMark ==
 \* The wrapper refused the start; the batch says so, and B starts the child.
 WitnessChildRestarted ==
     ~(aCh = "failed" /\ row["B"]["ch"] = "mine")
+\* After two forces, A parked clean and B's batch shows x not consumed: C's
+\* outward step on a result from outside the batch is released.
+WitnessReleaseTwoForces ==
+    ~(pclean /\ bApp /\ ~bCons /\ row["C"]["y"] = "done" /\ ~ok2["C"]
+      /\ row["C"]["x"] \in Outside /\ ~applied["C"])
 \* A learns of the force from a route and its batch completes.
 WitnessNotice ==
     ~(knows /\ complete /\ Items # {})
