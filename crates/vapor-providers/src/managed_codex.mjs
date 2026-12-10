@@ -96,10 +96,10 @@ async function run() {
       "files",
     ].map(module),
   );
-  const getPool = () =>
-    capacity.localCodexCapacity(cfg, Date.now(), { refresh: false });
+  const getPool = (config = cfg) =>
+    capacity.localCodexCapacity(config, Date.now(), { refresh: false });
   let pool = await getPool();
-  async function inspect(p) {
+  async function inspect(p, readQualification = profiles.inspectCodexProfileQualification) {
     const homes = profiles.codexProfileHomes(cfg, p.id);
     const profileKey = basename(dirname(homes.work.home));
     if (!sha(profileKey)) denied("unavailable");
@@ -109,7 +109,7 @@ async function run() {
       reason = "other_machine";
     else
       try {
-        qualification = await profiles.inspectCodexProfileQualification({
+        qualification = await readQualification({
           config: cfg,
           id: p.id,
         });
@@ -123,8 +123,9 @@ async function run() {
         else if (pool?.holdBack) reason = "reserve_held";
         else if (row?.usable === true && qualification.custody === "available")
           reason = "ready";
-      } catch {
-        /* malformed, retired or unbound work folder stays unavailable */
+      } catch (error) {
+        if (error?.reason === "profile_busy" || error?.code === "ELOCKED") reason = "busy";
+        if (error?.reason === "profile_quarantined") reason = "needs_reconciliation";
       }
     return {
       profile_key: profileKey,
@@ -143,7 +144,6 @@ async function run() {
   const p = cfg.localCodex.profiles.find((candidate) =>
     basename(dirname(profiles.codexProfileHomes(cfg, candidate.id).work.home)) === key);
   if (!p) denied("unavailable");
-  const row = await inspect(p);
   const loadSeat = async () => {
     const current = await load();
     if (current.localCodex?.enabled !== true || current.device?.id !== cfg.device.id ||
@@ -160,6 +160,29 @@ async function run() {
   const unchanged = (version) => {
     if (manager.configPath() !== configPath || revision() !== version) denied("unavailable");
   };
+  async function inspectForUsage(request) {
+    try {
+      return await profiles.inspectCodexProfileQualification(request);
+    } catch (error) {
+      if (
+        error?.reason !== "profile_provider_unqualified" ||
+        typeof profiles.restoreCodexProfileConfig !== "function"
+      ) throw error;
+    }
+    const version = revision();
+    const config = await loadSeat();
+    unchanged(version);
+    if (observer.signal.aborted) denied("unavailable");
+    // The manager backs up the settings and repairs only an idle, unfenced work profile.
+    // The ordinary qualification and quota checks still decide whether to publish a meter.
+    // spec[ref harness.credentials.untouched]
+    await profiles.restoreCodexProfileConfig({ config, id: p.id });
+    unchanged(version);
+    if (observer.signal.aborted) denied("unavailable");
+    pool = await getPool(config);
+    return profiles.inspectCodexProfileQualification({ config, id: p.id });
+  }
+  const row = await inspect(p, op === "observe" ? inspectForUsage : undefined);
   // Route selection can outlive this bridge invocation. Match the qualified
   // account and launcher from discovery without exporting private profile paths.
   const routeBinding = (profile) => createHash("sha256")
@@ -244,8 +267,11 @@ async function run() {
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
     const unavailable = () => report({ ...none, reason: "unavailable" });
-    if (!row.ready && !["quota_limited", "reserve_held", "needs_reconciliation", "busy"].includes(row.reason)) return report(none);
-    if (typeof profiles.withQualifiedUsage !== "function" || !sha(row.identity)) return unavailable();
+    const waitingForCustody = ["needs_reconciliation", "busy"].includes(row.reason);
+    const canObserve = row.ready || waitingForCustody || ["quota_limited", "reserve_held"].includes(row.reason);
+    if (!canObserve) return report(none);
+    if (typeof profiles.withQualifiedUsage !== "function" || !sha(row.identity))
+      return waitingForCustody ? report(none) : unavailable();
     const current = await loadSeat();
     const profile = await profiles.resolveCodexProfile({ config: current, id: p.id, requireQualified: false });
     if (observer.signal.aborted || profile.profileKey !== key) return unavailable();
@@ -298,7 +324,7 @@ async function run() {
       },
     );
     if (observer.signal.aborted || result?.state !== "collected" || result.custodyCollected !== true || result.identity?.accountKey !== row.identity || !result.result)
-      return ["busy", "needs_reconciliation"].includes(row.reason) ? report(none) : unavailable();
+      return waitingForCustody ? report(none) : unavailable();
     const { quota, ...observation } = result.result;
     await sessions.managedProfileLock(profile, async () => {
       if (observer.signal.aborted) denied("unavailable");
