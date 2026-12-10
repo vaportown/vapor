@@ -1,0 +1,14 @@
+[package]
+name = "vapor-library"
+description = "Identity and capture rules for reading material saved in Vapor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+percent-encoding = "2"
+url = "2.5.9"
+
+[dev-dependencies]
+proptest.workspace = true
