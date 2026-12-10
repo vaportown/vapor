@@ -14,7 +14,7 @@ use crate::record::hex;
 use crate::*;
 
 const FIXTURE: &[u8] = include_bytes!("../../../vapor-proto/fixtures/group-v1.json");
-const FIXTURE_SHA256: &str = "9f29e2226e38dcb7539d499e136dcb31aece4198b58d843d31a7c46aa250efdd";
+const FIXTURE_SHA256: &str = "a9f3cd14e7557f85940262c87a40b924244974fd3a14eff5e7255a36230a2660";
 const FIXTURE_PATH: &str = "../vapor-proto/fixtures/group-v1.json";
 const ENCODING_ONLY: &str = "encoding only, rules not implemented";
 
@@ -1079,7 +1079,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
         "decode:value",
     );
     {
-        let long = format!("\"{}\"", "t".repeat(1101));
+        let long = format!("\"{}\"", "t".repeat(crate::canon::MAX_STRING + 1));
         case(
             "decode/string-too-long",
             "empty",
@@ -1118,7 +1118,7 @@ pub(crate) fn chains_and_cases() -> (Vec<Chain>, Vec<Case>) {
             let mut v = g.clone();
             for i in 0..count {
                 let sign = SignKey(Hash::of(format!("filler sign {i}").as_bytes()).0);
-                let boxk = BoxKey(Hash::of(format!("filler box {i}").as_bytes()).0);
+                let boxk = BoxKey::x25519(Hash::of(format!("filler box {i}").as_bytes()).0);
                 v.members.push(Member {
                     device: DeviceId::from_keys(&sign, &boxk),
                     host: HostId::parse(&format!("host_{i:032x}")).unwrap(),
@@ -1964,7 +1964,7 @@ fn inputs() -> Vec<(&'static str, Vec<u8>, String)> {
     );
     let mut id_input = DEVICE_ID_TAG.as_bytes().to_vec();
     id_input.extend_from_slice(&c.mac1.key.public().0);
-    id_input.extend_from_slice(&c.mac1.boxk.0);
+    id_input.extend_from_slice(c.mac1.boxk.as_bytes());
     let sig = |s: &Signature| hex(&s.0);
     vec![
         (

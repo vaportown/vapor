@@ -22,6 +22,8 @@ mod shared_pass;
 #[cfg(test)]
 mod forum_search_fixture;
 mod local_auth;
+#[cfg(test)]
+mod long_run;
 mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;

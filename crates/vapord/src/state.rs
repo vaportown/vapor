@@ -3,7 +3,7 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -348,6 +348,7 @@ fn lifecycle_transitions(
 
 struct RuntimeNotes {
     account_import_lock: Mutex<()>,
+    conversation_resume_lock: Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
     managed_codex_displays: RwLock<(
         u64,
@@ -420,6 +421,7 @@ impl Default for RuntimeNotes {
             native_codex_displays: RwLock::default(),
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
+            conversation_resume_lock: Mutex::default(),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -2587,15 +2589,25 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             // A resume that never started leaves its conversation untouched: it can be
             // resumed again.
-            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
-                task.facets.insert(
-                    vapor_proto::LOST_FACET.to_owned(),
-                    serde_json::json!({"at": task.updated_at_secs}),
-                );
+            if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
+                let native = resume["from"]
+                    .as_str()
+                    .filter(|from| resume["id"].as_str() == Some(*from))
+                    .map(str::to_owned);
+                // A failed adoption may have taken its staged copy back. A retry
+                // must discover the native source again instead of this record.
+                let retry = if let Some(native) = native {
+                    native
+                } else {
+                    task.facets.insert(
+                        vapor_proto::LOST_FACET.to_owned(),
+                        serde_json::json!({"at": task.updated_at_secs}),
+                    );
+                    task.id.clone()
+                };
                 task.headline = format!(
                     "Could not resume. Open its terminal for details, or try again with \
-                     `vapor sessions resume {}`",
-                    task.id
+                     `vapor sessions resume {retry}`"
                 );
             }
             db.upsert_task(&task).map_err(io::Error::other)?;
@@ -2844,20 +2856,38 @@ impl DaemonState {
     /// session, and one running it already is the answer, so asking again, or twice at
     /// once, opens one session.
     async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        // Staging a transcript can change which copy discovery sees as newest. Keep
+        // the lookup, staging, and dispatch under one guard so a second request
+        // finds the session the first opened instead of adopting the staged copy.
+        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         let tasks = self.list_tasks();
+        if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
+            if open.state == TaskState::Launching
+                && open.rex_block.is_none()
+                && open.session_id.is_none()
+            {
+                return Err(DispatchError::BadRequest(
+                    "Rex has not confirmed the earlier launch of this conversation".into(),
+                ));
+            }
+            return Ok(Some(open.clone()));
+        }
         if let Some(lost) = tasks
             .iter()
             .find(|t| t.resumable_conversation() == Some(id))
         {
             return self.resume_lost(lost.clone()).await.map(Some);
         }
-        if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
-            return Ok(Some(open.clone()));
-        }
-        // A harness of another paired host keeps its profile on that machine.
-        let mut accounts = self.accounts().await;
-        accounts.retain(|a| a.host_id.as_ref().is_none_or(|h| h == self.host_id()));
         let (home, conversation) = (self.effective_home_dir(), id.to_owned());
+        let hostname = vapor_providers::host_identity::local_hostname();
+        let mut accounts = self.accounts().await;
+        accounts.retain(|account| {
+            vapor_providers::host_identity::local_enrollment(
+                account,
+                Some(self.host_id()),
+                &hostname,
+            )
+        });
         let now = Self::now_secs();
         let found = crate::blocking::run(move || {
             crate::untracked::locate(&home, &accounts, &conversation, now)
@@ -2875,7 +2905,8 @@ impl DaemonState {
             .get_task(&new_id)
             .is_some_and(|t| !runs_conversation(&t, id))
         {
-            new_id = format!("{new_id}-{now}");
+            let suffix = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+            new_id = format!("{new_id}-{now}-{suffix}");
         }
         let native = serde_json::json!({
             "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
@@ -2919,14 +2950,41 @@ impl DaemonState {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        match self.dispatch_keyed(request, None, Some(&keyed)).await {
+        let mut launch_uncertain = false;
+        let adopted = match self.dispatch_keyed(request, None, Some(&keyed)).await {
             Ok(response) => Ok(Some(response.task)),
-            // Another request opened it first.
             Err(err) => match self.get_task(&new_id) {
-                Some(resumed) if runs_conversation(&resumed, id) => Ok(Some(resumed)),
+                Some(resumed)
+                    if runs_conversation(&resumed, id)
+                        && (resumed.rex_block.is_some() || resumed.session_id.is_some()) =>
+                {
+                    Ok(Some(resumed))
+                }
+                Some(resumed) if resumed.state == TaskState::Launching => {
+                    launch_uncertain = matches!(
+                        &err,
+                        DispatchError::Failed(reason) if crate::rex_client::rex_no_answer_error(reason)
+                    );
+                    if !launch_uncertain {
+                        self.task_launch_failed(new_id).await.map_err(|failure| {
+                            DispatchError::Failed(format!(
+                                "could not record failed resume: {failure}"
+                            ))
+                        })?;
+                    }
+                    Err(err)
+                }
                 _ => Err(err),
             },
+        };
+        if let Some(adoption) = found.adoption {
+            if adopted.is_ok() || launch_uncertain {
+                adoption.keep();
+            } else {
+                let _ = crate::blocking::run(move || drop(adoption)).await;
+            }
         }
+        adopted
     }
 
     /// The session opened to resume the conversation of the record `lost_id`, if any.
@@ -3133,21 +3191,28 @@ impl DaemonState {
         tasks
             .flush(db, Self::now_secs())
             .map_err(|e| e.to_string())?;
-        db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
+        let report = db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
+        for id in &report.rebuild_failed {
+            eprintln!("vapord sync: facet bag rebuild failed for session {id}; queued again");
+        }
         let mut events = Vec::new();
-        for change in changes
+        // Records synced in, and this host's records whose facet bag arriving rows rebuilt.
+        let ids: BTreeSet<&String> = changes
             .iter()
             .filter(|ch| ch.namespace == "core" && ch.table == "core_tasks")
-        {
-            let row = db.get_task(&change.pk)?;
-            if row == tasks.get(&change.pk) {
+            .map(|ch| &ch.pk)
+            .chain(&report.rebuilt)
+            .collect();
+        for id in ids {
+            let row = db.get_task(id)?;
+            if row == tasks.get(id) {
                 continue;
             }
-            tasks.refresh_synced(&change.pk, row.clone());
+            tasks.refresh_synced(id, row.clone());
             events.push(match row {
                 Some(row) => PoolEvent::TaskUpdated(row),
                 None => PoolEvent::TaskRemoved {
-                    task_id: change.pk.clone(),
+                    task_id: id.clone(),
                 },
             });
         }

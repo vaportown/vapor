@@ -152,6 +152,8 @@ fn the_table_is_consistent() {
     assert_eq!(KEYS.iter().filter(|k| k.spend_bearing).count(), 36);
 }
 
+// spec[verify definition.scopes]
+// spec[verify settings.resolve.set-by]
 #[test]
 fn every_key_by_default_by_each_layer_alone_and_by_each_pair() {
     for key in KEYS {

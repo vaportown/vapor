@@ -12,14 +12,14 @@ globalThis.AggregateError data w-c function
 globalThis.SuppressedError data w-c function
 globalThis.Iterator data w-c function
 globalThis.Array data w-c function
-globalThis.parseInt data w-c function
-globalThis.parseFloat data w-c function
+globalThis.parseInt data w-c function wrapped
+globalThis.parseFloat data w-c function wrapped
 globalThis.isNaN data w-c function
 globalThis.isFinite data w-c function
-globalThis.decodeURI data w-c function
-globalThis.decodeURIComponent data w-c function
-globalThis.encodeURI data w-c function
-globalThis.encodeURIComponent data w-c function
+globalThis.decodeURI data w-c function wrapped
+globalThis.decodeURIComponent data w-c function wrapped
+globalThis.encodeURI data w-c function wrapped
+globalThis.encodeURIComponent data w-c function wrapped
 globalThis.Infinity data --- number Infinity
 globalThis.NaN data --- number NaN
 globalThis.undefined data --- undefined undefined
@@ -30,9 +30,8 @@ globalThis.Math data w-c object
 globalThis.Reflect data w-c object
 globalThis.Symbol data w-c function
 globalThis.globalThis data w-c object = globalThis
-globalThis.BigInt data w-c function
 globalThis.JSON data w-c object
-globalThis.RegExp data w-c function
+globalThis.RegExp data w-c function wrapped
 globalThis.Map data w-c function
 globalThis.Set data w-c function
 globalThis.Promise data w-c function
@@ -62,6 +61,12 @@ globalThis.[Symbol(Symbol.toStringTag)] data --c string "global"
 %StringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
 %StringIteratorPrototype%.next data w-c function
 %StringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "String Iterator"
+%BigInt.prototype% <proto> object = globalThis.<proto>
+%BigInt.prototype%.toString data w-c function
+%BigInt.prototype%.valueOf data w-c function
+%BigInt.prototype%.constructor data --- undefined undefined
+%BigInt.prototype%.toLocaleString data w-c function
+%BigInt.prototype%.[Symbol(Symbol.toStringTag)] data --c string "BigInt"
 %RegExpStringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
 %RegExpStringIteratorPrototype%.next data w-c function
 %RegExpStringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "RegExp String Iterator"
@@ -99,27 +104,27 @@ globalThis.<proto>.constructor data w-c function = globalThis.Object
 globalThis.Object <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Object.length data --c number 1
 globalThis.Object.name data --c string "Object"
-globalThis.Object.create data w-c function
+globalThis.Object.create data w-c function wrapped
 globalThis.Object.getPrototypeOf data w-c function
 globalThis.Object.setPrototypeOf data w-c function
 globalThis.Object.defineProperty data w-c function
-globalThis.Object.defineProperties data w-c function
-globalThis.Object.getOwnPropertyNames data w-c function
-globalThis.Object.getOwnPropertySymbols data w-c function
+globalThis.Object.defineProperties data w-c function wrapped
+globalThis.Object.getOwnPropertyNames data w-c function wrapped
+globalThis.Object.getOwnPropertySymbols data w-c function wrapped
 globalThis.Object.groupBy data w-c function
-globalThis.Object.keys data w-c function
-globalThis.Object.values data w-c function
-globalThis.Object.entries data w-c function
+globalThis.Object.keys data w-c function wrapped
+globalThis.Object.values data w-c function wrapped
+globalThis.Object.entries data w-c function wrapped
 globalThis.Object.isExtensible data w-c function
 globalThis.Object.preventExtensions data w-c function
 globalThis.Object.getOwnPropertyDescriptor data w-c function
-globalThis.Object.getOwnPropertyDescriptors data w-c function
+globalThis.Object.getOwnPropertyDescriptors data w-c function wrapped
 globalThis.Object.is data w-c function
-globalThis.Object.assign data w-c function
-globalThis.Object.seal data w-c function
-globalThis.Object.freeze data w-c function
-globalThis.Object.isSealed data w-c function
-globalThis.Object.isFrozen data w-c function
+globalThis.Object.assign data w-c function wrapped
+globalThis.Object.seal data w-c function wrapped
+globalThis.Object.freeze data w-c function wrapped
+globalThis.Object.isSealed data w-c function wrapped
+globalThis.Object.isFrozen data w-c function wrapped
 globalThis.Object.fromEntries data w-c function
 globalThis.Object.hasOwn data w-c function
 globalThis.Object.prototype data --- object = globalThis.<proto>
@@ -175,8 +180,8 @@ globalThis.Array <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Array.length data --c number 1
 globalThis.Array.name data --c string "Array"
 globalThis.Array.isArray data w-c function
-globalThis.Array.from data w-c function
-globalThis.Array.of data w-c function
+globalThis.Array.from data w-c function wrapped
+globalThis.Array.of data w-c function wrapped
 globalThis.Array.prototype data --- object
 globalThis.Array.fromAsync data w-c function
 globalThis.Array.[Symbol(Symbol.species)] accessor -c get:function set:undefined
@@ -207,8 +212,8 @@ globalThis.encodeURIComponent.name data --c string "encodeURIComponent"
 globalThis.Number <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Number.length data --c number 1
 globalThis.Number.name data --c string "Number"
-globalThis.Number.parseInt data w-c function = globalThis.parseInt
-globalThis.Number.parseFloat data w-c function = globalThis.parseFloat
+globalThis.Number.parseInt data w-c function wrapped = globalThis.parseInt
+globalThis.Number.parseFloat data w-c function wrapped = globalThis.parseFloat
 globalThis.Number.isNaN data w-c function
 globalThis.Number.isFinite data w-c function
 globalThis.Number.isInteger data w-c function
@@ -229,9 +234,9 @@ globalThis.Boolean.prototype data --- object
 globalThis.String <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.String.length data --c number 1
 globalThis.String.name data --c string "String"
-globalThis.String.fromCharCode data w-c function
-globalThis.String.fromCodePoint data w-c function
-globalThis.String.raw data w-c function
+globalThis.String.fromCharCode data w-c function wrapped
+globalThis.String.fromCodePoint data w-c function wrapped
+globalThis.String.raw data w-c function wrapped
 globalThis.String.prototype data --- object
 globalThis.Math <proto> object = globalThis.<proto>
 globalThis.Math.min data w-c function
@@ -280,8 +285,8 @@ globalThis.Math.SQRT1_2 data --- number 0.7071067811865476
 globalThis.Math.SQRT2 data --- number 1.4142135623730951
 globalThis.Math.[Symbol(Symbol.toStringTag)] data --c string "Math"
 globalThis.Reflect <proto> object = globalThis.<proto>
-globalThis.Reflect.apply data w-c function
-globalThis.Reflect.construct data w-c function
+globalThis.Reflect.apply data w-c function wrapped
+globalThis.Reflect.construct data w-c function wrapped
 globalThis.Reflect.defineProperty data w-c function
 globalThis.Reflect.deleteProperty data w-c function
 globalThis.Reflect.get data w-c function
@@ -289,7 +294,7 @@ globalThis.Reflect.getOwnPropertyDescriptor data w-c function
 globalThis.Reflect.getPrototypeOf data w-c function
 globalThis.Reflect.has data w-c function
 globalThis.Reflect.isExtensible data w-c function
-globalThis.Reflect.ownKeys data w-c function
+globalThis.Reflect.ownKeys data w-c function wrapped
 globalThis.Reflect.preventExtensions data w-c function
 globalThis.Reflect.set data w-c function
 globalThis.Reflect.setPrototypeOf data w-c function
@@ -297,7 +302,7 @@ globalThis.Reflect.[Symbol(Symbol.toStringTag)] data --c string "Reflect"
 globalThis.Symbol <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Symbol.length data --c number 0
 globalThis.Symbol.name data --c string "Symbol"
-globalThis.Symbol.for data w-c function
+globalThis.Symbol.for data w-c function wrapped
 globalThis.Symbol.keyFor data w-c function
 globalThis.Symbol.toPrimitive data --- symbol Symbol(Symbol.toPrimitive)
 globalThis.Symbol.iterator data --- symbol Symbol(Symbol.iterator)
@@ -315,23 +320,17 @@ globalThis.Symbol.asyncIterator data --- symbol Symbol(Symbol.asyncIterator)
 globalThis.Symbol.dispose data --- symbol Symbol(Symbol.dispose)
 globalThis.Symbol.asyncDispose data --- symbol Symbol(Symbol.asyncDispose)
 globalThis.Symbol.prototype data --- object
-globalThis.BigInt <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.length data --c number 1
-globalThis.BigInt.name data --c string "BigInt"
-globalThis.BigInt.asUintN data w-c function
-globalThis.BigInt.asIntN data w-c function
-globalThis.BigInt.prototype data --- object
 globalThis.JSON <proto> object = globalThis.<proto>
 globalThis.JSON.isRawJSON data w-c function
-globalThis.JSON.parse data w-c function
-globalThis.JSON.rawJSON data w-c function
-globalThis.JSON.stringify data w-c function
+globalThis.JSON.parse data w-c function wrapped
+globalThis.JSON.rawJSON data w-c function wrapped
+globalThis.JSON.stringify data w-c function wrapped
 globalThis.JSON.[Symbol(Symbol.toStringTag)] data --c string "JSON"
 globalThis.RegExp <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.RegExp.length data --c number 2
 globalThis.RegExp.name data --c string "RegExp"
 globalThis.RegExp.prototype data --- object
-globalThis.RegExp.escape data w-c function
+globalThis.RegExp.escape data w-c function wrapped
 globalThis.RegExp.[Symbol(Symbol.species)] accessor -c get:function set:undefined
 globalThis.Map <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Map.length data --c number 0
@@ -363,9 +362,9 @@ globalThis.Promise.[Symbol(Symbol.species)] accessor -c get:function set:undefin
 %GeneratorFunction.prototype%.<proto>.caller accessor -c get:function = %ThrowTypeError% set:function = %ThrowTypeError%
 %GeneratorFunction.prototype%.<proto>.arguments accessor -c get:function = %ThrowTypeError% set:function = %ThrowTypeError%
 %GeneratorFunction.prototype%.<proto>.call data w-c function
-%GeneratorFunction.prototype%.<proto>.apply data w-c function
-%GeneratorFunction.prototype%.<proto>.bind data w-c function
-%GeneratorFunction.prototype%.<proto>.toString data w-c function
+%GeneratorFunction.prototype%.<proto>.apply data w-c function wrapped
+%GeneratorFunction.prototype%.<proto>.bind data w-c function wrapped
+%GeneratorFunction.prototype%.<proto>.toString data w-c function wrapped
 %GeneratorFunction.prototype%.<proto>.fileName accessor -c get:function set:undefined
 %GeneratorFunction.prototype%.<proto>.lineNumber accessor -c get:function set:undefined
 %GeneratorFunction.prototype%.<proto>.columnNumber accessor -c get:function set:undefined
@@ -415,6 +414,15 @@ globalThis.Promise.[Symbol(Symbol.species)] accessor -c get:function set:undefin
 %StringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
 %StringIteratorPrototype%.next.length data --c number 0
 %StringIteratorPrototype%.next.name data --c string "next"
+%BigInt.prototype%.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.toString.length data --c number 0
+%BigInt.prototype%.toString.name data --c string "toString"
+%BigInt.prototype%.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.valueOf.length data --c number 0
+%BigInt.prototype%.valueOf.name data --c string "valueOf"
+%BigInt.prototype%.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.toLocaleString.length data --c number 0
+%BigInt.prototype%.toLocaleString.name data --c string "toLocaleString"
 %RegExpStringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
 %RegExpStringIteratorPrototype%.next.length data --c number 0
 %RegExpStringIteratorPrototype%.next.name data --c string "next"
@@ -543,7 +551,7 @@ globalThis.Object.hasOwn <proto> function = %GeneratorFunction.prototype%.<proto
 globalThis.Object.hasOwn.length data --c number 2
 globalThis.Object.hasOwn.name data --c string "hasOwn"
 globalThis.Error.prototype <proto> object = globalThis.<proto>
-globalThis.Error.prototype.toString data w-c function
+globalThis.Error.prototype.toString data w-c function wrapped
 globalThis.Error.prototype.name data w-c string "Error"
 globalThis.Error.prototype.message data w-c string ""
 globalThis.Error.prototype.stack accessor -c get:function set:function
@@ -609,8 +617,8 @@ globalThis.Array.of.name data --c string "of"
 globalThis.Array.prototype <proto> object = globalThis.<proto>
 globalThis.Array.prototype.length data w-- number 0
 globalThis.Array.prototype.at data w-c function
-globalThis.Array.prototype.with data w-c function
-globalThis.Array.prototype.concat data w-c function
+globalThis.Array.prototype.with data w-c function wrapped
+globalThis.Array.prototype.concat data w-c function wrapped
 globalThis.Array.prototype.every data w-c function
 globalThis.Array.prototype.some data w-c function
 globalThis.Array.prototype.forEach data w-c function
@@ -618,31 +626,31 @@ globalThis.Array.prototype.map data w-c function
 globalThis.Array.prototype.filter data w-c function
 globalThis.Array.prototype.reduce data w-c function
 globalThis.Array.prototype.reduceRight data w-c function
-globalThis.Array.prototype.fill data w-c function
+globalThis.Array.prototype.fill data w-c function wrapped
 globalThis.Array.prototype.find data w-c function
 globalThis.Array.prototype.findIndex data w-c function
 globalThis.Array.prototype.findLast data w-c function
 globalThis.Array.prototype.findLastIndex data w-c function
-globalThis.Array.prototype.indexOf data w-c function
-globalThis.Array.prototype.lastIndexOf data w-c function
-globalThis.Array.prototype.includes data w-c function
-globalThis.Array.prototype.join data w-c function
+globalThis.Array.prototype.indexOf data w-c function wrapped
+globalThis.Array.prototype.lastIndexOf data w-c function wrapped
+globalThis.Array.prototype.includes data w-c function wrapped
+globalThis.Array.prototype.join data w-c function wrapped
 globalThis.Array.prototype.toString data w-c function
 globalThis.Array.prototype.toLocaleString data w-c function
 globalThis.Array.prototype.pop data w-c function
 globalThis.Array.prototype.push data w-c function
-globalThis.Array.prototype.shift data w-c function
-globalThis.Array.prototype.unshift data w-c function
-globalThis.Array.prototype.reverse data w-c function
-globalThis.Array.prototype.toReversed data w-c function
-globalThis.Array.prototype.sort data w-c function
-globalThis.Array.prototype.toSorted data w-c function
-globalThis.Array.prototype.slice data w-c function
-globalThis.Array.prototype.splice data w-c function
-globalThis.Array.prototype.toSpliced data w-c function
-globalThis.Array.prototype.copyWithin data w-c function
-globalThis.Array.prototype.flatMap data w-c function
-globalThis.Array.prototype.flat data w-c function
+globalThis.Array.prototype.shift data w-c function wrapped
+globalThis.Array.prototype.unshift data w-c function wrapped
+globalThis.Array.prototype.reverse data w-c function wrapped
+globalThis.Array.prototype.toReversed data w-c function wrapped
+globalThis.Array.prototype.sort data w-c function wrapped
+globalThis.Array.prototype.toSorted data w-c function wrapped
+globalThis.Array.prototype.slice data w-c function wrapped
+globalThis.Array.prototype.splice data w-c function wrapped
+globalThis.Array.prototype.toSpliced data w-c function wrapped
+globalThis.Array.prototype.copyWithin data w-c function wrapped
+globalThis.Array.prototype.flatMap data w-c function wrapped
+globalThis.Array.prototype.flat data w-c function wrapped
 globalThis.Array.prototype.values data w-c function = %SloppyArguments%.[Symbol(Symbol.iterator)]
 globalThis.Array.prototype.keys data w-c function
 globalThis.Array.prototype.entries data w-c function
@@ -693,53 +701,53 @@ globalThis.String.prototype.length data --c number 0
 globalThis.String.prototype.at data w-c function
 globalThis.String.prototype.charCodeAt data w-c function
 globalThis.String.prototype.charAt data w-c function
-globalThis.String.prototype.concat data w-c function
+globalThis.String.prototype.concat data w-c function wrapped
 globalThis.String.prototype.codePointAt data w-c function
-globalThis.String.prototype.isWellFormed data w-c function
-globalThis.String.prototype.toWellFormed data w-c function
-globalThis.String.prototype.indexOf data w-c function
-globalThis.String.prototype.lastIndexOf data w-c function
-globalThis.String.prototype.includes data w-c function
-globalThis.String.prototype.endsWith data w-c function
-globalThis.String.prototype.startsWith data w-c function
-globalThis.String.prototype.match data w-c function
-globalThis.String.prototype.matchAll data w-c function
-globalThis.String.prototype.search data w-c function
-globalThis.String.prototype.split data w-c function
-globalThis.String.prototype.substring data w-c function
-globalThis.String.prototype.substr data w-c function
-globalThis.String.prototype.slice data w-c function
-globalThis.String.prototype.repeat data w-c function
-globalThis.String.prototype.replace data w-c function
-globalThis.String.prototype.replaceAll data w-c function
-globalThis.String.prototype.padEnd data w-c function
-globalThis.String.prototype.padStart data w-c function
-globalThis.String.prototype.trim data w-c function
-globalThis.String.prototype.trimEnd data w-c function
-globalThis.String.prototype.trimRight data w-c function = globalThis.String.prototype.trimEnd
-globalThis.String.prototype.trimStart data w-c function
-globalThis.String.prototype.trimLeft data w-c function = globalThis.String.prototype.trimStart
+globalThis.String.prototype.isWellFormed data w-c function wrapped
+globalThis.String.prototype.toWellFormed data w-c function wrapped
+globalThis.String.prototype.indexOf data w-c function wrapped
+globalThis.String.prototype.lastIndexOf data w-c function wrapped
+globalThis.String.prototype.includes data w-c function wrapped
+globalThis.String.prototype.endsWith data w-c function wrapped
+globalThis.String.prototype.startsWith data w-c function wrapped
+globalThis.String.prototype.match data w-c function wrapped
+globalThis.String.prototype.matchAll data w-c function wrapped
+globalThis.String.prototype.search data w-c function wrapped
+globalThis.String.prototype.split data w-c function wrapped
+globalThis.String.prototype.substring data w-c function wrapped
+globalThis.String.prototype.substr data w-c function wrapped
+globalThis.String.prototype.slice data w-c function wrapped
+globalThis.String.prototype.repeat data w-c function wrapped
+globalThis.String.prototype.replace data w-c function wrapped
+globalThis.String.prototype.replaceAll data w-c function wrapped
+globalThis.String.prototype.padEnd data w-c function wrapped
+globalThis.String.prototype.padStart data w-c function wrapped
+globalThis.String.prototype.trim data w-c function wrapped
+globalThis.String.prototype.trimEnd data w-c function wrapped
+globalThis.String.prototype.trimRight data w-c function wrapped = globalThis.String.prototype.trimEnd
+globalThis.String.prototype.trimStart data w-c function wrapped
+globalThis.String.prototype.trimLeft data w-c function wrapped = globalThis.String.prototype.trimStart
 globalThis.String.prototype.toString data w-c function
 globalThis.String.prototype.valueOf data w-c function
 globalThis.String.prototype.localeCompare data w-c function
-globalThis.String.prototype.normalize data w-c function
-globalThis.String.prototype.toLowerCase data w-c function
-globalThis.String.prototype.toUpperCase data w-c function
+globalThis.String.prototype.normalize data w-c function wrapped
+globalThis.String.prototype.toLowerCase data w-c function wrapped
+globalThis.String.prototype.toUpperCase data w-c function wrapped
 globalThis.String.prototype.toLocaleLowerCase data w-c function
 globalThis.String.prototype.toLocaleUpperCase data w-c function
-globalThis.String.prototype.anchor data w-c function
-globalThis.String.prototype.big data w-c function
-globalThis.String.prototype.blink data w-c function
-globalThis.String.prototype.bold data w-c function
-globalThis.String.prototype.fixed data w-c function
-globalThis.String.prototype.fontcolor data w-c function
-globalThis.String.prototype.fontsize data w-c function
-globalThis.String.prototype.italics data w-c function
-globalThis.String.prototype.link data w-c function
-globalThis.String.prototype.small data w-c function
-globalThis.String.prototype.strike data w-c function
-globalThis.String.prototype.sub data w-c function
-globalThis.String.prototype.sup data w-c function
+globalThis.String.prototype.anchor data w-c function wrapped
+globalThis.String.prototype.big data w-c function wrapped
+globalThis.String.prototype.blink data w-c function wrapped
+globalThis.String.prototype.bold data w-c function wrapped
+globalThis.String.prototype.fixed data w-c function wrapped
+globalThis.String.prototype.fontcolor data w-c function wrapped
+globalThis.String.prototype.fontsize data w-c function wrapped
+globalThis.String.prototype.italics data w-c function wrapped
+globalThis.String.prototype.link data w-c function wrapped
+globalThis.String.prototype.small data w-c function wrapped
+globalThis.String.prototype.strike data w-c function wrapped
+globalThis.String.prototype.sub data w-c function wrapped
+globalThis.String.prototype.sup data w-c function wrapped
 globalThis.String.prototype.constructor data w-c function = globalThis.String
 globalThis.String.prototype.[Symbol(Symbol.iterator)] data w-c function
 globalThis.Math.min <proto> function = %GeneratorFunction.prototype%.<proto>
@@ -896,24 +904,12 @@ globalThis.Symbol.keyFor <proto> function = %GeneratorFunction.prototype%.<proto
 globalThis.Symbol.keyFor.length data --c number 1
 globalThis.Symbol.keyFor.name data --c string "keyFor"
 globalThis.Symbol.prototype <proto> object = globalThis.<proto>
-globalThis.Symbol.prototype.toString data w-c function
+globalThis.Symbol.prototype.toString data w-c function wrapped
 globalThis.Symbol.prototype.valueOf data w-c function
 globalThis.Symbol.prototype.description accessor -c get:function set:undefined
 globalThis.Symbol.prototype.constructor data w-c function = globalThis.Symbol
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] data --c function
 globalThis.Symbol.prototype.[Symbol(Symbol.toStringTag)] data --c string "Symbol"
-globalThis.BigInt.asUintN <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.asUintN.length data --c number 2
-globalThis.BigInt.asUintN.name data --c string "asUintN"
-globalThis.BigInt.asIntN <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.asIntN.length data --c number 2
-globalThis.BigInt.asIntN.name data --c string "asIntN"
-globalThis.BigInt.prototype <proto> object = globalThis.<proto>
-globalThis.BigInt.prototype.toString data w-c function
-globalThis.BigInt.prototype.valueOf data w-c function
-globalThis.BigInt.prototype.constructor data w-c function = globalThis.BigInt
-globalThis.BigInt.prototype.toLocaleString data w-c function
-globalThis.BigInt.prototype.[Symbol(Symbol.toStringTag)] data --c string "BigInt"
 globalThis.JSON.isRawJSON <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.JSON.isRawJSON.length data --c number 1
 globalThis.JSON.isRawJSON.name data --c string "isRawJSON"
@@ -928,7 +924,7 @@ globalThis.JSON.stringify.length data --c number 3
 globalThis.JSON.stringify.name data --c string "stringify"
 globalThis.RegExp.prototype <proto> object = globalThis.<proto>
 globalThis.RegExp.prototype.flags accessor -c get:function set:undefined
-globalThis.RegExp.prototype.source accessor -c get:function set:undefined
+globalThis.RegExp.prototype.source accessor -c get:function wrapped set:undefined
 globalThis.RegExp.prototype.global accessor -c get:function set:undefined
 globalThis.RegExp.prototype.ignoreCase accessor -c get:function set:undefined
 globalThis.RegExp.prototype.multiline accessor -c get:function set:undefined
@@ -938,15 +934,15 @@ globalThis.RegExp.prototype.unicodeSets accessor -c get:function set:undefined
 globalThis.RegExp.prototype.sticky accessor -c get:function set:undefined
 globalThis.RegExp.prototype.hasIndices accessor -c get:function set:undefined
 globalThis.RegExp.prototype.exec data w-c function
-globalThis.RegExp.prototype.compile data w-c function
+globalThis.RegExp.prototype.compile data w-c function wrapped
 globalThis.RegExp.prototype.test data w-c function
-globalThis.RegExp.prototype.toString data w-c function
-globalThis.RegExp.prototype.constructor data w-c function = globalThis.RegExp
-globalThis.RegExp.prototype.[Symbol(Symbol.replace)] data w-c function
+globalThis.RegExp.prototype.toString data w-c function wrapped
+globalThis.RegExp.prototype.constructor data w-c function wrapped = globalThis.RegExp
+globalThis.RegExp.prototype.[Symbol(Symbol.replace)] data w-c function wrapped
 globalThis.RegExp.prototype.[Symbol(Symbol.match)] data w-c function
-globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.matchAll)] data w-c function wrapped
 globalThis.RegExp.prototype.[Symbol(Symbol.search)] data w-c function
-globalThis.RegExp.prototype.[Symbol(Symbol.split)] data w-c function
+globalThis.RegExp.prototype.[Symbol(Symbol.split)] data w-c function wrapped
 globalThis.RegExp.escape <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.RegExp.escape.length data --c number 1
 globalThis.RegExp.escape.name data --c string "escape"
@@ -986,9 +982,9 @@ globalThis.Set.prototype.isDisjointFrom data w-c function
 globalThis.Set.prototype.isSubsetOf data w-c function
 globalThis.Set.prototype.isSupersetOf data w-c function
 globalThis.Set.prototype.intersection data w-c function
-globalThis.Set.prototype.difference data w-c function
-globalThis.Set.prototype.symmetricDifference data w-c function
-globalThis.Set.prototype.union data w-c function
+globalThis.Set.prototype.difference data w-c function wrapped
+globalThis.Set.prototype.symmetricDifference data w-c function wrapped
+globalThis.Set.prototype.union data w-c function wrapped
 globalThis.Set.prototype.values data w-c function
 globalThis.Set.prototype.keys data w-c function = globalThis.Set.prototype.values
 globalThis.Set.prototype.entries data w-c function
@@ -1465,15 +1461,6 @@ globalThis.Symbol.prototype.description.<get>.name data --c string "get descript
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].length data --c number 1
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].name data --c string "[Symbol.toPrimitive]"
-globalThis.BigInt.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.toString.length data --c number 0
-globalThis.BigInt.prototype.toString.name data --c string "toString"
-globalThis.BigInt.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.valueOf.length data --c number 0
-globalThis.BigInt.prototype.valueOf.name data --c string "valueOf"
-globalThis.BigInt.prototype.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.toLocaleString.length data --c number 0
-globalThis.BigInt.prototype.toLocaleString.name data --c string "toLocaleString"
 globalThis.RegExp.prototype.flags.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.RegExp.prototype.flags.<get>.length data --c number 0
 globalThis.RegExp.prototype.flags.<get>.name data --c string "get flags"

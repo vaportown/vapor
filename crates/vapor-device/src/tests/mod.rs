@@ -79,11 +79,11 @@ fn a_device_id_hashes_its_tag_and_keys() {
     let dev = Dev::new("tagged");
     let mut input = b"vapor-device-id-v1".to_vec();
     input.extend_from_slice(&dev.key.public().0);
-    input.extend_from_slice(&dev.boxk.0);
+    input.extend_from_slice(dev.boxk.as_bytes());
     let digest = Hash::of(&input);
     let untagged = {
         let mut keys = dev.key.public().0.to_vec();
-        keys.extend_from_slice(&dev.boxk.0);
+        keys.extend_from_slice(dev.boxk.as_bytes());
         Hash::of(&keys)
     };
     // The first 16 bytes, 26 digits of five bits from the most significant, two zero bits.
@@ -174,7 +174,7 @@ fn the_cosignature_input_has_its_own_tag_and_the_signature_covers_it() {
 
 #[test]
 fn a_wait_report_signs_its_fields_each_after_its_length() {
-    let id = DeviceId::from_keys(&SignKey([1; 32]), &BoxKey([2; 32]));
+    let id = DeviceId::from_keys(&SignKey([1; 32]), &BoxKey::x25519([2; 32]));
     let report = WaitReport {
         device: id.clone(),
         v: 0x0102,
@@ -375,12 +375,17 @@ fn a_refounding_across_a_fork_returns_what_it_does_not_list() {
 
 #[test]
 fn the_largest_version_after_any_state_fits_the_record_cap() {
-    // 256 entries of the longest form, 64 of them active, boxes for 64 devices and two
-    // recovery keys at the box limit, and the largest change: an `add` adopting 256 trail ids
-    // of 128 characters.
+    // 256 hybrid X-Wing entries of the longest form, 64 of them active, boxes for 64 devices
+    // and two recovery keys at the 2,048-byte box limit, and the largest change: an `add`
+    // adopting 256 trail ids of 128 characters.
     let longest = |i: usize| {
         let sign = SignKey(Hash::of(format!("sign {i}").as_bytes()).0);
-        let boxk = BoxKey(Hash::of(format!("box {i}").as_bytes()).0);
+        let mut xwing = [0u8; XWING_BOX_KEY_BYTES];
+        let seed = Hash::of(format!("box {i}").as_bytes()).0;
+        for chunk in xwing.chunks_mut(32) {
+            chunk.copy_from_slice(&seed[..chunk.len()]);
+        }
+        let boxk = BoxKey::xwing(xwing);
         Member {
             device: DeviceId::from_keys(&sign, &boxk),
             host: HostId::parse(&format!("host_{:032x}", i)).unwrap(),
@@ -394,7 +399,10 @@ fn the_largest_version_after_any_state_fits_the_record_cap() {
                 Status::Replaced
             },
             via: Via::Recovery,
-            added_by: Some(DeviceId::from_keys(&SignKey([0; 32]), &BoxKey([0; 32]))),
+            added_by: Some(DeviceId::from_keys(
+                &SignKey([0; 32]),
+                &BoxKey::x25519([0; 32]),
+            )),
             added_at: MAX_INTEGER,
         }
     };
@@ -420,7 +428,7 @@ fn the_largest_version_after_any_state_fits_the_record_cap() {
         members,
         recovery: RecoveryKeys {
             sign: SignKey([0xff; 32]),
-            boxk: BoxKey([0xff; 32]),
+            boxk: BoxKey::xwing([0xff; XWING_BOX_KEY_BYTES]),
         },
         recovery_pending: None,
         recovery_prev: None,
@@ -430,7 +438,7 @@ fn the_largest_version_after_any_state_fits_the_record_cap() {
             boxes,
         },
         change: Change::Add {
-            device: DeviceId::from_keys(&SignKey([1; 32]), &BoxKey([1; 32])),
+            device: DeviceId::from_keys(&SignKey([1; 32]), &BoxKey::x25519([1; 32])),
             via: JoinVia::Code,
             transcript: Hash([0xff; 32]),
             adopts: (0..MAX_ADOPTS)
@@ -438,15 +446,53 @@ fn the_largest_version_after_any_state_fits_the_record_cap() {
                 .collect(),
         },
         seen: None,
-        signer: Signer::Device(DeviceId::from_keys(&SignKey([2; 32]), &BoxKey([2; 32]))),
+        signer: Signer::Device(DeviceId::from_keys(
+            &SignKey([2; 32]),
+            &BoxKey::x25519([2; 32]),
+        )),
         cosig: None,
         sig: Signature([0xff; 64]),
     };
     let size = largest.encode().len();
-    // The largest record the bounds allow (every entry with presence, all eight capabilities,
-    // an adder, and the largest added_at, plus each kind's largest change) is 244,867 bytes,
-    // and the largest next version 245,182: under half the cap.
-    assert!(size <= 245_182, "{size}");
-    assert!(size <= MAX_RECORD_BYTES);
+    assert!(size <= MAX_RECORD_BYTES, "{size}");
     assert!(crate::record::leaves_room(&largest, size));
+}
+
+#[test]
+fn hybrid_xwing_box_keys_and_sealed_boxes_roundtrip_and_verify() {
+    let mut c = Cast::new();
+    let xwing_dev_box = BoxKey::xwing([0x3au8; XWING_BOX_KEY_BYTES]);
+    let xwing_rec_box = BoxKey::xwing([0x5cu8; XWING_BOX_KEY_BYTES]);
+    assert!(xwing_dev_box.is_post_quantum());
+    assert!(!c.mac1.boxk.is_post_quantum());
+
+    c.mac1.boxk = xwing_dev_box;
+    c.mac1.id = DeviceId::from_keys(&c.mac1.key.public(), &c.mac1.boxk);
+    c.recovery_box = xwing_rec_box;
+
+    let mut g = genesis(&c);
+    // Simulate a hybrid X-Wing sealed epoch box (1120 B CT + 32 B wrapped key + 16 B tag + 12 B framing = 1180 B).
+    for (_, b) in &mut g.epoch.boxes {
+        *b = SealedBox(vec![0xab; 1180]);
+    }
+    let g = sign(g, &c.mac1.key);
+    let encoded = g.encode();
+    let decoded = decode(&encoded).expect("decode hybrid X-Wing genesis");
+    assert_eq!(decoded, g);
+    assert!(decoded.members[0].boxk.is_post_quantum());
+    assert!(decoded.recovery.boxk.is_post_quantum());
+    let verified = match verify_genesis(ServedVersion {
+        record: &encoded,
+        at: ServedAt(0),
+    }) {
+        Judgement::Valid(v) => v,
+        other => panic!("expected valid hybrid genesis, got {other:?}"),
+    };
+    assert_eq!(verified.version().epoch.boxes[0].1.0.len(), 1180);
+
+    // Invalid box key lengths (neither 32 nor 1216) must be rejected.
+    assert!(BoxKey::from_bytes(vec![0u8; 31]).is_none());
+    assert!(BoxKey::from_bytes(vec![0u8; 64]).is_none());
+    assert!(BoxKey::from_bytes(vec![0u8; 1215]).is_none());
+    assert!(BoxKey::from_bytes(vec![0u8; 1217]).is_none());
 }

@@ -436,6 +436,67 @@ mod tests {
         }
     }
 
+    /// The registry fixture: every family with its types, the open families, the
+    /// reserved prefixes, and the v1 aliases, keys sorted, lists in registry order.
+    fn registry_fixture() -> serde_json::Value {
+        fn sorted(value: serde_json::Value) -> serde_json::Value {
+            use serde_json::Value;
+            match value {
+                Value::Object(map) => {
+                    let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                    Value::Object(pairs.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+                }
+                Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
+                other => other,
+            }
+        }
+        let aliases: Vec<_> = V1_ALIASES
+            .iter()
+            .map(|(alias, types)| serde_json::json!({ "alias": alias, "types": types }))
+            .collect();
+        sorted(serde_json::json!({
+            "registry": 1,
+            "families": FAMILIES,
+            "open_families": OPEN_FAMILIES,
+            "reserved_prefixes": RESERVED_PREFIXES,
+            "v1_aliases": aliases,
+        }))
+    }
+
+    /// `tests/fixtures/registry-1.json` is the registry, rendered. When they differ,
+    /// the generated file is written under the system's temporary folder and named.
+    #[test]
+    fn the_registry_fixture_is_generated_from_the_code() {
+        const FIXTURE: &str = include_str!("../tests/fixtures/registry-1.json");
+        let mut rendered = serde_json::to_string_pretty(&registry_fixture()).unwrap();
+        rendered.push('\n');
+        if rendered != FIXTURE {
+            let dir = std::env::temp_dir().join("vapor-events-fixtures");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("registry-1.json");
+            std::fs::write(&path, &rendered).unwrap();
+            panic!(
+                "tests/fixtures/registry-1.json differs from the registry; the generated file is at {} (copy it over the fixture if the change is meant)",
+                path.display()
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(parsed, registry_fixture());
+        let names: Vec<&str> = parsed["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|f| f["types"].as_array().unwrap())
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for name in &names {
+            assert!(lookup(name).is_some(), "{name}");
+        }
+        let registered: usize = FAMILIES.iter().map(|f| f.types.len()).sum();
+        assert_eq!(names.len(), registered);
+    }
+
     #[test]
     fn an_open_family_takes_any_well_formed_name_under_its_prefix() {
         assert_eq!(class_of("user.deploy-done"), Some(Class::Fact));

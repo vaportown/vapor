@@ -54,6 +54,14 @@ pub const TIMER_HANDOVER: &str = "kernel.end.handover";
 /// Prefix of a lost child's hand-over timer, `kernel.lost/<name>/g<generation>`.
 pub const TIMER_LOST: &str = "kernel.lost/";
 
+/// Whether a kernel timer's key names child `name` (today, its lost hand-over).
+#[must_use]
+pub fn timer_about(key: &str, name: &ChildName) -> bool {
+    key.strip_prefix(TIMER_LOST)
+        .and_then(|rest| rest.rsplit_once("/g"))
+        .is_some_and(|(n, _)| n == name.as_str())
+}
+
 /// A child as a step sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildView {
@@ -535,6 +543,7 @@ fn restart(b: &mut Builtin, tables: &Tables, before: ChildRow, now: Now, config:
             window_secs: row.window_secs,
             harness: row.harness.clone(),
             cwd: row.cwd.clone(),
+            template: row.template.clone(),
         },
         prompt: row.prompt.clone(),
         continues: Some(row.child.clone()),
@@ -835,11 +844,13 @@ pub fn commit(
     let Some(record) = tables.missions.get(&mission) else {
         return Committed::Stale;
     };
+    let conditional = config.on(Rule::ConditionalCommit);
+    // A move may have carried the entry to another mission since the step began.
     let entry_unchanged = tables.mailbox.get(&prepared.entry_seq).is_some_and(|e| {
         e.state == EntryState::Pending
+            && (e.mission == mission || !conditional)
             && (e.count == prepared.entry_count || !config.on(Rule::EntryCountChecked))
     });
-    let conditional = config.on(Rule::ConditionalCommit);
     let revision_moved = config.on(Rule::RevisionChecked) && record.revision != prepared.revision;
     if !entry_unchanged || (conditional && revision_moved) {
         return Committed::Stale;
@@ -1401,7 +1412,9 @@ fn plan_one(
             .is_some_and(|r| r.status.live())
     };
     let mut refusal = None;
-    if !permitted(tables, mission, &proposed.origin, &intent, ctx.now.calendar) {
+    if let Err(reason) = crate::vocabulary::admit_effect(&proposed.origin, command, config) {
+        refusal = Some(reason);
+    } else if !permitted(tables, mission, &proposed.origin, &intent, ctx.now.calendar) {
         refusal = Some(Reason::Grant);
     } else if command.start_bearing() && ends_ephemeral && proposed.origin != Origin::Kernel {
         refusal = Some(Reason::EphemeralDone);
@@ -1501,6 +1514,7 @@ fn plan_one(
                 prompt: prompt.clone(),
                 harness: child.harness.clone(),
                 cwd: child.cwd.clone(),
+                template: child.template.clone(),
             });
             tables.put_child(ChildRow {
                 child: session.clone(),
@@ -1677,6 +1691,7 @@ fn carry_out_local(
                 prompt: crate::effects::PromptRef::FromMission,
                 harness: None,
                 cwd: None,
+                template: None,
             });
             Ok(json!({ "mission": id.address() }))
         }

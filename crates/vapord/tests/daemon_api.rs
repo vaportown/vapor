@@ -8,6 +8,7 @@ mod support;
 
 mod event_log;
 mod landings;
+mod long_run;
 mod notifications;
 mod reports;
 mod triggers;
@@ -49,7 +50,7 @@ static NATIVE_FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 /// The tests that need the daemon beside its sandbox helper, as installed. They
 /// run together in one copy of this binary in that layout, which the first of them
 /// to run here starts; the other waits for its result. The copy fails unless each
-/// of them ran in it and passed.
+/// of them ran in it and passed. Both are ignored, so they run after the timed run.
 #[cfg(unix)]
 const INSTALLED: [&str; 2] = [
     "dispatch_persists_model_title_and_content_addressed_icon",
@@ -855,8 +856,10 @@ esac
 "#,
         0o700,
     );
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
+    // A test left out of the timed run is ignored, so the child names ignored tests too;
+    // the count below proves the test ran there rather than being filtered out.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env_clear()
         .env("HOME", home.path())
         .env("TMPDIR", &temp_root)
@@ -864,11 +867,13 @@ esac
         .env("VAPOR_CLAUDE_BIN", claude)
         .env("VAPOR_CODEX_BIN", home.path().join("unavailable-codex"))
         .env(FIXTURE, home.path())
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        status.success(),
-        "{test} failed in the isolated account fixture"
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{test} failed in the isolated account fixture\n{stdout}"
     );
     None
 }
@@ -913,6 +918,7 @@ fn account_fixture_rejects_an_external_home_before_writing() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn claim_reset_dispatches_to_claude_capability_plugin() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -1225,6 +1231,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
 #[derive(Default)]
 struct MockRexState {
+    reject_new_session: bool,
     inspect_launch: Option<vapor_store::VaporStore>,
     sessions: Vec<RexSessionInfo>,
     next_id: usize,
@@ -1566,6 +1573,9 @@ impl RexClient for MockRexClient {
         _provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
         let mut st = self.inner.lock().unwrap();
+        if st.reject_new_session {
+            return Err("Rex rejected the new session".into());
+        }
         if let Some(db) = &st.inspect_launch {
             let tasks = db.list_tasks().map_err(|error| error.to_string())?;
             if !tasks
@@ -2825,6 +2835,7 @@ fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> Plugin
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -2883,6 +2894,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -2931,6 +2943,7 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3517,6 +3530,7 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs in a copy of this binary laid out as installed (see long_run)"]
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
     if ran_in_installed_copy().await {
         return;
@@ -3599,6 +3613,7 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
 async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("rename", &mock);
@@ -3748,6 +3763,7 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3890,6 +3906,7 @@ esac"#,
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -4059,6 +4076,7 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -4612,6 +4630,76 @@ async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() 
     .await;
     assert_eq!(status, 404);
     assert!(body.contains("every Claude harness"), "{body}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn concurrent_resumes_of_a_default_profile_conversation_open_once() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("resume-concurrent-default", &mock);
+    let home = dir.join("home");
+    let project = home.join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let id = "0f8e6c1a-1111-4222-8333-444455556666";
+    claude_transcript(&home.join(".claude"), cwd, id, 100);
+    let mut account = make_account("claude:local", ProviderKind::Claude);
+    account.config_dir = Some(dir.join("local-claude").to_string_lossy().into_owned());
+    state.upsert_account(account).await.unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{id}/resume");
+    let (first, second) = tokio::join!(
+        http_request(addr, "POST", &path, None),
+        http_request(addr, "POST", &path, None),
+    );
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(second.0, 200, "{}", second.1);
+    let task_id = |body: &str| {
+        serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
+            .unwrap()
+            .task
+            .id
+    };
+    assert_eq!(task_id(&first.1), task_id(&second.1));
+    assert_eq!(
+        state
+            .list_tasks()
+            .iter()
+            .filter(|task| task.id.starts_with("resume-"))
+            .count(),
+        1
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn rejected_native_resume_withdraws_the_staged_copy_and_allows_a_retry() {
+    let mock = Arc::new(MockRexClient::new());
+    mock.inner.lock().unwrap().reject_new_session = true;
+    let (state, dir) = state_with_project("resume-rejected-default", &mock);
+    let home = dir.join("home");
+    let project = home.join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let id = "0f8e6c1a-1111-4222-8333-444455556666";
+    claude_transcript(&home.join(".claude"), cwd, id, 100);
+    let enrolled = dir.join("local-claude");
+    let mut account = make_account("claude:local", ProviderKind::Claude);
+    account.config_dir = Some(enrolled.to_string_lossy().into_owned());
+    state.upsert_account(account).await.unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{id}/resume");
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 502, "{body}");
+    let placed = vapor_providers::claude::conversation_path(&enrolled, cwd, id);
+    assert!(!placed.exists());
+    mock.inner.lock().unwrap().reject_new_session = false;
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        placed.is_file(),
+        "the accepted launch retains its staged copy"
+    );
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }

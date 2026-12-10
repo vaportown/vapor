@@ -42,7 +42,7 @@ impl Key {
 }
 
 pub(crate) fn box_key(label: &str) -> BoxKey {
-    BoxKey(Hash::of(format!("vapor-device test box key {label}").as_bytes()).0)
+    BoxKey::x25519(Hash::of(format!("vapor-device test box key {label}").as_bytes()).0)
 }
 
 pub(crate) struct Dev {
@@ -82,7 +82,7 @@ impl Dev {
             device: self.id.clone(),
             host: self.host.clone(),
             sign: self.key.public(),
-            boxk: self.boxk,
+            boxk: self.boxk.clone(),
             presence: None,
             caps,
             status: Status::Active,
@@ -129,14 +129,14 @@ impl Cast {
     pub(crate) fn recovery_keys(&self) -> RecoveryKeys {
         RecoveryKeys {
             sign: self.recovery.public(),
-            boxk: self.recovery_box,
+            boxk: self.recovery_box.clone(),
         }
     }
 
     pub(crate) fn recovery2_keys(&self) -> RecoveryKeys {
         RecoveryKeys {
             sign: self.recovery2.public(),
-            boxk: self.recovery2_box,
+            boxk: self.recovery2_box.clone(),
         }
     }
 }

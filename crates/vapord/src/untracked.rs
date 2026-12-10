@@ -13,7 +13,6 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude;
 
 /// Where and how to resume an untracked Claude conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Untracked {
     /// The Claude harness whose profile holds the newest copy, which the wrapper copies
     /// the conversation from when it leases another.
@@ -22,6 +21,21 @@ pub(crate) struct Untracked {
     pub(crate) cwd: String,
     /// When the newest copy was last written, in Unix seconds.
     pub(crate) modified_secs: u64,
+    pub(crate) adoption: Option<Adoption>,
+}
+
+/// An unenrolled profile's files long enough to start the wrapper. A rejected
+/// launch takes back only files that still match what Vapor staged.
+pub(crate) struct Adoption {
+    files: claude::StagedTreeCopy,
+    transcript: vapor_os::private_file::StagedTranscript,
+}
+
+impl Adoption {
+    pub(crate) fn keep(self) {
+        self.files.keep();
+        self.transcript.keep();
+    }
 }
 
 /// The profile Claude Code keeps a harness's conversations in. A harness without its own
@@ -74,14 +88,15 @@ pub(crate) fn locate(
     let Some(found) = claude::find_conversation_anywhere(&profiles, id) else {
         return Ok(None);
     };
-    let cwd = claude::recorded_cwd(&found.path)
-        .map_err(|e| format!("cannot read conversation {id}: {e}"))?
-        .ok_or_else(|| {
-            format!(
-                "conversation {id} does not record the folder it ran in, so it cannot be \
+    let (source, cwd) = found
+        .open_with_cwd()
+        .map_err(|e| format!("cannot read conversation {id}: {e}"))?;
+    let cwd = cwd.ok_or_else(|| {
+        format!(
+            "conversation {id} does not record the folder it ran in, so it cannot be \
                  resumed here; run `vapor claude --resume {id}` from its folder"
-            )
-        })?;
+        )
+    })?;
     if !Path::new(&cwd).is_dir() {
         return Err(format!(
             "conversation {id} last ran in {cwd}, which is not a folder on this machine"
@@ -103,17 +118,28 @@ pub(crate) fn locate(
         .iter()
         .find(|(_, dir)| same_dir(dir, &found.profile))
         .map(|(account, _)| account.id.clone());
-    let account = match owner {
-        Some(account) => account,
+    let (account, adoption) = match owner {
+        Some(account) => (account, None),
         None => {
-            let Some((first, target)) = harnesses.first() else {
+            let Some((first, target)) = harnesses
+                .iter()
+                .find(|(account, _)| account.readiness == vapor_proto::AccountReadiness::Ready)
+            else {
                 return Err(format!(
-                    "conversation {id} was found, but the pool has no Claude harness to \
+                    "conversation {id} was found, but the pool has no Claude harness available to \
                      resume it on"
                 ));
             };
-            claude::place_conversation(&found.profile, target, &cwd, id, now_secs)?;
-            first.id.clone()
+            let transcript = vapor_os::private_file::stage_transcript(
+                source,
+                target,
+                &["projects", &claude::slug_for_cwd(&cwd)],
+                &format!("{id}.jsonl"),
+                &format!("{id}.jsonl.before-resume-{now_secs}"),
+            )
+            .map_err(|err| format!("cannot stage conversation {id}: {err}"))?;
+            let files = claude::stage_conversation_files(&found.profile, target, &cwd, id, id)?;
+            (first.id.clone(), Some(Adoption { files, transcript }))
         }
     };
     Ok(Some(Untracked {
@@ -123,6 +149,7 @@ pub(crate) fn locate(
             .modified
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        adoption,
     }))
 }
 
@@ -198,20 +225,42 @@ mod tests {
             harness("claude:b", ProviderKind::Claude, Some(&b)),
         ];
         let found = locate(&home, &accounts, ID, 1).unwrap().unwrap();
-        assert_eq!(
-            found,
-            Untracked {
-                account: AccountId("claude:b".into()),
-                cwd: cwd.into(),
-                modified_secs: 200,
-            }
-        );
-        // No profile keeps another conversation.
-        assert_eq!(
-            locate(&home, &accounts, "0f8e6c1a-9999-4222-8333-444455556666", 1),
-            Ok(None)
+        assert_eq!(found.account, AccountId("claude:b".into()));
+        assert_eq!(found.cwd, cwd);
+        assert_eq!(found.modified_secs, 200);
+        assert!(found.adoption.is_none());
+        assert!(
+            locate(&home, &accounts, "0f8e6c1a-9999-4222-8333-444455556666", 1)
+                .unwrap()
+                .is_none()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adoption_refuses_a_link_at_the_destination_project_directory() {
+        let root = temp_dir("adopt-link");
+        let (home, target, outside) =
+            (root.join("home"), root.join("target"), root.join("outside"));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cwd = project.to_str().unwrap();
+        transcript(&home.join(".claude"), cwd, &records(cwd), 300);
+        let destination = claude::conversation_path(&target, cwd, ID);
+        let slug = destination.parent().unwrap();
+        fs::create_dir_all(slug.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, slug).unwrap();
+        let accounts = [harness(
+            "claude:target",
+            ProviderKind::Claude,
+            Some(&target),
+        )];
+
+        assert!(locate(&home, &accounts, ID, 7).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -221,8 +270,12 @@ mod tests {
         let project = root.join("project");
         fs::create_dir_all(&project).unwrap();
         let cwd = project.to_str().unwrap();
-        transcript(&home.join(".claude"), cwd, &records(cwd), 300);
-        transcript(&a, cwd, &records(cwd), 100);
+        let original = transcript(&home.join(".claude"), cwd, &records(cwd), 300);
+        let source_files = original.parent().unwrap().join(ID).join("subagents");
+        fs::create_dir_all(&source_files).unwrap();
+        fs::write(source_files.join("agent-a.jsonl"), "agent data").unwrap();
+        let older = format!("{}{{\"type\":\"older-copy\"}}\n", records(cwd));
+        transcript(&a, cwd, &older, 100);
         let accounts = [harness("claude:a", ProviderKind::Claude, Some(&a))];
         let found = locate(&home, &accounts, ID, 7).unwrap().unwrap();
         assert_eq!(found.account, AccountId("claude:a".into()));
@@ -236,13 +289,28 @@ mod tests {
                 .is_file()
         );
 
+        let copied = placed
+            .parent()
+            .unwrap()
+            .join(ID)
+            .join("subagents/agent-a.jsonl");
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "agent data");
+        drop(found);
+        assert!(
+            !copied.exists(),
+            "a rejected launch takes back its staged data"
+        );
+        assert_eq!(fs::read_to_string(&placed).unwrap(), older);
+
         // A harness that uses the default profile owns it: nothing is copied.
         let default_harness = [harness("claude:home", ProviderKind::Claude, None)];
         let found = locate(&home, &default_harness, ID, 8).unwrap().unwrap();
         assert_eq!(found.account, AccountId("claude:home".into()));
 
         // With no Claude harness, nowhere to resume it.
-        let err = locate(&home, &[], ID, 9).unwrap_err();
+        let err = locate(&home, &[], ID, 9)
+            .err()
+            .expect("locate should refuse this conversation");
         assert!(err.contains("no Claude harness"), "{err}");
         let _ = fs::remove_dir_all(root);
     }
@@ -256,18 +324,24 @@ mod tests {
         let gone = root.join("gone");
         let gone = gone.to_str().unwrap();
         let path = transcript(&a, gone, &records(gone), 100);
-        let err = locate(&home, &accounts, ID, 1).unwrap_err();
+        let err = locate(&home, &accounts, ID, 1)
+            .err()
+            .expect("locate should refuse this conversation");
         assert!(err.contains("not a folder on this machine"), "{err}");
 
         fs::write(&path, "{\"type\":\"summary\"}\n").unwrap();
-        let err = locate(&home, &accounts, ID, 1).unwrap_err();
+        let err = locate(&home, &accounts, ID, 1)
+            .err()
+            .expect("locate should refuse this conversation");
         assert!(err.contains("does not record the folder"), "{err}");
 
         // A transcript whose records name a folder other than the one it is kept under.
         let elsewhere = root.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         fs::write(&path, records(elsewhere.to_str().unwrap())).unwrap();
-        let err = locate(&home, &accounts, ID, 1).unwrap_err();
+        let err = locate(&home, &accounts, ID, 1)
+            .err()
+            .expect("locate should refuse this conversation");
         assert!(err.contains("kept apart"), "{err}");
         let _ = fs::remove_dir_all(root);
     }

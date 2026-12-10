@@ -17,8 +17,9 @@ const LOOP: &str = "function step(state) {\n  let h = 0;\n  for (let i = 0; i < 
 const SHORT_LOOP: &str = "function step(state) {\n  let h = 0;\n  for (let i = 0; i < 100000; i++) h = (h * 31 + i) | 0;\n  return { state: { ...state, h }, effects: [] };\n}";
 /// Objects into an array and a Map, then a sort and a serialization.
 const BUILD: &str = "function step(state) {\n  const items = [];\n  const byKey = new Map();\n  for (let i = 0; i < 2000; i++) {\n    const item = { id: 'k' + ((i * 7919) % 2000), n: i };\n    items.push(item);\n    byKey.set(item.id, item);\n  }\n  items.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n  return { state: { first: items[0].id, size: byKey.size }, effects: [] };\n}";
-/// Close to the scaled heap limit: 7 MiB of strings kept live.
-const NEAR_HEAP: &str = "function step(state) {\n  const keep = [];\n  for (let i = 0; i < 7; i++) keep.push('.'.repeat(1024).repeat(1024));\n  return { state: { n: keep.length }, effects: [] };\n}";
+/// Towards the scaled heap limit: four arrays of 65,536 items kept live, each built by
+/// spreading, which copies without a charge.
+const NEAR_HEAP: &str = "function step(state) {\n  const keep = [];\n  for (let i = 0; i < 4; i++) { let a = [0]; for (let j = 0; j < 16; j++) a = [...a, ...a]; keep.push(a); }\n  return { state: { n: keep.length }, effects: [] };\n}";
 
 fn request(source: &str) -> Request<'_> {
     Request {

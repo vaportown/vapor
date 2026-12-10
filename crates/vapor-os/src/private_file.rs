@@ -11,6 +11,115 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+mod copy_tree;
+
+/// The outcome of copying regular files without replacing anything.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TreeCopy {
+    pub copied: usize,
+    pub kept: usize,
+    pub skipped: usize,
+}
+
+/// A copy made for a launch that may be declined. Dropping it takes back only
+/// unchanged additions. Keep it after the destination accepts the conversation.
+#[derive(Default)]
+pub struct StagedTreeCopy {
+    report: TreeCopy,
+    #[cfg(unix)]
+    created: Vec<copy_tree::Created>,
+}
+
+impl StagedTreeCopy {
+    pub fn keep(mut self) -> TreeCopy {
+        #[cfg(unix)]
+        self.created.clear();
+        self.report
+    }
+}
+
+impl Drop for StagedTreeCopy {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for entry in self.created.drain(..).rev() {
+            entry.take_back();
+        }
+    }
+}
+
+/// Copies named subtrees between profiles. The roots can be aliases supplied by the
+/// operator. Everything beneath them is opened relative to directory descriptors, so a
+/// symlink or a replaced path cannot redirect reads or writes.
+pub fn copy_subtrees(
+    source: &Path,
+    destination: &Path,
+    source_parts: &[&str],
+    destination_parts: &[&str],
+    folders: &[&str],
+    depth: usize,
+) -> io::Result<StagedTreeCopy> {
+    #[cfg(unix)]
+    {
+        copy_tree::copy_subtrees(
+            source,
+            destination,
+            source_parts,
+            destination_parts,
+            folders,
+            depth,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            source,
+            destination,
+            source_parts,
+            destination_parts,
+            folders,
+            depth,
+        );
+        Err(crate::unsupported("copying private subtrees"))
+    }
+}
+
+/// A newly staged transcript. Keep it after the destination opens, or drop it
+/// to withdraw the unchanged snapshot and restore the destination's older copy.
+pub struct StagedTranscript {
+    #[cfg(unix)]
+    replacement: Option<copy_tree::Replacement>,
+}
+
+impl StagedTranscript {
+    pub fn keep(self) {
+        #[cfg(unix)]
+        if let Some(replacement) = self.replacement {
+            replacement.keep();
+        }
+    }
+}
+
+/// Stage an already inspected transcript inside a configured profile. Each
+/// folder beneath the profile is opened with symlinks disabled.
+pub fn stage_transcript(
+    source: File,
+    profile: &Path,
+    folders: &[&str],
+    name: &str,
+    backup_name: &str,
+) -> io::Result<StagedTranscript> {
+    #[cfg(unix)]
+    {
+        copy_tree::stage_transcript(source, profile, folders, name, backup_name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, profile, folders, name, backup_name);
+        Err(crate::unsupported("staging a transcript"))
+    }
+}
+
 /// How [`open`] treats a file that is already there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Create {
@@ -79,6 +188,59 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     {
         let _ = (path, how);
         Err(crate::unsupported("creating a private file"))
+    }
+}
+
+/// Opens a regular file below a configured directory, refusing links in every
+/// descendant name. The configured root can itself be an operator-supplied alias.
+pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::Component;
+
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags | libc::O_DIRECTORY)
+            .open(root)?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            let name = CString::new(name.as_bytes())?;
+            let flags = flags
+                | libc::O_NOFOLLOW
+                | if parts.peek().is_some() {
+                    libc::O_DIRECTORY
+                } else {
+                    0
+                };
+            // SAFETY: the parent descriptor and NUL-terminated name are live for this
+            // call. O_CREAT is absent, so openat takes no mode argument.
+            let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a successful openat returned a new descriptor owned by this call.
+            file = unsafe { File::from_raw_fd(fd) };
+        }
+        if file.metadata()?.file_type().is_file() {
+            Ok(file)
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, relative);
+        Err(crate::unsupported(
+            "opening a regular file below a directory",
+        ))
     }
 }
 

@@ -35,7 +35,7 @@ pub use record::{
     GroupVersion, HEAD_TAG, Hash, Head, Hlc, HostId, JoinVia, MAX_ACTIVE, MAX_ADOPTS,
     MAX_BOX_BYTES, MAX_CHANGE_BYTES, MAX_EPOCH_BYTES, MAX_MEMBERS, MAX_STAMP_MS, Member,
     PresenceKey, RecoveryKeys, RecoveryPending, RecoveryPrev, SUITE, SealedBox, SignKey, Signature,
-    Signer, Status, TrailId, Via, WaitReport, decode,
+    Signer, Status, TrailId, Via, WaitReport, X25519_BOX_KEY_BYTES, XWING_BOX_KEY_BYTES, decode,
 };
 pub use verify::{
     ACROSS_COUNT_STEP, Chain, Fetch, Invalid, Judgement, NotJudged, ServedAt, ServedVersion,
