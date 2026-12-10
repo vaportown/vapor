@@ -489,7 +489,7 @@ pub struct DecisionWithdrawArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DefinitionChangeArgs {
-    pub base: String,
+    pub base: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

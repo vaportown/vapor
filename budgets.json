@@ -82,7 +82,7 @@
       "unit": "ms",
       "goal": 200,
       "runner": "linux-vocab",
-      "note": "Warm Cargo tests of the unpublished client vocabulary, including fixture regeneration and wire examples. Five runs of the dedicated gate measured 197–217 ms locally.",
+      "note": "Warm Cargo tests of the unpublished client vocabulary, including fixture regeneration and wire examples. Five runs of the dedicated gate measured 197–217 ms locally and the first hosted Linux run measured 99 ms.",
       "crate": "vapor-vocab"
     },
     "view_peer_tests_ms": {

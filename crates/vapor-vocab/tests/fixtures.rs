@@ -82,6 +82,7 @@ fn a_builder_describes_the_same_arguments_as_the_wire_example() {
     round_trip::<SessionStopArgs>(&json!({"session":"session/s1","mode":"now"}));
     round_trip::<StateSetArgs>(&json!({"path":"/result", "value":null}));
     round_trip::<StateSetArgs>(&json!({"path":"/result", "remove":true}));
+    round_trip::<DefinitionChangeArgs>(&json!({"base":7,"reason":"update a label","patch":[]}));
     round_trip::<TimerCancelArgs>(&json!({"key":"deadline"}));
 }
 

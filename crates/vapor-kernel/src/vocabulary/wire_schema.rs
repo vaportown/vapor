@@ -93,7 +93,7 @@ pub(super) fn definitions() -> Value {
         "RecordWriteArgs": fields(&[("record", strings(&["summary","goals","result"]))], &[
             ("value", open()), ("from", strings(&["children"]))
         ]),
-        "DefinitionChangeArgs": fields(&[("reason", text()), ("base", text())], &[
+        "DefinitionChangeArgs": fields(&[("reason", text()), ("base", uint())], &[
             ("patch", list(object())), ("body", object())
         ]),
         "DecisionChoice": fields(&[("id", text()), ("label", text())], &[

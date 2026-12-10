@@ -2341,7 +2341,8 @@
       "DefinitionChangeArgs": {
         "properties": {
           "base": {
-            "type": "string"
+            "minimum": 0,
+            "type": "integer"
           },
           "body": {
             "type": "object"
