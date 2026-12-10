@@ -4744,16 +4744,18 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
         assert_eq!(place(&a), place(&b), "{prompt}");
         assert!(!a.facets.contains_key("vapor.settings"), "{prompt}");
         let record = &b.facets["vapor.settings"];
-        assert_eq!(
-            record["set_by"],
-            serde_json::json!({
-                "/placement/buckets": "global",
-                "/placement/default_provider": "default",
-                "/placement/max_panes_per_window": "global",
-                "/placement/rules": "global",
-            }),
-            "{prompt}"
-        );
+        let mut expected = serde_json::json!({
+            "/placement/buckets": "global",
+            "/placement/default_provider": "default",
+            "/placement/max_panes_per_window": "global",
+            "/placement/rules": "global",
+        });
+        // The billing migration rule pins Codex. All other prompts in this
+        // corpus use the classifier and need the version's family orders.
+        if !prompt.contains("migration") {
+            expected["/route/class_orders"] = serde_json::json!("global");
+        }
+        assert_eq!(record["set_by"], expected, "{prompt}");
         global = Some(record["config"]["global"].as_str().unwrap().to_owned());
     }
     let db = on.vapor_store().unwrap();

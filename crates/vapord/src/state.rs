@@ -2316,13 +2316,19 @@ impl DaemonState {
             );
         }
 
-        // A mission's launch read the model route's family orders; any other dispatch
-        // read placement.
+        // A classified dispatch uses the same version for placement and the wrapper's
+        // model order. An explicitly pinned provider uses placement alone.
         let settings_record = match (mission, &scoped) {
             (Some((_, _, Some(read))), _) => {
                 Some(read.record(&[vapor_core::settings::CLASS_ORDERS_KEY]))
             }
-            (None, Some(read)) => Some(read.record(&vapor_core::settings::PLACEMENT_KEYS)),
+            (None, Some(read)) => {
+                let mut keys = vapor_core::settings::PLACEMENT_KEYS.to_vec();
+                if !provider_pinned {
+                    keys.push(vapor_core::settings::CLASS_ORDERS_KEY);
+                }
+                Some(read.record(&keys))
+            }
             _ => None,
         };
         if let Some(record) = settings_record {
