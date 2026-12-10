@@ -13,6 +13,8 @@
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
 //! - [`sandbox`]: confining a helper under a named profile before it runs.
+//! - `secrets` (feature `secrets`): the connection store and the type that holds a
+//!   secret in memory.
 //! - [`update`]: the release target of this build, links swapped in one step, and
 //!   replacing this process with a new program.
 //!
@@ -24,6 +26,8 @@ pub mod paths;
 pub mod private_file;
 pub mod process;
 pub mod sandbox;
+#[cfg(any(test, feature = "secrets"))]
+pub mod secrets;
 pub mod update;
 
 /// The error every interface returns where this platform has no answer.

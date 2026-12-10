@@ -4196,6 +4196,7 @@ dependencies = [
  "tokio",
  "vapor-core",
  "vapor-events",
+ "vapor-os",
  "vapor-proto",
  "vapor-providers",
  "vapor-telemetry",
@@ -4299,9 +4300,13 @@ dependencies = [
 name = "vapor-os"
 version = "0.7.10"
 dependencies = [
+ "base64 0.22.1",
  "landlock",
  "libc",
+ "rand 0.9.5",
  "seccompiler",
+ "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
