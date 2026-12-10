@@ -15,15 +15,15 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over a second
-//! waiting. Do not mark it `#[test]`: this harness would never run it, so the harness
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends about 0.7 s or
+//! more waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
 //! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
 //! function, or a test named in both lists.
 //!
 //! The harness treats `LONG_RUN` as libtest treats ignored tests: a plain run leaves
 //! those tests out and counts them as ignored, `--ignored` runs them alone, and
 //! `--include-ignored` runs every test. CI's timed run is a plain run; the same jobs run
-//! `--ignored` right after it, in `scripts/check-budgets.sh` and the macOS smoke job.
+//! `--ignored` right after it, through `scripts/long-tests.sh`.
 
 /// `(name, function)` pairs whose names cannot drift from the functions they run.
 #[cfg(unix)]
@@ -3685,18 +3685,8 @@ mod unix_e2e {
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
-        real_pty_rotation_resumes_the_fork_a_session_made,
-        real_pty_rotation_records_a_placement_it_keeps,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
-        real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
-        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
-        real_pty_escalates_a_hard_floor_command_without_a_key,
-        real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
-        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
-        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
-        real_pty_rotation_reports_a_codex_refusal_after_enter,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
@@ -3710,15 +3700,14 @@ mod unix_e2e {
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
     ];
 
-    /// Tests the timed run leaves out, as libtest leaves out an ignored test. Each one
-    /// spends over a second waiting: in windows that prove a key is never sent, in the
-    /// settle windows of a question walked with arrow keys, or across more than one
-    /// switch of harness. They run on their own after the timed run (`--ignored`), in the
+    /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
+    /// ones each spend over a second waiting: in windows that prove a key is never sent,
+    /// in the settle windows of a question walked with arrow keys, or across more than
+    /// one switch of harness; the rest are the slowest of the others. They run on their own after the timed run (`--ignored`), in the
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
@@ -3731,5 +3720,18 @@ mod unix_e2e {
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
+        // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
+        // each holds a slot through several settle windows or a full rotation.
+        real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
+        real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
+        real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
+        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        real_pty_rotation_resumes_the_fork_a_session_made,
+        real_pty_rotation_records_a_placement_it_keeps,
+        real_pty_escalates_a_hard_floor_command_without_a_key,
+        real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
+        real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
+        real_pty_rotation_reports_the_paid_choice_returned_after_enter,
+        real_pty_rotation_reports_a_codex_refusal_after_enter,
     ];
 }

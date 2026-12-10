@@ -237,7 +237,14 @@ then
   FAIL=1
 fi
 
+# Every ignored test is run by CI after the timed run (it sits in a binary whose long-run
+# guard checks that) or is named with the reason it is run by hand. The check also proves
+# it catches a planted unguarded ignored test.
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I "$ROOT_DIR/scripts/check-ignored-tests.py" "$ROOT_DIR" || FAIL=1
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "verify-repo OK (no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step; test scripts written without ETXTBSY races; the program engine used by no other crate; its C built one way in every profile)."
+echo "verify-repo OK (every ignored test run by CI or named as run by hand; no compiled Python or home-folder paths tracked; workflows SHA-pinned with permissions; pure crate boundaries intact; no view transport in the daemon or CLI; test-only crypto in dev graphs only; every crate in a timed test step; test scripts written without ETXTBSY races; the program engine used by no other crate; its C built one way in every profile)."

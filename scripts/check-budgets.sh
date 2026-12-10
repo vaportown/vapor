@@ -26,27 +26,56 @@ MAX_MS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["budge
 # under `set -e -o pipefail` that would end the script, so neither may fail it.
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
+# Runs the command after the file name, writes its time in milliseconds to that file, and
+# then lists the slowest test binaries of the run, so a slow run names what was slow.
+# Cargo's quiet flag would hide the "Running" line that names each binary, so only the
+# test binaries are told to be quiet; all output is passed through as it comes.
+timed_run() {
+  python3 - "$@" <<'PY'
+import re, subprocess, sys, time
+out_path, command = sys.argv[1], sys.argv[2:]
+binaries, current = [], None
+start = mark = time.monotonic()
+proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+for raw in proc.stdout:
+    now = time.monotonic()
+    line = raw.decode("utf-8", "replace")
+    # CI sets CARGO_TERM_COLOR=always, which wraps the word in colour codes.
+    # Only cargo's own form, indented, names a binary; every line is passed through.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+    if re.match(r"\s+Running ", plain):
+        if current is not None:
+            binaries.append((now - mark, current))
+        current, mark = plain.strip()[len("Running "):], now
+    sys.stdout.write(line)
+    sys.stdout.flush()
+code = proc.wait()
+end = time.monotonic()
+if current is not None:
+    binaries.append((end - mark, current))
+with open(out_path, "w") as f:
+    f.write(str(int((end - start) * 1000)))
+print("Slowest test binaries in this run:")
+for seconds, name in sorted(binaries, reverse=True)[:10]:
+    print(f"  {seconds * 1000:6.0f} ms  {name}")
+sys.exit(code)
+PY
+}
+RUN_FILE="$(mktemp)"
+trap 'rm -f "$RUN_FILE"' EXIT
 ELAPSED_MS=""
 for _ in 1 2 3; do
-  START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --quiet
-  END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-  RUN_MS=$((END_MS - START_MS))
+  timed_run "$RUN_FILE" cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets -- --quiet
+  RUN_MS="$(cat "$RUN_FILE")"
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"
   if [[ -z "$ELAPSED_MS" || "$RUN_MS" -lt "$ELAPSED_MS" ]]; then ELAPSED_MS="$RUN_MS"; fi
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
 
-# The PTY tests that `e2e_pty_rotation` leaves out of the timed run (its LONG_RUN list):
-# each spends over a second waiting on the session's pacing windows. They run here, in
-# the same job, after the timed run.
-# The same selection as the timed run, so the binary it built is reused, not rebuilt with
-# other features.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
-# The program engine's costly tests (its LONG_RUN list in
-# crates/vapor-program/tests/engine/long_run.rs, whose guard checks this line): the whole
-# hostile corpus, the meter's repeated runs, and the like. Same selection, so no rebuild.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
+# The tests the timed run leaves out (ignored, or in the PTY harness's LONG_RUN list) run
+# here, in the same job, right after it. scripts/long-tests.sh holds their lists and the
+# commands their guards check, and prints each step's time.
+bash "$ROOT_DIR/scripts/long-tests.sh"
 
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
@@ -58,7 +87,7 @@ cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test 
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
 stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf "$stage" "$RUN_FILE"' EXIT
 release="$stage/release"
 sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
 python3 "$ROOT_DIR/scripts/test-surface-session.py" "$release"
