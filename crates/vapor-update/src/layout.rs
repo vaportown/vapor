@@ -459,14 +459,14 @@ pub(crate) mod tests {
 
         // The next release renames its companion: the old link goes, the new one comes.
         std::fs::write(layout.bin_dir.join("vapor-browser"), "another program").unwrap();
-        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.4.0");
+        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.6.0");
         let second = layout.stage(&v("0.9.0"), &archive).unwrap();
         layout.activate(&second).unwrap();
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapor")),
             Some(v("0.9.0"))
         );
-        assert!(layout.bin_dir.join("vapor-trail-0.4.0").exists());
+        assert!(layout.bin_dir.join("vapor-trail-0.6.0").exists());
         assert!(std::fs::symlink_metadata(layout.bin_dir.join("vapor-trail-0.3.1")).is_err());
         assert_eq!(
             std::fs::read_to_string(layout.bin_dir.join("vapor-browser")).unwrap(),

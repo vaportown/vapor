@@ -14,17 +14,15 @@ The optional fields are `project`, `after` (inclusive Unix seconds), `before` (e
 
 ## Import native prompts
 
-Use the version of `vapor` that serves the local History API and the platform binary from the immutable Trail 0.5.0 release. Match that binary to its published SHA-256 digest. The helper needs Python 3.11 or later. Set the following shell variables to the local binaries, published digest and an explicit time window.
+Run the command on the host that owns the sessions. The installed Vapor command locates its bundled Trail 0.6.0 reader, verifies its release checksum and checks that the running local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
-python3 scripts/backfill-prompt-history.py \
-  --trail "$TRAIL_BINARY" --trail-sha256 "$TRAIL_SHA256" --vapor "$VAPOR_BINARY" \
-  --after "$START_SECONDS" --before "$END_SECONDS"
+vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
 ```
 
 The default run counts each proposed change against existing entries and exclusions. It keeps the candidate text in memory. Read its count of eligible, suppressed and temporarily unavailable exchanges. Add `--apply` to the same command to admit eligible prompts into this host's private index. The host checks caller identity and registered secrets. Trail verifies each source before supplying a human prompt. A continued or changed source can be temporarily unavailable. Run the same command after Trail has indexed it to reconcile that exchange. Add `--refresh-changed-sources` to re-index changed sources once in the temporary metadata snapshot before retrying. The import writes at most 64 exchanges in a transaction. Repeating an interrupted import preserves committed pages and updates rewritten entries.
 
-`--source-counts-only` measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. All three modes print only counts.
+The source-checkout helper’s `--source-counts-only` option measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. The source-checkout diagnostic and the installed import command print only counts.
 
 The index lives in the owner's Vapor data directory under `prompt-history/search.db`. Keep it covered by the same private host backup policy as other local application data. The importer preserves existing files with an unknown database identity.
 
