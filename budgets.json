@@ -82,7 +82,7 @@
       "unit": "ms",
       "goal": 4000,
       "runner": "linux-peers",
-      "note": "The WebRTC peer simulations and TURN input property tests (crate vapor-view-peers) on Linux with test-only crypto, build excluded. CI 3258 ms on Intel Xeon 8370C, 4 CPUs; limit about twice that.",
+      "note": "The WebRTC peer simulations and TURN input property tests (crate vapor-view-peers) on Linux with test-only crypto. The gate runs the full suite with Cargo test profile optimization and excludes compilation from the timer.",
       "crate": "vapor-view-peers"
     },
     "static_perf_budgets_ms": {
