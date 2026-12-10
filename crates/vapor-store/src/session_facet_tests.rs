@@ -10,7 +10,7 @@ use vapor_proto::HostId;
 
 const NOW: u64 = 1_765_000_000_000;
 
-fn task(id: &str, host: &str, facets: Value) -> TaskRecord {
+pub(crate) fn task(id: &str, host: &str, facets: Value) -> TaskRecord {
     let mut task = sample_task(id, "facets", 10);
     task.host_id = Some(HostId(host.into()));
     task.facets = serde_json::from_value(facets).unwrap();
@@ -18,7 +18,7 @@ fn task(id: &str, host: &str, facets: Value) -> TaskRecord {
 }
 
 /// Every queued op of `db`, as the relay hands them on from sequence `seq`, acked.
-fn drain(db: &VaporStore, seq: &mut i64) -> Vec<SyncChange> {
+pub(crate) fn drain(db: &VaporStore, seq: &mut i64) -> Vec<SyncChange> {
     let ops = db.pending_outbox_ops(40).unwrap();
     if let Some(last) = ops.last() {
         db.ack_pushed_ops(last.local_seq).unwrap();
@@ -176,8 +176,13 @@ fn facets_dry_run_lists_refused_values() {
     phone
         .apply_remote_changes(&drain(&db, &mut seq), NOW)
         .unwrap();
-    assert_eq!(rows(&phone, "t"), ["art"]);
+    // Both namespaces leave as `{}`, which a row accepts; the values stay on the origin.
+    assert_eq!(rows(&phone, "t"), ["art", "where"]);
     assert_eq!(bag(&phone, "t"), ["art", "where"]);
+    assert_eq!(
+        phone.record_facet("session", "t", "art").unwrap(),
+        Some(json!({}))
+    );
 }
 
 #[test]
@@ -239,7 +244,7 @@ fn meta(db: &VaporStore, sql: &str) {
 }
 
 /// Rows of `table` as text, ordered, for comparing two stores.
-fn dump(db: &VaporStore, sql: &str) -> Vec<String> {
+pub(crate) fn dump(db: &VaporStore, sql: &str) -> Vec<String> {
     let guard = db.inner.lock().unwrap();
     let rows = guard.conn.query(sql, &[]).unwrap();
     rows.iter()
@@ -295,9 +300,10 @@ fn own_bag_only_values_survive_a_newer_bag_from_another_device() {
     other.apply_remote_changes(&ours, NOW).unwrap();
     other.apply_remote_changes(&resent, NOW).unwrap();
     assert_eq!(bag(&other, "t"), ["a", "where"]);
-    assert_ne!(
+    // Elsewhere the namespaces arrive blank.
+    assert_eq!(
         other.get_task("t").unwrap().unwrap().facets["where"],
-        copy.facets["where"]
+        json!({})
     );
 }
 

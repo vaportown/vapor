@@ -811,9 +811,12 @@ impl ProviderAdapter for ClaudeAdapter {
             .find(|t| t.role == "user")
             .map(|t| t.text.clone());
 
-        let extra_note = staged_transcript_path
-            .as_ref()
-            .map(|staged| format!("Staged Claude transcript available at `{staged}`."));
+        let extra_note = staged_transcript_path.as_ref().map(|staged| {
+            format!(
+                "Staged Claude transcript available at {}.",
+                vapor_core::typed_input::quote_path(staged)
+            )
+        });
 
         let continuation_prompt =
             build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());

@@ -1,0 +1,651 @@
+{
+  "about": "Shared fixture: the sent form of session facets. The Vapor client (vaportown/vapor, crates/vapor-store/src/session_facet_blanking.json) and the relay (vaportown/vaportown) each keep a byte-identical copy and a test that fails when their own code gives anything else. Change it on both sides together, in pull requests that land as a pair.",
+  "pass": [
+    "vapor.native_session",
+    "vapor.resume",
+    "vapor.lost",
+    "vapor.trigger",
+    "vapor.mission",
+    "vapor.routing",
+    "vapor.settings",
+    "session-art"
+  ],
+  "landing": {
+    "blank": [
+      "repo",
+      "url",
+      "detail"
+    ],
+    "integers": {
+      "pr": 9007199254740991,
+      "checks_passed": 4294967295,
+      "checks_total": 4294967295
+    },
+    "phases": [
+      "checking",
+      "failed",
+      "merging",
+      "merged",
+      "advisory",
+      "abandoned"
+    ],
+    "booleans": [
+      "merge",
+      "merge_refused"
+    ]
+  },
+  "session_art": {
+    "icon_sha256": "64 lowercase hex digits",
+    "fallback_glyph_max_chars": 2,
+    "fallback_glyph": "1 to 2 Unicode scalar values, none ASCII, none a control character",
+    "accent_hex": "# and 6 or 8 hex digits, either case"
+  },
+  "rules": [
+    "vapor.landing leaves with only its known fields, each only with its known type; repo, url and detail leave as \"\" where present, whatever their type.",
+    "session-art leaves with only icon_sha256, fallback_glyph and accent_hex, each only when it has its form.",
+    "The other pass namespaces leave as they are.",
+    "Every other namespace leaves as {} with its key kept; names match exactly.",
+    "A vapor.landing or session-art value that is not an object, or is an upload reference ({\"_vapor_blob\":...}), leaves as {}.",
+    "A bag that is not an object, or is an upload reference, leaves as {}.",
+    "A session facet row is the row's value under the same rule; rows of other kinds are untouched."
+  ],
+  "bags": [
+    {
+      "bag": {},
+      "name": "empty bag",
+      "sent": {}
+    },
+    {
+      "bag": {
+        "session-art": {
+          "accent_hex": "#3a7bd5",
+          "fallback_glyph": "󰚩",
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "vapor.lost": {
+          "at": 1765000000
+        },
+        "vapor.mission": {
+          "id": "mission-0a1b",
+          "run": "mission-0a1b-7",
+          "work_class": "code"
+        },
+        "vapor.native_session": {
+          "account_id": "work",
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "provider": "claude"
+        },
+        "vapor.resume": {
+          "account_id": "work",
+          "from": "r-0",
+          "id": "r-1"
+        },
+        "vapor.routing": {
+          "work_class": "code"
+        },
+        "vapor.settings": {
+          "config": {
+            "global": "9f86d081"
+          },
+          "set_by": {
+            "placement": "global"
+          }
+        },
+        "vapor.trigger": {
+          "firing": "f-3",
+          "id": "t-1a2b"
+        }
+      },
+      "name": "every allow-listed namespace",
+      "sent": {
+        "session-art": {
+          "accent_hex": "#3a7bd5",
+          "fallback_glyph": "󰚩",
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "vapor.lost": {
+          "at": 1765000000
+        },
+        "vapor.mission": {
+          "id": "mission-0a1b",
+          "run": "mission-0a1b-7",
+          "work_class": "code"
+        },
+        "vapor.native_session": {
+          "account_id": "work",
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "provider": "claude"
+        },
+        "vapor.resume": {
+          "account_id": "work",
+          "from": "r-0",
+          "id": "r-1"
+        },
+        "vapor.routing": {
+          "work_class": "code"
+        },
+        "vapor.settings": {
+          "config": {
+            "global": "9f86d081"
+          },
+          "set_by": {
+            "placement": "global"
+          }
+        },
+        "vapor.trigger": {
+          "firing": "f-3",
+          "id": "t-1a2b"
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "checks_passed": 3,
+          "checks_total": 5,
+          "detail": "draft CANARY-7f3e",
+          "merge": true,
+          "merge_refused": false,
+          "phase": "checking",
+          "pr": 42,
+          "repo": "acme/ledger-app",
+          "url": "https://example.test/acme/ledger-app/pull/42"
+        }
+      },
+      "name": "full landing",
+      "sent": {
+        "vapor.landing": {
+          "checks_passed": 3,
+          "checks_total": 5,
+          "detail": "",
+          "merge": true,
+          "merge_refused": false,
+          "phase": "checking",
+          "pr": 42,
+          "repo": "",
+          "url": ""
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "phase": "merged",
+          "pr": 7
+        }
+      },
+      "name": "landing without repo or url",
+      "sent": {
+        "vapor.landing": {
+          "phase": "merged",
+          "pr": 7
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "branch": "feature/CANARY-7f3e",
+          "phase": "checking",
+          "pr": 7,
+          "title": "CANARY-7f3e"
+        }
+      },
+      "name": "unknown landing field",
+      "sent": {
+        "vapor.landing": {
+          "phase": "checking",
+          "pr": 7
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "checks_passed": -1,
+          "checks_total": 3.5,
+          "merge": "yes",
+          "phase": "READABLE CANARY-7f3e",
+          "pr": "42"
+        }
+      },
+      "name": "wrongly typed phase and pr",
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "name": "negative pr, fractional count, numeric and null flags",
+      "bag": {
+        "vapor.landing": {
+          "pr": -1,
+          "phase": "merged",
+          "checks_total": 3.5,
+          "merge": 1,
+          "merge_refused": null
+        }
+      },
+      "sent": {
+        "vapor.landing": {
+          "phase": "merged"
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "phase": "Checking",
+          "pr": 8
+        }
+      },
+      "name": "unknown phase",
+      "sent": {
+        "vapor.landing": {
+          "pr": 8
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "checks_total": 4294967296,
+          "phase": "merged",
+          "pr": 9007199254740992
+        }
+      },
+      "name": "pr over the exact integer range",
+      "sent": {
+        "vapor.landing": {
+          "phase": "merged"
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "detail": null,
+          "phase": "failed",
+          "pr": 9,
+          "repo": {
+            "name": "CANARY-7f3e"
+          },
+          "url": 7
+        }
+      },
+      "name": "repo, url and detail of other types",
+      "sent": {
+        "vapor.landing": {
+          "detail": "",
+          "phase": "failed",
+          "pr": 9,
+          "repo": "",
+          "url": ""
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "_vapor_blob": {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      },
+      "name": "landing upload reference",
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": "acme/CANARY-7f3e"
+      },
+      "name": "landing not an object",
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": [
+          "CANARY-7f3e"
+        ]
+      },
+      "name": "landing array",
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "bag": {
+        "session-art": {
+          "accent_hex": "#3a7bd5",
+          "fallback_glyph": "󰚩",
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "note": "CANARY-7f3e",
+          "title": "CANARY-7f3e"
+        }
+      },
+      "name": "extra session-art keys",
+      "sent": {
+        "session-art": {
+          "accent_hex": "#3a7bd5",
+          "fallback_glyph": "󰚩",
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "󰚩󰆨󰓅"
+        }
+      },
+      "name": "over-long glyph",
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "OK"
+        }
+      },
+      "name": "ascii glyph",
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "bag": {
+        "session-art": {
+          "accent_hex": "3a7bd5",
+          "icon_sha256": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        }
+      },
+      "name": "non-hex digest and bad accent",
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "bag": {
+        "session-art": {
+          "accent_hex": "#3a7",
+          "icon_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      },
+      "name": "upper-case digest and short accent",
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "name": "short hex digest",
+      "bag": {
+        "session-art": {
+          "icon_sha256": "abc123",
+          "fallback_glyph": "󰚩"
+        }
+      },
+      "sent": {
+        "session-art": {
+          "fallback_glyph": "󰚩"
+        }
+      }
+    },
+    {
+      "name": "glyph of two characters outside the Basic Multilingual Plane",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "󰚩󰆨"
+        }
+      },
+      "sent": {
+        "session-art": {
+          "fallback_glyph": "󰚩󰆨"
+        }
+      }
+    },
+    {
+      "name": "glyph that is the control character U+0085",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": ""
+        }
+      },
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "name": "glyph of a base letter and a combining mark",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "é"
+        }
+      },
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "name": "accent with 7 hex digits",
+      "bag": {
+        "session-art": {
+          "accent_hex": "#3a7bd51"
+        }
+      },
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "bag": {
+        "session-art": "CANARY-7f3e"
+      },
+      "name": "session-art not an object",
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "bag": {
+        " vapor.lost": {
+          "at": 1
+        },
+        "Session-Art": {
+          "glyph": "CANARY-7f3e"
+        },
+        "VAPOR.MISSION": {
+          "id": "CANARY-7f3e"
+        },
+        "session-art2": {
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "vapor.landing.x": {
+          "pr": 1
+        },
+        "vapor.mission.x": {
+          "id": "CANARY-7f3e"
+        }
+      },
+      "name": "case and prefix variants",
+      "sent": {
+        " vapor.lost": {},
+        "Session-Art": {},
+        "VAPOR.MISSION": {},
+        "session-art2": {},
+        "vapor.landing.x": {},
+        "vapor.mission.x": {}
+      }
+    },
+    {
+      "bag": {
+        "example/notes": {
+          "nested": {
+            "deeper": [
+              "CANARY-7f3e",
+              1
+            ]
+          },
+          "text": "CANARY-7f3e"
+        },
+        "lane-notes": [
+          "CANARY-7f3e"
+        ],
+        "plugin.count": 17,
+        "plugin.null": null,
+        "vapor.future": {
+          "id": 1
+        }
+      },
+      "name": "plugin and future namespaces",
+      "sent": {
+        "example/notes": {},
+        "lane-notes": {},
+        "plugin.count": {},
+        "plugin.null": {},
+        "vapor.future": {}
+      }
+    },
+    {
+      "bag": {
+        "vapor.lost": 1765000000,
+        "vapor.routing": "code"
+      },
+      "name": "allow-listed namespace not an object",
+      "sent": {
+        "vapor.lost": 1765000000,
+        "vapor.routing": "code"
+      }
+    },
+    {
+      "bag": {
+        "_vapor_blob": {
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      },
+      "name": "bag upload reference",
+      "sent": {}
+    },
+    {
+      "bag": "not a bag",
+      "name": "bag not an object",
+      "sent": {}
+    },
+    {
+      "bag": [
+        "CANARY-7f3e"
+      ],
+      "name": "bag array",
+      "sent": {}
+    }
+  ],
+  "rows": [
+    {
+      "name": "full landing row",
+      "namespace": "vapor.landing",
+      "sent": {
+        "checks_passed": 3,
+        "checks_total": 5,
+        "detail": "",
+        "merge": true,
+        "merge_refused": false,
+        "phase": "checking",
+        "pr": 42,
+        "repo": "",
+        "url": ""
+      },
+      "value": {
+        "checks_passed": 3,
+        "checks_total": 5,
+        "detail": "draft CANARY-7f3e",
+        "merge": true,
+        "merge_refused": false,
+        "phase": "checking",
+        "pr": 42,
+        "repo": "acme/ledger-app",
+        "url": "https://example.test/acme/ledger-app/pull/42"
+      }
+    },
+    {
+      "name": "unknown landing field row",
+      "namespace": "vapor.landing",
+      "sent": {
+        "phase": "merging",
+        "pr": 3
+      },
+      "value": {
+        "branch": "CANARY-7f3e",
+        "phase": "merging",
+        "pr": 3
+      }
+    },
+    {
+      "name": "mission row",
+      "namespace": "vapor.mission",
+      "sent": {
+        "id": "mission-0a1b"
+      },
+      "value": {
+        "id": "mission-0a1b"
+      }
+    },
+    {
+      "name": "plugin row",
+      "namespace": "example/notes",
+      "sent": {},
+      "value": {
+        "text": "CANARY-7f3e"
+      }
+    },
+    {
+      "name": "art row with extra key",
+      "namespace": "session-art",
+      "sent": {
+        "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "value": {
+        "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "note": "CANARY-7f3e"
+      }
+    },
+    {
+      "name": "art row upload reference",
+      "namespace": "session-art",
+      "sent": {},
+      "value": {
+        "_vapor_blob": {
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "landing row upload reference",
+      "namespace": "vapor.landing",
+      "sent": {},
+      "value": {
+        "_vapor_blob": {
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      }
+    },
+    {
+      "name": "plugin row not an object",
+      "namespace": "example/notes",
+      "sent": {},
+      "value": 17
+    },
+    {
+      "name": "case variant row",
+      "namespace": "VAPOR.LANDING",
+      "sent": {},
+      "value": {
+        "phase": "merged",
+        "pr": 1
+      }
+    }
+  ]
+}
