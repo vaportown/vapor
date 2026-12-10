@@ -1,2 +1,7 @@
 [bindings.swift]
 ffi_module_name = "CVaporAppCore"
+
+# Kotlin exceptions reserve message for Throwable's human-readable description.
+[bindings.kotlin.rename]
+"SurfaceError.Invalid.message" = "detail"
+"SurfaceError.Unavailable.message" = "detail"

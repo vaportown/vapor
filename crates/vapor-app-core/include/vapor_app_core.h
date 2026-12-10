@@ -26,6 +26,10 @@ bool vapor_core_set_search_query(VaporCoreHandle *handle, const char *query);
 
 char *vapor_core_project_sessions_json(const char *tasks_json, const char *query, float viewport_width_pt);
 char *vapor_core_present_sessions_json(VaporCoreHandle *handle, float viewport_width_pt);
+char *vapor_core_resolve_key_json(const char *key_json);
+
+/* Define VAPOR_APP_CORE_NO_PLUGINS when linking a surface-only build. */
+#ifndef VAPOR_APP_CORE_NO_PLUGINS
 char *vapor_core_evaluate_slot_json(
     VaporCoreHandle *handle,
     const char *slot_id,
@@ -37,12 +41,13 @@ char *vapor_core_evaluate_page_json(
     const char *page_id,
     const char *state_json
 );
-char *vapor_core_resolve_key_json(const char *key_json);
 char *vapor_core_register_ts_plugin(
     VaporCoreHandle *handle,
     const char *plugin_id,
     const char *ts_source
 );
+#endif
+
 uint8_t *vapor_core_generate_procedural_icon_png(
     const char *seed_text,
     const char *accent_hex,
