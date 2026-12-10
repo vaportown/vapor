@@ -2044,6 +2044,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             active.trail_source.clone(),
                         );
                         if swapped {
+                            // A verdict for the old PTY cannot answer a prompt in the
+                            // replacement, even if it asks for the same command.
+                            if let Some(record) =
+                                approver.client_exited(now_secs(), LastScreen::Unread)
+                            {
+                                self.emit_event(PoolEvent::ApprovalUpdated(record));
+                            }
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
                             limit = LimitLatch::default();
@@ -2185,13 +2192,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
                 }
             }
-            if active.blocked_handoff.is_none()
-                && view.folder_question.is_none()
+            if view.folder_question.is_none()
                 && view.account_copy.is_none()
+                && is_limit_state(view.classification).is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
-                let tail = active.screen.tail_text(40);
                 let step = approver.observe(
                     now,
                     now_secs(),
@@ -2202,7 +2208,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.provider,
                     &active.account.id,
                     &facts,
-                    &tail,
+                    || active.screen.tail_text(40),
                     &active.modes,
                 );
                 // An Enter counts as pressed only once it is written whole: one the screen

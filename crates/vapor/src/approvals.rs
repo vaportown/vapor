@@ -178,6 +178,10 @@ pub const LEFT_STANDING: Duration = Duration::from_secs(90);
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
 
+/// Let a split redraw finish without applying the folder-trust menu's pacing to
+/// a permission request that has already been read and judged.
+const APPROVAL_REDRAW_SETTLE: Duration = Duration::from_millis(40);
+
 /// What the approver wants done after one observation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ApproverStep {
@@ -422,7 +426,7 @@ impl Approver {
         provider: ProviderKind,
         account: &AccountId,
         facts: &SessionFacts,
-        screen_tail: &str,
+        screen_tail: impl FnOnce() -> String,
         modes: &TermModes,
     ) -> ApproverStep {
         let mut step = ApproverStep::default();
@@ -553,9 +557,9 @@ impl Approver {
                 step.records.push(pending.record.clone());
             }
             Phase::Approving => {
-                let settle =
-                    (pace.settle + pace.settle_per_move * pending.moves).min(pace.settle_cap);
-                if quiet_for < pace.output_quiet
+                // spec[impl approval-request.reread]
+                let settle = pace.settle.min(APPROVAL_REDRAW_SETTLE);
+                if quiet_for < pace.output_quiet.min(settle)
                     || now.duration_since(pending.reading_since) < settle
                 {
                     return step;
@@ -656,7 +660,7 @@ impl Approver {
         provider: ProviderKind,
         account: &AccountId,
         facts: &SessionFacts,
-        screen_tail: &str,
+        screen_tail: impl FnOnce() -> String,
     ) -> (Pending, Option<(String, String)>) {
         let kind = action_kind(request.kind);
         let mut record = ApprovalRecord {
@@ -704,7 +708,7 @@ impl Approver {
                 (Phase::Escalated, None)
             }
             _ => {
-                let tail = redact_secrets(screen_tail);
+                let tail = redact_secrets(&screen_tail());
                 let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt(&ApprovalContext {
                     client: provider.as_str(),
@@ -864,7 +868,7 @@ mod tests {
                 ProviderKind::Claude,
                 &AccountId("claude:work".into()),
                 &self.facts,
-                "screen",
+                || "screen".into(),
                 &self.modes,
             )
         }
@@ -1158,7 +1162,7 @@ mod tests {
         assert_eq!(done.state, ApprovalState::Withdrawn);
         // Approved, but the client exited before the screen settled for the key.
         let (mut rig, r) = approved_rig();
-        assert_eq!(rig.at(100, Some(&r), None).keys, None);
+        assert_eq!(rig.at(20, Some(&r), None).keys, None);
         let done = rig
             .approver
             .client_exited(1_001, LastScreen::Prompt)
@@ -1196,9 +1200,9 @@ mod tests {
                 )
                 .is_none()
         );
-        // Not before the reading has settled.
-        assert_eq!(rig.at(100, Some(&r), None).keys, None);
-        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // spec[verify approval-request.reread]
+        assert_eq!(rig.at(20, Some(&r), None).keys, None);
+        assert_eq!(rig.at(40, Some(&r), None).keys, Some(&b"\r"[..]));
         // Enter is never sent twice for the same screen.
         assert_eq!(rig.at(900, Some(&r), None).keys, None);
         // Gone from the screen, it waits until the client shows it moved on.
@@ -1289,7 +1293,8 @@ mod tests {
         assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\x1b[A"[..]));
         let moved = request("cargo test", 0);
         assert_eq!(rig.at(500, Some(&moved), None).keys, None);
-        assert_eq!(rig.at(1200, Some(&moved), None).keys, Some(&b"\r"[..]));
+        assert_eq!(rig.at(520, Some(&moved), None).keys, None);
+        assert_eq!(rig.at(540, Some(&moved), None).keys, Some(&b"\r"[..]));
     }
 
     #[test]
