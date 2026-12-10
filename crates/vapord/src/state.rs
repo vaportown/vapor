@@ -3,6 +3,8 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+pub(crate) mod archive;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
@@ -46,6 +48,32 @@ pub enum TaskControlError {
     /// Rex refused or could not be reached.
     Rex(String),
     Store(io::Error),
+}
+
+/// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
+struct PaneControl {
+    store: Arc<StdRwLock<TaskStore>>,
+    block: Option<String>,
+    archive_task: Option<String>,
+}
+
+impl Drop for PaneControl {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.write() {
+            if let Some(block) = &self.block {
+                store.controlling_panes.remove(block);
+            }
+            if let Some(task) = &self.archive_task {
+                store.archiving_sessions.remove(task);
+            }
+        }
+    }
+}
+
+fn changed_pane() -> TaskControlError {
+    TaskControlError::Conflict(
+        "this session or its Rex pane changed: look again before controlling it".into(),
+    )
 }
 
 /// A process may have started this long after the task was last heard from and still be
@@ -2185,6 +2213,23 @@ impl DaemonState {
         self.dispatch_with_run(req, None).await
     }
 
+    pub(crate) async fn dispatch_routed(
+        &self,
+        req: vapor_proto::dispatch::RoutedDispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
+        let choice = req.route.choice;
+        let dispatch = DispatchRequest {
+            prompt: req.prompt,
+            project: req.project,
+            host_id: req.host_id,
+            cwd: req.cwd,
+            provider: None,
+        };
+        let selection = (choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(choice);
+        self.dispatch_checked(dispatch, None, None, None, selection)
+            .await
+    }
+
     pub(crate) async fn dispatch_forum(
         &self,
         id: &str,
@@ -2197,7 +2242,7 @@ impl DaemonState {
             project: Some(confirmed.project.clone()),
             provider: None,
         };
-        self.dispatch_checked(req, None, None, Some(&confirmed))
+        self.dispatch_checked(req, None, None, Some(&confirmed), None)
             .await
     }
 
@@ -2226,7 +2271,7 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
     ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_checked(req, mission, keyed, None).await
+        self.dispatch_checked(req, mission, keyed, None, None).await
     }
 
     async fn dispatch_checked(
@@ -2239,6 +2284,7 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
         forum: Option<&vapor_proto::ForumDispatchRequest>,
+        selection: Option<vapor_proto::dispatch::ModelChoice>,
     ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
@@ -2249,8 +2295,10 @@ impl DaemonState {
                 "dispatch targets a different host".to_string(),
             ));
         }
-        let prompt = req.prompt.trim().to_string();
-        let (_at_project, prompt_body) = extract_at_project(&prompt);
+        vapor_core::dispatch::check_direct_prompt(&req.prompt)
+            .map_err(DispatchError::BadRequest)?;
+        let prompt = req.prompt.trim();
+        let (_at_project, prompt_body) = extract_at_project(prompt);
         if prompt.is_empty() || prompt_body.trim().is_empty() {
             return Err(DispatchError::BadRequest(
                 "prompt must not be empty".to_string(),
@@ -2350,7 +2398,7 @@ impl DaemonState {
             }
         }
         let mut resolved = resolve_dispatch_with_config(
-            &prompt,
+            prompt,
             req.project.as_deref(),
             validated_cwd,
             req.provider,
@@ -2372,7 +2420,7 @@ impl DaemonState {
                 .await
         {
             resolved = resolve_dispatch_with_config(
-                &prompt,
+                prompt,
                 req.project.as_deref(),
                 validated_cwd,
                 req.provider,
@@ -2407,7 +2455,7 @@ impl DaemonState {
             let accounts = self.snapshot().await.accounts;
             let plugin_req = RouteDispatchPluginRequest {
                 action: "route_dispatch",
-                prompt: &prompt,
+                prompt,
                 explicit_project: req.project.as_deref(),
                 explicit_cwd: validated_cwd,
                 provider,
@@ -2528,7 +2576,7 @@ impl DaemonState {
             }
             (None, Some(read)) => {
                 let mut keys = vapor_core::settings::PLACEMENT_KEYS.to_vec();
-                if !provider_pinned {
+                if !provider_pinned || selection.is_some() {
                     keys.push(vapor_core::settings::CLASS_ORDERS_KEY);
                 }
                 Some(read.record(&keys))
@@ -2539,17 +2587,38 @@ impl DaemonState {
             facets.insert(crate::scoped_settings::SETTINGS_FACET.into(), record);
         }
 
-        if mission.is_none() && !provider_pinned {
-            let work_class = vapor_core::mission_routing::classify(&prompt);
-            facets.insert(
-                "vapor.routing".into(),
-                serde_json::json!({"work_class":work_class}),
-            );
+        if mission.is_none() && (!provider_pinned || selection.is_some()) {
+            let work_class = vapor_core::mission_routing::classify(prompt);
+            let mut routing = serde_json::json!({"work_class":work_class});
+            if let Some(choice) = selection {
+                let (order, initial_provider) = crate::model_dispatch::admit(
+                    self,
+                    PathBuf::from(&plan.cwd),
+                    work_class,
+                    choice,
+                    provider_pinned.then_some(provider),
+                    scoped.as_deref(),
+                )
+                .await?;
+                provider = initial_provider;
+                routing["choice"] = serde_json::json!(choice);
+                routing["family_order"] = serde_json::json!(order);
+            }
+            facets.insert("vapor.routing".into(), routing);
         }
 
+        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
+        let rex_for_spawn = if selection.is_some() {
+            crate::blocking::run(move || rex_for_spawn.for_selected_model())
+                .await
+                .map_err(|_| DispatchError::Failed("Could not check the session wrapper.".into()))?
+                .map_err(DispatchError::BadRequest)?
+        } else {
+            rex_for_spawn
+        };
         let initial_record = TaskRecord {
             id: task_id.clone(),
-            prompt,
+            prompt: req.prompt,
             title: plan.pane_label.clone(),
             provider,
             cwd: plan.cwd.clone(),
@@ -2616,7 +2685,6 @@ impl DaemonState {
                 DispatchError::Failed(format!("cannot save task before Rex launch: {error}"))
             })?;
         }
-        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let spawn_result = crate::blocking::run(move || match &plan_for_spawn.placement {
@@ -2682,6 +2750,9 @@ impl DaemonState {
                     let mut store = self.inner.tasks.write().map_err(|_| {
                         DispatchError::Failed("task store lock poisoned".to_string())
                     })?;
+                    store
+                        .allow_pane_registration(spawned.block_id.as_deref(), Some(&task_id))
+                        .map_err(|e| DispatchError::Failed(e.to_string()))?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
                     rec.rex_session = spawned.session_id;
                     if spawned.window_id.is_some() {
@@ -2867,6 +2938,9 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            if req.host_id.as_ref().is_none_or(|h| h == self.host_id()) {
+                store.allow_pane_registration(req.rex_block.as_deref(), Some(id))?;
+            }
             store.attach(id, &req, Some(&self.inner.host_id), active_tier, now)
         };
 
@@ -2905,6 +2979,12 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
             // A rename or re-adoption while checking must keep its current title.
             if store.adoption_title(&req) == title {
+                if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
+                    && !store.controlling_panes.is_empty()
+                {
+                    let prior = store.id_for_session(&req.session_id.0);
+                    store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
+                }
                 break store.adopt_with_title(
                     &req,
                     Some(self.inner.host_id.clone()),
@@ -3114,6 +3194,36 @@ impl DaemonState {
         Ok(resumed)
     }
 
+    fn reserve_pane_control(
+        &self,
+        expected: &TaskRecord,
+        archive: bool,
+        allow: impl FnOnce(&TaskRecord) -> bool,
+    ) -> Result<PaneControl, TaskControlError> {
+        let mut tasks =
+            self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+        let block = expected.rex_block.as_ref().ok_or_else(changed_pane)?;
+        if !tasks
+            .current_pane_owner(expected, self.host_id())
+            .is_some_and(allow)
+            || (archive && tasks.archiving_sessions.contains(&expected.id))
+            || !tasks.controlling_panes.insert(block.clone())
+        {
+            return Err(changed_pane());
+        }
+        let archive_task = archive.then(|| expected.id.clone());
+        if let Some(id) = &archive_task {
+            tasks.archiving_sessions.insert(id.clone());
+        }
+        Ok(PaneControl {
+            archive_task,
+            store: self.inner.tasks.clone(),
+            block: Some(block.clone()),
+        })
+    }
+
     /// Closes a session's pane in Rex and lists the session as closed. A working session is
     /// stopped first, never closed out from under itself. A session that already ended
     /// only has its leftover pane closed. `Ok(None)` when there is no such task.
@@ -3129,6 +3239,16 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.close_selected(task, expected_updated_at, false).await
+    }
+
+    async fn close_selected(
+        &self,
+        task: TaskRecord,
+        expected_updated_at: Option<u64>,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
+        let id = task.id.as_str();
         if expected_updated_at.is_some_and(|seen| seen != task.updated_at_secs) {
             return Err(TaskControlError::Conflict(
                 "this session changed since it was shown: look again before closing it".into(),
@@ -3159,39 +3279,62 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: close it there".into(),
             ));
         };
-        // Last look before acting: a session that started working again stays open.
-        let latest = self
-            .get_task(id)
-            .ok_or_else(|| TaskControlError::Conflict("this session is no longer listed".into()))?;
-        if latest.updated_at_secs != task.updated_at_secs
-            || !matches!(latest.state, TaskState::Idle | TaskState::Waiting)
-        {
-            return Err(TaskControlError::Conflict(
-                "this session changed since it was shown: look again before closing it".into(),
-            ));
-        }
-        {
-            {
-                let rex = Arc::clone(&self.inner.rex_client);
-                // Block ids are unique across Rex, so no session scope: a stale session
-                // would make Rex answer "not found" for a pane that is still open.
-                crate::blocking::run(move || match rex.close_block("", &block) {
-                    Err(err) if block_missing_error(&err) => Ok(()),
-                    other => other,
-                })
-                .await
-                .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))?
-                .map_err(TaskControlError::Rex)?;
+        let state = self.clone();
+        let expected = task.clone();
+        let _control = crate::blocking::run(move || {
+            let control = state.reserve_pane_control(&expected, verify_archive, |now| {
+                now.updated_at_secs == expected.updated_at_secs
+                    && matches!(now.state, TaskState::Idle | TaskState::Waiting)
+            })?;
+            if verify_archive {
+                state.check_archive_questions(&expected)?;
+                // A previous close may have reached Rex before the wire broke.
+                // A definite absence is enough to finish without a second close.
+                if state.archive_pane_gone(&block)? {
+                    return Ok(control);
+                }
+                state.check_archive_owner(&expected, &block, |now| {
+                    matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                        && now.updated_at_secs == expected.updated_at_secs
+                        && now.attention.is_none()
+                })?;
             }
-        }
-        let closed = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| TaskControlError::Store(io::Error::other("task store lock poisoned")))?
-            .close(id, CLOSED_FROM_VAPOR, Self::now_secs());
-        let Some(closed) = closed else {
-            return Ok(self.get_task(id));
+            // Block ids are unique across Rex, including when its session was renamed.
+            match state.inner.rex_client.close_block("", &block) {
+                Err(err) if block_missing_error(&err) => Ok(()),
+                other => other.map_err(TaskControlError::Rex),
+            }?;
+            if verify_archive && !state.archive_pane_gone(&block)? {
+                return Err(TaskControlError::Conflict(
+                    "Rex has not confirmed that the pane closed. The session remains visible."
+                        .into(),
+                ));
+            }
+            Ok::<_, TaskControlError>(control)
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))??;
+        let closed = {
+            let mut tasks = self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+            let now = tasks
+                .current_pane_owner(&task, self.host_id())
+                .ok_or_else(changed_pane)?;
+            // Rex could have answered after the task attached to a new wrapper,
+            // or after the reaper already observed this pane's close.
+            if matches!(now.state, TaskState::Exited | TaskState::Failed) {
+                return Ok(Some(now.clone()));
+            }
+            if !matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                || (verify_archive
+                    && (now.attention.is_some() || now.updated_at_secs != task.updated_at_secs))
+            {
+                return Err(changed_pane());
+            }
+            tasks
+                .close(id, CLOSED_FROM_VAPOR, Self::now_secs())
+                .ok_or_else(changed_pane)?
         };
         self.publish_if_present(closed.clone());
         self.persist_tasks()
@@ -3206,6 +3349,14 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.stop_selected(task, false).await
+    }
+
+    async fn stop_selected(
+        &self,
+        task: TaskRecord,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
         if task.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(TaskControlError::Conflict(
                 "stop this session on its owning host".into(),
@@ -3221,17 +3372,32 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: stop it there".into(),
             ));
         };
-        let rex = Arc::clone(&self.inner.rex_client);
-        crate::blocking::run(move || rex.send_key("", &block, "escape"))
-            .await
-            .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))?
-            .map_err(|err| {
-                TaskControlError::Rex(if block_missing_error(&err) {
-                    "that session's pane is no longer open in Rex".into()
-                } else {
-                    err
-                })
+        let state = self.clone();
+        let expected = task.clone();
+        crate::blocking::run(move || {
+            let _control = state.reserve_pane_control(&expected, false, |now| {
+                matches!(now.state, TaskState::Launching | TaskState::Working)
             })?;
+            if verify_archive {
+                state.check_archive_owner(&expected, &block, |now| {
+                    now.updated_at_secs == expected.updated_at_secs
+                        && matches!(now.state, TaskState::Launching | TaskState::Working)
+                })?;
+            }
+            state
+                .inner
+                .rex_client
+                .send_key("", &block, "escape")
+                .map_err(|err| {
+                    TaskControlError::Rex(if block_missing_error(&err) {
+                        "that session's pane is no longer open in Rex".into()
+                    } else {
+                        err
+                    })
+                })
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))??;
         Ok(Some(task))
     }
 

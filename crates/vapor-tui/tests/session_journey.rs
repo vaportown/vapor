@@ -97,6 +97,92 @@ fn compact_project_chips_distinguish_siblings_and_full_names_remain_searchable()
 }
 
 #[test]
+fn large_draft_stays_editable_when_a_direct_launch_cannot_carry_it() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('n'));
+    let prompt = "x".repeat(1 << 20);
+    state.draft.clone_from(&prompt);
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    assert_eq!(state.draft, prompt);
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("direct launch"))
+    );
+}
+
+#[test]
+fn composer_marks_headings_and_fenced_code_without_hiding_the_source() {
+    use ratatui::style::Modifier;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_draft("# Heading\n```\nsource body\n```");
+    let mut terminal = Terminal::new(TestBackend::new(64, 22)).unwrap();
+    terminal.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let style_at = |needle: &str| {
+        for y in 0..22 {
+            let row: String = (0..64).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(pos) = row.find(needle) {
+                let x = row[..pos].chars().count() as u16;
+                return buf[(x, y)].modifier;
+            }
+        }
+        panic!("expected visible text {needle}");
+    };
+    assert!(style_at("# Heading").contains(Modifier::DIM));
+    assert!(style_at("Heading").contains(Modifier::BOLD));
+    assert!(style_at("source body").contains(Modifier::DIM));
+}
+
+#[test]
+// spec[verify compose.terminal.edit]
+fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
+    use crossterm::event::KeyModifiers;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_draft("    change");
+    state.handle_modified_key(KeyCode::Enter, KeyModifiers::ALT);
+    state.handle_modified_key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    state.paste_draft("last");
+    state.handle_key(KeyCode::Home);
+    state.handle_modified_key(KeyCode::Enter, KeyModifiers::SHIFT);
+    state.handle_modified_key(KeyCode::End, KeyModifiers::CONTROL);
+    state.handle_modified_key(KeyCode::Enter, KeyModifiers::ALT);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch("    change\n\n\nlast\n".into()))
+    );
+    for i in 0..25 {
+        state.paste_draft(&format!("row {i}\n"));
+    }
+    let tail = checkpoint(&state, 54, "composer-tail.svg");
+    assert!(tail.contains("row 24"));
+    assert!(!tail.contains("    change"));
+    state.handle_modified_key(KeyCode::Home, KeyModifiers::CONTROL);
+    let top = checkpoint(&state, 54, "composer-start.svg");
+    assert!(top.contains("    change"));
+    assert!(!top.contains("row 24"));
+}
+
+#[test]
 fn find_session_then_recover_from_empty_search() {
     let mut state = TuiState::new(
         PoolSnapshot::default(),
