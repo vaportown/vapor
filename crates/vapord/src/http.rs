@@ -188,6 +188,12 @@ fn scoped_router(
 
     if local {
         protected = protected
+            .merge(crate::events_v2::guarded_read(
+                crate::prompt_history::routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .route(
                 "/v1/routing/launch/{id}",
                 get(crate::routing_preview::launch_orders),
