@@ -50,7 +50,7 @@ USAGE:
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor harness import
   vapor harness status
-  vapor harness hold <harness-id> [--reason <reason>]
+  vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
   vapor harness qualify <managed-codex-id>
   vapor harness rm <harness-id> [--force]

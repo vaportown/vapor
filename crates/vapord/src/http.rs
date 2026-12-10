@@ -444,19 +444,22 @@ async fn hold_account(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let reason = if body.trim_ascii().is_empty() {
-        DEFAULT_HOLD_REASON.to_string()
+    let (reason, until) = if body.trim_ascii().is_empty() {
+        (DEFAULT_HOLD_REASON.to_string(), None)
     } else {
         let req: HoldAccountRequest = serde_json::from_slice(&body)
             .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")))?;
-        req.reason
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string())
+        (
+            req.reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string()),
+            req.until_secs,
+        )
     };
 
     match state
-        .hold_account(&AccountId(id.clone()), reason)
+        .hold_account_until(&AccountId(id.clone()), reason, until)
         .await
         .map_err(internal_error)?
     {
@@ -685,6 +688,14 @@ async fn emit_event(
     // Any local program can call this released route, so the log marks what arrives
     // here as legacy, and the session record change it causes directly keeps that mark.
     // spec[impl event.trust.legacy]
+    if let PoolEvent::LimitHit { account_id, .. } = &req.event
+        && let Err(err) = state.note_limit_seen(account_id).await
+    {
+        eprintln!(
+            "vapord: could not mark harness {} limited: {err}",
+            account_id.0
+        );
+    }
     state.emit_event_as(
         req.event,
         vapor_events::Origin {

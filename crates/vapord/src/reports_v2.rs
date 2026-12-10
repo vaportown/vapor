@@ -78,12 +78,30 @@ async fn report(
     Extension(writer): Extension<Writer>,
     body: Bytes,
 ) -> Response {
+    // A limit a session showed keeps its harness out of routing until the reset.
+    let limited = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|report| serde_json::from_value::<PoolEvent>(report["event"].clone()).ok())
+        .and_then(|event| match event {
+            PoolEvent::LimitHit { account_id, .. } => Some(account_id),
+            _ => None,
+        });
     // Applying a report appends to the log and may wait on the store, so it runs on
     // the blocking pool, never on an async worker.
-    let done = crate::blocking::run(move || accept(&state, &writer, &body))
+    let applying = state.clone();
+    let done = crate::blocking::run(move || accept(&applying, &writer, &body))
         .await
         .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
         .and_then(|answer| answer);
+    if done.is_ok()
+        && let Some(account) = limited
+        && let Err(err) = state.note_limit_seen(&account).await
+    {
+        eprintln!(
+            "vapord: could not mark harness {} limited: {err}",
+            account.0
+        );
+    }
     match done {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),

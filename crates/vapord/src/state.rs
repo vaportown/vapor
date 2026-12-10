@@ -3321,9 +3321,23 @@ impl DaemonState {
         account_id: &AccountId,
         reason: String,
     ) -> io::Result<Option<AccountRecord>> {
+        self.hold_account_until(account_id, reason, None).await
+    }
+
+    /// Holds a harness, until `until` (Unix seconds) when given: then the hold lifts by
+    /// itself at that time.
+    pub async fn hold_account_until(
+        &self,
+        account_id: &AccountId,
+        reason: String,
+        until: Option<u64>,
+    ) -> io::Result<Option<AccountRecord>> {
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_readiness(account_id, AccountReadiness::Held { reason })
+            ledger.set_account_readiness(
+                account_id,
+                vapor_core::ranking::hold_readiness(reason, until),
+            )
         };
 
         if let Some(ref stored) = updated {
@@ -3332,6 +3346,56 @@ impl DaemonState {
         }
 
         Ok(updated)
+    }
+
+    /// Keeps a harness whose session showed a usage limit out of routing until the reset
+    /// its meters name ([`vapor_core::ranking::limit_seen_until`]). What the client showed
+    /// outranks a meter that says there is room. Only a `Ready` harness changes: a hold or
+    /// another state stays as its owner set it.
+    pub async fn note_limit_seen(&self, account_id: &AccountId) -> io::Result<()> {
+        use vapor_core::ranking::{LIMIT_SEEN, limit_seen_until};
+        let now = Self::now_secs();
+        let updated = {
+            let mut ledger = self.inner.ledger.write().await;
+            match ledger.get_account(account_id) {
+                Some(row) if row.readiness == AccountReadiness::Ready => {
+                    let until = limit_seen_until(row, now);
+                    ledger.set_account_readiness(
+                        account_id,
+                        AccountReadiness::Limited {
+                            resets_at_secs: Some(until),
+                            reason: LIMIT_SEEN.into(),
+                        },
+                    )
+                }
+                _ => None,
+            }
+        };
+        if let Some(stored) = updated {
+            self.persist().await?;
+            self.mission_accounts_changed();
+            self.emit_event(PoolEvent::AccountUpdated(stored));
+        }
+        Ok(())
+    }
+
+    /// Returns harnesses whose limit seen in a session, or hold until a time, reached its
+    /// reset to routing.
+    pub async fn expire_limits(&self) -> io::Result<()> {
+        let lifted = self
+            .inner
+            .ledger
+            .write()
+            .await
+            .expire_limits(Self::now_secs());
+        if !lifted.is_empty() {
+            self.persist().await?;
+            self.mission_accounts_changed();
+            for stored in lifted {
+                self.emit_event(PoolEvent::AccountUpdated(stored));
+            }
+        }
+        Ok(())
     }
 
     /// Releases an operator hold after checking the current local Claude login.
@@ -3592,6 +3656,7 @@ impl DaemonState {
         codex_bin: &str,
     ) -> io::Result<PoolSnapshot> {
         let _probe_guard = self.inner.probe_lock.lock().await;
+        self.expire_limits().await?;
         let now = Self::now_secs();
         let (accounts, revisions) = {
             let ledger = self.inner.ledger.read().await;

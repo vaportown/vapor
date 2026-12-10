@@ -4691,3 +4691,129 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A limit a session reports keeps its harness out of routing until the reset its meters
+/// name, even when the all-model meter says there is room, and a hold placed until a time
+/// lifts by itself then.
+#[tokio::test]
+async fn a_reported_limit_and_a_timed_hold_keep_a_harness_out_until_their_reset() {
+    let dir = unique_temp_dir("limit-seen");
+    let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+        .with_home_dir(dir.clone());
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut acc = make_account("claude:a", ProviderKind::Claude);
+    acc.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        five_hour: None,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(5_100),
+            resets_at_secs: Some(now + 90_000),
+            window_secs: 604_800,
+        }),
+        groups: vec![vapor_proto::QuotaGroup {
+            name: "fable".into(),
+            models: vec!["fable".into()],
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(10_000),
+                resets_at_secs: Some(now + 80_000),
+                window_secs: 604_800,
+            }),
+        }],
+        earned_reset_available: false,
+    });
+    state.upsert_account(acc).await.unwrap();
+    state
+        .upsert_account(make_account("claude:b", ProviderKind::Claude))
+        .await
+        .unwrap();
+
+    let limit = EmitEventRequest {
+        event: PoolEvent::LimitHit {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            reason: "Claude usage limit reached".into(),
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&limit).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let row = |id: &str| {
+        let state = state.clone();
+        let id = AccountId(id.into());
+        async move {
+            state
+                .snapshot()
+                .await
+                .accounts
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        row("claude:a").await.readiness,
+        AccountReadiness::Limited {
+            resets_at_secs: Some(now + 80_000),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        }
+    );
+
+    // A hold until a time is a state that lifts by itself.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts/claude:b/hold",
+        Some(&format!(
+            r#"{{"reason":"weekly limit","until_secs":{}}}"#,
+            now + 5
+        )),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let held: AccountRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        vapor_core::ranking::lifts_at(&held.readiness),
+        Some(now + 5)
+    );
+    // Neither takes a session now.
+    let req = AcquireLeaseRequest {
+        session_id: SessionId("s2".into()),
+        host_id: HostId("local".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Standard,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    assert_eq!(state.acquire_lease(req).await.unwrap(), None);
+    // A limit reported for a held harness leaves the hold as its owner set it.
+    state
+        .hold_account(&AccountId("claude:a".into()), "maintenance".into())
+        .await
+        .unwrap();
+    state
+        .note_limit_seen(&AccountId("claude:a".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        row("claude:a").await.readiness,
+        AccountReadiness::Held {
+            reason: "maintenance".into()
+        }
+    );
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,7 +11,8 @@ use vapor_proto::{
 
 use crate::contracts::RoutingPolicy;
 use crate::ranking::{
-    can_use_frontier, is_account_eligible, rank_accounts, select_cross_provider_tier,
+    can_use_frontier, is_account_eligible, lifts_at, meter_exhausted, rank_accounts,
+    select_cross_provider_tier,
 };
 
 /// Error returned when removing an account from [`PoolLedger`].
@@ -146,6 +147,19 @@ impl PoolLedger {
         Some(acc.clone())
     }
 
+    /// Returns harnesses whose limit seen in a session, or whose hold until a time, has
+    /// reached its reset to `Ready`, and returns them as they now stand.
+    pub fn expire_limits(&mut self, now_secs: u64) -> Vec<AccountRecord> {
+        let due: Vec<AccountId> = self
+            .accounts()
+            .filter(|account| lifts_at(&account.readiness).is_some_and(|at| at <= now_secs))
+            .map(|account| account.id.clone())
+            .collect();
+        due.iter()
+            .filter_map(|id| self.set_account_readiness(id, AccountReadiness::Ready))
+            .collect()
+    }
+
     /// Updates ONLY `account.usage` for an existing account without clobbering `readiness`,
     /// `label`, or resurrecting a removed account.
     pub fn update_account_usage(
@@ -259,7 +273,13 @@ impl PoolLedger {
             preferred_host: policy.preferred_host.clone(),
         };
 
-        let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
+        self.expire_limits(now_secs);
+        // A harness whose whole meter is used up cannot take a session until it resets.
+        let all_accounts: Vec<AccountRecord> = self
+            .accounts()
+            .filter(|account| !meter_exhausted(account, now_secs))
+            .cloned()
+            .collect();
         let mut ranked = rank_accounts(&all_accounts, now_secs);
         // Stable preference among otherwise eligible candidates. Keep the existing
         // provider/tier fallback ordering and the same admission checks below.
@@ -851,6 +871,116 @@ mod tests {
             .unwrap();
         assert_eq!(third.provider, ProviderKind::Claude);
         ledger.verify_invariants().unwrap();
+    }
+
+    fn weekly(used: u16, resets_at_secs: Option<u64>) -> vapor_proto::QuotaWindow {
+        vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs,
+            window_secs: 604_800,
+        }
+    }
+
+    #[test]
+    fn a_harness_whose_meter_is_used_up_is_not_leased_until_it_resets() {
+        // Regression: a harness at 100% of its weekly meter ranked like any other, so a
+        // launch went to it and stopped at the limit at once.
+        let mut ledger = PoolLedger::new();
+        let mut full = make_account("claude:full", ProviderKind::Claude);
+        full.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(10_000, Some(5_000))),
+            ..Default::default()
+        });
+        ledger.upsert_account(full);
+        let mut roomy = make_account("claude:room", ProviderKind::Claude);
+        roomy.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(9_000, Some(200_000))),
+            ..Default::default()
+        });
+        ledger.upsert_account(roomy);
+        let policy = RoutingPolicy::default();
+        let req = make_req("s1", ProviderKind::Claude, ModelTier::Standard);
+        let lease = ledger.acquire(&req, 200, &policy).unwrap();
+        assert_eq!(lease.account_id.0, "claude:room");
+        let mut only_full = req.clone();
+        only_full
+            .exclude_accounts
+            .push(AccountId("claude:room".into()));
+        assert_eq!(ledger.acquire(&only_full, 200, &policy), None);
+        // After its reset the harness takes sessions again.
+        assert_eq!(
+            ledger
+                .acquire(&only_full, 5_001, &policy)
+                .unwrap()
+                .account_id
+                .0,
+            "claude:full"
+        );
+        ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_limit_vapor_set_lifts_at_its_reset_and_no_other_state_does() {
+        let mut ledger = PoolLedger::new();
+        let limited = |reason: &str, at: Option<u64>| AccountReadiness::Limited {
+            resets_at_secs: at,
+            reason: reason.into(),
+        };
+        let states = [
+            ("seen", limited(crate::ranking::LIMIT_SEEN, Some(500))),
+            (
+                "until",
+                limited("Held until reset: weekly limit", Some(500)),
+            ),
+            ("later", limited(crate::ranking::LIMIT_SEEN, Some(900))),
+            (
+                "operator",
+                limited("Managed profile: unavailable", Some(500)),
+            ),
+            (
+                "held",
+                AccountReadiness::Held {
+                    reason: "weekly limit".into(),
+                },
+            ),
+        ];
+        for (id, readiness) in &states {
+            let mut account = make_account(id, ProviderKind::Claude);
+            account.readiness = readiness.clone();
+            ledger.upsert_account(account);
+        }
+        let lifted: Vec<String> = ledger
+            .expire_limits(600)
+            .into_iter()
+            .map(|a| a.id.0)
+            .collect();
+        assert_eq!(lifted, ["seen", "until"]);
+        for (id, readiness) in &states[2..] {
+            assert_eq!(
+                &ledger
+                    .get_account(&AccountId((*id).into()))
+                    .unwrap()
+                    .readiness,
+                readiness
+            );
+        }
+        // A lease request lifts what is due before it ranks.
+        let req = make_req("s1", ProviderKind::Claude, ModelTier::Standard);
+        let mut only_later = req;
+        only_later.exclude_accounts = ["seen", "until", "operator", "held"]
+            .iter()
+            .map(|id| AccountId((*id).into()))
+            .collect();
+        assert_eq!(
+            ledger.acquire(&only_later, 800, &RoutingPolicy::default()),
+            None
+        );
+        let lease = ledger
+            .acquire(&only_later, 900, &RoutingPolicy::default())
+            .unwrap();
+        assert_eq!(lease.account_id.0, "later");
     }
 
     proptest! {

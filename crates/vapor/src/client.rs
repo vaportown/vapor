@@ -17,10 +17,10 @@ use tokio::net::TcpStream;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
-    EmitEventRequest, HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse,
-    Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
+    AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
+    ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, EmitEventRequest,
+    HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken,
+    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
     RemoveAccountResponse, TaskRecord,
 };
 use vapor_providers::onboarding::{EnrollmentScan, LocalAccountInventory};
@@ -413,13 +413,24 @@ impl LocalPoolStore {
 
     /// Marks an account as `Held` in the local pool without clobbering `usage`.
     pub fn hold_account(&self, id: &AccountId, reason: String) -> Result<AccountRecord, String> {
+        self.hold_account_until(id, reason, None)
+    }
+
+    /// Holds a harness, until `until` (Unix seconds) when given, when the hold lifts by
+    /// itself.
+    pub fn hold_account_until(
+        &self,
+        id: &AccountId,
+        reason: String,
+        until: Option<u64>,
+    ) -> Result<AccountRecord, String> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
         let updated = guard
             .ledger
-            .set_account_readiness(id, AccountReadiness::Held { reason })
+            .set_account_readiness(id, vapor_core::ranking::hold_readiness(reason, until))
             .ok_or_else(|| format!("harness `{}` not found", id.0))?;
         self.persist_locked(&guard)?;
         Ok(updated)
@@ -997,6 +1008,17 @@ impl VaporClient {
         account_id: &AccountId,
         reason: Option<&str>,
     ) -> Result<AccountRecord, String> {
+        self.hold_account_until(account_id, reason, None).await
+    }
+
+    /// Holds a harness (`POST /v1/accounts/{id}/hold`), until `until` (Unix seconds) when
+    /// given, when the hold lifts by itself. Falls back to the local pool.
+    pub async fn hold_account_until(
+        &self,
+        account_id: &AccountId,
+        reason: Option<&str>,
+        until: Option<u64>,
+    ) -> Result<AccountRecord, String> {
         let resolved_reason = reason
             .map(str::trim)
             .filter(|r| !r.is_empty())
@@ -1007,6 +1029,7 @@ impl VaporClient {
             let path = format!("/v1/accounts/{}/hold", encode_path_segment(&account_id.0));
             let body = serde_json::to_vec(&HoldAccountRequest {
                 reason: Some(resolved_reason.clone()),
+                until_secs: until,
             })
             .map_err(|e| format!("failed to serialize hold request: {e}"))?;
             match self.req_async(ep, "POST", &path, Some(&body)).await {
@@ -1022,7 +1045,7 @@ impl VaporClient {
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
-                        return fb.hold_account(account_id, resolved_reason);
+                        return fb.hold_account_until(account_id, resolved_reason, until);
                     }
                     return Err(err);
                 }
@@ -1031,7 +1054,7 @@ impl VaporClient {
         self.fallback
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .hold_account(account_id, resolved_reason)
+            .hold_account_until(account_id, resolved_reason, until)
     }
 
     /// Releases an operator hold (`POST /v1/accounts/{id}/unhold`), falling back locally.
