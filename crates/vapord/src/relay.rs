@@ -713,7 +713,7 @@ pub async fn execute_rpc(
         }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
         // What this host serves. The event log itself is not readable through the relay.
-        ("GET", ["", "v2", "meta"]) => true,
+        ("GET", ["", "v2", "meta"]) | ("POST", ["", "v2", "dispatch"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
         | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])

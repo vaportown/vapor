@@ -376,3 +376,117 @@ fn a_pipe_at_the_approvals_path_falls_back_without_waiting() {
         Some("approvals.json is not a regular file")
     );
 }
+
+/// Run catalog discovery in a child with only the fixture harness on its search path.
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_model_uses_the_paired_hosts_catalog_before_opening_rex() {
+    const CHILD: &str = "VAPOR_TEST_PAIRED_MODEL_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        vapor_test_support::write_executable(
+            home.join("agy"),
+            "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'gemini-10-hydrogen-max\\tHydrogen\\n'\n",
+            0o700,
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scoped_settings::scenario_tests::selected_model_uses_the_paired_hosts_catalog_before_opening_rex", "--nocapture"])
+            .env(CHILD, home).env("HOME", home).env("PATH", home)
+            .env_remove("VAPOR_AGY_BIN").env_remove("OH_AGY_BIN").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let rex = home.join("rex");
+    vapor_test_support::write_executable(
+        &rex,
+        r#"#!/bin/sh
+case "$1 $2" in
+    "session ls") echo '[]' ;;
+    "session new")
+        printf '%s\n' "$@" > "$HOME/pane-argv"
+        echo '{"session_id":"rex-s","initial_windows":[{"window_id":"rex-w","block_ids":["rex-b"]}]}'
+        ;;
+esac
+"#,
+        0o700,
+    );
+    let wrapper = home.join(".local/bin/vapor");
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    vapor_test_support::write_executable(&wrapper, "#!/bin/sh\nexit 2\n", 0o700);
+    let profile = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&profile).unwrap();
+    let host = vapor_proto::HostId("paired-studio".into());
+    let state = DaemonState::new(Default::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_host_id(host.clone())
+        .with_plugins(crate::plugins::PluginRegistry::load_from_dir(
+            &home.join("none"),
+        ))
+        .with_rex_client(Arc::new(crate::rex_client::CliRexClient::with_binary(rex)));
+    state
+        .upsert_account(vapor_proto::AccountRecord {
+            id: AccountId("fixture-hydrogen".into()),
+            label: "Fixture".into(),
+            provider: ProviderKind::Antigravity,
+            readiness: AccountReadiness::Ready,
+            config_dir: Some(profile.to_string_lossy().into_owned()),
+            host_id: None,
+            pinned_host: None,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+            facets: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let relay = crate::http::relay_router(state.clone());
+    let prompt = "    run the tests\n";
+    let send = |target: &str, choice: &str, prompt: &str| {
+        let body = json!({"host_id": target, "prompt":prompt, "cwd":home, "route":{"choice":choice,"ultra":false}});
+        crate::relay::execute_rpc(&relay, "POST", "/v2/dispatch", Some(body))
+    };
+    assert_eq!(send("other-studio", "hydrogen", prompt).await.0, 409);
+    let (status, reason) = send(&host.0, "sonnet", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    assert!(state.list_tasks().is_empty());
+    let (status, reason) = send(&host.0, "hydrogen", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    assert!(reason["error"].as_str().unwrap().contains("wrapper"));
+    let long_prompt = "x".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES + 1);
+    for bad in [&long_prompt[..], "null\0byte"] {
+        assert_eq!(send(&host.0, "hydrogen", bad).await.0, 422);
+    }
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
+    vapor_test_support::write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+[ "$1 $2" = "model-wrapper --probe" ]
+"#,
+        0o700,
+    );
+    let (status, receipt) = send(&host.0, "hydrogen", prompt).await;
+    assert_eq!(status, 200, "{receipt}");
+    let task = &receipt["task"];
+    assert_eq!(task["rex_block"], "rex-b");
+    assert_eq!(task["prompt"], prompt);
+    let args = std::fs::read_to_string(home.join("pane-argv")).unwrap();
+    assert!(
+        args.ends_with(&format!(
+            "model-wrapper\nagy\n--task\n{}\n",
+            task["id"].as_str().unwrap()
+        )),
+        "{args}"
+    );
+    let routing = &task["facets"]["vapor.routing"];
+    assert_eq!(routing["choice"], "hydrogen");
+    assert_eq!(routing["family_order"], json!(["hydrogen"]));
+    assert_eq!(state.list_tasks().len(), 1);
+}

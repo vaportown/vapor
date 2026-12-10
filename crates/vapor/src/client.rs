@@ -2514,14 +2514,14 @@ impl PoolTransport for VaporClient {
 }
 
 /// Wrapped sessions may read as themselves. Starting a session requires the person.
-fn forum_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), String> {
+fn local_dispatch_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), String> {
     let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
     let endpoint = DaemonEndpoint::parse(&url)?;
     if !endpoint.is_local() {
-        return Err("Run this command on the host that owns the Forum post.".into());
+        return Err("Run this command on the host that owns the session.".into());
     }
     let token = local_actor_token(
-        person_required.then_some("Starting a Forum session requires the person's confirmation."),
+        person_required.then_some("Starting a session requires the person's confirmation."),
     )?;
     Ok((endpoint, token))
 }
@@ -2552,9 +2552,67 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
     }
 }
 
+/// Return a machine-readable refusal only when the host confirms nothing launched.
+/// A lost connection may already have opened a pane, so this function never retries.
+pub(crate) async fn dispatch_with_route(
+    request: &vapor_proto::dispatch::RoutedDispatchRequest,
+    as_json: bool,
+) -> Result<i32, String> {
+    let (endpoint, token) = local_dispatch_endpoint(true)?;
+    let body = serde_json::to_vec(request).map_err(|_| "Could not encode the selected model.")?;
+    let response = http_request_async_with_auth(
+        &endpoint,
+        "POST",
+        "/v2/dispatch",
+        Some(&body),
+        Some(&token),
+        CONNECT_TIMEOUT,
+        Duration::from_secs(60),
+    )
+    .await?;
+    if response.status == 422 {
+        let message = serde_json::from_slice::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")?
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                "The host refused this model selection before starting the session.".into()
+            });
+        if as_json {
+            println!("{}", serde_json::json!({"status":422,"error":message}));
+            return Ok(2);
+        }
+        return Err(message);
+    }
+    if response.status != 200 {
+        return Err(format!(
+            "The host did not confirm the session start (HTTP {}).",
+            response.status
+        ));
+    }
+    let receipt: DispatchResponse =
+        serde_json::from_slice(&response.body).map_err(|_| "Invalid session start receipt.")?;
+    if request.host_id.is_some() && receipt.task.host_id != request.host_id {
+        return Err("The receipt names a different host.".into());
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&receipt).map_err(|_| "Could not encode the session receipt.")?
+        );
+    } else {
+        println!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
+    }
+    Ok(0)
+}
+
 pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
     use std::io::Read;
-    let (endpoint, token) = forum_endpoint(true)?;
+    let (endpoint, token) = local_dispatch_endpoint(true)?;
     let mut body = Vec::new();
     const LIMIT: usize = 16 * 1024;
     io::stdin()
@@ -2599,7 +2657,7 @@ pub(crate) async fn read_forum_post(
     id: &str,
     location_only: bool,
 ) -> Result<serde_json::Value, String> {
-    let (endpoint, token) = forum_endpoint(false)?;
+    let (endpoint, token) = local_dispatch_endpoint(false)?;
     let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
     let host = std::env::var_os("VAPOR_HOST_ID")
         .map(|id| id.into_string().map_err(|_| "Invalid selected host."))

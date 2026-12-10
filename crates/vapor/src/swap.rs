@@ -5595,8 +5595,10 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         store.upsert_account(second).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
-        config.launch_orders =
-            Some(vapor_core::mission_routing::MissionRoutingPreferences::default());
+        let recorded = serde_json::json!({"choice":"frontier","family_order":["fable","carbon"]});
+        config.launch_orders = Some(
+            vapor_core::mission_routing::admitted_choice(&recorded, WorkClass::Taste).unwrap(),
+        );
         // The admitted order still picks Fable, then Carbon on rotation. The file offers neither.
         let preferences = vapor_providers::mission_routing::preference_path(&home);
         fs::create_dir_all(preferences.parent().unwrap()).unwrap();

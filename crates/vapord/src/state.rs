@@ -2185,6 +2185,23 @@ impl DaemonState {
         self.dispatch_with_run(req, None).await
     }
 
+    pub(crate) async fn dispatch_routed(
+        &self,
+        req: vapor_proto::dispatch::RoutedDispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
+        let choice = req.route.choice;
+        let dispatch = DispatchRequest {
+            prompt: req.prompt,
+            project: req.project,
+            host_id: req.host_id,
+            cwd: req.cwd,
+            provider: None,
+        };
+        let selection = (choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(choice);
+        self.dispatch_checked(dispatch, None, None, None, selection)
+            .await
+    }
+
     pub(crate) async fn dispatch_forum(
         &self,
         id: &str,
@@ -2197,7 +2214,7 @@ impl DaemonState {
             project: Some(confirmed.project.clone()),
             provider: None,
         };
-        self.dispatch_checked(req, None, None, Some(&confirmed))
+        self.dispatch_checked(req, None, None, Some(&confirmed), None)
             .await
     }
 
@@ -2226,7 +2243,7 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
     ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_checked(req, mission, keyed, None).await
+        self.dispatch_checked(req, mission, keyed, None, None).await
     }
 
     async fn dispatch_checked(
@@ -2239,6 +2256,7 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
         forum: Option<&vapor_proto::ForumDispatchRequest>,
+        selection: Option<vapor_proto::dispatch::ModelChoice>,
     ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
@@ -2528,7 +2546,7 @@ impl DaemonState {
             }
             (None, Some(read)) => {
                 let mut keys = vapor_core::settings::PLACEMENT_KEYS.to_vec();
-                if !provider_pinned {
+                if !provider_pinned || selection.is_some() {
                     keys.push(vapor_core::settings::CLASS_ORDERS_KEY);
                 }
                 Some(read.record(&keys))
@@ -2539,17 +2557,38 @@ impl DaemonState {
             facets.insert(crate::scoped_settings::SETTINGS_FACET.into(), record);
         }
 
-        if mission.is_none() && !provider_pinned {
+        if mission.is_none() && (!provider_pinned || selection.is_some()) {
             let work_class = vapor_core::mission_routing::classify(&prompt);
-            facets.insert(
-                "vapor.routing".into(),
-                serde_json::json!({"work_class":work_class}),
-            );
+            let mut routing = serde_json::json!({"work_class":work_class});
+            if let Some(choice) = selection {
+                let (order, initial_provider) = crate::model_dispatch::admit(
+                    self,
+                    PathBuf::from(&plan.cwd),
+                    work_class,
+                    choice,
+                    provider_pinned.then_some(provider),
+                    scoped.as_deref(),
+                )
+                .await?;
+                provider = initial_provider;
+                routing["choice"] = serde_json::json!(choice);
+                routing["family_order"] = serde_json::json!(order);
+            }
+            facets.insert("vapor.routing".into(), routing);
         }
 
+        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
+        let rex_for_spawn = if selection.is_some() {
+            crate::blocking::run(move || rex_for_spawn.for_selected_model())
+                .await
+                .map_err(|_| DispatchError::Failed("Could not check the session wrapper.".into()))?
+                .map_err(DispatchError::BadRequest)?
+        } else {
+            rex_for_spawn
+        };
         let initial_record = TaskRecord {
             id: task_id.clone(),
-            prompt,
+            prompt: req.prompt,
             title: plan.pane_label.clone(),
             provider,
             cwd: plan.cwd.clone(),
@@ -2616,7 +2655,6 @@ impl DaemonState {
                 DispatchError::Failed(format!("cannot save task before Rex launch: {error}"))
             })?;
         }
-        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let spawn_result = crate::blocking::run(move || match &plan_for_spawn.placement {

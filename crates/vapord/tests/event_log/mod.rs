@@ -281,7 +281,8 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 7);
+    assert_eq!(meta.features.len(), 8);
+    assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
     assert!(meta.has_feature("rename") && meta.has_feature("account-discovery"));

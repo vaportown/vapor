@@ -1,0 +1,158 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use crate::events_v2::HostRule;
+use crate::state::{DaemonState, DispatchError};
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, Method, StatusCode},
+    routing::post,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
+use vapor_proto::{
+    DispatchResponse, ProviderKind,
+    dispatch::{ModelChoice, RoutedDispatchRequest},
+    missions::WorkClass,
+};
+
+const NO_ELIGIBLE_MODEL: &str =
+    "No ready subscription on this host offers the selected model under your routing rules.";
+
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v2/dispatch", post(dispatch))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+}
+
+async fn dispatch(
+    State(state): State<DaemonState>,
+    Extension(rule): Extension<HostRule>,
+    writer: Option<Extension<crate::tokens::Writer>>,
+    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
+    headers: HeaderMap,
+    Json(req): Json<RoutedDispatchRequest>,
+) -> Result<Json<DispatchResponse>, (StatusCode, Json<Value>)> {
+    let refused = |status, reason: &str| (status, Json(json!({"error": reason})));
+    if rule == HostRule::Relay {
+        crate::events_v2::check_page_headers(rule, &Method::POST, &headers)
+            .map_err(|(s, m)| refused(s, m))?;
+        if req.host_id.as_ref() != Some(state.host_id()) {
+            return Err(refused(
+                StatusCode::CONFLICT,
+                "Select the host that will run this session.",
+            ));
+        }
+    } else if !matches!(writer, Some(Extension(crate::tokens::Writer::Person))) {
+        return Err(refused(
+            StatusCode::FORBIDDEN,
+            "Starting this session requires the person.",
+        ));
+    }
+    if rule != HostRule::Relay {
+        let peer = peer.map(|Extension(ConnectInfo(peer))| peer);
+        let caller = state.clone();
+        if !matches!(
+            crate::blocking::run(move || crate::connections::not_from_a_session(&caller, peer))
+                .await,
+            Ok(Ok(()))
+        ) {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "Starting this session requires the person.",
+            ));
+        }
+    }
+    if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
+        return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
+    }
+    if req.route.ultra {
+        return Err(refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
+        ));
+    }
+    let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
+        .await
+        .map_err(|_| {
+            refused(
+                StatusCode::BAD_GATEWAY,
+                "The host did not confirm the session start.",
+            )
+        })?;
+    result.map(Json).map_err(|error| match error {
+        DispatchError::BadRequest(detail) => {
+            let message = match detail.as_str() {
+                NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
+                "prompt must not be empty" => "Enter a prompt.",
+                "dispatch targets a different host" => "Select the host that will run this session.",
+                _ => "Check the selected host, project and folder.",
+            };
+            refused(StatusCode::UNPROCESSABLE_ENTITY, message)
+        }
+        DispatchError::Failed(_) => refused(
+            StatusCode::BAD_GATEWAY,
+            "The host did not confirm the session start. Check the session list before sending again.",
+        ),
+    })
+}
+
+/// Capture the allowed order once. Both the daemon and the wrapper resolve real
+/// offers from the enrolled harnesses. A missing offer can never widen the order.
+pub(crate) async fn admit(
+    state: &DaemonState,
+    cwd: PathBuf,
+    class: WorkClass,
+    choice: ModelChoice,
+    pinned_provider: Option<ProviderKind>,
+    scoped: Option<&crate::scoped_settings::Snapshot>,
+) -> Result<(Vec<ModelFamily>, ProviderKind), DispatchError> {
+    let home = state.effective_home_dir();
+    let prefs = scoped.map(|s| s.preferences.clone());
+    let accounts = state
+        .snapshot()
+        .await
+        .accounts
+        .into_iter()
+        .filter(|a| crate::trail::local_ready(a, state.host_id()))
+        .collect::<Vec<_>>();
+    let policy = state.policy().clone();
+    let unavailable = || DispatchError::BadRequest(NO_ELIGIBLE_MODEL.into());
+    crate::blocking::run(move || {
+        let prefs = match prefs {
+            Some(prefs) => prefs,
+            None => vapor_providers::mission_routing::load_preferences(&home)
+                .map_err(|_| unavailable())?,
+        };
+        let mut order = prefs.choice_order(class, choice);
+        order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));
+        if order.is_empty() || accounts.is_empty() {
+            return Err(unavailable());
+        }
+        let fixed = MissionRoutingPreferences::fixed_order(order.clone());
+        let routes = vapor_providers::mission_routing::resolve_ordered(
+            &home,
+            &cwd,
+            class,
+            &accounts,
+            false,
+            Some(&fixed),
+        )
+        .map_err(|_| unavailable())?;
+        let route = routes
+            .iter()
+            .find(|r| {
+                r.family.tier() != vapor_proto::ModelTier::Frontier
+                    || accounts.iter().any(|a| {
+                        a.id == r.account_id && vapor_core::ranking::can_use_frontier(a, &policy)
+                    })
+            })
+            .ok_or_else(unavailable)?;
+        Ok((order, route.provider))
+    })
+    .await
+    .map_err(|_| DispatchError::Failed("Model discovery did not finish.".into()))?
+}
