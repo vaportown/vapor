@@ -248,9 +248,14 @@ fn the_first_climb_moves_video_from_the_tcp_relay_to_udp() {
         assert!(before > 0, "seed {seed}: no frames arrived over TCP");
         assert!(pair.run_until(Duration::from_secs(1), |p| p.frames.len() >= before + 8));
         // A restart can drop a frame. Every delivered frame is intact and in order.
-        let mut expected = sent.chunks_exact(45);
+        let (frames, remainder) = sent.as_chunks::<45>();
+        assert!(remainder.is_empty());
+        let mut expected = frames.iter();
         for (_, frame) in &pair.frames {
-            assert!(expected.any(|bytes| bytes == frame), "seed {seed}");
+            assert!(
+                expected.any(|bytes| bytes.as_slice() == frame.as_slice()),
+                "seed {seed}"
+            );
         }
     }
 }
