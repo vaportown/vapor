@@ -195,17 +195,16 @@ impl TermModes {
     /// those, so a long sentence arrives whole rather than as keystrokes.
     ///
     /// Every prompt Vapor types into a client goes through here. Its lines are first
-    /// joined into one ([`typed_input::join_lines`]); then text that still holds a
-    /// character the client may read as something other than text is refused whole
-    /// ([`typed_input::check`]; a tab counts as text only inside a bracketed paste).
+    /// joined into one, with a tab typed as a space outside a bracketed paste; then text
+    /// that still holds a character the client may read as something other than text,
+    /// or that is too long, is refused whole ([`typed_input::typed_line`]).
     ///
     /// # Errors
     ///
     /// Why the text was refused. No bytes are produced for refused text, so nothing of it
     /// can be written.
     pub fn typed_text(&self, text: &str) -> Result<Vec<u8>, TypedTextRefused> {
-        let line = typed_input::join_lines(text);
-        typed_input::check(&line, self.bracketed_paste)?;
+        let line = typed_input::typed_line(text, self.bracketed_paste)?;
         Ok(if self.bracketed_paste {
             let mut bytes = BRACKETED_PASTE_START.to_vec();
             bytes.extend_from_slice(line.as_bytes());
@@ -1391,12 +1390,13 @@ mod tests {
     }
 
     /// One representative of each class the typing rules refuse, as a code point.
-    const REFUSED_POINTS: [(u32, TypedTextRefused); 5] = [
+    const REFUSED_POINTS: [(u32, TypedTextRefused); 6] = [
         (0x0007, TypedTextRefused::Control),
         (0x001B, TypedTextRefused::Control),
         (0x009B, TypedTextRefused::Control),
         (0x202E, TypedTextRefused::Layout),
         (0x2068, TypedTextRefused::Layout),
+        (0xE0041, TypedTextRefused::HiddenTag),
     ];
 
     /// Ordinary text with the character at `point` in the middle of it.
@@ -1418,12 +1418,14 @@ mod tests {
                     "U+{point:04X}"
                 );
             }
-            let tab = modes.typed_text("Continue\tthe work.");
-            if bracketed_paste {
-                assert!(tab.is_ok());
+            // A tab is text inside a paste and a space outside one.
+            let tab = modes.typed_text("Continue\tthe work.").unwrap();
+            let line = if bracketed_paste {
+                "Continue\tthe work."
             } else {
-                assert_eq!(tab, Err(TypedTextRefused::Tab));
-            }
+                "Continue the work."
+            };
+            assert!(tab.windows(line.len()).any(|w| w == line.as_bytes()));
             // The fixed continue sentence always passes.
             assert!(modes.typed_text(CONTINUE_PROMPT).is_ok());
         }

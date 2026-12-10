@@ -1134,9 +1134,10 @@ impl LivePty {
         answer_query: bool,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
-        let collapsed = typed_input::join_lines(line);
-        let typed = match self.modes.typed_text(&collapsed) {
-            Ok(typed) => typed,
+        let checked = typed_input::typed_line(line, self.modes.bracketed_paste)
+            .and_then(|collapsed| Ok((self.modes.typed_text(&collapsed)?, collapsed)));
+        let (typed, collapsed) = match checked {
+            Ok(checked) => checked,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
         };
         let step = pace.enter_delay.max(Duration::from_millis(1));
@@ -4998,8 +4999,9 @@ mod tests {
         account.provider = ProviderKind::Antigravity;
         account.config_dir = None;
         let spec = SpawnSpec {
-            program: "/usr/bin/true".into(),
-            argv: Vec::new(),
+            // A client that stays and draws nothing, so a wait on its screen would last.
+            program: "/bin/sleep".into(),
+            argv: vec!["30".into()],
             env: Vec::new(),
             cwd: dir.to_string_lossy().into_owned(),
             initial_prompt_via_queue: false,
@@ -5023,16 +5025,25 @@ mod tests {
             format!("Continue {} here.", char::from_u32(0x1B).unwrap()),
             format!("Continue {} here.", char::from_u32(0x202E).unwrap()),
         ];
+        // A pace whose settle wait alone would take many seconds: a refusal must come
+        // before any wait on the screen, so it returns at once.
+        let slow = Pace {
+            enter_delay: Duration::from_secs(5),
+            ..Pace::default()
+        };
+        let started = Instant::now();
         let deliveries: Vec<_> = lines
             .iter()
             .map(|line| {
-                pty.deliver_prompt(line, &mut host, &Pace::default(), false, || {
+                pty.deliver_prompt(line, &mut host, &slow, false, || {
                     panic!("a refused prompt asks nothing of the person")
                 })
             })
             .collect();
+        let took = started.elapsed();
         super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
-        // The stand-in exits by itself; waiting for it is enough.
+        // Hang up on the stand-in and reap it, without the grace wait of a full kill.
+        let _ = pty.child.clone_killer().kill();
         let _ = pty.child.wait();
         let wrote_any = wrote.exists();
         let _ = fs::remove_dir_all(&dir);
@@ -5044,6 +5055,7 @@ mod tests {
             ]
         );
         assert!(!wrote_any, "no key was written for a refused prompt");
+        assert!(took < Duration::from_secs(1), "the refusal waited {took:?}");
         assert!(host.is_empty(), "nothing was waited for or drawn");
 
         let blocked = PromptDelivery::Refused(TypedTextRefused::Control)
