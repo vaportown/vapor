@@ -2129,6 +2129,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if follows {
                     found_copy.clone_from(&copy);
                 }
+                if follows && let Some(copy) = &copy {
+                    // The copy gets the original's agents and kept tool outputs, from this
+                    // profile and from the harness that held the original last.
+                    let own = ResumeConversation {
+                        id: original.clone(),
+                        account: active.account.id.clone(),
+                    };
+                    self.carry_conversation_files(&own, &active.account, copy);
+                    if let Some(holder) = self.holder_of(&original)
+                        && holder.account != active.account.id
+                    {
+                        self.carry_conversation_files(&holder, &active.account, copy);
+                    }
+                }
                 self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
                     session_id: self.config.session_id.clone(),
                     account_id: active.account.id.clone(),
@@ -3159,7 +3173,37 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if placement.wrote.is_some() {
             self.placed.replace(Some(placement));
         }
+        // Its background agents and kept tool outputs come along. A file that cannot be
+        // carried costs the resumed client that file, not the launch.
+        let _ = claude::carry_conversation_files(
+            &source,
+            &target,
+            &self.config.cwd,
+            &resume.id,
+            &resume.id,
+        );
         Ok(())
+    }
+
+    /// Copies the files Claude conversation `from` keeps beside its transcript (its
+    /// background agents and kept tool outputs) to conversation `id` in the profile of
+    /// `to`, for a conversation that continues under a new id. Best effort: what cannot be
+    /// carried is left out, and the session goes on.
+    fn carry_conversation_files(&self, from: &ResumeConversation, to: &AccountRecord, id: &str) {
+        let Some(target) = provider_config_dir(to, ProviderKind::Claude) else {
+            return;
+        };
+        let source = if from.account == to.id {
+            Some(target.clone())
+        } else {
+            self.find_account(&from.account)
+                .ok()
+                .and_then(|account| provider_config_dir(&account, ProviderKind::Claude))
+        };
+        if let Some(source) = source {
+            let _ =
+                claude::carry_conversation_files(&source, &target, &self.config.cwd, &from.id, id);
+        }
     }
 
     /// The harness whose profile holds the newest copy of Claude conversation `id` of this
@@ -3242,9 +3286,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     must be a session id (a UUID)"
                             .into());
                     };
-                    self.fork.replace(Some(id));
+                    self.fork.replace(Some(id.clone()));
                     if let Some(resume) = self.holder_of(&source) {
                         self.place_resumed_conversation(&resume, account)?;
+                        // The fork, under its new id, gets the source's agents and kept
+                        // tool outputs.
+                        self.carry_conversation_files(&resume, account, &id);
                     }
                 }
             }
@@ -5167,6 +5214,9 @@ mod tests {
         let source = vapor_providers::claude::conversation_path(&cfg_a, &cwd, id);
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let agent = source.with_file_name(id).join("subagents/agent-a1.jsonl");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "agent\n").unwrap();
         let store = LocalPoolStore::in_memory();
         // The account the conversation ran on is out of quota, so another one leases.
         let limited = AccountReadiness::Limited {
@@ -5190,7 +5240,13 @@ mod tests {
         assert!(!printed.contains("--session-id"), "{printed}");
         assert_eq!(told.as_deref(), Some(id), "the same conversation goes on");
         let placed = vapor_providers::claude::conversation_path(&cfg_b, &cwd, id);
-        assert_eq!(fs::read_to_string(placed).unwrap(), "{\"type\":\"user\"}\n");
+        assert_eq!(
+            fs::read_to_string(&placed).unwrap(),
+            "{\"type\":\"user\"}\n"
+        );
+        // Its background agents come along, so the resumed client can reach them.
+        let carried = placed.with_file_name(id).join("subagents/agent-a1.jsonl");
+        assert_eq!(fs::read_to_string(carried).unwrap(), "agent\n");
         assert!(source.exists(), "the original stays where it was");
         let _ = fs::remove_dir_all(&dir);
     }
