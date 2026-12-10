@@ -42,8 +42,8 @@ use vapor_store::VaporStore;
 
 pub use builtin_plugins::{BONSAI_NAMER_TS, FORUM_PLUGIN_TS};
 pub use icons::{
-    ProceduralIcon, SESSION_FALLBACK_GLYPHS, generate_procedural_icon_png, parse_hex_rgba,
-    render_canvas2d_pixmap,
+    AvatarKind, ProceduralIcon, SESSION_FALLBACK_GLYPHS, generate_identity_icon_png,
+    generate_procedural_icon_png, parse_hex_rgba, render_canvas2d_pixmap,
 };
 pub use presenter::{
     FoldedProjectGroup, InputMode, KeyIntent, KeyStroke, PresentedSessionRow,
@@ -192,16 +192,7 @@ impl AppCoreStore {
     /// Ensures `task.facets["session-art"]` and its `128×128` PNG blob in `_vapor_blobs` exist.
     pub fn ensure_session_art(&self, task: &mut TaskRecord) -> Result<(), String> {
         if !task.facets.contains_key("session-art") {
-            let seed = format!(
-                "{}:{}",
-                task.project,
-                if task.title.is_empty() {
-                    &task.id
-                } else {
-                    &task.title
-                }
-            );
-            let icon = generate_procedural_icon_png(&seed, None, 128)?;
+            let icon = generate_procedural_icon_png(&task.id, None, 128)?;
             let sha = self
                 .db
                 .put_blob("image/png", &icon.png_bytes, task.updated_at_secs)?;
@@ -310,25 +301,16 @@ impl AppCoreStore {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.ts_engine.evaluate_name_task(ctx_json)?
         };
-        if let Some(ref res) = out
-            && let Some(art) = res.facets.get("session-art")
-            && art.get("icon_sha256").and_then(Value::as_str).is_some()
+        if let Some(sha) = out
+            .as_ref()
+            .and_then(|res| res.facets.get("session-art"))
+            .and_then(|art| art["icon_sha256"].as_str())
+            && let Some(id) = ctx_json.pointer("/task/id").and_then(Value::as_str)
+            && let Ok(icon) = generate_procedural_icon_png(id, None, 128)
+            && sha == icon.sha256
         {
-            let task = ctx_json.get("task");
-            let proj = task
-                .and_then(|t| t.get("project"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let title_or_id = res
-                .title
-                .as_deref()
-                .or_else(|| task.and_then(|t| t.get("title")).and_then(Value::as_str))
-                .or_else(|| task.and_then(|t| t.get("id")).and_then(Value::as_str))
-                .unwrap_or("session");
-            let seed = format!("{proj}:{title_or_id}");
-            if let Ok(icon) = generate_procedural_icon_png(&seed, None, 128) {
-                let _ = self.db.put_blob("image/png", &icon.png_bytes, 0);
-            }
+            // A storage error must not discard the title that the namer supplied.
+            let _ = self.db.put_blob("image/png", &icon.png_bytes, 0);
         }
         Ok(out)
     }
@@ -443,6 +425,18 @@ mod tests {
         // The landing changes nothing for a session that is not idle.
         assert_eq!(phase("checking", TaskState::Exited), SessionBucket::Recent);
         assert_eq!(phase("merged", TaskState::Working), SessionBucket::Working);
+    }
+
+    #[test]
+    fn session_art_follows_the_id_through_renames_and_distinguishes_matching_titles() {
+        let core = AppCoreStore::new_in_memory("test-dev").unwrap();
+        let art = |id, title| {
+            let mut task = mk_task(id, title, TaskState::Working, 100);
+            core.ensure_session_art(&mut task).unwrap();
+            task.facets.remove("session-art").unwrap()
+        };
+        assert_eq!(art("t-1", "First"), art("t-1", "Renamed"));
+        assert_ne!(art("t-1", "First"), art("t-2", "First"));
     }
 
     #[test]

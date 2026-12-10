@@ -898,6 +898,7 @@ pub fn admit_effect(origin: &Origin, command: Command, config: &Config) -> Resul
 /// - the router delivers what happened and never a command or a control entry;
 /// - every other occurrence arrives only from the router or the kernel, and a
 ///   message only from the kernel or a global rule of root's.
+// spec[impl vocabulary.one-schema]
 pub fn admit(
     issuer: &Issuer,
     mission: &MissionId,

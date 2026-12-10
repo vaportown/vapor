@@ -1061,6 +1061,7 @@ fn a_kernel_notice_is_the_persons_alone() {
 
 /// The fixture is the catalogue, rendered: when they differ, the generated file is
 /// written under the system's temporary folder and the test names it.
+// spec[verify vocabulary.one-schema]
 #[test]
 fn the_vocabulary_fixture_is_generated_from_the_code() {
     let mut rendered = serde_json::to_string_pretty(&vocabulary::fixture()).unwrap();

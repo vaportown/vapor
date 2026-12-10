@@ -107,7 +107,12 @@ Every session Vapor starts gives its agent the primer (`crates/vapor-providers/s
 
 ## Landing pull requests
 
-After pushing a pull request from a Vapor session, run `vapor land` and end your turn instead of watching the checks. Vapor messages this session if a check fails, with the path of a file holding the end of the failed log, and when the pull request merges. Fix a reported failure and push to the same branch; do not run `vapor land` again or merge the pull request yourself. If `vapor land` fails, fall back to `gh pr checks --watch`.
+Claude Code, Codex, and Antigravity follow the same delivery workflow for changes to this repository. An implementation request includes a pull request and landing unless the requester limits publication or merging.
+
+1. Run the checks above, commit the requested changes on a topic branch, push it, and open a draft pull request against `main`. Share the pull request link and the checks you ran.
+2. Have another agent review the pushed commit. Fix blocking findings on the same branch and get review of the updated commit. Keep the pull request in draft with auto-merge off until review clears it. Use the `hold` label for an external prerequisite, such as a dependency or release window, and keep auto-merge off while that prerequisite is outstanding.
+3. Mark the reviewed pull request ready and run `vapor land <number>` from its Vapor session. Vapor watches the required checks and queues the squash merge. Fix a reported failure and push to the same branch so Vapor follows the new commit. Keep the pull request in draft while an updated commit needs review. If Vapor cannot watch the pull request, use `gh pr checks <number> --watch` and queue the squash merge with `gh pr merge <number> --auto --squash --match-head-commit <reviewed-sha>` after review.
+4. Confirm the merge before reporting the change as landed. If a review, required check, or external prerequisite blocks the merge, report the pull request link and the blocker.
 
 ---
 

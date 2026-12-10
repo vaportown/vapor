@@ -658,7 +658,7 @@ pub fn is_name(value: &str) -> bool {
 }
 
 /// A checked trigger definition.
-// spec[impl trigger.definition]
+// spec[impl trigger.definition+2]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     pub name: String,
@@ -914,7 +914,7 @@ mod tests {
         Definition::parse(&value)
     }
 
-    // spec[verify trigger.definition]
+    // spec[verify trigger.definition+2]
     #[test]
     fn a_definition_binds_sources_to_actions_with_one_overlap_policy() {
         let parsed = def(json!({
@@ -1036,7 +1036,7 @@ mod tests {
         def(json!({"name": "r", "on": [{"event": "session.ended"}], "do": [action]}))
     }
 
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     #[test]
     fn a_run_action_is_an_argument_list_within_its_limits() {
         let parsed = run_action(json!({"run": ["./notify.sh", "--quiet"]})).unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
     // A start action holds a fixed prompt, a plain absolute folder, and an optional
     // provider; every limit is refused with a message that names it, and so are the
     // keys this version does not build.
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     #[test]
     fn a_start_action_is_a_fixed_prompt_and_a_plain_folder_within_its_limits() {
         let parsed = run_action(json!({"start": {"prompt": "Review the diff.\n\tThen stop.", "project": "/work/app", "provider": "codex"}})).unwrap();
