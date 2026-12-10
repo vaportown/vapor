@@ -941,46 +941,60 @@ async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
 
 /// Resolve an authorized nameTask model request over the device's local ML socket.
 #[cfg(unix)]
-pub(crate) async fn ml_title(socket: &std::path::Path, prompt: &str) -> Option<String> {
+pub(crate) async fn ml_title_text(
+    state: &DaemonState,
+    socket: &std::path::Path,
+    prompt: &str,
+) -> std::io::Result<Option<String>> {
     static TITLE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), TITLE_CAPACITY.acquire())
-        .await
-        .ok()?
-        .ok()?;
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(std::time::Duration::from_secs(1), TITLE_CAPACITY.acquire()).await
+    else {
+        return Ok(None);
+    };
     let request = serde_json::json!({
         "system_prompt": "Write one concise descriptive title for this programming session. Return only the title, in the language of the request.",
         "prompt": prompt.chars().take(1024).collect::<String>(),
         "max_tokens": 22,
         "temperature": 0.1
     });
-    let response = tokio::time::timeout(
+    let checked = if state.connections_on() {
+        state.checked_name_data(request).await?
+    } else {
+        request
+    };
+    let body = serde_json::to_vec(&checked)?.into();
+    let Ok(Ok(response)) = tokio::time::timeout(
         std::time::Duration::from_secs(12),
-        ml_request(
-            socket,
-            "complete",
-            serde_json::to_vec(&request).ok()?.into(),
-        ),
+        ml_request(socket, "complete", body),
     )
     .await
-    .ok()?
-    .ok()?;
+    else {
+        return Ok(None);
+    };
     if !response.status().is_success() {
-        return None;
+        return Ok(None);
     }
-    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
-        .await
-        .ok()?;
-    let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let title = reply.get("text")?.as_str()?.trim().trim_matches('"');
-    if title.chars().any(char::is_control) {
-        return None;
-    }
-    vapor_core::tidy_title(title)
+    let Ok(bytes) = axum::body::to_bytes(response.into_body(), 16 * 1024).await else {
+        return Ok(None);
+    };
+    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    // The caller checks the exact decoded text before stripping quotes or truncating it.
+    Ok(reply
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn ml_title(_: &std::path::Path, _: &str) -> Option<String> {
-    None
+pub(crate) async fn ml_title_text(
+    _: &DaemonState,
+    _: &std::path::Path,
+    _: &str,
+) -> std::io::Result<Option<String>> {
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -1293,28 +1307,31 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn session_namer_uses_bounded_device_completion() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let path = std::env::temp_dir().join(format!("vapor-title-{}.sock", std::process::id()));
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut conn, _) = listener.accept().await.unwrap();
-            let mut request = vec![];
-            let mut buf = [0; 512];
-            while !request.ends_with(b"}") {
-                let n = conn.read(&mut buf).await.unwrap();
-                assert!(n > 0 && request.len() < 4096);
-                request.extend_from_slice(&buf[..n]);
-            }
-            let wire = String::from_utf8(request).unwrap();
-            let (header, body) = wire.split_once("\r\n\r\n").unwrap();
-            assert!(header.starts_with("POST /v1/ml/complete HTTP/1.1"));
-            let body: Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["max_tokens"], 22);
-            assert_eq!(body["prompt"].as_str().unwrap().chars().count(), 1024);
-            let result = r#"{"text":"Repair the importer","model_id":"fixture"}"#;
-            conn.write_all(
+    mod name_socket {
+        use super::*;
+        #[tokio::test]
+        async fn session_namer_uses_bounded_device_completion() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let path =
+                std::env::temp_dir().join(format!("vapor-title-{}.sock", std::process::id()));
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                let mut buf = [0; 512];
+                while !request.ends_with(b"}") {
+                    let n = conn.read(&mut buf).await.unwrap();
+                    assert!(n > 0 && request.len() < 4096);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let wire = String::from_utf8(request).unwrap();
+                let (header, body) = wire.split_once("\r\n\r\n").unwrap();
+                assert!(header.starts_with("POST /v1/ml/complete HTTP/1.1"));
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["max_tokens"], 22);
+                assert_eq!(body["prompt"].as_str().unwrap().chars().count(), 1024);
+                let result = r#"{"text":"Repair the importer","model_id":"fixture"}"#;
+                conn.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
                     result.len()
@@ -1323,13 +1340,50 @@ mod tests {
             )
             .await
             .unwrap();
-        });
-        assert_eq!(
-            ml_title(&path, &"x".repeat(2000)).await.as_deref(),
-            Some("Repair the importer")
-        );
-        server.await.unwrap();
-        std::fs::remove_file(path).unwrap();
+            });
+            assert_eq!(
+                ml_title_text(
+                    &DaemonState::new(RoutingPolicy::default(), None, None),
+                    &path,
+                    &"x".repeat(2000)
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+                Some("Repair the importer")
+            );
+            server.await.unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_match_formed_only_by_the_local_model_wire_never_reaches_its_socket() {
+            let state = DaemonState::new(RoutingPolicy::default(), None, None);
+            state.set_local_token("test-local".into());
+            state.set_connections(true);
+            // The encoded fixture spans the max_tokens value, the prompt key and its first byte.
+            let body = json!({"name":"forge","kind":"bearer","hosts":["api.example.com"],"about":"fixture","value_b64":"MjIsInByb21wdCI6Ing="});
+            let response = crate::http::router(state.clone())
+                .oneshot(
+                    Request::post("/v2/connections/add")
+                        .header("authorization", "Bearer test-local")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            let tmp = tempfile::tempdir().unwrap();
+            let socket = tmp.path().join("ml.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let prompt = "x".repeat(1100);
+            tokio::select! {
+                result=ml_title_text(&state,&socket,&prompt) =>
+                  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData),
+                _=listener.accept()=>panic!("a request with a registered value reached the ML socket"),
+            }
+        }
     }
 
     #[cfg(unix)]
