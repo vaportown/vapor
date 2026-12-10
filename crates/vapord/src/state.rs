@@ -1598,7 +1598,7 @@ impl DaemonState {
                 {
                     let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
                     if let Some(raw) =
-                        crate::workspace_http::ml_title_text(&socket, &signals.prompt).await
+                        crate::workspace_http::ml_title_text(self, &socket, &signals.prompt).await?
                     {
                         let checked = self.checked_name_text(raw).await?;
                         let unquoted = checked.trim().trim_matches('"');
@@ -1779,7 +1779,9 @@ impl DaemonState {
             eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
         if title_changed {
-            self.relabel_rex_block(&task);
+            let state = self.clone();
+            let renamed = task.clone();
+            spawn_background(async move { state.relabel_rex_block(&renamed).await });
         }
         if let Some(generation) = generation {
             let state = self.clone();
@@ -1838,51 +1840,66 @@ impl DaemonState {
     /// Gives a dispatched task's Rex pane a label that follows its title. Best effort, and
     /// only for panes the daemon made: a pane a person opened keeps the label they see.
     /// Window labels are left alone, since routing finds a task's group by them.
-    fn relabel_rex_block(&self, task: &TaskRecord) {
-        if task.origin != TaskOrigin::Dispatch
-            || task.rex_block.is_none()
-            || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
-        {
+    pub(crate) async fn relabel_rex_block(&self, task: &TaskRecord) {
+        let owned = |record: &TaskRecord| {
+            record.origin == TaskOrigin::Dispatch
+                && record
+                    .host_id
+                    .as_ref()
+                    .is_none_or(|id| id == self.host_id())
+        };
+        if !owned(task) || task.rex_block.is_none() {
             return;
         }
-        if tokio::runtime::Handle::try_current().is_err() {
+        let _guard = self.inner.runtime.relabel_lock.lock().await;
+        let Some(latest) = self.get_task(&task.id).filter(&owned) else {
             return;
-        }
+        };
+        let Some(block_id) = latest.rex_block.clone() else {
+            return;
+        };
+        let Ok(slug) = self.checked_name_text(make_pane_slug(&latest.title)).await else {
+            return;
+        };
         let state = self.clone();
-        let task_id = task.id.clone();
-        spawn_background(async move {
-            let _guard = state.inner.runtime.relabel_lock.lock().await;
-            let Some(latest) = state.get_task(&task_id) else {
-                return;
+        let rex = Arc::clone(&self.inner.rex_client);
+        let _ = crate::blocking::run(move || {
+            // The registry read, blocking worker, or Rex lookup may have yielded to
+            // a newer title, ownership change, removal or replacement of this pane.
+            let current = || {
+                state.get_task(&latest.id).is_some_and(|now| {
+                    now.origin == latest.origin
+                        && now.host_id == latest.host_id
+                        && now.title == latest.title
+                        && now.rex_session == latest.rex_session
+                        && now.rex_window == latest.rex_window
+                        && now.rex_block == latest.rex_block
+                })
             };
-            let Some(block_id) = latest.rex_block.clone() else {
+            if !current() {
                 return;
-            };
-            let Ok(slug) = state.checked_name_text(make_pane_slug(&latest.title)).await else {
+            }
+            if !latest.rex_session.is_empty()
+                && rex
+                    .rename_block(&latest.rex_session, &block_id, &slug)
+                    .is_ok()
+            {
                 return;
-            };
-            let rex = Arc::clone(&state.inner.rex_client);
-            let _ = crate::blocking::run(move || {
-                if !latest.rex_session.is_empty()
-                    && rex
-                        .rename_block(&latest.rex_session, &block_id, &slug)
-                        .is_ok()
-                {
-                    return;
-                }
-                let sessions = rex.list_sessions().unwrap_or_default();
-                let target = locate_focus_target(
-                    &sessions,
-                    &latest.rex_session,
-                    latest.rex_window.as_deref(),
-                    Some(block_id.as_str()),
-                );
-                if let (Some(session), Some(block)) = (target.session_id, target.block_id) {
-                    let _ = rex.rename_block(&session, &block, &slug);
-                }
-            })
-            .await;
-        });
+            }
+            let sessions = rex.list_sessions().unwrap_or_default();
+            let target = locate_focus_target(
+                &sessions,
+                &latest.rex_session,
+                latest.rex_window.as_deref(),
+                Some(block_id.as_str()),
+            );
+            if let (Some(session), Some(block)) = (target.session_id, target.block_id)
+                && current()
+            {
+                let _ = rex.rename_block(&session, &block, &slug);
+            }
+        })
+        .await;
     }
 
     /// Pins `title` as the task's name, or with `None` (or a blank title) unpins it and
