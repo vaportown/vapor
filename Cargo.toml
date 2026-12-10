@@ -77,7 +77,7 @@ portable-pty = "0.9"
 libc = "0.2"
 proptest = "1"
 rand = "0.9"
-rand_chacha = "0.9"
+rand_chacha = "0.10"
 zeroize = "1"
 
 [profile.dev]
