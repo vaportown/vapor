@@ -218,6 +218,75 @@ fn a_short_udp_outage_does_not_pin_the_view_to_tcp() {
     frames_arrive_intact(&mut pair, 45);
 }
 
+fn tcp_relay_pair(seed: u64) -> Pair {
+    let mut pair = connected(
+        seed,
+        Firewall {
+            block_udp: true,
+            ..Firewall::default()
+        },
+        Policy::Any,
+        nats(NatKind::Symmetric, NatKind::Symmetric),
+    );
+    assert_eq!(pair.rungs, [TCP]);
+    pair.net.firewall.block_udp = false;
+    pair
+}
+
+#[test]
+fn the_first_climb_moves_video_from_the_tcp_relay_to_udp() {
+    for seed in (41..=48).chain([122, 239, 275, 373]) {
+        let mut pair = tcp_relay_pair(seed);
+        // The first attempt is scheduled after 8–12 seconds. Stream across it at 30 fps.
+        pair.run_until(Duration::from_secs(6), |_| false);
+        let sent = pair.schedule_frames(seed, 510, 30, 40..41);
+        let climbed = pair.run_until(Duration::from_secs(16), |p| p.rungs.last() == Some(&UDP));
+        assert!(climbed, "seed {seed}: {:?}", pair.rungs);
+        assert_eq!(pair.offers, 2, "seed {seed}: required another restart");
+        assert_eq!(pair.rungs, [TCP, UDP]);
+        let before = pair.frames.len();
+        assert!(before > 0, "seed {seed}: no frames arrived over TCP");
+        assert!(pair.run_until(Duration::from_secs(1), |p| p.frames.len() >= before + 8));
+        // A restart can drop a frame. Every delivered frame is intact and in order.
+        let mut expected = sent.chunks_exact(45);
+        for (_, frame) in &pair.frames {
+            assert!(expected.any(|bytes| bytes == frame), "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_climb_restores_video_on_the_held_tcp_allocation() {
+    let mut pair = tcp_relay_pair(122);
+    pair.turn.block_udp_relay_path = true;
+    pair.schedule_frames(122, 900, 30, 160..161);
+    assert!(
+        pair.run_until(Duration::from_secs(24), |p| p.offers >= 3),
+        "rungs {:?}",
+        pair.rungs
+    );
+    let restore = pair.net.now;
+    assert!(pair.run_until(Duration::from_secs(3), |p| {
+        p.frames.last().is_some_and(|(at, _)| *at > restore)
+    }));
+    assert_eq!(pair.rungs, [TCP]);
+    assert_eq!(pair.offers, 3);
+    assert!(pair.turn.blocked_udp_relay_packets > 0);
+    pair.run_until(Duration::from_secs(30), |p| p.schedule.is_empty());
+    pair.run_until(Duration::from_millis(300), |_| false);
+    assert!(pair.frames.last().unwrap().0 >= restore + Duration::from_secs(4));
+    assert_eq!(pair.rungs, [TCP]);
+    let gap = pair
+        .frames
+        .windows(2)
+        .map(|frames| frames[1].0 - frames[0].0)
+        .max()
+        .unwrap();
+    assert!(gap <= Duration::from_secs(12), "gap {gap:?}");
+    eprintln!("failed relay climb: longest frame gap {gap:?}");
+    frames_arrive_intact(&mut pair, 123);
+}
+
 #[test]
 fn renewed_credentials_remake_a_lost_allocation() {
     let mut pair = connected(
@@ -336,10 +405,7 @@ fn a_channel_opens_under_loss_and_reordering_and_then_carries_bytes_intact() {
     // 1.2 s to 22.4 s of virtual time (most within 10 s). The window is five times
     // the longest; virtual time costs nothing while it waits. The run is not
     // repeatable: the stack's own unseeded timers shift which packets are lost.
-    // Seeds 122, 239, 275, and 373 are left out. On them the session connects
-    // through the TCP relay and ICE then stays on the TCP pair: a climb back to the
-    // UDP relay does not succeed. That is a known product defect with its own fix.
-    for seed in 41u64..=48 {
+    for seed in (41u64..=48).chain([122, 239, 275, 373]) {
         let mut pair = relayed_pair(seed, lossy());
         let open = open_relayed_over_udp(&mut pair, Duration::from_secs(120));
         assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
