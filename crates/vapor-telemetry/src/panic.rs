@@ -30,10 +30,10 @@ pub fn payload_message(payload: &(dyn std::any::Any + Send)) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub module: String,
-    pub function: String,
+    pub in_app: bool,
     pub filename: Option<String>,
     pub lineno: Option<u32>,
-    pub in_app: bool,
+    pub function: String,
 }
 
 impl Frame {

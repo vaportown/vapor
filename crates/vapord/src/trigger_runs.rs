@@ -147,11 +147,11 @@ pub(crate) enum Ended {
 /// What a command left: how it ended and its output, within [`KEEP_OUTPUT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ran {
-    pub(crate) ended: Ended,
+    pub(crate) stdout_dropped: u64,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
-    pub(crate) stdout_dropped: u64,
     pub(crate) stderr_dropped: u64,
+    pub(crate) ended: Ended,
 }
 
 impl Ran {
@@ -1041,29 +1041,29 @@ async fn blocking<T: Send + 'static>(
 /// position in the chain.
 #[derive(Clone, Copy)]
 struct Start<'a> {
-    db: &'a VaporStore,
     firing: &'a FiringRow,
+    db: &'a VaporStore,
     name: &'a str,
     index: usize,
 }
 
 /// What a firing's actions need, read from the store.
 struct Loaded {
-    firing: FiringRow,
-    name: String,
-    definition: Result<Definition, String>,
-    folder: Option<PathBuf>,
     event: String,
+    definition: Result<Definition, String>,
+    firing: FiringRow,
+    folder: Option<PathBuf>,
+    name: String,
 }
 
 /// Takes a firing's task out of the live map however the task ends: done, failed
 /// (`trouble`), or dropped without finishing (a panic, or the runtime closing),
 /// then lets the next firing start, after a wait when it failed.
 struct Leaving {
+    done: bool,
     state: DaemonState,
     id: String,
     trouble: Option<String>,
-    done: bool,
 }
 
 impl Drop for Leaving {

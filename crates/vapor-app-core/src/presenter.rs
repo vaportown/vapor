@@ -457,23 +457,23 @@ pub struct KeyStroke {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "intent", content = "arg", rename_all = "snake_case")]
 pub enum KeyIntent {
-    SelectNext,
-    SelectPrev,
+    ProbePool,
+    OpenContextMenu,
     SwitchTab(WorkspaceTab),
     CyclePane,
-    OpenSearch,
-    OpenComposer,
     RenameSelected,
-    OpenContextMenu,
-    ToggleVoiceDictation,
-    ProbePool,
-    ToggleGraphics,
-    Confirm,
-    Dismiss,
     Quit,
-    InsertText(String),
-    Backspace,
+    SelectNext,
+    ToggleVoiceDictation,
+    OpenComposer,
     Noop,
+    Backspace,
+    Dismiss,
+    InsertText(String),
+    ToggleGraphics,
+    SelectPrev,
+    OpenSearch,
+    Confirm,
 }
 
 include!("workspace_keys.rs");

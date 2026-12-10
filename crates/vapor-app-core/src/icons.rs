@@ -25,10 +25,10 @@ pub const SESSION_FALLBACK_GLYPHS: &[&str] = &[
 /// Generated procedural PNG icon + metadata for `facets["session-art"]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProceduralIcon {
-    pub sha256: String,
-    pub png_bytes: Vec<u8>,
     pub accent_hex: String,
+    pub png_bytes: Vec<u8>,
     pub fallback_glyph: String,
+    pub sha256: String,
 }
 
 /// Parses `#RRGGBB` or `#RRGGBBAA` hex color into `[r, g, b, a]`.

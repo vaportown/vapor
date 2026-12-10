@@ -9,15 +9,15 @@ use vapor_app_core::InputMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetId {
-    Sessions,
-    Session(String),
-    Pages,
-    Page(String, String),
-    PageBody,
-    Back,
     Overlay,
+    Sessions,
     MenuItem(usize),
     Tab(char),
+    Pages,
+    Session(String),
+    Page(String, String),
+    Back,
+    PageBody,
 }
 
 #[derive(Clone, Debug, Default)]

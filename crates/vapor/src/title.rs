@@ -27,13 +27,13 @@ enum Scan {
 /// Scans a client's output for window titles and decides when one is worth reporting.
 #[derive(Debug)]
 pub struct TitleWatch {
-    scan: Scan,
-    payload: Vec<u8>,
     overflowed: bool,
-    latest: Option<String>,
-    reported: Option<String>,
     last_report: Option<Instant>,
+    payload: Vec<u8>,
     pause: Duration,
+    latest: Option<String>,
+    scan: Scan,
+    reported: Option<String>,
 }
 
 impl TitleWatch {

@@ -145,11 +145,11 @@ type PageLabels = Vec<(String, String)>;
 #[derive(Debug)]
 struct Plugin {
     id: String,
-    js: String,
     slots: Vec<String>,
-    pages: PageLabels,
-    limits: TsSandboxLimits,
     permissions: Option<vapor_proto::PluginPermissions>,
+    limits: TsSandboxLimits,
+    js: String,
+    pages: PageLabels,
 }
 
 impl Plugin {

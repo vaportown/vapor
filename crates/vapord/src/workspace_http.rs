@@ -54,11 +54,11 @@ struct Scope {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryRequest {
-    host_id: Option<String>,
-    before_id: Option<String>,
     before_updated_at: Option<u64>,
-    limit: Option<usize>,
+    host_id: Option<String>,
     q: Option<String>,
+    limit: Option<usize>,
+    before_id: Option<String>,
 }
 
 async fn task_history(
@@ -853,8 +853,8 @@ pub(crate) async fn ml_icon(
     use sha2::{Digest, Sha256};
     #[derive(Deserialize)]
     struct Icon {
-        sha256: String,
         png_base64: String,
+        sha256: String,
         width: u16,
         height: u16,
         generator: String,

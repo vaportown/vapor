@@ -27,19 +27,19 @@ const TAIL_WAIT_SECS: u64 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EventCommand {
-    Help,
-    Ls {
-        query: PageQuery,
-        json: bool,
-    },
-    Show {
-        seq: u64,
-    },
     Tail {
         query: PageQuery,
         from_head: bool,
         json: bool,
     },
+    Show {
+        seq: u64,
+    },
+    Ls {
+        query: PageQuery,
+        json: bool,
+    },
+    Help,
     Types {
         json: bool,
     },

@@ -219,6 +219,11 @@ fn write<'a>(
     }
 }
 
+/// Tells log readers that a record the daemon wrote on its own grew the log.
+pub(crate) fn note_written(state: &DaemonState, db: &VaporStore) {
+    wake_readers(state, db);
+}
+
 /// Tells log readers, the trigger evaluator among them, that the log grew.
 fn wake_readers(state: &DaemonState, db: &VaporStore) {
     if let Ok(head) = db.event_head() {
@@ -802,7 +807,7 @@ struct ChangeBody {
 
 /// `POST /v2/notifications/<id>/<verb>`: answer, acknowledge, snooze, or resolve.
 // spec[impl notification.answer.not-agent]
-async fn change(
+pub(crate) async fn change(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
@@ -835,6 +840,7 @@ async fn change(
     on_pool(state, move |state, db| {
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
         let row = found(db, &id)?;
+        let mut answered: Option<String> = None;
         let mut writer_id = PERSON.to_owned();
         let step = match verb.as_str() {
             "acknowledge" => Step::Acknowledge,
@@ -864,6 +870,7 @@ async fn change(
                 Step::Resolve(reason)
             }
             _ => {
+                answered = b.action.clone();
                 let given = Given {
                     action: b.action.ok_or_else(|| bad_request("an answer names its action"))?,
                     value: b.value,
@@ -905,7 +912,17 @@ async fn change(
         let done = db.notification_step(w, &id, &step).map_err(unavailable)?;
         wake_readers(state, db);
         match done {
-            Ok(Some(value)) => Ok(value),
+            Ok(Some(value)) => {
+                // The person's answer to a sign-in record is theirs to act on now.
+                // A repeated request id replays the first response: the record it
+                // read was resolved already, and nothing starts again.
+                if let Some(action) = &answered
+                    && row.life.resolution.is_none()
+                {
+                    crate::claude_login::answered(state, &row.key, action);
+                }
+                Ok(value)
+            }
             Ok(None) => Err(refuse(StatusCode::NOT_FOUND, "no such notification")),
             Err(other) => {
                 let mut refused = refusal(other);

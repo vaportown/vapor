@@ -251,11 +251,11 @@ fn rex_sessions(g: &mut Gen) -> Vec<RexSessionInfo> {
 
 /// One recorded dispatch: what was asked and what Rex showed at the time.
 struct Dispatch {
-    prompt: String,
     project: Option<&'static str>,
-    cwd: Option<String>,
-    provider: Option<ProviderKind>,
     sessions: Vec<RexSessionInfo>,
+    prompt: String,
+    provider: Option<ProviderKind>,
+    cwd: Option<String>,
 }
 
 fn dispatch(g: &mut Gen) -> Dispatch {

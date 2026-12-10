@@ -72,9 +72,9 @@ pub use vapor_providers::host_identity::load_or_create_host_id;
 /// Runtime configuration for the outbound Cloud Relay Agent.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
-    pub relay_url: String,
     pub token: String,
     pub host_id: String,
+    pub relay_url: String,
     pub host_name: String,
 }
 

@@ -173,19 +173,19 @@ struct Gather {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
-    Idle,
-    Gathering(Gather),
     Connecting {
         purpose: Purpose,
         ends: Instant,
         direct: bool,
     },
-    Live {
-        poor_since: Option<Instant>,
-    },
     Stills {
         probe_at: Instant,
     },
+    Gathering(Gather),
+    Live {
+        poor_since: Option<Instant>,
+    },
+    Idle,
 }
 
 /// The ladder of one view, on the side that gathers relayed candidates.
@@ -1009,15 +1009,15 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Step {
-        Wait(u16),
+        Quality(u16, u16),
         Allocated(u8),
         Failed(u8),
+        Connected(u8),
+        Wait(u16),
+        Heard,
+        Rtt(u16),
         Lost(u8),
         Reflexive,
-        Rtt(u16),
-        Connected(u8),
-        Heard,
-        Quality(u16, u16),
     }
 
     fn step() -> impl Strategy<Value = Step> {

@@ -34,10 +34,10 @@ enum Address {
 }
 
 pub(super) struct Endpoint {
-    address: Address,
     authority: String,
-    prefix: String,
+    address: Address,
     authorization: Option<HeaderValue>,
+    prefix: String,
 }
 
 fn tls() -> Result<&'static Arc<rustls::ClientConfig>, &'static str> {

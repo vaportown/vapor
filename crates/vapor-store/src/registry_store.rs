@@ -5,9 +5,9 @@ use super::*;
 use serde_json::json;
 
 struct Review<'a> {
+    publisher: &'a str,
     package: &'a SignedPackage,
     raw: &'a [u8],
-    publisher: &'a str,
     host: &'a str,
     digest: String,
 }

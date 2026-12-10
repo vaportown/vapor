@@ -33,11 +33,11 @@ impl LoginCache {
     }
 }
 pub(crate) struct CachedLogin {
+    login: Option<NativeLogin>,
+    pin: Option<HostId>,
     observed_at: u64,
     directory: Option<String>,
     host: Option<HostId>,
-    pin: Option<HostId>,
-    login: Option<NativeLogin>,
 }
 
 impl CachedLogin {

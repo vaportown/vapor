@@ -30,11 +30,11 @@ pub fn unit_path(home: &Path) -> PathBuf {
 /// What the unit runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitConfig {
-    pub vapord_bin: PathBuf,
-    pub listen: String,
-    pub state_path: PathBuf,
-    pub path_env: String,
     pub relay: bool,
+    pub path_env: String,
+    pub listen: String,
+    pub vapord_bin: PathBuf,
+    pub state_path: PathBuf,
 }
 
 /// Quotes one value for a unit file: specifiers (`%`), backslashes, and quotes escaped.

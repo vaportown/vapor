@@ -665,10 +665,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
 
 /// One request to a trigger route, as the store work that answers it needs it.
 struct Request {
+    writer: Option<Writer>,
+    body: Option<Bytes>,
     path: String,
     query: Option<String>,
-    body: Option<Bytes>,
-    writer: Option<Writer>,
 }
 
 async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {

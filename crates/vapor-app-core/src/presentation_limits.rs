@@ -12,12 +12,12 @@ const MAX_BYTES: usize = 128 * 1024;
 
 #[derive(Default)]
 struct Shape {
+    holes: usize,
     nodes: usize,
     depth: usize,
+    hole_depth: usize,
     commands: usize,
     bytes: usize,
-    holes: usize,
-    hole_depth: usize,
 }
 
 impl Shape {

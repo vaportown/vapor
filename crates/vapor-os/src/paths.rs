@@ -53,11 +53,11 @@ impl Platform {
 /// Vapor's folders on one host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folders {
-    pub config: PathBuf,
     pub data: PathBuf,
-    pub state: PathBuf,
     pub cache: PathBuf,
+    pub state: PathBuf,
     pub runtime: PathBuf,
+    pub config: PathBuf,
 }
 
 /// One kind of folder, with its place under the home folder and its XDG variable.

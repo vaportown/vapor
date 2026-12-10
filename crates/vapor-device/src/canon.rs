@@ -26,11 +26,11 @@ pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
-    Null,
-    Int(u64),
     Str(String),
     Arr(Vec<Value>),
+    Int(u64),
     Obj(Vec<(String, Value)>),
+    Null,
 }
 
 impl Value {
