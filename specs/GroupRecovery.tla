@@ -967,12 +967,6 @@ JoinOrderPrefix ==
         THEN ch[i].kind = <<"propose", "confirm", "final", "propose", "add", "confirm", "final">>[i - 1]
         ELSE ch[i].kind = "refound"
 
-\* The order run's restriction (sync-models.md argues it hides no run that
-\* matters to the order): the first two versions after the start are a
-\* proposal and its confirmation.
-ChangePrefix ==
-    \A i \in 2..Len(ch) : i <= 3 => ch[i].kind = <<"propose", "confirm">>[i - 1]
-
 AttackShape == <<"propose", "confirm", "final", "propose", "confirm">>
 AttackPrefix ==
     \A i \in 2..Len(ch) : i <= 6 => ch[i].kind = AttackShape[i - 1]
