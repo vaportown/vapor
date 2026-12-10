@@ -460,12 +460,17 @@ pub(super) fn settle(
         }
     }
     if state == "unknown" {
-        let content: vapor_notify::record::Content = serde_json::from_value(json!({
-            "kind":"problem", "origin":{"how":"detected","signal":"mission_effect_unknown"},
-            "urgency":"passive", "title":"An action needs its outcome checked",
-            "refs":{"mission":mission}
-        }))
-        .map_err(|error| error.to_string())?;
+        use vapor_notify::record::{How, Kind, Origin, Urgency};
+        let content = super::local::mission_notification(
+            mission,
+            Kind::Problem,
+            Origin {
+                how: How::Detected,
+                signal: "mission_effect_unknown".into(),
+            },
+            Urgency::Passive,
+            "An action needs its outcome checked",
+        );
         crate::notifications::open_in(
             conn,
             &write,

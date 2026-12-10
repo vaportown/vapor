@@ -73,14 +73,36 @@ fn acting_session(
         .ok_or_else(|| refused(StatusCode::FORBIDDEN, "session"))
 }
 
+enum Operation {
+    Create(MissionStartRequest),
+    Command {
+        mission: String,
+        body: CommandRequest,
+    },
+    Receipt {
+        mission: String,
+        request: String,
+    },
+}
+
+impl Operation {
+    fn apply(self, db: &VaporStore, issuer: CommandWriter<'_>) -> Result<AdmissionAnswer, String> {
+        match self {
+            Self::Create(body) => db.create_actor_mission(issuer, &body, DaemonState::now_secs()),
+            Self::Command { mission, body } => {
+                db.admit_mission_command(&mission, issuer, &body, DaemonState::now_secs())
+            }
+            Self::Receipt { mission, request } => db.mission_request(&mission, issuer, &request),
+        }
+    }
+}
+
 async fn respond(
     state: DaemonState,
     guard: Arc<Guard>,
     headers: HeaderMap,
     target: Target,
-    apply: impl FnOnce(&VaporStore, CommandWriter<'_>) -> Result<AdmissionAnswer, String>
-    + Send
-    + 'static,
+    operation: Operation,
 ) -> Response {
     let writer = match guard.authenticated_writer(&headers) {
         Ok(writer) => writer,
@@ -108,7 +130,7 @@ async fn respond(
         let issuer = session
             .as_deref()
             .map_or(CommandWriter::Person, CommandWriter::Session);
-        apply(&db, issuer)
+        operation.apply(&db, issuer)
     })
     .await;
     match answer {
@@ -127,10 +149,7 @@ async fn create(
     headers: HeaderMap,
     Json(body): Json<MissionStartRequest>,
 ) -> Response {
-    respond(state, guard, headers, target, move |db, writer| {
-        db.create_actor_mission(writer, &body, DaemonState::now_secs())
-    })
-    .await
+    respond(state, guard, headers, target, Operation::Create(body)).await
 }
 
 async fn command(
@@ -141,9 +160,13 @@ async fn command(
     headers: HeaderMap,
     Json(body): Json<CommandRequest>,
 ) -> Response {
-    respond(state, guard, headers, target, move |db, writer| {
-        db.admit_mission_command(&mission, writer, &body, DaemonState::now_secs())
-    })
+    respond(
+        state,
+        guard,
+        headers,
+        target,
+        Operation::Command { mission, body },
+    )
     .await
 }
 
@@ -154,9 +177,13 @@ async fn receipt(
     Query(target): Query<Target>,
     headers: HeaderMap,
 ) -> Response {
-    respond(state, guard, headers, target, move |db, writer| {
-        db.mission_request(&mission, writer, &request)
-    })
+    respond(
+        state,
+        guard,
+        headers,
+        target,
+        Operation::Receipt { mission, request },
+    )
     .await
 }
 

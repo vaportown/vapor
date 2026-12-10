@@ -140,8 +140,7 @@ impl VaporStore {
             };
             if let CommandWriter::Person = writer
                 && !vapor_kernel::effects::Command::from_name(command)
-                    .and_then(vapor_kernel::vocabulary::entry)
-                    .is_some_and(|entry| entry.issue.person == vapor_kernel::vocabulary::Allow::Yes)
+                    .is_some_and(|command| vapor_kernel::vocabulary::who_may_issue(command).person == vapor_kernel::vocabulary::Allow::Yes)
             {
                 return Ok(AdmissionAnswer::refused(403, "grant"));
             }

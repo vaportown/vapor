@@ -731,6 +731,32 @@ fn timers_child_creation_and_reports_commit_through_the_command_mailbox() {
         )["state"],
         "ok"
     );
+    for (rid, additional) in [
+        ("bad-need", serde_json::json!({"need":"question"})),
+        ("bad-urgency", serde_json::json!({"urgency":false})),
+        ("bad-key", serde_json::json!({"key":"two words"})),
+        ("empty-segment", serde_json::json!({"key":"nested//key"})),
+    ] {
+        let mut args = serde_json::json!({"kind":"report","text":"fixture","key":rid});
+        args.as_object_mut()
+            .unwrap()
+            .extend(additional.as_object().unwrap().clone());
+        assert_eq!(command(rid, "notify", args)["reason"], "invalid", "{rid}");
+    }
+    let text = "é".repeat(500);
+    let reported = command(
+        "long",
+        "notify",
+        serde_json::json!({
+            "kind":"problem", "text":text, "key":"long", "urgency":"active"
+        }),
+    );
+    let report = store
+        .notification(reported["result"]["notification"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.content.body.as_deref(), Some(text.as_str()));
+    report.content.check().unwrap();
     assert_eq!(
         command(
             "u",

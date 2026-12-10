@@ -6,6 +6,7 @@ use super::step::CommandStep;
 use serde_json::{Value, json};
 use vapor_events::{Append, Class, EventType, Refs, Subject, Timestamp, Trust};
 use vapor_kernel::ids::{ChildName, EffectKey, MissionId};
+use vapor_notify::record::{self, Content, How, Kind, Origin, Urgency};
 
 pub(super) type LocalResult = Result<Result<Value, &'static str>, String>;
 
@@ -74,11 +75,49 @@ pub(crate) fn lifecycle(
     Ok(())
 }
 
+pub(super) fn mission_notification(
+    mission: &str,
+    kind: Kind,
+    origin: Origin,
+    urgency: Urgency,
+    text: &str,
+) -> Content {
+    // The mission command accepts 500 characters; the notification title is one
+    // line of at most 200. Preserve longer or multiline messages in the body.
+    let (title, body) =
+        if text.chars().count() <= record::MAX_TITLE && !text.chars().any(char::is_control) {
+            (text.to_owned(), None)
+        } else {
+            let title = if kind == Kind::Problem {
+                "Mission problem"
+            } else {
+                "Mission report"
+            };
+            (title.to_owned(), Some(text.to_owned()))
+        };
+    Content {
+        kind,
+        need: None,
+        origin,
+        urgency,
+        title,
+        body,
+        detail: None,
+        request: None,
+        group: None,
+        refs: record::Refs {
+            mission: Some(mission.to_owned()),
+            ..Default::default()
+        },
+    }
+}
+
 impl CommandStep<'_> {
     pub(super) fn notify(&self, conn: &SqliteConn, args: &Value) -> LocalResult {
         let Some(kind) = args["kind"]
             .as_str()
-            .filter(|s| matches!(*s, "report" | "problem"))
+            .and_then(Kind::parse)
+            .filter(|kind| matches!(kind, Kind::Report | Kind::Problem))
         else {
             return Ok(Err("invalid"));
         };
@@ -95,6 +134,29 @@ impl CommandStep<'_> {
             return Ok(Err("invalid"));
         };
         let key = format!("mission/{}/notify/{key}", self.mission);
+        if record::check_key(&key).is_err() || !args["need"].is_null() {
+            return Ok(Err("invalid"));
+        }
+        let urgency = match args.get("urgency") {
+            None | Some(Value::Null) => Urgency::Passive,
+            Some(value) => match value.as_str().and_then(Urgency::parse) {
+                Some(urgency) => urgency,
+                None => return Ok(Err("invalid")),
+            },
+        };
+        let content = mission_notification(
+            self.mission,
+            kind,
+            Origin {
+                how: How::Declared,
+                signal: "mission".into(),
+            },
+            urgency,
+            text,
+        );
+        if content.check().is_err() {
+            return Ok(Err("invalid"));
+        }
         if !conn
             .query_cached(
                 "SELECT 1 FROM notifications WHERE key=?1 AND state='resolved'
@@ -105,13 +167,6 @@ impl CommandStep<'_> {
         {
             return Ok(Err("closed"));
         }
-        let content = serde_json::from_value(
-            json!({"kind":kind,"need":args["need"],"origin":{"how":"declared","signal":"mission"},
-              "urgency":args["urgency"].as_str().unwrap_or("passive"),"title":text,"refs":{"mission":self.mission}}),
-        );
-        let Ok(content) = content else {
-            return Ok(Err("invalid"));
-        };
         let rows = conn.query_cached(
             "SELECT origin_host FROM mission_actors WHERE id=?1",
             &[self.mission.into()],
