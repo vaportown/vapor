@@ -215,6 +215,23 @@
       }
     },
     {
+      "name": "negative pr, fractional count, numeric and null flags",
+      "bag": {
+        "vapor.landing": {
+          "pr": -1,
+          "phase": "merged",
+          "checks_total": 3.5,
+          "merge": 1,
+          "merge_refused": null
+        }
+      },
+      "sent": {
+        "vapor.landing": {
+          "phase": "merged"
+        }
+      }
+    },
+    {
       "bag": {
         "vapor.landing": {
           "phase": "Checking",
@@ -376,6 +393,52 @@
         "session-art": {
           "fallback_glyph": "󰚩"
         }
+      }
+    },
+    {
+      "name": "glyph of two characters outside the Basic Multilingual Plane",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "󰚩󰆨"
+        }
+      },
+      "sent": {
+        "session-art": {
+          "fallback_glyph": "󰚩󰆨"
+        }
+      }
+    },
+    {
+      "name": "glyph that is the control character U+0085",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": ""
+        }
+      },
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "name": "glyph of a base letter and a combining mark",
+      "bag": {
+        "session-art": {
+          "fallback_glyph": "é"
+        }
+      },
+      "sent": {
+        "session-art": {}
+      }
+    },
+    {
+      "name": "accent with 7 hex digits",
+      "bag": {
+        "session-art": {
+          "accent_hex": "#3a7bd51"
+        }
+      },
+      "sent": {
+        "session-art": {}
       }
     },
     {
