@@ -4249,6 +4249,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-client"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vapor-events",
+ "vapor-store",
+ "vapor-vocab",
+]
+
+[[package]]
 name = "vapor-core"
 version = "0.7.12"
 dependencies = [
