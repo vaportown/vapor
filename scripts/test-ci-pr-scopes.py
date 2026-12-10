@@ -11,7 +11,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "release", "apple_sdk", "local_files"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk"}
 
 
 def filter_step():
@@ -84,6 +84,12 @@ class IntegrationScopes(unittest.TestCase):
     def test_import_helper_selects_file_qualification(self):
         self.add("crates/vapor-os/src/import_file.rs", "fixture")
         self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_follower_uses_its_dedicated_conformance_job(self):
+        self.add("crates/vapor-client/src/http.rs", "client change")
+        scopes = self.scopes(*self.integrate())
+        self.assertIn("client", scopes)
+        self.assertNotIn("shadow", scopes)
 
     def test_apple_dependency_change_qualifies_the_sdk_and_packages(self):
         self.add("crates/vapor-store/Cargo.toml", "[package]")

@@ -250,13 +250,7 @@ impl Connection {
     /// Checks an item read back as one being written is checked. The refusal names
     /// what failed, never a value.
     pub(crate) fn check_read(&self) -> Result<(), String> {
-        let id_ok = self
-            .id
-            .strip_prefix(LIVE_PREFIX)
-            .is_some_and(|ulid| ulid.len() == 26 && vapor_os::secrets::valid_key(&self.id));
-        if !id_ok {
-            return Err("its id is not a connection id".into());
-        }
+        check_connection_id(&self.id)?;
         check_name(&self.name)?;
         let mut checked = self.settings.clone();
         check_settings(&mut checked)?;
@@ -314,8 +308,15 @@ impl Retired {
     pub(crate) fn from_item(item: &SecretBytes) -> Result<Self, String> {
         let doc: RetiredDoc<'_> = serde_json::from_slice(item.expose())
             .map_err(|_| "a retired value is not readable".to_owned())?;
+        if doc.format != FORMAT {
+            return Err("a retired value has a format this build does not read".into());
+        }
+        check_connection_id(&doc.connection)?;
+        check_name(&doc.name)?;
+        check_auth(&doc.auth).map_err(|_| "a retired authentication method is invalid")?;
         let value = SecretBytes::from_base64(doc.value_b64)
             .ok_or_else(|| "a retired value is not readable".to_owned())?;
+        check_value(&value)?;
         Ok(Self {
             connection: doc.connection,
             name: doc.name,
@@ -367,6 +368,17 @@ pub(crate) fn mint_id(prefix: &str, now_ms: u64) -> Result<String, String> {
         out.push(ALPHABET[((bits >> (5 * i)) & 31) as usize] as char);
     }
     Ok(out)
+}
+
+fn check_connection_id(id: &str) -> Result<(), String> {
+    if id
+        .strip_prefix(LIVE_PREFIX)
+        .is_some_and(|ulid| ulid.len() == 26 && vapor_os::secrets::valid_key(id))
+    {
+        Ok(())
+    } else {
+        Err("its id is not a connection id".into())
+    }
 }
 
 /// Checks a value the person supplied: 12 bytes to 8 KiB of UTF-8 text with no control

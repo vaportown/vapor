@@ -38,6 +38,7 @@ jobs:
       view: ${{ steps.filter.outputs.view }}
       shadow: ${{ steps.filter.outputs.shadow }}
       vocab: ${{ steps.filter.outputs.vocab }}
+      client: ${{ steps.filter.outputs.client }}
       release: ${{ steps.filter.outputs.release }}
       apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
       local_files: ${{ steps.filter.outputs.local_files }}
@@ -57,7 +58,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
-            for scope in code tla lean kani tamarin macos view shadow vocab local_files; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
+            for scope in code tla lean kani tamarin macos view shadow vocab client local_files; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
             # The heavy model configurations run on pull requests that change
             # their models and by hand (formal-tla-heavy), never on a push.
             echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
@@ -76,7 +77,7 @@ jobs:
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.
-            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab release apple_sdk local_files; do
+            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files release apple_sdk; do
               echo "$scope=true" >> "$GITHUB_OUTPUT"
             done
             exit 0
@@ -93,6 +94,7 @@ jobs:
           grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/(vapor-vocab|vapor-events|vapor-client)/|crates/vapord/|crates/vapor-store/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-client|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
@@ -138,7 +140,7 @@ jobs:
         with:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --all-targets -- -D warnings
+      - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Run workspace tests & enforce performance budgets
         run: bash scripts/check-budgets.sh
       - name: Verify Mission recovery and spare-capacity admission
@@ -368,6 +370,24 @@ jobs:
           python3 crates/vapor-vocab/programs/generate.py --check
           npm exec --yes --ignore-scripts --package=typescript@5.9.3 -- tsc -p crates/vapor-vocab/programs/tsconfig.json
 
+  client:
+    name: Client event follower (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy -p vapor-client --all-targets --locked -- -D warnings
+      - run: bash scripts/check-client.sh
+
   view-peers:
     name: View peers (Linux, test-only crypto)
     needs: changes
@@ -398,7 +418,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, release]
+    needs: [changes, fast, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -407,7 +427,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
-          SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.release.result }}
+          SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"

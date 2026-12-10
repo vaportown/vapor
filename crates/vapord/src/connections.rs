@@ -42,10 +42,15 @@
 //!   carries a value.
 //! - Rotating or removing keeps the old value as a retired item for 90 days, at most
 //!   20 per connection; `forget --now` drops a connection's retired values at once.
+//! - The local person or a session wrapper can submit a batch of text to
+//!   `POST /v2/redact`. The reply contains the text with current and retained
+//!   values replaced by their connection labels. If a batch cannot be checked,
+//!   the caller must keep its input pending and retry before writing it.
 //! - With the switch on, the daemon turns its core dumps off and refuses debuggers
 //!   where the platform allows ([`vapor_os::secrets::protect_process`]).
 
 mod item;
+mod redaction;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -100,6 +105,7 @@ pub(crate) struct ConnectionNotes {
     opened: AtomicU64,
     /// Held while a change reads and writes items, so names stay unique.
     writes: StdMutex<()>,
+    redaction: StdMutex<redaction::Cache>,
 }
 
 impl ConnectionNotes {
@@ -115,6 +121,7 @@ impl ConnectionNotes {
             store: StdMutex::new(None),
             opened: AtomicU64::new(0),
             writes: StdMutex::new(()),
+            redaction: StdMutex::new(redaction::Cache::default()),
         }
     }
 
@@ -246,6 +253,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/connections/rotate", post(rotate))
         .route("/connections/remove", post(remove))
         .route("/connections/forget", post(forget))
+        .route("/redact", post(redaction::redact))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -376,6 +384,14 @@ async fn handle(
                 .writes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // A store operation can partially complete and be repaired on the
+            // next read. Discard the old matcher even if the operation fails.
+            state
+                .connection_notes()
+                .redaction
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate();
             work(&*store, &db, &bytes)
         })();
         wipe(bytes);

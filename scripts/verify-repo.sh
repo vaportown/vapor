@@ -123,7 +123,7 @@ if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
 import json, re, sys
 members = {p["name"] for p in json.load(sys.stdin)["packages"]}
 budgets = json.load(open(sys.argv[1]))["budgets"]
-scripts = {"linux-peers": sys.argv[2], "linux-vocab": sys.argv[3]}
+scripts = {"linux-peers": sys.argv[2], "linux-vocab": sys.argv[3], "linux-client": sys.argv[4]}
 def commands(path):
     # Shell lines without comments, with backslash continuations joined.
     text = re.sub(r"\\\n", " ", open(path).read())
@@ -147,17 +147,17 @@ for key, spec in budgets.items():
             if re.match(r"cargo test\b", c) and re.search(rf"(^|\s)-p\s+\"?{re.escape(crate)}\"?(\s|$)", c) and "--no-run" not in c]
     if not runs:
         errs.append(f"budget {key}: {script} has no cargo test command that runs {crate}")
-for line in commands(sys.argv[4]):
+for line in commands(sys.argv[5]):
     for crate in re.findall(r"--exclude(?:=|\s+)(\S+)", line):
         if crate not in seen:
             errs.append(f"scripts/check-budgets.sh leaves {crate} out of the timed workspace run, and no budget names it")
-for path, line in ((p, l) for p in sys.argv[5:] for l in open(p)):
+for path, line in ((p, l) for p in sys.argv[6:] for l in open(p)):
     if re.search(r"Connection::open", line) and not path.endswith("sqlite_ffi.rs"):
         errs.append(f"{path} opens SQLite directly; use vapor_store::sqlite_ffi::open_raw_for_tests")
 for e in errs:
     print("FAIL:", e, file=sys.stderr)
 sys.exit(1 if errs else 0)
-' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-vocab.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
+' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-vocab.sh" "$ROOT_DIR/scripts/check-client.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
 fi
 
 # 6. Tests write the scripts they run with vapor_test_support::write_executable. A file

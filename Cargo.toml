@@ -6,6 +6,7 @@ members = [
     "crates/vapor-triggers",
     "crates/vapor-kernel",
     "crates/vapor-vocab",
+    "crates/vapor-client",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",

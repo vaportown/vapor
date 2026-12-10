@@ -85,6 +85,36 @@ fn store_of(state: &DaemonState) -> Arc<dyn SecretStore> {
     state.connection_store().unwrap()
 }
 
+#[tokio::test]
+async fn a_local_redaction_batch_hides_a_registered_value_and_never_reads_the_real_store() {
+    let state = daemon(true);
+    let (added, _) = person(&state, "add", add_body("forge")).await;
+    assert!(added.is_success());
+    assert_eq!(store_of(&state).backend().as_str(), "memory");
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v2/redact")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t")
+        .body(Body::from(
+            json!({"texts":[format!("before {VALUE} after"),"ordinary text"]}).to_string(),
+        ))
+        .unwrap();
+    let response = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        reply,
+        json!({"texts":["before [connection forge] after","ordinary text"]})
+    );
+}
+
 fn tables(state: &DaemonState) -> Vec<String> {
     let db = state.vapor_store().unwrap();
     db.table_names().unwrap()
@@ -845,6 +875,23 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(store_of(&state).keys().unwrap().is_empty());
+    let request = axum::http::Request::post("/v2/redact")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t")
+        .extension(axum::extract::ConnectInfo(
+            Peer::Process(std::process::id()),
+        ))
+        .body(Body::from(json!({"texts":["ordinary"]}).to_string()))
+        .unwrap();
+    let res = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "the person token retains its attribution check"
+    );
 }
 
 #[tokio::test]
@@ -868,4 +915,283 @@ fn the_wipe_leaves_a_shared_body_alone() {
     assert!(whole.starts_with(b"{\"value_b64\""));
     let alone = Bytes::from(b"abc".to_vec());
     wipe(alone);
+}
+
+async fn redact_batch(app: &axum::Router, texts: &[String], token: &str) -> (StatusCode, Value) {
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v2/redact")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(json!({"texts":texts}).to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    let code = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
+        .await
+        .unwrap();
+    (code, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn registered_values_are_scrubbed_in_each_supported_text_representation() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let state = daemon(true);
+    let app = crate::http::router(state.clone());
+    let raw = "fixture/År⛵️🌊?=/%\\\"!";
+    let mut registration = add_body("forge");
+    registration["value_b64"] = json!(b64(raw));
+    registration["kind"] = json!("basic");
+    registration["user"] = json!("sample");
+    assert!(person(&state, "add", registration).await.0.is_success());
+    let (wrapper, session) = state
+        .tokens()
+        .issue("synthetic-id", "fixture")
+        .unwrap()
+        .unwrap();
+    let mut forms = vec![
+        raw.to_owned(),
+        raw.as_bytes().iter().map(|b| format!("{b:02x}")).collect(),
+        raw.as_bytes().iter().map(|b| format!("{b:02X}")).collect(),
+        raw.as_bytes().iter().map(|b| format!("%{b:02X}")).collect(),
+        raw.encode_utf16().map(|b| format!("\\u{b:04X}")).collect(),
+        serde_json::to_string(raw)
+            .unwrap()
+            .trim_start_matches('"')
+            .strip_suffix('"')
+            .unwrap()
+            .into(),
+    ];
+    for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+        for prefix in ["", "x", "xy"] {
+            let joined = format!("{prefix}{raw}tail");
+            forms.push(engine.encode(joined.as_bytes()));
+            let mime = engine.encode(format!("{}{raw}{}", "x".repeat(55), "y".repeat(80)));
+            for width in [64, 76] {
+                forms.push(
+                    mime.as_bytes()
+                        .chunks(width)
+                        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                        .collect::<Vec<_>>()
+                        .join("\r\n"),
+                );
+            }
+        }
+    }
+    forms.push(STANDARD.encode(format!("sample:{raw}")));
+    let expected_len = forms.len();
+    let (status, answer) = redact_batch(&app, &forms, &wrapper).await;
+    assert_eq!(status, StatusCode::OK);
+    let out = answer["texts"].as_array().unwrap();
+    assert_eq!(out.len(), expected_len);
+    for (i, text) in out.iter().enumerate() {
+        assert!(
+            text.as_str().unwrap().contains("[connection forge]"),
+            "representation {i}"
+        );
+    }
+    assert_eq!(out.last().unwrap(), "[connection forge]");
+    assert_eq!(
+        redact_batch(&app, &[raw.into()], &session).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each_caller() {
+    let state = daemon(true);
+    let app = crate::http::router(state.clone());
+    let texts = vec![
+        VALUE.to_owned(),
+        NEW_VALUE.to_owned(),
+        "line 1\nline 2".into(),
+    ];
+    assert_eq!(
+        redact_batch(&app, &texts, "t").await.1["texts"],
+        json!(texts)
+    );
+    assert!(
+        person(&state, "add", add_body("forge"))
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(
+        redact_batch(&app, &texts, "t").await.1["texts"],
+        json!(["[connection forge]", NEW_VALUE, "line 1\nline 2"])
+    );
+    let rotated = person(
+        &state,
+        "rotate",
+        json!({"name":"forge","value_b64":b64(NEW_VALUE)}),
+    )
+    .await;
+    assert!(rotated.0.is_success());
+    assert_eq!(
+        redact_batch(&app, &texts, "t").await.1["texts"],
+        json!(["[connection forge]", "[connection forge]", "line 1\nline 2"])
+    );
+    let (other, _) = state
+        .tokens()
+        .issue("other-wrapper", "fixture")
+        .unwrap()
+        .unwrap();
+    let plain = vec!["short".into()];
+    for _ in 0..57 {
+        assert_eq!(redact_batch(&app, &plain, "t").await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        redact_batch(&app, &plain, "t").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(redact_batch(&app, &plain, &other).await.0, StatusCode::OK);
+    let off = daemon(false);
+    assert_eq!(
+        redact_batch(&crate::http::router(off.clone()), &plain, "t")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(off.connection_store_opened(), 0);
+}
+
+#[tokio::test]
+async fn redaction_refuses_remote_sources_and_invalid_batches_before_loading_values() {
+    let state = daemon(true);
+    let batch = json!({"texts":["ordinary text"]});
+    for (rule, token, body, expected) in [
+        (HostRule::Remote, "t", batch.clone(), StatusCode::FORBIDDEN),
+        (HostRule::Relay, "t", batch.clone(), StatusCode::FORBIDDEN),
+        (HostRule::Socket, "wrong", batch, StatusCode::UNAUTHORIZED),
+        (
+            HostRule::Socket,
+            "t",
+            json!({"texts":[]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            HostRule::Socket,
+            "t",
+            json!({"texts":vec!["x"; 65]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            HostRule::Socket,
+            "t",
+            json!({"text":"x"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            HostRule::Socket,
+            "t",
+            json!({"texts":["x"],"session":"other"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            HostRule::Socket,
+            "t",
+            json!({"texts":["x".repeat(MAX_BODY)]}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let router = crate::events_v2::routes(state.clone(), rule, None).with_state(state.clone());
+        let response = router
+            .oneshot(
+                axum::http::Request::post("/redact")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(state.connection_store_opened(), 0);
+}
+
+#[tokio::test]
+async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registered_value() {
+    let state = daemon(true);
+    let app = crate::http::router(state.clone());
+    let add = |name, value: &str| {
+        let mut body = add_body(name);
+        body["value_b64"] = json!(b64(value));
+        body
+    };
+    assert!(
+        person(&state, "add", add("first", "fixture-one-two"))
+            .await
+            .0
+            .is_success()
+    );
+    assert!(
+        person(&state, "add", add("second", "one-two-three"))
+            .await
+            .0
+            .is_success()
+    );
+    let (code, answer) =
+        redact_batch(&app, &["before fixture-one-two-three after".into()], "t").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(answer["texts"], json!(["before [connection first] after"]));
+    assert!(
+        person(&state, "add", add("fixture-one-two", "another-fixture"))
+            .await
+            .0
+            .is_success()
+    );
+    let (code, answer) = redact_batch(&app, &["another-fixture".into()], "t").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!answer.to_string().contains("fixture"));
+}
+
+#[tokio::test]
+async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_format_or_field() {
+    for (field, replacement) in [
+        ("format", json!(99)),
+        ("name", json!("two lines\nhere")),
+        ("connection", json!("cn_wrong")),
+        ("auth", json!({"scheme":"basic","user":"with:colon"})),
+        ("value_b64", json!(b64("short"))),
+    ] {
+        let state = daemon(true);
+        let app = crate::http::router(state.clone());
+        assert!(
+            person(&state, "add", add_body("forge"))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(
+            person(&state, "remove", json!({"name":"forge"}))
+                .await
+                .0
+                .is_success()
+        );
+        let store = store_of(&state);
+        let key = store
+            .keys()
+            .unwrap()
+            .into_iter()
+            .find(|k| k.starts_with(RETIRED_PREFIX))
+            .unwrap();
+        let original = store.get(&key).unwrap().unwrap();
+        let mut restored: Value = serde_json::from_slice(original.expose()).unwrap();
+        restored[field] = replacement;
+        // Age alone cannot authorize deletion of a record in an unreadable format.
+        restored["retired_at"] = json!(0);
+        store
+            .put(
+                &key,
+                &SecretBytes::copy_of(&serde_json::to_vec(&restored).unwrap()),
+            )
+            .unwrap();
+        let (code, answer) = redact_batch(&app, &[VALUE.into()], "t").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{field}");
+        assert!(answer.get("texts").is_none());
+        assert!(!answer.to_string().contains(VALUE));
+        assert!(store.get(&key).unwrap().is_some(), "{field}");
+    }
 }
