@@ -875,6 +875,23 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(store_of(&state).keys().unwrap().is_empty());
+    let request = axum::http::Request::post("/v2/redact")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t")
+        .extension(axum::extract::ConnectInfo(
+            Peer::Process(std::process::id()),
+        ))
+        .body(Body::from(json!({"texts":["ordinary"]}).to_string()))
+        .unwrap();
+    let res = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "the person token retains its attribution check"
+    );
 }
 
 #[tokio::test]
@@ -1126,4 +1143,52 @@ async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registere
     let (code, answer) = redact_batch(&state, &["another-fixture".into()], "t").await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!answer.to_string().contains("fixture"));
+}
+
+#[tokio::test]
+async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_format_or_field() {
+    for (field, replacement) in [
+        ("format", json!(99)),
+        ("name", json!("two lines\nhere")),
+        ("connection", json!("cn_wrong")),
+        ("auth", json!({"scheme":"basic","user":"with:colon"})),
+        ("value_b64", json!(b64("short"))),
+    ] {
+        let state = daemon(true);
+        assert!(
+            person(&state, "add", add_body("forge"))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(
+            person(&state, "remove", json!({"name":"forge"}))
+                .await
+                .0
+                .is_success()
+        );
+        let store = store_of(&state);
+        let key = store
+            .keys()
+            .unwrap()
+            .into_iter()
+            .find(|k| k.starts_with(RETIRED_PREFIX))
+            .unwrap();
+        let original = store.get(&key).unwrap().unwrap();
+        let mut restored: Value = serde_json::from_slice(original.expose()).unwrap();
+        restored[field] = replacement;
+        // Age alone cannot authorize deletion of a record in an unreadable format.
+        restored["retired_at"] = json!(0);
+        store
+            .put(
+                &key,
+                &SecretBytes::copy_of(&serde_json::to_vec(&restored).unwrap()),
+            )
+            .unwrap();
+        let (code, answer) = redact_batch(&state, &[VALUE.into()], "t").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{field}");
+        assert!(answer.get("texts").is_none());
+        assert!(!answer.to_string().contains(VALUE));
+        assert!(store.get(&key).unwrap().is_some(), "{field}");
+    }
 }

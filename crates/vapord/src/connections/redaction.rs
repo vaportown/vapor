@@ -59,10 +59,11 @@ pub(super) async fn redact(
     State(state): State<DaemonState>,
     Extension(rule): Extension<HostRule>,
     writer: Option<Extension<Writer>>,
+    info: PeerInfo,
     bytes: Bytes,
 ) -> Response {
     let result = crate::blocking::run(move || {
-        let result = redact_request(&state, rule, writer.map(|w| w.0), &bytes);
+        let result = redact_request(&state, rule, writer.map(|w| w.0), peer_of(info), &bytes);
         wipe(bytes);
         result
     })
@@ -78,6 +79,7 @@ fn redact_request(
     state: &DaemonState,
     rule: HostRule,
     writer: Option<Writer>,
+    peer: Option<Peer>,
     bytes: &[u8],
 ) -> Result<Vec<String>, Refused> {
     if !state.connections_on() {
@@ -90,7 +92,10 @@ fn redact_request(
         ));
     }
     let actor = match writer {
-        Some(Writer::Person) => "person".to_owned(),
+        Some(Writer::Person) => {
+            not_from_a_session(state, peer)?;
+            "person".to_owned()
+        }
         Some(Writer::Wrapper { session }) => format!("wrapper/{session}"),
         _ => {
             return Err(refuse(
