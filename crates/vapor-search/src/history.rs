@@ -5,9 +5,10 @@
 //! Its own derived index keeps these documents out of the Forum and relay readers.
 
 mod digests;
+pub mod vectors;
 pub use digests::{DigestCommit, DigestSource, DigestState, DigestTurn};
 
-use crate::{Document, SearchError, SearchIndex, source};
+use crate::{Document, QueryVector, SearchError, SearchIndex, source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use vapor_proto::search::DataClass;
 use vapor_store::sqlite_ffi::{SqlVal, SqliteConn};
 
+const FILTER: &str = "d.kind IN ('chunk','turn') AND d.host=?1 AND (?2='' OR d.project=?2) AND d.at_ms>=?3 AND d.at_ms<?4";
 pub const MAX_DOCS: usize = 64;
 pub const MAX_TEXT: usize = 64 * 1024;
 const PASSAGE_OVERLAP: usize = 110;
@@ -94,6 +96,8 @@ pub struct Query {
     pub before: Option<u64>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub hybrid: bool,
 }
 impl Query {
     pub fn validate(&self) -> Result<(), SearchError> {
@@ -359,24 +363,63 @@ impl SearchIndex {
     }
 
     pub fn history_page(&self, host: &str, q: &Query) -> Result<Page, SearchError> {
+        self.history_page_with_vector(host, q, None)
+    }
+
+    pub fn history_page_with_vector(
+        &self,
+        host: &str,
+        q: &Query,
+        vector: Option<QueryVector<'_>>,
+    ) -> Result<Page, SearchError> {
         self.conn
             .exec_batch("BEGIN")
             .map_err(SearchError::from_index)?;
-        let result = self.history_snapshot(host, q);
+        let result = self.history_snapshot(host, q, vector);
         self.conn
             .exec_batch("ROLLBACK")
             .map_err(SearchError::from_index)?;
         result
     }
 
-    fn history_snapshot(&self, host: &str, q: &Query) -> Result<Page, SearchError> {
+    fn history_snapshot(
+        &self,
+        host: &str,
+        q: &Query,
+        vector: Option<QueryVector<'_>>,
+    ) -> Result<Page, SearchError> {
         let limit = q.limit.unwrap_or(25);
         q.validate()?;
-        // Bind cursors to a corpus revision and their complete query. Updates require a fresh first page.
+        let project = q.project.clone().unwrap_or_default();
+        let since = q.after.unwrap_or(0) * 1000;
+        let until = q.before.unwrap_or(253402300799) * 1000;
+        let mut params = vec![
+            SqlVal::from(host),
+            project.into(),
+            since.into(),
+            until.into(),
+        ];
+        let dense = if q.hybrid
+            && !q.q.trim().is_empty()
+            && let Some(vector) = vector
+        {
+            self.history_dense_ranks(FILTER, &params, vector)?
+        } else {
+            Vec::new()
+        };
         let revision = self.history_revision()?;
-        let context =
-            serde_json::to_vec(&(host, revision, &q.q, &q.project, q.after, q.before, limit))
-                .expect("primitive cursor fields");
+        let context = serde_json::to_vec(&(
+            host,
+            revision,
+            &q.q,
+            &q.project,
+            q.after,
+            q.before,
+            limit,
+            q.hybrid,
+            !dense.is_empty(),
+        ))
+        .expect("primitive cursor fields");
         let fingerprint = format!("{:x}", Sha256::digest(context));
         let offset = match &q.cursor {
             None => 0,
@@ -387,9 +430,6 @@ impl SearchIndex {
                 .filter(|n| *n < 1_000_000)
                 .ok_or_else(|| invalid("History cursor changed or expired"))?,
         };
-        let project = q.project.clone().unwrap_or_default();
-        let since = q.after.unwrap_or(0) * 1000;
-        let until = q.before.unwrap_or(253402300799) * 1000;
         let projects = self
             .conn
             .query(
@@ -404,15 +444,8 @@ impl SearchIndex {
             projects,
             ..Page::default()
         };
-        let mut params = vec![
-            SqlVal::from(host),
-            project.into(),
-            since.into(),
-            until.into(),
-            ((limit + 1) as i64).into(),
-            (offset as i64).into(),
-        ];
-        let filter = "d.kind!='chapter_checkpoint' AND d.host=?1 AND (?2='' OR d.project=?2) AND d.at_ms>=?3 AND d.at_ms<?4";
+        params.extend([((limit + 1) as i64).into(), (offset as i64).into()]);
+        let filter = FILTER;
         let mut excerpt_terms = q.q.clone();
         let sql = if q.q.trim().is_empty() {
             format!("SELECT d.doc,d.parent,d.project,d.at_ms,d.text FROM docs d
@@ -429,17 +462,27 @@ impl SearchIndex {
                 return Ok(page);
             }
             params.push(expression.into());
-            // One result per source document, using its best-scoring passage. Keep
-            // the winning passage to center the excerpt on matches deep in a prompt.
-            format!(
-                "WITH hits AS MATERIALIZED (
+            if !dense.is_empty() {
+                params.push(
+                    serde_json::to_string(&dense)
+                        .expect("primitive dense ranks")
+                        .into(),
+                );
+                page.used_vectors = true;
+                include_str!("history/fusion.sql").to_owned()
+            } else {
+                // One result per source document, using its best-scoring passage. Keep
+                // the winning passage to center the excerpt on matches deep in a prompt.
+                format!(
+                    "WITH hits AS MATERIALIZED (
                 SELECT d.source_kind AS root,d.doc,d.id,bm25(fts,0,1,0) AS score
                 FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ?7 AND {filter}
             ), ranked AS (
                 SELECT *,row_number() OVER(PARTITION BY root ORDER BY score,doc) AS n FROM hits
             ) SELECT h.root,d.parent,d.project,d.at_ms,d.text FROM ranked h JOIN docs d ON d.id=h.id
               WHERE h.n=1 ORDER BY h.score,d.at_ms DESC,h.root LIMIT ?5 OFFSET ?6"
-            )
+                )
+            }
         };
         let rows = self
             .conn

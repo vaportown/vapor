@@ -130,6 +130,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .or_else(|| v.as_bool().map(|b| b.to_string()))
                     .ok_or("Invalid history query")?;
                 pairs.push(format!("{k}={}", encode_path_segment(&value)));
             }
@@ -142,6 +143,11 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
                     None,
                     person,
                 )
+                .await?
+        }
+        ["embed", "--next-batch"] => {
+            client
+                .actor_request("POST", "/v1/history/embed", None, None, None, person)
                 .await?
         }
         [mode @ ("apply" | "plan"), "--batch-stdin"] => {
