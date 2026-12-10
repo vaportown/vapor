@@ -64,29 +64,29 @@ pub const GROUP_SEPARATOR: &str = " · ";
 #[serde(rename_all = "snake_case")]
 pub enum Client {
     ClaudeCode,
-    Codex,
     Antigravity,
     Other,
+    Codex,
 }
 
 /// A tool call's normalized kind, as the trail names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
-    Read,
-    Search,
     Edit,
-    Delete,
-    Move,
-    Execute,
-    Fetch,
     Agent,
-    Message,
-    Question,
-    Plan,
-    Schedule,
-    Think,
     Other,
+    Read,
+    Plan,
+    Execute,
+    Move,
+    Think,
+    Schedule,
+    Question,
+    Search,
+    Fetch,
+    Delete,
+    Message,
 }
 
 impl ToolKind {

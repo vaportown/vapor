@@ -21,21 +21,21 @@ const OSC_STATUS_PREFIX: &[u8] = b"7501;";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
     Ground,
+    StringIgnoreEsc,
     Escape,
-    CharsetDesignate,
     Csi,
     Osc,
     OscEsc,
     StringIgnore,
-    StringIgnoreEsc,
+    CharsetDesignate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CsiAccumulator {
     params: [u16; MAX_CSI_PARAMS],
     param_count: usize,
-    current_param: u16,
     has_param: bool,
+    current_param: u16,
     private_prefix: Option<u8>,
 }
 

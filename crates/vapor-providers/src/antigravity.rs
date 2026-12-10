@@ -475,7 +475,7 @@ fn parse_timestamp_value(val: &Value) -> Option<u64> {
 }
 
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
-pub(crate) fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
+pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
         return None;
@@ -556,9 +556,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyActivityState {
+    ToolRunning,
     Idle,
     Working,
-    ToolRunning,
     ToolConfirmationPending,
     PendingInputs,
 }

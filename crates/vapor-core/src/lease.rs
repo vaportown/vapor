@@ -26,10 +26,10 @@ pub enum RemoveAccountError {
 /// Pure in-memory ledger of pooled accounts and active leases with monotonic `LeaseToken` fencing.
 #[derive(Debug, Clone)]
 pub struct PoolLedger {
-    accounts: BTreeMap<AccountId, (u64, AccountRecord)>,
-    last_account_edit: u64,
     leases: BTreeMap<LeaseToken, Lease>,
     next_token: u64,
+    accounts: BTreeMap<AccountId, (u64, AccountRecord)>,
+    last_account_edit: u64,
 }
 
 impl Default for PoolLedger {
@@ -988,20 +988,20 @@ mod tests {
             tier: ModelTier,
             ttl: u64,
         },
+        Release {
+            token_idx: usize,
+        },
         Renew {
             token_idx: usize,
             ttl: u64,
         },
-        Release {
-            token_idx: usize,
+        Restart,
+        Upsert {
+            acc_idx: usize,
         },
         Expire {
             advance_secs: u64,
         },
-        Upsert {
-            acc_idx: usize,
-        },
-        Restart,
     }
 
     fn arb_op() -> impl Strategy<Value = LedgerOp> {

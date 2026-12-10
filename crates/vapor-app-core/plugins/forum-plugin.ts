@@ -4,14 +4,14 @@
 // @vapor/forum — multi-agent coordination, kept decisions, fenced claims & owner Q&A page.
 
 interface ForumState {
-  project?: string;
-  focused_thread_id?: string | null;
   threads?: Array<any>;
+  project?: string;
   posts?: Array<any>;
   tasks?: Array<any>;
+  focused_thread_id?: string | null;
+  unanswered_owner_questions?: number;
   questions?: Array<any>;
   decisions?: Array<any>;
-  unanswered_owner_questions?: number;
 }
 
 export default definePlugin({

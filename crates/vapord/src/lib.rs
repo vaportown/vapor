@@ -10,6 +10,7 @@ mod agy_login;
 mod approvals;
 mod auto_claim;
 mod blocking;
+mod claude_login;
 pub mod events_v2;
 pub mod http;
 pub mod inbox;

@@ -22,22 +22,22 @@ pub enum Lane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    Effect,
+    Decision,
+    Timer,
+    Root,
+    Kernel,
     Log,
     Child,
-    Timer,
-    Decision,
-    Effect,
     Person,
-    Kernel,
-    Root,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
+    Done,
     Pending,
     Held,
-    Done,
     Dropped,
 }
 
@@ -46,13 +46,13 @@ pub enum EntryState {
 /// the due time for kernel timers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChildChange {
-    Started { generation: u32 },
     Lost { generation: u32 },
-    Exited { generation: u32 },
-    Paused { log_seq: u64, generation: u32 },
-    Resumed { log_seq: u64, generation: u32 },
     Stalled { due: u64 },
+    Paused { log_seq: u64, generation: u32 },
+    Exited { generation: u32 },
     Deadline { due: u64 },
+    Started { generation: u32 },
+    Resumed { log_seq: u64, generation: u32 },
 }
 
 impl ChildChange {
@@ -73,9 +73,9 @@ impl ChildChange {
 #[serde(rename_all = "snake_case")]
 pub enum EffectResult {
     Ok,
-    Failed,
-    Unknown,
     ManagerAnswered,
+    Unknown,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,12 +90,12 @@ pub enum DecisionEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
+    Ending,
+    Reopened,
     Paused,
     Resumed,
-    Ending,
-    DefinitionMoved,
     GrantsChanged,
-    Reopened,
+    DefinitionMoved,
 }
 
 /// Who an entry is from, set when it is admitted from the path it arrived by and
@@ -111,10 +111,10 @@ pub struct Issuer(IssuerKind);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssuerKind {
-    Person,
     Session(ChildRef),
     Kernel,
     RootRule(String),
+    Person,
 }
 
 impl Issuer {

@@ -26,10 +26,10 @@ pub const TEXT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// One stored record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotificationRow {
-    pub id: String,
     pub key: String,
-    pub content: Content,
     pub life: Lifecycle,
+    pub content: Content,
+    pub id: String,
 }
 
 /// A record as the routes show it.
@@ -436,14 +436,14 @@ pub struct Write<'a> {
 /// One step a route or the daemon asks of a record.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    Acknowledge,
-    Snooze(Timestamp),
-    Due,
+    Resolve(Reason),
     Answer {
         given: Given,
         seen: Option<Timestamp>,
     },
-    Resolve(Reason),
+    Acknowledge,
+    Due,
+    Snooze(Timestamp),
 }
 
 impl Step {
@@ -597,6 +597,12 @@ impl VaporStore {
             remember(conn, &w, step.verb(), &row.id, &response)?;
             Ok(Ok(Some(response)))
         })
+    }
+
+    /// The unresolved record with `key`, if there is one.
+    pub fn unresolved_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unresolved(&guard.conn, key)
     }
 
     /// One record.

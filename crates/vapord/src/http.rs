@@ -173,6 +173,7 @@ fn scoped_router(
                 "/v1/accounts/{id}/qualify",
                 post(crate::qualification::qualify),
             )
+            .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
             .route("/v1/sessions/{id}/inbox", get(crate::inbox::claim))
@@ -629,6 +630,19 @@ async fn claim_reset(
         crate::events_v2::record_reset_claimed_by_person(&state, &response);
     }
     Ok(Json(response))
+}
+
+/// The renewal belongs to the daemon: it finishes, and cleans up its tab and login,
+/// even when the client stops waiting.
+async fn renew_sign_in(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<vapor_proto::RenewSignInResponse>, (StatusCode, String)> {
+    crate::spawn_background(async move { state.renew_claude_sign_in(&AccountId(id)).await })
+        .await
+        .map_err(|e| internal_error(io::Error::other(e)))?
+        .map(Json)
+        .map_err(internal_error)
 }
 
 async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {

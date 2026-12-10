@@ -116,20 +116,20 @@ pub fn read_user_id(cloud: &Path) -> Option<String> {
 }
 
 struct Inner {
-    consent: Loaded,
     user_id: Option<String>,
-    state: State,
     command: Option<(&'static str, Instant)>,
+    consent: Loaded,
+    state: State,
 }
 
 /// Records events for one app, following the consent file and overrides.
 pub struct Recorder {
-    context: Context,
-    paths: Paths,
-    overrides: Vec<Override>,
-    debug: bool,
     panicked: AtomicBool,
+    debug: bool,
+    context: Context,
+    overrides: Vec<Override>,
     inner: Mutex<Inner>,
+    paths: Paths,
 }
 
 impl Recorder {

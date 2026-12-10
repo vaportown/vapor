@@ -59,9 +59,9 @@ pub use vapor_proto::{WorkspacePage, valid_workspace_page_id};
 pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
+    live_tasks: Option<Vec<TaskRecord>>,
     snapshot: PoolSnapshot,
     projects: Vec<ProjectInfo>,
-    live_tasks: Option<Vec<TaskRecord>>,
     browser: SessionBrowser,
     ts_engine: TsPluginEngine,
 }

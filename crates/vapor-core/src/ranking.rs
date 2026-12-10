@@ -50,14 +50,14 @@ pub struct RankKey {
 /// Context for deciding how to respond when an active session hits a provider limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitContext {
-    pub current_account: AccountId,
     pub current_provider: ProviderKind,
-    pub current_tier: ModelTier,
-    pub host_id: HostId,
-    pub exclude_accounts: Vec<AccountId>,
-    pub earned_reset_tried: bool,
     pub has_queued_images: bool,
+    pub current_tier: ModelTier,
+    pub earned_reset_tried: bool,
+    pub host_id: HostId,
     pub now_secs: u64,
+    pub current_account: AccountId,
+    pub exclude_accounts: Vec<AccountId>,
 }
 
 /// Returns `true` if the account's 5-hour usage is at or above 90% (`BasisPoints::NINETY_PERCENT`).

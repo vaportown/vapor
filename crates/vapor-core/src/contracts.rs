@@ -19,13 +19,13 @@ pub trait Clock: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RotationPhase {
-    Running,
-    LookingForAccount,
-    StagingReplacement,
-    AwaitingAdmission,
-    ConfirmingOriginal,
     SwappingInPlace,
+    AwaitingAdmission,
     Withdrawing,
+    LookingForAccount,
+    Running,
+    StagingReplacement,
+    ConfirmingOriginal,
 }
 
 /// Inputs feeding the pure `InPlaceRotation` state machine.
@@ -77,23 +77,29 @@ pub enum RotationInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case")]
 pub enum RotationEffect {
-    EmitOsc7501 {
-        status: OscStatus,
-        message: Option<String>,
-    },
-    RequestReplacementLease {
-        exclude: Vec<AccountId>,
-    },
-    StageAndSpawnReplacement {
-        lease: Lease,
-        handoff: HandoffBundle,
-    },
-    CheckOriginalBeforeStop,
     CommitInPlaceSwap {
         new_epoch: SwapEpoch,
         new_lease: Lease,
         deliver_prompts: Vec<QueuedPrompt>,
         banner: String,
+    },
+    ShowInlineNotice {
+        text: String,
+    },
+    CheckOriginalBeforeStop,
+    ReleaseLease {
+        lease_token: LeaseToken,
+    },
+    StageAndSpawnReplacement {
+        lease: Lease,
+        handoff: HandoffBundle,
+    },
+    RequestReplacementLease {
+        exclude: Vec<AccountId>,
+    },
+    EmitOsc7501 {
+        status: OscStatus,
+        message: Option<String>,
     },
     RetireUntypedReplacement {
         lease_token: LeaseToken,
@@ -102,23 +108,17 @@ pub enum RotationEffect {
     ReleaseTypedReplacement {
         lease_token: LeaseToken,
     },
-    ReleaseLease {
-        lease_token: LeaseToken,
-    },
-    ShowInlineNotice {
-        text: String,
-    },
 }
 
 /// Standard OSC 7501 Program Status Protocol states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OscStatus {
-    Idle,
-    Working,
     Blocked,
-    Done,
     Error,
+    Idle,
+    Done,
+    Working,
 }
 
 /// Trace record emitted by `vapor-core` / `vapor-sim` for TLA+ trace validation.

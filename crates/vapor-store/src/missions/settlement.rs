@@ -8,10 +8,10 @@ use super::*;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Entry {
-    Grant(i64),
-    Policy { rate: i64, cap: i64 },
     Reserve(i64),
+    Grant(i64),
     Finish(i64),
+    Policy { rate: i64, cap: i64 },
 }
 
 // The range check also permits debt when a measured pass exceeds its estimate.

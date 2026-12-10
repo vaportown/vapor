@@ -1213,9 +1213,9 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Step {
-        Append,
-        Restart,
         Read(usize),
+        Restart,
+        Append,
         Prune(u64),
     }
 

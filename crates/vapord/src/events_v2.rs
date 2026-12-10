@@ -1285,10 +1285,10 @@ pub(crate) mod tests {
     /// A clock that moves only when a wait pauses on it, by the pause's step, until
     /// it reaches `stop`; there it runs `at_stop` once and stands still.
     pub(crate) struct Stepping {
-        start: std::time::Instant,
         moved: StdMutex<Duration>,
-        stop: Option<Duration>,
         at_stop: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        stop: Option<Duration>,
+        start: std::time::Instant,
     }
 
     impl Stepping {

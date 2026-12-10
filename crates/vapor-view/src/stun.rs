@@ -35,15 +35,15 @@ pub enum ReflexState {
 /// One binding from one local socket to one STUN server.
 #[derive(Debug)]
 pub struct Reflex {
-    local: SocketAddr,
-    server: SocketAddr,
-    transaction: TransactionId,
     request: Vec<u8>,
+    server: SocketAddr,
+    local: SocketAddr,
+    next_send: Instant,
     first_sent: Option<Instant>,
     last_sent: Option<Instant>,
-    next_send: Instant,
     rto: Duration,
     tries: u32,
+    transaction: TransactionId,
     state: ReflexState,
 }
 

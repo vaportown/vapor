@@ -77,10 +77,10 @@ fn parse_choice(line: &str) -> Option<Choice<'_>> {
 /// wraps over several rows. A short terminal shortens one and drops the other.
 fn named_folders(rows: &[String]) -> (Option<String>, Option<String>) {
     enum At {
-        Heading,
         Own,
-        Note,
         Root,
+        Heading,
+        Note,
         Body,
     }
     let (mut own, mut root) = (String::new(), String::new());

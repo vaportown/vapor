@@ -16,11 +16,11 @@ const BRIDGE: &str = include_str!("managed_codex.mjs");
 
 #[derive(Debug, Deserialize)]
 pub struct ManagedCodexSeat {
-    pub profile_key: String,
     pub label: String,
-    pub ready: bool,
+    pub profile_key: String,
     pub reason: String,
     pub identity: Option<String>,
+    pub ready: bool,
 }
 
 #[derive(Deserialize)]

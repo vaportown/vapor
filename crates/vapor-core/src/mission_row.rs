@@ -40,14 +40,14 @@ const DAY_SECS: i128 = 86_400;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    Thinking,
+    Other,
     Responding,
-    Tool,
     Reviewing,
+    Retrying,
+    Tool,
+    Thinking,
     Compacting,
     Switching,
-    Retrying,
-    Other,
 }
 
 impl Phase {
@@ -69,18 +69,18 @@ impl Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseKind {
-    Permission,
-    Question,
-    Plan,
-    Auth,
-    Limit,
-    Error,
     Interrupted,
-    Budget,
-    Lanes,
+    Permission,
     Held,
     Lost,
+    Lanes,
     Other,
+    Question,
+    Auth,
+    Plan,
+    Error,
+    Limit,
+    Budget,
 }
 
 impl PauseKind {
@@ -256,9 +256,9 @@ impl ChildMissionInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifecycle {
-    Active,
-    Paused,
     Ending,
+    Paused,
+    Active,
     Ended,
 }
 
@@ -330,11 +330,11 @@ pub enum RecordSubject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionState {
+    Withdrawn,
+    Expired,
+    Other,
     Open,
     Answered,
-    Expired,
-    Withdrawn,
-    Other,
 }
 
 /// The handler stage a Decision has reached. Only `person` counts.
@@ -343,9 +343,9 @@ pub enum DecisionState {
 pub enum DecisionStage {
     Rules,
     Program,
+    Other,
     Manager,
     Person,
-    Other,
 }
 
 /// One Decision about the mission or one of its sessions, of any kind. The row counts
@@ -1112,48 +1112,48 @@ fn month_day(day: i128) -> (usize, u32) {
 // ---------------------------------------------------------------------------
 
 enum Words<'a> {
-    State(RowState),
-    Phase(Phase),
-    Pause(PauseKind),
-    NoSignal,
-    Deciding,
-    NeedsYouOn(&'a str),
-    ThingsNeedYou(u32),
-    SessionsWorking(usize),
-    MissionsWorking(usize),
-    SessionsPaused(usize),
-    MissionsPaused(usize),
-    SessionsReady(usize),
-    MissionsReady(usize),
-    Answered { done: usize, total: usize },
-    WithProgress { head: &'a str, progress: &'a str },
-    Queued { queued: usize, limit: Option<u32> },
-    Ending(usize),
-    Fuel,
-    FuelUntil(&'a str),
-    Finished,
-    Failed,
-    FailedBecause(&'a str),
-    Stopped,
-    MovedTo(&'a str),
-    Next(&'a str),
-    Due,
-    DueUntil(&'a str),
-    Window { start: &'a str, end: &'a str },
     WindowLong { start: &'a str, end: &'a str },
-    DayTime { day: &'a str, time: &'a str },
-    LastWork(&'a str),
-    NoWork,
+    Due,
+    NeedsYouOn(&'a str),
     UnderAMinute,
-    MinutesAgo(usize),
-    HoursAgo(usize),
-    Yesterday,
-    DaysAgo(usize),
-    Tonight,
-    Today,
+    Stopped,
+    NoWork,
+    NoSignal,
+    State(RowState),
+    Answered { done: usize, total: usize },
+    MissionsPaused(usize),
     Tomorrow,
-    Weekday(usize),
+    Yesterday,
+    DayTime { day: &'a str, time: &'a str },
+    Ending(usize),
+    Window { start: &'a str, end: &'a str },
+    DaysAgo(usize),
+    Next(&'a str),
+    MinutesAgo(usize),
+    Pause(PauseKind),
     Date { month: usize, date: u32 },
+    Phase(Phase),
+    Deciding,
+    Weekday(usize),
+    Failed,
+    MovedTo(&'a str),
+    Tonight,
+    SessionsWorking(usize),
+    MissionsReady(usize),
+    SessionsPaused(usize),
+    ThingsNeedYou(u32),
+    DueUntil(&'a str),
+    FailedBecause(&'a str),
+    Finished,
+    LastWork(&'a str),
+    Fuel,
+    SessionsReady(usize),
+    WithProgress { head: &'a str, progress: &'a str },
+    MissionsWorking(usize),
+    HoursAgo(usize),
+    Queued { queued: usize, limit: Option<u32> },
+    Today,
+    FuelUntil(&'a str),
 }
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
