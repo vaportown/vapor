@@ -121,6 +121,17 @@ fn redact_request(
     if texts.is_empty() || texts.len() > MAX_BATCH {
         return Err(bad("A batch must contain one to 64 text entries."));
     }
+    with_matcher(state, |matcher| {
+        texts.iter().map(|text| matcher.replace(text)).collect()
+    })
+}
+
+/// Hold one current registration snapshot for the whole operation.
+fn with_matcher<T>(
+    state: &DaemonState,
+    use_matcher: impl FnOnce(&Matcher) -> Result<T, Refused>,
+) -> Result<T, Refused> {
+    let notes = state.connection_notes();
     let _write = notes.writes.lock().unwrap_or_else(|e| e.into_inner());
     let mut cache = notes.redaction.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_secs();
@@ -149,7 +160,38 @@ fn redact_request(
         cache.matcher = Some((expires, Matcher::build(&loaded)?));
     }
     let (_, matcher) = cache.matcher.as_ref().ok_or_else(unavailable)?;
-    texts.iter().map(|text| matcher.replace(text)).collect()
+    use_matcher(matcher)
+}
+
+impl DaemonState {
+    /// Scrub a helper's structured input or output using only this daemon's store.
+    /// Callers that cannot obtain a checked copy must defer the write or call.
+    pub(crate) async fn checked_name_data(&self, mut data: Value) -> std::io::Result<Value> {
+        let failed = || std::io::Error::other("Session name redaction is unavailable.");
+        let state = self.clone();
+        crate::blocking::run(move || {
+            // Limit the data the matcher will scan before loading protected items.
+            let mut bytes = Zeroizing::new(vec![0; MAX_BODY]);
+            serde_json::to_writer(std::io::Cursor::new(&mut bytes[..]), &data)
+                .map_err(|_| unavailable())?;
+            with_matcher(&state, |matcher| {
+                matcher.redact_fields(&mut data)?;
+                // A value can also span punctuation or occur in an object key or
+                // numeric field. Refuse a document whose wire form still matches.
+                let mut writer = std::io::Cursor::new(&mut bytes[..]);
+                serde_json::to_writer(&mut writer, &data).map_err(|_| unavailable())?;
+                let len = writer.position() as usize;
+                let wire = std::str::from_utf8(&bytes[..len]).map_err(|_| unavailable())?;
+                if !matcher.locate(wire)?.is_empty() {
+                    return Err(unavailable());
+                }
+                Ok(data)
+            })
+        })
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())
+    }
 }
 
 // The automaton contains patterns derived from protected bytes. It has no Debug
@@ -162,6 +204,27 @@ struct Matcher {
 
 type Hit = (Range<usize>, usize);
 impl Matcher {
+    fn redact_fields(&self, value: &mut Value) -> Result<(), Refused> {
+        match value {
+            Value::String(text) => *text = self.replace(text)?,
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_fields(item)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if !self.locate(key)?.is_empty() {
+                        return Err(unavailable());
+                    }
+                    self.redact_fields(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn build(loaded: &Loaded) -> Result<Self, Refused> {
         let mut names = Vec::new();
         let mut owners = Vec::new();

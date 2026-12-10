@@ -3943,6 +3943,47 @@ esac"#,
         "{failed:?}"
     );
 
+    // On an opted-in host both inputs to a real hook and its independently authored
+    // reply are checked. The missing data folder and test feature select memory.
+    state.set_local_token("naming-fixture".into());
+    state.set_connections(true);
+    let marker = "synthetic-naming-canary";
+    let body = serde_json::json!({
+        "name":"forge","kind":"bearer","hosts":["api.example.com"],
+        "about":"","extra_headers":[],
+        "value_b64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, marker)
+    });
+    let request = axum::http::Request::post("/v2/connections/add")
+        .header("authorization", "Bearer naming-fixture")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(vapord::http::router(state.clone()), request)
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        r#"cat > request.json
+printf '%s' "$VAPOR_TERMINAL_TITLE" > environment.txt
+printf '%s' 'independent synthetic-naming-canary answer'"#,
+    );
+    report_title(&state, "sess-plugin", &format!("inspect {marker}"));
+    wait_for_title(&state, &task.id, "independent [connection forge] answer").await;
+    let seen = std::fs::read_to_string(plugin_dir.join("request.json")).unwrap();
+    assert!(!seen.contains(marker));
+    let request: serde_json::Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!(
+        request["signals"]["terminal_title"],
+        "inspect [connection forge]"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin_dir.join("environment.txt")).unwrap(),
+        "inspect [connection forge]"
+    );
+
     // Removing the plugin's folder hands naming back to the built-in.
     std::fs::remove_dir_all(plugins.join("my-namer")).unwrap();
     let after = state.reload_plugins();

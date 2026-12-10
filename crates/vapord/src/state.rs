@@ -3,6 +3,7 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -460,13 +461,13 @@ impl Default for RuntimeNotes {
 }
 
 /// Input of the `name_task` capability.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct NameTaskPluginRequest<'a> {
-    action: &'static str,
+    action: Cow<'a, str>,
     /// Why a name is asked for now: created, terminal_title, idle or unpinned.
-    reason: &'a str,
-    task: &'a TaskRecord,
-    signals: &'a NameSignals,
+    reason: Cow<'a, str>,
+    task: Cow<'a, TaskRecord>,
+    signals: Cow<'a, NameSignals>,
 }
 
 /// The name a task falls back to when nothing better is known: its prompt's slug, or its
@@ -1405,9 +1406,13 @@ impl DaemonState {
         });
     }
 
-    /// The name the namer gives `task` now: a `name_task` plugin's answer, or the built-in
-    /// namer's when there is no such plugin or it failed. `None` keeps the current name.
-    async fn propose_task_name(&self, task: &TaskRecord, reason: &str) -> NameTaskOutput {
+    /// Give the helper a checked copy. Keep the underlying session and its identity
+    /// intact. Check the answer against the current registrations after the await.
+    async fn propose_task_name(
+        &self,
+        task: &TaskRecord,
+        reason: &str,
+    ) -> io::Result<NameTaskOutput> {
         let signals = NameSignals {
             terminal_title: self.terminal_title_of(&task.id),
             prompt: task.prompt.clone(),
@@ -1415,38 +1420,87 @@ impl DaemonState {
             headline: task.headline.clone(),
             state: wire_word(&task.state),
         };
-        let request = NameTaskPluginRequest {
-            action: "name_task",
-            reason,
-            task,
-            signals: &signals,
+        let mut request = NameTaskPluginRequest {
+            action: Cow::Borrowed("name_task"),
+            reason: Cow::Borrowed(reason),
+            task: Cow::Borrowed(task),
+            signals: Cow::Borrowed(&signals),
         };
-        if let Ok(payload) = serde_json::to_string(&request) {
+        if self.connections_on() {
+            let safe = self
+                .checked_name_data(serde_json::to_value(&request)?)
+                .await?;
+            request = serde_json::from_value(safe)
+                .map_err(|_| io::Error::other("The name request could not be checked."))?;
+        }
+        let mut answer = self.name_from_helpers(&request).await?;
+        if reason == "unpinned" && answer.title.is_none() {
+            answer.title = Some(base_title(&request.task));
+        }
+        if self.connections_on() {
+            let data = self
+                .checked_name_data(serde_json::to_value(answer)?)
+                .await?;
+            return Ok(serde_json::from_value(data)?);
+        }
+        Ok(answer)
+    }
+
+    async fn name_from_helpers(
+        &self,
+        request: &NameTaskPluginRequest<'_>,
+    ) -> io::Result<NameTaskOutput> {
+        let task = request.task.as_ref();
+        let signals = request.signals.as_ref();
+        let reason = request.reason.as_ref();
+        if let Ok(payload) = serde_json::to_string(request) {
             let mut env = task_env(task);
             env.push((
                 "VAPOR_TERMINAL_TITLE".to_string(),
                 signals.terminal_title.clone().unwrap_or_default(),
             ));
             env.push(("VAPOR_NAME_REASON".to_string(), reason.to_string()));
+            if self.connections_on() {
+                // Environment conversion removes NULs and limits byte length.
+                // Check the actual strings that will be given to the hook.
+                let fields: BTreeMap<_, _> = env.into_iter().collect();
+                let checked = self
+                    .checked_name_data(serde_json::to_value(fields)?)
+                    .await?;
+                env = serde_json::from_value::<BTreeMap<String, String>>(checked)?
+                    .into_iter()
+                    .collect();
+            }
             match self
                 .inner
                 .plugins
                 .invoke_raw_action("name_task", payload, env, Some(NAME_TASK_PLUGIN_TIMEOUT))
                 .await
             {
-                Some(Ok((plugin, stdout))) => match parse_name_answer(&stdout) {
-                    Ok(title) => {
-                        return NameTaskOutput {
-                            title,
-                            ..Default::default()
-                        };
+                Some(Ok((plugin, stdout))) => {
+                    let stdout = if self.connections_on() {
+                        // Parsing a plain-text answer limits its length. Scrub it before truncation.
+                        let safe = self
+                            .checked_name_data(serde_json::Value::String(stdout))
+                            .await?;
+                        serde_json::from_value::<String>(safe)?
+                    } else {
+                        stdout
+                    };
+                    match parse_name_answer(&stdout) {
+                        Ok(title) => {
+                            return Ok(NameTaskOutput {
+                                title,
+                                ..Default::default()
+                            });
+                        }
+                        Err(err) => {
+                            let err = format!("plugin '{plugin}' gave an unusable name: {err}");
+                            self.inner.plugins.record_failure(&plugin, &err);
+                            eprintln!("vapord: {err}; using the built-in namer");
+                        }
                     }
-                    Err(err) => {
-                        let err = format!("plugin '{plugin}' gave an unusable name: {err}");
-                        self.inner.plugins.record_failure(&plugin, &err);
-                        eprintln!("vapord: {err}; using the built-in namer");
-                    }
-                },
+                }
                 Some(Err(err)) => {
                     eprintln!("vapord: name_task plugin failed ({err}); using the built-in namer");
                 }
@@ -1484,7 +1538,7 @@ impl DaemonState {
             if let Ok(mut answer) = result {
                 if answer.use_local_title
                     && !signals.prompt.trim().is_empty()
-                    && builtin_session_name(&signals).is_none()
+                    && builtin_session_name(signals).is_none()
                     && (reason == "unpinned"
                         || task.title.is_empty()
                         || task.title == base_title(task))
@@ -1496,14 +1550,14 @@ impl DaemonState {
                         answer.title = Some(title);
                     }
                 }
-                answer.title = answer.title.or_else(|| builtin_session_name(&signals));
-                return answer;
+                answer.title = answer.title.or_else(|| builtin_session_name(signals));
+                return Ok(answer);
             }
         }
-        NameTaskOutput {
-            title: builtin_session_name(&signals),
+        Ok(NameTaskOutput {
+            title: builtin_session_name(signals),
             ..Default::default()
-        }
+        })
     }
 
     /// Renames a task to follow its work, unless a person pinned its name. At most one
@@ -1553,7 +1607,10 @@ impl DaemonState {
             note.auto_generation = note.auto_generation.wrapping_add(1);
             (note.rename_epoch, note.auto_generation)
         };
-        let answer = self.propose_task_name(&task, reason).await;
+        let Ok(answer) = self.propose_task_name(&task, reason).await else {
+            // The task supplies the source for the next naming signal.
+            return;
+        };
         let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;
@@ -1735,7 +1792,6 @@ impl DaemonState {
         id: &str,
         title: Option<&str>,
     ) -> io::Result<Option<TaskRecord>> {
-        let pinned = title.and_then(tidy_title);
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
@@ -1750,6 +1806,24 @@ impl DaemonState {
             note.rename_epoch = note.rename_epoch.wrapping_add(1);
             note.rename_epoch
         };
+        let pinned = match title {
+            Some(text) if self.connections_on() => {
+                let safe = self
+                    .checked_name_data(serde_json::Value::String(text.to_owned()))
+                    .await?;
+                let clean = safe.as_str().and_then(tidy_title);
+                match clean {
+                    Some(clean) if safe.as_str() != Some(&clean) => {
+                        let final_text = self
+                            .checked_name_data(serde_json::Value::String(clean))
+                            .await?;
+                        Some(serde_json::from_value(final_text)?)
+                    }
+                    other => other,
+                }
+            }
+            _ => title.and_then(tidy_title),
+        };
         let answer = match &pinned {
             Some(title) => NameTaskOutput {
                 title: Some(title.clone()),
@@ -1758,7 +1832,7 @@ impl DaemonState {
             None => {
                 let mut unpinned = task.clone();
                 unpinned.title_pinned = false;
-                self.propose_task_name(&unpinned, "unpinned").await
+                self.propose_task_name(&unpinned, "unpinned").await?
             }
         };
         let renamed = {
@@ -1770,20 +1844,20 @@ impl DaemonState {
             let Some(mut current) = store.get(id) else {
                 return Ok(None);
             };
-            if pinned.is_none() {
-                let latest_epoch = self
-                    .inner
-                    .runtime
-                    .naming
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id)
-                    .map(|n| n.rename_epoch);
-                if latest_epoch != Some(epoch) {
-                    return Ok(Some(current));
-                }
+            let latest_epoch = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .map(|n| n.rename_epoch);
+            if latest_epoch != Some(epoch) {
+                return Ok(Some(current));
             }
-            current.title = answer.title.unwrap_or_else(|| base_title(&task));
+            if let Some(title) = answer.title {
+                current.title = title;
+            }
             current.facets.extend(answer.facets);
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
