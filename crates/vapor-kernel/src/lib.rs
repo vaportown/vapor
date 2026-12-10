@@ -10,8 +10,9 @@
 //! `started` before it touches anything and settles `ok`, `failed`, or `unknown`;
 //! `failed` needs a fence, and only the person says an unknown did not happen.
 //!
-//! This crate holds the rules and the tables as values; nothing links it yet. The
-//! store, the daemon's loop, the vocabulary's serialised catalogue, the rule
+//! This crate holds the rules, the tables as values, and vocabulary 1's catalogue
+//! ([`vocabulary`]), which its fixtures are generated from; nothing links it yet. The
+//! store, the daemon's loop, the rule
 //! interpreter, definitions, and the self-change checks arrive in later slices, at
 //! the seams named in [`step::Handlers`], [`step::LocalSink`], and
 //! [`grants::self_change_within`]. No function here reads a clock, randomness, the
@@ -33,9 +34,12 @@ pub mod effects;
 pub mod grants;
 pub mod ids;
 pub mod mailbox;
+pub mod permissions;
+pub mod shapes;
 pub mod step;
 pub mod tables;
 pub mod txs;
+pub mod vocabulary;
 
 #[cfg(test)]
 #[allow(
@@ -188,11 +192,42 @@ pub enum Rule {
     /// A move also carries the kernel timers about the child, armed or fired and
     /// waiting, so the mission that now holds a lost child hands it over on time.
     MoveCarriesTimers,
+    /// A choice marked `person` is answered only at the person stage (or as the
+    /// asker's safe deadline default), never by a rule, program, or manager, whatever
+    /// `decide` grant it holds.
+    PersonOnlyChoices,
+    /// A command is admitted, and a handler's effect planned, only when the
+    /// catalogue's who-may-issue column allows its issuer.
+    IssuerColumn,
+    /// A control entry (pause, resume, end, reopen, move, grants) is admitted only
+    /// from the person or the kernel; anyone else is refused `person_only`.
+    ControlPersonOnly,
+    /// A client's command inside its column is refused `not_built` until client
+    /// grants exist.
+    ClientsWaitForGrants,
+    /// Child, timer, effect, Decision, and kernel entries arrive only on the
+    /// kernel's own paths, and a message only from the kernel or a global rule.
+    KernelPathsOnly,
+    /// The router's issuer delivers what happened: a command or a control entry
+    /// from it is refused.
+    RouterDeliversOnly,
+    /// A request is keyed by its issuer as well as its id, so one issuer's id never
+    /// makes another's request a duplicate.
+    KeysByIssuer,
+    /// A command naming a major the kernel does not serve is refused `version`.
+    VersionChecked,
+    /// A catalogue entry whose behaviour is not built yet is refused `not_built`.
+    NotBuiltRefused,
+    /// A permission list must narrow from left to right.
+    PermissionListsNarrow,
+    /// An unknown effect with a `once` key, or of a mission that has ended, offers no
+    /// `retry`.
+    RetryWithheld,
 }
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 51] = [
+    pub const ALL: [Rule; 62] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -244,6 +279,17 @@ impl Rule {
         Rule::ReportSettlesStart,
         Rule::MoveCarriesEntries,
         Rule::MoveCarriesTimers,
+        Rule::PersonOnlyChoices,
+        Rule::IssuerColumn,
+        Rule::ControlPersonOnly,
+        Rule::ClientsWaitForGrants,
+        Rule::KernelPathsOnly,
+        Rule::RouterDeliversOnly,
+        Rule::KeysByIssuer,
+        Rule::VersionChecked,
+        Rule::NotBuiltRefused,
+        Rule::PermissionListsNarrow,
+        Rule::RetryWithheld,
     ];
 }
 

@@ -101,10 +101,12 @@ pub enum Control {
 /// Who an entry is from, set when it is admitted from the path it arrived by and
 /// never from its content: the person's own token from outside a session, the
 /// terminal interface, or the signed-in apps give the person; a session's token
-/// gives that session; the router and the child, timer, effect, and Decision paths
-/// give the kernel; a global rule's message gives that rule of root's. It has no
-/// `Deserialize`, so no body or stored text becomes one, and only [`Admission`] (the
-/// admitting code's handle) and the kernel construct it.
+/// gives that session; a client's own token gives that client; the router and the
+/// child, timer, effect, and Decision paths give the router; a global rule's message
+/// gives that rule of root's. It has no `Deserialize`, so no body or stored text
+/// becomes one, and only [`Admission`] (the admitting code's handle) and the kernel
+/// construct it. The kernel's own issuer, for its retries and ends, has no public
+/// constructor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issuer(IssuerKind);
 
@@ -115,6 +117,12 @@ pub enum IssuerKind {
     Kernel,
     RootRule(String),
     Person,
+    /// A client program, by its own token, outside any wrapped session (inside one,
+    /// a client acts as that session).
+    Client(String),
+    /// The router and the child, timer, effect, and Decision paths. They deliver
+    /// what happened, never a command or a control entry.
+    Router,
 }
 
 impl Issuer {
@@ -131,6 +139,24 @@ impl Issuer {
         &self.0
     }
 
+    /// The issuer's part of a request key: its kind, then, for a kind with a name,
+    /// the name's length in bytes and the name (`person`, `kernel`, `router`,
+    /// `session:<len>:<child ref>`, `client:<len>:<name>`, `root_rule:<len>:<rule>`).
+    /// The kind words differ and the length fixes where the name ends, so no two
+    /// issuers share a part and no part is a prefix of another followed by `/`.
+    #[must_use]
+    pub fn key_part(&self) -> String {
+        let named = |kind: &str, name: &str| format!("{kind}:{}:{name}", name.len());
+        match &self.0 {
+            IssuerKind::Person => "person".to_owned(),
+            IssuerKind::Kernel => "kernel".to_owned(),
+            IssuerKind::Router => "router".to_owned(),
+            IssuerKind::Session(s) => named("session", &s.to_string()),
+            IssuerKind::Client(c) => named("client", c),
+            IssuerKind::RootRule(r) => named("root_rule", r),
+        }
+    }
+
     /// The authority a `command` from this issuer carries.
     #[must_use]
     pub fn origin(&self) -> crate::effects::Origin {
@@ -138,8 +164,9 @@ impl Issuer {
         match &self.0 {
             IssuerKind::Person => Origin::Person,
             IssuerKind::Session(s) => Origin::Session(s.clone()),
-            IssuerKind::Kernel => Origin::Kernel,
+            IssuerKind::Kernel | IssuerKind::Router => Origin::Kernel,
             IssuerKind::RootRule(r) => Origin::RootRule(r.clone()),
+            IssuerKind::Client(c) => Origin::Client(c.clone()),
         }
     }
 }
@@ -169,6 +196,20 @@ impl Admission {
     #[must_use]
     pub fn root_rule(&self, rule: &str) -> Issuer {
         Issuer(IssuerKind::RootRule(rule.to_owned()))
+    }
+
+    /// The router and the child, timer, effect, and Decision paths: logged events,
+    /// child changes and moves, timers, results, Decision events, and the kernel's
+    /// own bookkeeping entries; never a command, a control entry, or a message.
+    #[must_use]
+    pub fn router(&self) -> Issuer {
+        Issuer(IssuerKind::Router)
+    }
+
+    /// A client program's own token (`client/<name>`).
+    #[must_use]
+    pub fn client(&self, name: &str) -> Issuer {
+        Issuer(IssuerKind::Client(name.to_owned()))
     }
 }
 
@@ -403,7 +444,7 @@ pub struct Arrival {
 }
 
 /// What accepting an arrival did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Accepted {
     New(u64),
     /// The same occurrence again: nothing changed.
@@ -418,4 +459,7 @@ pub enum Accepted {
     Dropped(u64),
     /// No such mission.
     NoMission,
+    /// A `command` refused at admission, with its reason: an unknown name or
+    /// version, a command outside its issuer's column, or one not built yet.
+    Refused(crate::effects::Reason),
 }
