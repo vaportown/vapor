@@ -32,6 +32,7 @@ USAGE:
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
+  vapor files --help                      Add, read, and restore local files
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer

@@ -149,6 +149,8 @@ jobs:
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
           python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
           python3 scripts/test-mission-shadow-plan.py "$RUNNER_TEMP/mission-release/vapor"
+      - name: Exercise packaged file commands against the local daemon
+        run: python3 scripts/test-local-file-commands.py "$RUNNER_TEMP/mission-release"
 
   local-files:
     name: Qualify local file import

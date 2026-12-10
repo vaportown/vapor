@@ -55,9 +55,13 @@ Every key and every leaf is named by its JSON pointer, in `set_by` and everywher
 
 An empty object is a leaf of its own, so `set_by` names a layer for it too. An unknown key, a value of the wrong type, and a key written at a scope that may not set it are returned as problems, each with its layer and JSON pointer. The resolver ignores that layer's value and keeps reading the others.
 
+## File admission
+
+The global `files.max_file_bytes` setting accepts 1 through 1,073,741,824 bytes and defaults to 1 GiB. File uploads use the verified global definition and check its version before committing. An oversize upload reports the size and cap. For an unfinished stream, the size is a lower bound.
+
 ## Settings that spend
 
-36 of the 43 keys are spend-bearing: a different value can cost more fuel or more subscription quota, or reach a provider that does. For each, the key table names which direction is wider, for example a higher effort, a lower threshold, a reordered model list, a different working folder, or approvals moving from `review` to `auto`. `wider` compares one key's values and fails closed: a value of the wrong type, a word it does not know, and a number it cannot compare are all wider.
+37 of the 44 keys are spend-bearing. A change can increase fuel, storage, or subscription quota usage, or reach a provider that does. For each, the key table names which direction is wider, for example a higher effort, a lower threshold, a reordered model list, a different working folder, or approvals moving from `review` to `auto`. `wider` compares one key's values and fails closed: a value of the wrong type, a word it does not know, and a number it cannot compare are all wider.
 
 `compare_definition` compares the resolved settings before and after a change to a mission's own definition (the mission and child layers) and marks each widening. `compare_start` does the same for the settings a rule passes when it starts a session, so the start arguments are judged exactly as the mission's own settings are. A key that the compared layers newly set counts as wider, unless the new value is the narrowest the key can take; a deadline set where there was none is narrower, since no deadline is the widest value.
 

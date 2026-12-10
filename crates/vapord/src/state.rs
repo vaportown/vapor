@@ -407,6 +407,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    file_upload_slots: Arc<tokio::sync::Semaphore>,
     account_import_lock: Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
     managed_codex_displays: RwLock<(
@@ -482,6 +483,7 @@ impl Default for RuntimeNotes {
             native_codex_displays: RwLock::default(),
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
+            file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -980,6 +982,11 @@ impl DaemonState {
     /// The event log's in-memory notes: the latest position and the local token.
     pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
         &self.inner.runtime.event_log
+    }
+
+    /// All listeners for this daemon share one bound on concurrent blocking file writers.
+    pub(crate) fn file_upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.inner.runtime.file_upload_slots)
     }
 
     /// The landing supervisor's in-memory notes.
