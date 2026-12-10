@@ -34,12 +34,196 @@ use vapor_sim::kernel::{
 const OPS: usize = 300;
 
 /// The timed crash seeds: each crashes once at each crash point it passes, at the
-/// point's `nth` boundary. Between them they reach all forty.
-const CRASH_RUNS: [(u64, u32); 4] = [(389, 0), (346, 0), (367, 0), (391, 0)];
+/// point's `nth` boundary. Between them they reach all forty crash points and every
+/// marker in `REQUIRED_MARKERS`.
+///
+/// How they are chosen, so a re-pin is mechanical: run seeds `0..SEED_SEARCH` with a
+/// crash at each point's first boundary; a set of seeds qualifies when none breaks an
+/// invariant and together they reach every crash point and every required marker;
+/// of the qualifying sets of this many seeds, take the lowest (sorted, compared seed
+/// by seed). `print_seed_search` prints that set, and the lowest seed each named liar
+/// is caught on. Run it by hand after a change to the generator:
+/// `cargo test -p vapor-sim --release --test dst_suite print_seed_search -- --ignored --nocapture`.
+const CRASH_RUNS: [(u64, u32); 4] = [(11, 0), (59, 0), (365, 0), (389, 0)];
+
+/// The seeds the crash-seed search looks at.
+const SEED_SEARCH: u64 = 1_500;
+
+/// The paths the timed crash seeds must reach between them. Each names a `reached`
+/// marker of the simulation.
+const REQUIRED_MARKERS: [&str; 25] = [
+    "answer_applied",
+    "asked",
+    "calendar_back",
+    "calendar_forward",
+    "command",
+    "contended",
+    "control_dropped",
+    "crash",
+    "exit",
+    "issuers_reloaded",
+    "key_stable_checked",
+    "locked",
+    "lost",
+    "message_duplicate",
+    "move_carried_entries",
+    "moved",
+    "observed",
+    "person_answered",
+    "root_rule_command",
+    "root_rule_command_elsewhere",
+    "sleep",
+    "spawned",
+    "spent",
+    "stale",
+    "tick",
+];
+
+/// The kinds of transaction the timed crash seeds must reach between them, read from
+/// their traces by `trace_categories`: what the seeds on main reached before a root
+/// rule's command into a mission became refused, and that refusal and its command
+/// into root after.
+const REQUIRED_CATEGORIES: [&str; 56] = [
+    "admit command via Person into mission: New",
+    "admit command via RootRule into mission: Refused",
+    "admit command via RootRule into root: New",
+    "admit command via Session into mission: New",
+    "admit message via RootRule into mission: Coalesced",
+    "admit message via RootRule into mission: Dropped",
+    "admit message via RootRule into mission: Duplicate",
+    "admit message via RootRule into mission: New",
+    "admit mission.ending via Person into mission: Dropped",
+    "admit mission.ending via Person into mission: New",
+    "admit mission.paused via Person into mission: Dropped",
+    "admit mission.paused via Person into mission: New",
+    "admit mission.reopened via Person into mission: New",
+    "admit mission.resumed via Person into mission: New",
+    "commit Stale",
+    "commit Step",
+    "decision none->open",
+    "decision open->answered",
+    "decision open->open",
+    "decision open->withdrawn",
+    "effect DecisionAnswer none->failed",
+    "effect DecisionAnswer none->ok",
+    "effect MissionFinish none->ok",
+    "effect MissionStart none->failed",
+    "effect MissionStart none->ok",
+    "effect SessionPrompt none->failed",
+    "effect SessionPrompt none->planned",
+    "effect SessionPrompt planned->started",
+    "effect SessionPrompt started->failed",
+    "effect SessionStart none->failed",
+    "effect SessionStart none->planned",
+    "effect SessionStart planned->failed",
+    "effect SessionStart planned->started",
+    "effect SessionStart started->failed",
+    "effect SessionStart started->ok",
+    "effect SessionStop none->planned",
+    "effect SessionStop planned->started",
+    "effect SessionStop started->failed",
+    "effect SessionStop started->unknown",
+    "effect TimerSet none->ok",
+    "effect failed \"cancelled\"",
+    "effect failed \"ending\"",
+    "effect failed \"reference\"",
+    "effect failed {\"named\":\"no_stage\"}",
+    "effect failed {\"named\":\"not_started\"}",
+    "effect failed {\"named\":\"notoffered\"}",
+    "effect failed {\"named\":\"notopen(answered)\"}",
+    "effect failed {\"named\":\"stage\"}",
+    "effect planned DecisionAnswer",
+    "effect planned MissionFinish",
+    "effect planned MissionStart",
+    "effect planned SessionPrompt",
+    "effect planned SessionStart",
+    "effect planned SessionStop",
+    "effect planned TimerSet",
+    "refused Refused(Grant)",
+];
+
+/// Each kind of transaction a trace shows: an admission by kind, path, target, and
+/// outcome; a refusal by reason; a commit by outcome; an effect planned by command,
+/// moved from one state to another, or failed by reason; a Decision moved from one
+/// state to another.
+fn trace_categories(trace: &[String]) -> BTreeSet<String> {
+    fn state(v: &Value) -> String {
+        match v {
+            Value::Null => "none".to_owned(),
+            Value::Array(a) => a.first().map_or_else(String::new, state),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    }
+    let mut out = BTreeSet::new();
+    for line in trace {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let outcome = |key: &str| {
+            v[key]
+                .as_str()
+                .unwrap_or_default()
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        match v["tx"].as_str() {
+            Some("commit") => {
+                out.insert(format!("commit {}", outcome("out")));
+            }
+            Some("admit") => {
+                let path = match &v["path"] {
+                    Value::Object(o) => o.keys().next().cloned().unwrap_or_default(),
+                    other => state(other),
+                };
+                let target = if v["m"] == "root" { "root" } else { "mission" };
+                out.insert(format!(
+                    "admit {} via {path} into {target}: {}",
+                    state(&v["kind"]),
+                    outcome("accepted")
+                ));
+                if outcome("accepted") == "Refused" {
+                    out.insert(format!("refused {}", state(&v["accepted"])));
+                }
+            }
+            _ => {}
+        }
+        if let Some(fx) = v["diff"]["fx"].as_array() {
+            for f in fx {
+                let cmd = state(&f["cmd"]);
+                if f["from"].is_null() {
+                    out.insert(format!("effect planned {cmd}"));
+                }
+                out.insert(format!(
+                    "effect {cmd} {}->{}",
+                    state(&f["from"]),
+                    state(&f["to"])
+                ));
+                if f["to"] == "failed" {
+                    out.insert(format!("effect failed {}", f["reason"]));
+                }
+            }
+        }
+        if let Some(ds) = v["diff"]["decisions"].as_array() {
+            for d in ds {
+                out.insert(format!(
+                    "decision {}->{}",
+                    state(&d["from"]),
+                    state(&d["to"])
+                ));
+            }
+        }
+    }
+    out
+}
 
 /// The review's surviving mutants, each a rule a kernel variant turns off, with the
 /// seed that catches it, whether that seed crashes at each point's first boundary,
-/// and the invariant that names the failure.
+/// and the invariant that names the failure. A liar keeps its seed while that seed
+/// catches it; when it stops, it is re-pinned to the lowest seed its own invariant
+/// catches, as `print_seed_search` prints.
 const LIARS: [(Rule, u64, bool, &str); 14] = [
     (Rule::ConditionalCommit, 0, false, "CommitConditional"),
     (Rule::RevisionChecked, 0, false, "CommitConditional"),
@@ -51,11 +235,11 @@ const LIARS: [(Rule, u64, bool, &str); 14] = [
     (Rule::SettleRaises, 0, false, "CommitConditional"),
     (Rule::TimerRaises, 2, false, "CommitConditional"),
     (Rule::AnswerRaises, 1, false, "CommitConditional"),
-    (Rule::LostTimerFromAwake, 13, false, "SupervisionAwake"),
+    (Rule::LostTimerFromAwake, 14, false, "SupervisionAwake"),
     (Rule::WindowClosesAtEdge, 155, false, "RestartBound"),
     (
         Rule::EndWaitsForChildEntries,
-        743,
+        2836,
         false,
         "NoPendingAfterEnd",
     ),
@@ -64,10 +248,10 @@ const LIARS: [(Rule, u64, bool, &str); 14] = [
 
 /// Liars pinned in the wide run only, so the timed run stays as it is: the review's
 /// further rules, each with the seed that catches it, the same way.
-const WIDE_LIARS: [(Rule, u64, bool, &str); 11] = [
-    (Rule::RestartLimit, 2872, false, "RestartBound"),
+const WIDE_LIARS: [(Rule, u64, bool, &str); 12] = [
+    (Rule::RestartLimit, 568, false, "RestartBound"),
     (Rule::LostNeedsObservation, 253, true, "ExitAccounted"),
-    (Rule::EphemeralEnds, 24, true, "EphemeralEndsAtRest"),
+    (Rule::EphemeralEnds, 29, true, "EphemeralEndsAtRest"),
     (Rule::StagesPass, 0, false, "UnansweredStagePasses"),
     (Rule::ControlFirst, 0, false, "ControlLaneFirst"),
     (
@@ -76,11 +260,17 @@ const WIDE_LIARS: [(Rule, u64, bool, &str); 11] = [
         false,
         "EveryReportDelivered",
     ),
-    (Rule::LeftByRouter, 1, false, "LeftWhenRouted"),
+    (Rule::LeftByRouter, 3, false, "LeftWhenRouted"),
     (Rule::MoveNamesParent, 18, false, "MoveFromNamedParent"),
-    (Rule::ReportSettlesStart, 166, false, "OneStartInFlight"),
-    (Rule::MoveCarriesEntries, 1, false, "MoveCarriesEntries"),
-    (Rule::MoveCarriesTimers, 13, false, "ChildTimersWithHolder"),
+    (Rule::ReportSettlesStart, 398, false, "OneStartInFlight"),
+    (Rule::MoveCarriesEntries, 3, false, "MoveCarriesEntries"),
+    (Rule::MoveCarriesTimers, 14, false, "ChildTimersWithHolder"),
+    (
+        Rule::RootRulesCommandOnlyRoot,
+        11,
+        false,
+        "RootRuleCommandsOnlyRoot",
+    ),
 ];
 
 /// Runs one pinned liar and checks that its invariant names the failure.
@@ -116,17 +306,148 @@ fn assert_holds(report: &KernelReport) {
 #[test]
 fn kernel_crashes_at_every_point_and_recovers_from_stored_rows() {
     let mut crashed = BTreeSet::new();
+    let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut categories = BTreeSet::new();
     for (seed, nth) in CRASH_RUNS {
         let report = run(seed, Config::default(), Crashes::EachPoint { nth });
         assert_holds(&report);
         assert!(report.reached.contains_key("issuers_reloaded"));
         crashed.extend(report.crashed_at.iter().copied());
+        for (what, n) in report.reached {
+            *reached.entry(what).or_default() += n;
+        }
+        categories.extend(trace_categories(&report.trace));
     }
+    // Among them: a rule of root's commands root, and now and then sends a command
+    // elsewhere, which admission refuses with nothing written (checked as it happens).
+    for what in REQUIRED_MARKERS {
+        assert!(
+            reached.contains_key(what),
+            "the timed seeds never reach {what}"
+        );
+    }
+    let unseen: Vec<&str> = REQUIRED_CATEGORIES
+        .into_iter()
+        .filter(|c| !categories.contains(*c))
+        .collect();
+    assert!(unseen.is_empty(), "the timed seeds never reach {unseen:?}");
     let missing: Vec<_> = crash_points().difference(&crashed).copied().collect();
     assert!(
         missing.is_empty(),
         "the timed seeds never crash at {missing:?}"
     );
+}
+
+/// Everything the timed crash seeds must reach, one string each: every crash point,
+/// every required marker, and every required trace category.
+fn requirements() -> Vec<String> {
+    let mut all: Vec<String> = crash_points()
+        .into_iter()
+        .map(|p| format!("crash at {p:?}"))
+        .collect();
+    all.extend(REQUIRED_MARKERS.iter().map(|m| format!("reached {m}")));
+    all.extend(REQUIRED_CATEGORIES.iter().map(|c| (*c).to_owned()));
+    all
+}
+
+/// What one report reaches, as indices into `requirements()`.
+fn reached_requirements(report: &KernelReport, all: &[String]) -> BTreeSet<usize> {
+    let mut have: BTreeSet<String> = trace_categories(&report.trace);
+    have.extend(report.crashed_at.iter().map(|p| format!("crash at {p:?}")));
+    have.extend(report.reached.keys().map(|m| format!("reached {m}")));
+    (0..all.len())
+        .filter(|&i| all.get(i).is_some_and(|r| have.contains(r)))
+        .collect()
+}
+
+/// Prints the lowest qualifying crash seeds (see `CRASH_RUNS`) and the lowest seed
+/// each named liar is caught on by its invariant. Run by hand; it asserts nothing.
+#[test]
+#[ignore = "a seed search for a person to read; run by hand after a generator change"]
+fn print_seed_search() {
+    let all = requirements();
+    let jobs: Vec<Job<Option<BTreeSet<usize>>>> = (0..SEED_SEARCH)
+        .map(|seed| -> Job<Option<BTreeSet<usize>>> {
+            let all = all.clone();
+            Box::new(move || {
+                let report = run(seed, Config::default(), Crashes::EachPoint { nth: 0 });
+                if report.violation.is_some() {
+                    return None;
+                }
+                Some(reached_requirements(&report, &all))
+            })
+        })
+        .collect();
+    let sets: Vec<Option<BTreeSet<usize>>> = parallel(jobs);
+    let need: BTreeSet<usize> = (0..all.len()).collect();
+    match lowest_cover(&sets, &need, CRASH_RUNS.len()) {
+        Some(seeds) => println!("crash seeds: {seeds:?}"),
+        None => {
+            let never: Vec<&String> = need
+                .iter()
+                .filter(|i| !sets.iter().flatten().any(|s| s.contains(i)))
+                .filter_map(|&i| all.get(i))
+                .collect();
+            println!(
+                "no set of {} seeds reaches everything; no seed reaches {never:?}",
+                CRASH_RUNS.len()
+            );
+        }
+    }
+    for rule in NAMED_LIARS {
+        let pinned = LIARS.iter().chain(WIDE_LIARS.iter()).find(|l| l.0 == rule);
+        let Some(&(_, seed, crash, invariant)) = pinned else {
+            continue;
+        };
+        let lowest = (0..=seed.max(5_000)).find(|&s| caught_by(rule, s, crash, invariant).is_ok());
+        println!("liar {rule:?}: pinned {seed}, lowest {lowest:?}");
+    }
+}
+
+/// The lowest set of at most `size` seeds (sorted, compared seed by seed) whose
+/// reached requirements together cover `need`. It branches on the needed
+/// requirement the fewest seeds reach.
+fn lowest_cover(
+    sets: &[Option<BTreeSet<usize>>],
+    need: &BTreeSet<usize>,
+    size: usize,
+) -> Option<Vec<u64>> {
+    fn go(
+        sets: &[Option<BTreeSet<usize>>],
+        need: &BTreeSet<usize>,
+        left: usize,
+        chosen: &mut Vec<u64>,
+        best: &mut Option<Vec<u64>>,
+    ) {
+        if need.is_empty() {
+            let mut set = chosen.clone();
+            set.sort_unstable();
+            if best.as_ref().is_none_or(|b| set < *b) {
+                *best = Some(set);
+            }
+            return;
+        }
+        if left == 0 {
+            return;
+        }
+        let rarest = need
+            .iter()
+            .min_by_key(|r| sets.iter().flatten().filter(|s| s.contains(r)).count());
+        let Some(rarest) = rarest else { return };
+        for (seed, set) in sets.iter().enumerate() {
+            let Some(set) = set else { continue };
+            if !set.contains(rarest) || chosen.contains(&(seed as u64)) {
+                continue;
+            }
+            let rest: BTreeSet<usize> = need.difference(set).copied().collect();
+            chosen.push(seed as u64);
+            go(sets, &rest, left - 1, chosen, best);
+            chosen.pop();
+        }
+    }
+    let mut best = None;
+    go(sets, need, size, &mut Vec::new(), &mut best);
+    best
 }
 
 #[test]
@@ -151,7 +472,7 @@ fn kernel_liars_are_each_caught_by_their_invariant() {
 }
 
 /// The rules the simulation must catch when turned off.
-const NAMED_LIARS: [Rule; 25] = [
+const NAMED_LIARS: [Rule; 26] = [
     Rule::ConditionalCommit,
     Rule::RevisionChecked,
     Rule::EntryCountChecked,
@@ -177,6 +498,7 @@ const NAMED_LIARS: [Rule; 25] = [
     Rule::ReportSettlesStart,
     Rule::MoveCarriesEntries,
     Rule::MoveCarriesTimers,
+    Rule::RootRulesCommandOnlyRoot,
 ];
 
 #[test]
@@ -374,23 +696,27 @@ fn kernel_admission_fixes_the_issuer_and_only_the_person_answers_for_the_person(
             "{stage:?} answered for the person"
         );
     }
-    // A session and a rule of root's send the person's answer as a command, whose
-    // content claims the person; the issuer the entry was admitted with decides.
-    for (n, issuer) in [admission.session(session), admission.root_rule("sim")]
-        .into_iter()
-        .enumerate()
-    {
-        t.accept(command(&m, issuer, &id, n as u32), &config);
-        assert!(matches!(
-            step(&mut t, &m, &Script, &config),
-            Committed::Step(_)
-        ));
-        assert_eq!(
-            t.decisions[&id].state,
-            DecisionState::Open,
-            "a command entry answered for the person"
-        );
-    }
+    // A session sends the person's answer as a command, whose content claims the
+    // person; the issuer the entry was admitted with decides.
+    t.accept(command(&m, admission.session(session), &id, 0), &config);
+    assert!(matches!(
+        step(&mut t, &m, &Script, &config),
+        Committed::Step(_)
+    ));
+    assert_eq!(
+        t.decisions[&id].state,
+        DecisionState::Open,
+        "a command entry answered for the person"
+    );
+    // A rule of root's sending it into this mission is refused at admission, and
+    // nothing is written.
+    let before = t.clone();
+    assert_eq!(
+        t.accept(command(&m, admission.root_rule("sim"), &id, 1), &config),
+        Accepted::Refused(Reason::Grant),
+        "a root rule's command into another mission is refused at admission"
+    );
+    assert!(t == before, "the refused command wrote something");
     // The same command from the person's own path answers it.
     t.accept(command(&m, admission.person(), &id, 9), &config);
     assert!(matches!(
@@ -610,7 +936,7 @@ fn validate_traces() {
     let liar = run(0, Config::without(Rule::RevisionChecked), Crashes::Never);
     let liar_file = dir.join("liar.jsonl");
     std::fs::write(&liar_file, liar.jsonl()).expect("write trace");
-    let mover = run(1, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
+    let mover = run(3, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
     let mover_file = dir.join("mover.jsonl");
     std::fs::write(&mover_file, mover.jsonl()).expect("write trace");
     let output = Command::new("python3")
