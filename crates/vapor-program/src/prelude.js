@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 // The prelude runs on every fresh context before the program is compiled. It removes
 // what a program must not reach, closes the stack-trace hook, and captures the
 // intrinsics the host's own work relies on, before any program code can change them.

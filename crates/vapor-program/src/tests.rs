@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Tests that need the engine's test-only switches.
 
 use crate::{Engine, Function, Limits, ProgramError, Request, Run, RunKind, StepKind, classify};

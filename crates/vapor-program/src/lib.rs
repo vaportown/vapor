@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Runs a mission's program: one pure JavaScript function on QuickJS-NG, with limits
 //! that give the same outcome on a busy machine as on an idle one.
 //!
@@ -107,7 +110,7 @@ pub const LANGUAGE_ID: &str = "js1/quickjs-ng-0.18.0";
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PRELUDES: &[(&str, &str)] = &[(
     LANGUAGE_ID,
-    "7835f77ad65d9c6f5fd246069aaf7a2e4c9e2cf02c76950b1844db7544d2de94",
+    "bfc70158a133f01b0bc156e6aee65033440e85d1591ffc2c86fd6c33ec5fb88f",
 )];
 
 /// The optimisation level the workspace builds the engine's C sources at, in every

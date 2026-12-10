@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The engine's tests: the allowlist snapshot, the hostile corpus, meter equality, the
 //! sample tasks, arbitrary input, and the compile ceiling. One test binary, so the timed
 //! workspace run pays for one process. The costly tests run after the timed run; see

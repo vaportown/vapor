@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Passes two facts about the build to the build id, and nothing else.
 //!
 //! - This crate's optimisation level: Cargo gives a build script its package's level in

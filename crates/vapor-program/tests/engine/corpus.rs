@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The hostile corpus, in process, under the scaled limits. Each case names what the
 //! program tries and the outcome it must end with, the same in both runs of its step.
 //!

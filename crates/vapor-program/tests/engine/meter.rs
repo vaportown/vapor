@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The deciding limits count the engine's own work: the same program and input give the
 //! same polls, peak bytes, kind, and output in every run, in fresh runtimes, and after any
 //! number of runtimes kept alive before them.

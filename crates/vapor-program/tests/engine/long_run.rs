@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Tests the timed run leaves out, as libtest leaves out an ignored test. Each one costs
 //! more than about 20 ms of CPU: the whole hostile corpus, the meter's repeated runs, the
 //! allowlist walk, full-size compiles, the property test, and the child that the compile

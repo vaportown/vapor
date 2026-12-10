@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Twelve sample programs of rising difficulty, each stepped through a scenario with its
 //! state threaded from step to step. Every step runs twice (as every step does), and the
 //! effects and final state are checked exactly.

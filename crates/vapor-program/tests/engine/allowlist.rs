@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Everything a program can reach from its globals and its syntax, compared with a
 //! reviewed snapshot. An engine upgrade or a prelude change that adds, removes, or
 //! reshapes anything reachable fails this test. After reviewing the difference, write the

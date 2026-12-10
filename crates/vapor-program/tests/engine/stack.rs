@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The build id's stack fingerprint is what a program observes.
 
 use vapor_program::{Engine, Function, Limits, Request};

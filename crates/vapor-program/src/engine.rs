@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One run in a fresh runtime, and a step as two runs.
 
 use std::cell::Cell;

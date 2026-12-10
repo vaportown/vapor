@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Arbitrary JSON state and entry never panic the host and always end in a classified,
 //! deterministic outcome.
 
