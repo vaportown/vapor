@@ -154,6 +154,10 @@ enum Purpose {
     Fall,
     /// Try a better rung while the current one stays up.
     Climb,
+    /// ICE is trying a better relay. The previous allocation is held outside this offer.
+    ReplaceRelay,
+    /// A second restart is bringing the held allocation back after a failed replacement.
+    RestoreRelay,
     /// Try to leave stills.
     Probe,
 }
@@ -379,17 +383,21 @@ impl Ladder {
                 self.release(t);
             }
         }
-        let mut relays: Vec<RelayTransport> = best.into_iter().collect();
-        if gather.purpose == Purpose::Climb
+        let mut purpose = gather.purpose;
+        let mut relays: Vec<_> = best.into_iter().collect();
+        if purpose == Purpose::Climb
             && let Some(current) = in_use
-            && Some(current) != best
         {
-            relays.push(current);
+            if best.is_some() {
+                // ICE prefers the older candidate of the same kind, even after a restart.
+                // Keep its allocation alive but leave it out of this offer.
+                purpose = Purpose::ReplaceRelay;
+            } else if gather.direct {
+                // Direct candidates outrank relays; keep the current path in this offer.
+                relays.push(current);
+            }
         }
-        let nothing_new = match gather.purpose {
-            Purpose::Climb => best.is_none() && !gather.direct,
-            _ => relays.is_empty() && !gather.direct,
-        };
+        let nothing_new = best.is_none() && !gather.direct;
         if nothing_new {
             match gather.purpose {
                 Purpose::Climb => self.climb_failed(now),
@@ -402,7 +410,7 @@ impl Ladder {
             relays,
         });
         self.phase = Phase::Connecting {
-            purpose: gather.purpose,
+            purpose,
             ends: now + self.connect_limit(),
             direct: gather.direct,
         };
@@ -434,6 +442,27 @@ impl Ladder {
         self.climb_at = Some(now + wait);
         self.heard = now;
         self.phase = Phase::Live { poor_since: None };
+    }
+
+    fn restore_relay(&mut self, now: Instant) {
+        let Some(current) = self.relay_in_use().filter(|t| self.held.contains(t)) else {
+            self.fall_to_stills(now);
+            return;
+        };
+        for t in self.held.clone() {
+            if t != current {
+                self.release(t);
+            }
+        }
+        self.actions.push_back(Action::Gathered {
+            direct: false,
+            relays: vec![current],
+        });
+        self.phase = Phase::Connecting {
+            purpose: Purpose::RestoreRelay,
+            ends: now + self.connect_limit(),
+            direct: false,
+        };
     }
 
     /// Schedule the next climb from a live rung, if a better one exists.
@@ -590,19 +619,29 @@ impl Ladder {
         self.heard = now;
         match self.phase.clone() {
             Phase::Connecting {
-                purpose: Purpose::Climb,
+                purpose: purpose @ (Purpose::Climb | Purpose::ReplaceRelay),
                 direct,
                 ..
             } => {
                 let current = self.rung.unwrap_or(Rung::Stills);
-                if (rung == Rung::Direct && !direct) || rung.rank() >= current.rank() {
-                    // ICE settled on the same rung or a worse one: this climb failed.
-                    if rung != current {
-                        self.set_rung(rung);
-                    }
-                    self.climb_failed(now);
-                } else {
+                if rung == current || (rung == Rung::Direct && !direct) {
+                    return;
+                }
+                if rung.rank() < current.rank() {
                     self.go_live(now, rung);
+                } else if purpose == Purpose::ReplaceRelay {
+                    self.restore_relay(now);
+                } else {
+                    self.set_rung(rung);
+                    self.climb_failed(now);
+                }
+            }
+            Phase::Connecting {
+                purpose: Purpose::RestoreRelay,
+                ..
+            } => {
+                if self.rung == Some(rung) {
+                    self.climb_failed(now);
                 }
             }
             Phase::Connecting { direct, .. } => {
@@ -646,7 +685,9 @@ impl Ladder {
         match self.phase.clone() {
             Phase::Gathering(_) => self.advance_gather(now),
             Phase::Connecting { purpose, ends, .. } if now >= ends => {
-                if purpose == Purpose::Climb {
+                if purpose == Purpose::ReplaceRelay {
+                    self.restore_relay(now);
+                } else if purpose == Purpose::Climb {
                     self.climb_failed(now);
                 } else {
                     // ICE found no pair on any candidate it was given.
@@ -888,10 +929,17 @@ mod tests {
             drain(&mut ladder),
             [Action::Gathered {
                 direct: false,
-                relays: vec![UDP, TCP]
+                relays: vec![UDP]
             }]
         );
         assert_eq!(ladder.rung(), Some(Rung::Relayed(TCP)));
+        assert!(ladder.held.contains(&TCP));
+        ladder.handle(
+            climb + Duration::from_millis(100),
+            Input::Connected(Rung::Relayed(TCP)),
+        );
+        assert!(drain(&mut ladder).is_empty());
+        assert!(matches!(ladder.phase, Phase::Connecting { .. }));
         ladder.handle(
             climb + Duration::from_millis(300),
             Input::Connected(Rung::Relayed(UDP)),
@@ -919,9 +967,11 @@ mod tests {
             ladder.handle_timeout(climb);
             ladder.handle(climb, Input::RelayFailed(UDP));
             ladder.handle(climb, Input::Reflexive);
-            // ICE comes back on TCP: the climb failed.
+            // The old pair can carry traffic until the direct attempt times out.
             ladder.handle(climb, Input::Connected(Rung::Relayed(TCP)));
-            since = climb;
+            since = climb + ladder.connect_limit();
+            ladder.handle(since, Input::Heard);
+            ladder.handle_timeout(since);
         }
         waits
     }
