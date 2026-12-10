@@ -182,11 +182,17 @@ pub enum Rule {
     /// result: the step that consumes it writes the start `ok`, so a start is in
     /// flight only while planned, or started and not yet reported.
     ReportSettlesStart,
+    /// A move carries the child's waiting entries to the target in log order, and
+    /// the child's stay there begins at its first event the router has not passed.
+    MoveCarriesEntries,
+    /// A move also carries the kernel timers about the child, armed or fired and
+    /// waiting, so the mission that now holds a lost child hands it over on time.
+    MoveCarriesTimers,
 }
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 49] = [
+    pub const ALL: [Rule; 51] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -236,6 +242,8 @@ impl Rule {
         Rule::EndWaitsForChildEntries,
         Rule::MoveChecksLiveName,
         Rule::ReportSettlesStart,
+        Rule::MoveCarriesEntries,
+        Rule::MoveCarriesTimers,
     ];
 }
 
