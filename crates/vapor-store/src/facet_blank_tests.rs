@@ -47,6 +47,8 @@ fn marked_bag() -> Value {
     bag
 }
 
+// spec[verify sync.facets.relay-same]
+// spec[verify sync.facets.typed-fields]
 #[test]
 fn sent_form_matches_the_shared_fixture() {
     let fixture = fixture();
@@ -128,6 +130,7 @@ fn leaving(db: &VaporStore, capture: &Capture) -> String {
     bytes
 }
 
+// spec[verify sync.facets.readable-blank]
 #[test]
 fn marked_facets_never_leave_through_sync() {
     for rows_on in [false, true] {
@@ -174,6 +177,7 @@ fn marked_facets_never_leave_through_sync() {
     }
 }
 
+// spec[verify sync.facets.allow-list]
 #[test]
 fn allow_listed_namespaces_arrive_whole() {
     let origin = VaporStore::open_in_memory("mac-a").unwrap();
@@ -250,6 +254,7 @@ fn sent_again(changes: &[SyncChange], seq: &mut i64) -> Vec<SyncChange> {
         .collect()
 }
 
+// spec[verify sync.facets.origin-keeps]
 #[test]
 fn origin_keeps_its_values_against_its_blank_sent_back() {
     for rows_on in [false, true] {
@@ -456,6 +461,7 @@ fn kept(db: &VaporStore) -> Vec<String> {
     rows
 }
 
+// spec[verify sync.facets.queued-rewritten]
 #[test]
 fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
     for rows_on in [false, true] {

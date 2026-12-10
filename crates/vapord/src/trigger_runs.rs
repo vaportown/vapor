@@ -521,7 +521,7 @@ fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
 /// trigger's folder as its root, then executes the program. The environment holds
 /// only `PATH` and the firing's own variables, never a token. The command runs in
 /// a process group of its own, which its deadline, or dropping this future, stops.
-// spec[impl plugin.isolation.sandbox]
+// spec[ref plugin.isolation.sandbox+2]
 // spec[impl plugin.isolation.out-of-process]
 async fn run_in_sandbox(job: Job) -> Ran {
     let Some(dir) = job.dir else {
@@ -2207,7 +2207,7 @@ mod tests {
     // log serves it, and the firing's id, and nothing that is a token. Each action
     // runs in order: the emit before the command is recorded when it starts, and
     // the one after only once it ends. The output stays on the firing.
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     // spec[verify trigger.action.chain]
     #[tokio::test]
     async fn a_command_gets_its_event_and_its_end_is_recorded_on_the_firing() {
@@ -3875,7 +3875,7 @@ mod tests {
     // outcome; no event, result, or reason holds the prompt.
     // spec[verify trigger.fire.effect-once]
     // spec[verify event.content.no-prompt-text]
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     // spec[ref trigger.external.no-authority]
     #[tokio::test]
     async fn a_start_launches_its_fixed_prompt_once_with_a_key_from_the_firing() {

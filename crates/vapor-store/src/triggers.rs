@@ -411,7 +411,7 @@ impl VaporStore {
     /// A request id already used answers as it did the first time; used for another
     /// command, it is refused.
     // spec[impl event.log.atomic]
-    // spec[impl trigger.owner.required]
+    // spec[ref trigger.owner.required+2]
     pub fn trigger_command(
         &self,
         host: &str,

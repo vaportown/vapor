@@ -1489,6 +1489,27 @@ impl Drop for InboxAtExit<'_> {
     }
 }
 
+/// Supplemental files that belong to a conversation once its launch is accepted.
+struct ConversationCarry {
+    source: PathBuf,
+    target: PathBuf,
+    source_id: String,
+    target_id: String,
+}
+
+impl ConversationCarry {
+    fn stage(self, cwd: &str) -> Option<claude::StagedTreeCopy> {
+        claude::stage_conversation_files(
+            &self.source,
+            &self.target,
+            cwd,
+            &self.source_id,
+            &self.target_id,
+        )
+        .ok()
+    }
+}
+
 /// Runs a provider CLI inside a `portable-pty` pair and performs seamless in-place
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
@@ -1506,6 +1527,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     fork: RefCell<Option<String>>,
     /// The conversation the last spawn spec placed for its launch to resume.
     placed: RefCell<Option<claude::Placement>>,
+    pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
     transport: Arc<T>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
@@ -1535,6 +1557,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             placed: RefCell::new(None),
+            pending_carries: RefCell::new(Vec::new()),
             transport: Arc::new(transport),
             spawn_customizer: None,
             on_handoff: None,
@@ -1735,6 +1758,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Err(e);
             }
         };
+
+        self.keep_conversation_files();
 
         // Keystrokes go straight from the host to the active child on their own thread.
         let router = InputRouter::new(Arc::clone(&active.writer));
@@ -2141,42 +2166,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            let mut found_copy = None;
-            if let Some((original, copy, follows)) =
-                active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+            if self.record_native_copy(&mut active, now)
+                && let Some(cb) = &self.on_spawn
             {
-                if follows {
-                    found_copy.clone_from(&copy);
-                }
-                self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
-                    session_id: self.config.session_id.clone(),
-                    account_id: active.account.id.clone(),
-                    provider: active.provider,
-                    from_id: original,
-                    to_id: copy.clone(),
-                    copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
-                    outcome: if follows || copy.is_none() {
-                        NativeSessionCopyOutcome::Continued
-                    } else {
-                        NativeSessionCopyOutcome::Kept
-                    },
-                }));
-            }
-            if let Some(copy) = found_copy {
-                // The copy is the conversation from here on: a later switch resumes it,
-                // and the daemon is told, so `vapor sessions resume` does too.
-                self.copied.replace(Some(ResumeConversation {
-                    id: copy.clone(),
-                    account: active.account.id.clone(),
-                }));
-                if let Some(cb) = &self.on_spawn {
-                    cb(
-                        std::process::id(),
-                        &self.config.session_id,
-                        &active.account.id,
-                        Some(&copy),
-                    );
-                }
+                cb(
+                    std::process::id(),
+                    &self.config.session_id,
+                    &active.account.id,
+                    active.native_id.as_deref(),
+                );
             }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
@@ -2704,6 +2702,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         rep.kill_and_reap();
                         self.take_back_passed_over(&mut rep);
                     }
+                    self.pending_carries.borrow_mut().clear();
                     if !discard_handoff_id.is_empty() {
                         let path =
                             stage::handoff_json_path(&self.config.handoff_dir, &discard_handoff_id);
@@ -2714,7 +2713,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 RotationEffect::ReleaseTypedReplacement { lease_token } => {
                     // KeepTypedReplacement: do not kill a replacement the user typed into.
-                    let _ = pending_pty.take();
+                    if pending_pty.take().is_some() {
+                        self.keep_conversation_files();
+                    }
                     let _ = self.transport.release_lease(lease_token);
                 }
 
@@ -2732,8 +2733,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
+                    self.keep_conversation_files();
                     let attached_at = Instant::now();
                     router.retarget(Arc::clone(&active.writer));
+                    self.record_native_copy(active, attached_at);
 
                     // The banner goes under the old client's rows; the repaint scrolls both
                     // into the host's scrollback.
@@ -2992,6 +2995,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Ok(pty)
             }
             Err(err) => {
+                self.pending_carries.borrow_mut().clear();
                 if let Some(kept) =
                     placement.and_then(|placement| placement_kept(&placement, SystemTime::now()))
                 {
@@ -3182,7 +3186,88 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if placement.wrote.is_some() {
             self.placed.replace(Some(placement));
         }
+        let carry = ConversationCarry {
+            source,
+            target,
+            source_id: resume.id.clone(),
+            target_id: resume.id.clone(),
+        };
+        self.pending_carries
+            .borrow_mut()
+            .extend(carry.stage(&self.config.cwd));
         Ok(())
+    }
+
+    fn keep_conversation_files(&self) {
+        for carry in self.pending_carries.take() {
+            carry.keep();
+        }
+    }
+
+    /// Carry an account copy's files before handing the replacement its first prompt.
+    /// If Claude has not written the copy yet, the ordinary session poll tries again.
+    fn record_native_copy(&self, active: &mut LivePty, now: Instant) -> bool {
+        let Some((original, copy, follows)) =
+            active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+        else {
+            return false;
+        };
+        if follows && let Some(copy) = &copy {
+            let own = ResumeConversation {
+                id: original.clone(),
+                account: active.account.id.clone(),
+            };
+            let remote = self
+                .holder_of(&original)
+                .filter(|holder| holder.account != active.account.id);
+            for resume in std::iter::once(own).chain(remote) {
+                if let Some(carry) = self
+                    .conversation_carry(&resume, &active.account, copy)
+                    .and_then(|carry| carry.stage(&self.config.cwd))
+                {
+                    carry.keep();
+                }
+            }
+            self.copied.replace(Some(ResumeConversation {
+                id: copy.clone(),
+                account: active.account.id.clone(),
+            }));
+        }
+        self.emit_event(PoolEvent::NativeSessionCopied(NativeSessionCopy {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            from_id: original,
+            to_id: copy.clone(),
+            copied_at_secs: active.copier.copied_at().map_or_else(now_secs, unix_secs),
+            outcome: if follows || copy.is_none() {
+                NativeSessionCopyOutcome::Continued
+            } else {
+                NativeSessionCopyOutcome::Kept
+            },
+        }));
+        follows
+    }
+
+    fn conversation_carry(
+        &self,
+        from: &ResumeConversation,
+        to: &AccountRecord,
+        id: &str,
+    ) -> Option<ConversationCarry> {
+        let target = provider_config_dir(to, ProviderKind::Claude)?;
+        let source = if from.account == to.id {
+            target.clone()
+        } else {
+            let account = self.find_account(&from.account).ok()?;
+            provider_config_dir(&account, ProviderKind::Claude)?
+        };
+        Some(ConversationCarry {
+            source,
+            target,
+            source_id: from.id.clone(),
+            target_id: id.to_string(),
+        })
     }
 
     /// The harness whose profile holds the newest copy of Claude conversation `id` of this
@@ -3236,6 +3321,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.extend(adapter.first_prompt_args(prompt));
         }
         self.placed.replace(None);
+        self.pending_carries.borrow_mut().clear();
         // A session opened to resume a conversation resumes it on every launch, as one
         // whose command line names it does.
         if let Some(resume) = &self.config.resume
@@ -3265,9 +3351,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     must be a session id (a UUID)"
                             .into());
                     };
-                    self.fork.replace(Some(id));
+                    self.fork.replace(Some(id.clone()));
                     if let Some(resume) = self.holder_of(&source) {
                         self.place_resumed_conversation(&resume, account)?;
+                        // The fork, under its new id, gets the source's agents and kept
+                        // tool outputs.
+                        if let Some(carry) = self.conversation_carry(&resume, account, &id) {
+                            self.pending_carries
+                                .borrow_mut()
+                                .extend(carry.stage(&self.config.cwd));
+                        }
                     }
                 }
             }
@@ -5260,6 +5353,9 @@ mod tests {
         let source = vapor_providers::claude::conversation_path(&cfg_a, &cwd, id);
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let agent = source.with_file_name(id).join("subagents/agent-a1.jsonl");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "agent\n").unwrap();
         let store = LocalPoolStore::in_memory();
         // The account the conversation ran on is out of quota, so another one leases.
         let limited = AccountReadiness::Limited {
@@ -5283,7 +5379,13 @@ mod tests {
         assert!(!printed.contains("--session-id"), "{printed}");
         assert_eq!(told.as_deref(), Some(id), "the same conversation goes on");
         let placed = vapor_providers::claude::conversation_path(&cfg_b, &cwd, id);
-        assert_eq!(fs::read_to_string(placed).unwrap(), "{\"type\":\"user\"}\n");
+        assert_eq!(
+            fs::read_to_string(&placed).unwrap(),
+            "{\"type\":\"user\"}\n"
+        );
+        // Its background agents come along, so the resumed client can reach them.
+        let carried = placed.with_file_name(id).join("subagents/agent-a1.jsonl");
+        assert_eq!(fs::read_to_string(carried).unwrap(), "agent\n");
         assert!(source.exists(), "the original stays where it was");
         let _ = fs::remove_dir_all(&dir);
     }

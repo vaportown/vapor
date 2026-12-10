@@ -97,7 +97,7 @@ async fn session_token(state: &DaemonState, addr: SocketAddr, session: &str) -> 
 // spec[verify notification.answer.seen-version]
 // spec[verify notification.answer.reaches-asker]
 // spec[verify notification.needs-you.declared]
-// spec[verify notification.count.same-everywhere+2]
+// spec[ref notification.count.same-everywhere+3]
 #[tokio::test]
 async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer() {
     let state = crate::refusing_state();
