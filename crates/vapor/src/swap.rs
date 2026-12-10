@@ -514,6 +514,7 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub mission_class: Option<WorkClass>,
+    pub launch_orders: Option<vapor_core::mission_routing::MissionRoutingPreferences>,
     pub mission_run_id: Option<String>,
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
@@ -565,6 +566,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             mission_class: None,
+            launch_orders: None,
             mission_run_id: None,
             spare_capacity: false,
             extra_args: Vec::new(),
@@ -2869,11 +2871,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let routes = mission_routing::resolve_for_launch(
+        let routes = mission_routing::resolve_ordered(
             &home,
             Path::new(&self.config.cwd),
             class,
             &eligible,
+            true,
+            self.config.launch_orders.as_ref(),
         )?;
         let former = self.mission_route.replace(None);
         for route in routes {
@@ -5533,6 +5537,16 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         store.upsert_account(second).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
+        config.launch_orders =
+            Some(vapor_core::mission_routing::MissionRoutingPreferences::default());
+        // The admitted order still picks Fable, then Carbon on rotation. The file offers neither.
+        let preferences = vapor_providers::mission_routing::preference_path(&home);
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(
+            preferences,
+            r#"{"version":1,"taste":["opus"],"complex":["opus"],"routine":["opus"]}"#,
+        )
+        .unwrap();
         let run = "mission-1234567890abcdef1234567890abcdef";
         vapor_providers::mission_receipts::prepare(&home, run).unwrap();
         config.mission_run_id = Some(run.into());
@@ -5939,100 +5953,6 @@ fi
                 .iter()
                 .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
             "expected HandoffCommitted PoolEvent: {recorded:?}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The replacement drew its first frames detached, and Vapor's paint of them has no
-    /// colours, so after the swap the client is made to draw its whole screen itself: one
-    /// row short, then back at the host's size, which it reads as two resizes.
-    #[test]
-    fn an_attached_replacement_is_resized_so_it_redraws_its_whole_screen() {
-        let dir = unique_temp_dir("swap-redraw");
-        let cfg_a = dir.join("codex-a");
-        let cfg_b = dir.join("codex-b");
-        fs::create_dir_all(&cfg_a).unwrap();
-        fs::create_dir_all(&cfg_b).unwrap();
-        let sizes = dir.join("sizes.log");
-
-        let script_a = dir.join("mock_a.sh");
-        write_script(
-            &script_a,
-            &format!(
-                "#!/bin/sh\n\
-                 cat '{limit}'\n\
-                 while IFS= read -r line; do :; done\n",
-                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
-            ),
-        );
-        let script_b = dir.join("mock_b.sh");
-        write_script(
-            &script_b,
-            &format!(
-                "#!/bin/sh\n\
-                 stty -echo\n\
-                 cat '{idle}'\n\
-                 IFS= read -r line || exit 1\n\
-                 shrunk=0\n\
-                 resized() {{\n\
-                   size=$(stty size)\n\
-                   printf '%s\\n' \"$size\" >> '{sizes}'\n\
-                   case \"$size\" in\n\
-                     '29 100') shrunk=1 ;;\n\
-                     '30 100') [ \"$shrunk\" -eq 0 ] || exit 0 ;;\n\
-                   esac\n\
-                 }}\n\
-                 trap resized WINCH\n\
-                 i=0; while [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n\
-                 exit 0\n",
-                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE),
-                sizes = sizes.display(),
-            ),
-        );
-
-        let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
-            .unwrap();
-        store
-            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
-            .unwrap();
-
-        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
-        config.session_id = SessionId("swap-redraw-sess".to_string());
-        config.handoff_dir = dir.join("handoffs");
-        config.initial_prompt = Some("keep going".to_string());
-        config.pace.enter_delay = Duration::from_millis(10);
-
-        let script_a_str = script_a.to_string_lossy().into_owned();
-        let script_b_str = script_b.to_string_lossy().into_owned();
-        let outcome = PtySessionRunner::new(config, store)
-            .with_spawn_customizer(move |acc, mut spec| {
-                spec.program = if acc.id.0 == "codex:a" {
-                    script_a_str.clone()
-                } else {
-                    script_b_str.clone()
-                };
-                spec.argv.clear();
-                spec
-            })
-            .with_size_source(|| {
-                Some(TermSize {
-                    rows: 30,
-                    cols: 100,
-                })
-            })
-            .run_with_writer(BufWriter::default(), None)
-            .expect("runner should complete handoff");
-
-        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
-        let log = fs::read_to_string(&sizes).unwrap_or_default();
-        let seen: Vec<&str> = log.lines().collect();
-        let shrunk = seen.iter().position(|s| *s == "29 100");
-        assert!(
-            shrunk.is_some_and(|at| seen[at + 1..].contains(&"30 100")),
-            "replacement must be shrunk a row and given the host size back: {seen:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

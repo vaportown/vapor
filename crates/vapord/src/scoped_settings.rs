@@ -212,6 +212,29 @@ fn seed(files: &Files) -> Result<settings::SeededGlobal, Fallback> {
     })
 }
 
+/// Admission and the wrapper must interpret the recorded document the same way. The
+/// settings resolver supplies defaults for an omitted key, including on malformed
+/// input; a damaged routing branch is not an instruction to select those defaults.
+pub(crate) fn resolved_definition(body: &[u8]) -> Result<settings::Resolved, String> {
+    if body.len() > settings::MAX_DEFINITION_BYTES {
+        return Err("global definition exceeds its size limit".into());
+    }
+    let doc: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if doc.get("vapor").and_then(Value::as_str) != Some(settings::DEFINITION_FORMAT) {
+        return Err("invalid global definition format".into());
+    }
+    let resolved = settings::resolve_global(&doc);
+    if resolved.problems.iter().any(|p| {
+        p.path.is_empty()
+            || p.path == "/route"
+            || p.path == settings::CLASS_ORDERS_KEY
+            || p.path.starts_with("/route/class_orders/")
+    }) {
+        return Err("invalid routing settings in global definition".into());
+    }
+    Ok(resolved)
+}
+
 /// Carries the files into the global definition when they changed and every version so
 /// far came from them, then reads the newest version. Once another writer writes a
 /// version, the files are no longer carried and are not read.
@@ -265,9 +288,12 @@ fn sync(db: &VaporStore, files: Files, now: u64) -> Result<Snapshot, Fallback> {
             "another reader carried other files three times",
         ));
     }
-    let document: Value =
-        serde_json::from_slice(&head.body).map_err(|e| unreadable(e.to_string()))?;
-    let resolved = settings::resolve_global(&document);
+    if vapor_store::definitions::definition_hash(&head.body) != head.hash {
+        return Err(unreadable(
+            "stored global definition differs from its hash".into(),
+        ));
+    }
+    let resolved = resolved_definition(&head.body).map_err(unreadable)?;
     let mut keys: Vec<&str> = settings::PLACEMENT_KEYS.to_vec();
     keys.push(settings::CLASS_ORDERS_KEY);
     Ok(Snapshot {

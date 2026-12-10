@@ -477,60 +477,64 @@ mod tests {
 
     #[test]
     fn leftovers_of_a_crashed_write_are_swept() {
-        let root = temp_folder("sweep");
-        let folder = root.join("connections");
-        let store = FileStore::at(folder.clone()).unwrap();
-        store.put("cn_a", &SecretBytes::copy_of(b"kept")).unwrap();
-        // What a crash between naming and renaming leaves, for two keys.
-        for (key, nonce) in [("cn_a", "00000000000000aa"), ("rt_b", "00000000000011bb")] {
-            write_named(&store.leftover_path(key, nonce), b"vcanary_value").unwrap();
-        }
-        // Another file starting with a dot is not the store's, and stays.
-        write_named(&folder.join(".other"), b"x").unwrap();
-        let other = folder.join(".cn_a.backup.new");
-        write_named(&other, b"unfinished note").unwrap();
-        // Deleting a key takes its own leftovers.
-        assert!(!store.delete("rt_b").unwrap());
-        assert!(!store.leftover_path("rt_b", "00000000000011bb").exists());
-        assert!(store.leftover_path("cn_a", "00000000000000aa").exists());
-        // Listing takes the rest.
-        assert_eq!(store.keys().unwrap(), ["cn_a"]);
-        assert!(!store.leftover_path("cn_a", "00000000000000aa").exists());
-        assert!(folder.join(".other").exists());
-        assert_eq!(fs::read(other).unwrap(), b"unfinished note");
-        // So does opening the store.
-        write_named(
-            &store.leftover_path("cn_a", "00000000000022cc"),
-            b"vcanary_value",
-        )
-        .unwrap();
-        drop(store);
-        let reopened = FileStore::at(folder.clone()).unwrap();
-        assert!(!reopened.leftover_path("cn_a", "00000000000022cc").exists());
-        assert_eq!(reopened.get("cn_a").unwrap().unwrap().expose(), b"kept");
-        fs::remove_dir_all(&root).unwrap();
+        crate::isolated_ownership_test(|| {
+            let root = temp_folder("sweep");
+            let folder = root.join("connections");
+            let store = FileStore::at(folder.clone()).unwrap();
+            store.put("cn_a", &SecretBytes::copy_of(b"kept")).unwrap();
+            // What a crash between naming and renaming leaves, for two keys.
+            for (key, nonce) in [("cn_a", "00000000000000aa"), ("rt_b", "00000000000011bb")] {
+                write_named(&store.leftover_path(key, nonce), b"vcanary_value").unwrap();
+            }
+            // Another file starting with a dot is not the store's, and stays.
+            write_named(&folder.join(".other"), b"x").unwrap();
+            let other = folder.join(".cn_a.backup.new");
+            write_named(&other, b"unfinished note").unwrap();
+            // Deleting a key takes its own leftovers.
+            assert!(!store.delete("rt_b").unwrap());
+            assert!(!store.leftover_path("rt_b", "00000000000011bb").exists());
+            assert!(store.leftover_path("cn_a", "00000000000000aa").exists());
+            // Listing takes the rest.
+            assert_eq!(store.keys().unwrap(), ["cn_a"]);
+            assert!(!store.leftover_path("cn_a", "00000000000000aa").exists());
+            assert!(folder.join(".other").exists());
+            assert_eq!(fs::read(other).unwrap(), b"unfinished note");
+            // So does opening the store.
+            write_named(
+                &store.leftover_path("cn_a", "00000000000022cc"),
+                b"vcanary_value",
+            )
+            .unwrap();
+            drop(store);
+            let reopened = FileStore::at(folder.clone()).unwrap();
+            assert!(!reopened.leftover_path("cn_a", "00000000000022cc").exists());
+            assert_eq!(reopened.get("cn_a").unwrap().unwrap().expose(), b"kept");
+            fs::remove_dir_all(&root).unwrap();
+        });
     }
 
     #[test]
     fn reopening_finishes_an_interrupted_deletion_without_reading_a_partial_item() {
-        let root = temp_folder("interrupted-delete");
-        let store = FileStore::at(root.clone()).unwrap();
-        store
-            .put("cn_a", &SecretBytes::copy_of(b"fixture"))
-            .unwrap();
-        let mut handle = fs::File::open(store.path("cn_a")).unwrap();
-        let folder = store.folder();
-        let pending = folder.stage_delete("cn_a").unwrap().unwrap();
-        assert_eq!(fs::read(&pending).unwrap(), b"fixture");
-        drop(folder);
-        drop(store);
-        let reopened = FileStore::at(root.clone()).unwrap();
-        assert!(reopened.get("cn_a").unwrap().is_none());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        let mut bytes = Vec::new();
-        handle.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, [0; 7]);
-        fs::remove_dir_all(root).unwrap();
+        crate::isolated_ownership_test(|| {
+            let root = temp_folder("interrupted-delete");
+            let store = FileStore::at(root.clone()).unwrap();
+            store
+                .put("cn_a", &SecretBytes::copy_of(b"fixture"))
+                .unwrap();
+            let mut handle = fs::File::open(store.path("cn_a")).unwrap();
+            let folder = store.folder();
+            let pending = folder.stage_delete("cn_a").unwrap().unwrap();
+            assert_eq!(fs::read(&pending).unwrap(), b"fixture");
+            drop(folder);
+            drop(store);
+            let reopened = FileStore::at(root.clone()).unwrap();
+            assert!(reopened.get("cn_a").unwrap().is_none());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+            let mut bytes = Vec::new();
+            handle.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, [0; 7]);
+            fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
@@ -555,15 +559,17 @@ mod tests {
 
     #[test]
     fn one_daemon_owns_the_store_until_its_last_handle_closes() {
-        let root = temp_folder("exclusive");
-        let first = FileStore::at(root.clone()).unwrap();
-        assert!(
-            matches!(FileStore::at(root.clone()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
-        );
-        drop(first);
-        let next = FileStore::at(root.clone()).unwrap();
-        assert!(next.keys().unwrap().is_empty());
-        fs::remove_dir_all(root).unwrap();
+        crate::isolated_ownership_test(|| {
+            let root = temp_folder("exclusive");
+            let first = FileStore::at(root.clone()).unwrap();
+            assert!(
+                matches!(FileStore::at(root.clone()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            );
+            drop(first);
+            let next = FileStore::at(root.clone()).unwrap();
+            assert!(next.keys().unwrap().is_empty());
+            fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]

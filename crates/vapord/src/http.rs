@@ -168,6 +168,10 @@ fn scoped_router(
 
     if local {
         protected = protected
+            .route(
+                "/v1/routing/launch/{id}",
+                get(crate::routing_preview::launch_orders),
+            )
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route(
                 "/v1/accounts/{id}/qualify",
