@@ -5,8 +5,11 @@
 //! first-party `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`), procedural `128×128` icons,
 //! and C-ABI / Swift FFI surface for `vapor-tui`, `Vapor.app`, and `VaporIOS`.
 
+#[cfg(feature = "surface")]
 uniffi::setup_scaffolding!();
+#[cfg(feature = "surface")]
 pub mod bindings;
+#[cfg(feature = "plugins")]
 pub mod builtin_plugins;
 pub mod ffi;
 pub mod icons;
@@ -17,29 +20,37 @@ pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
     surface_request_with_options,
 };
+#[cfg(feature = "surface")]
 pub mod mobile_replica;
 pub mod pool_projection;
+#[cfg(feature = "plugins")]
 mod presentation_limits;
 pub mod presenter;
+#[cfg(feature = "plugins")]
 pub mod ts_runtime;
+#[cfg(feature = "plugins")]
 pub mod ts_strip;
 /// The remote view transport for the Mac and iPhone viewers. Off by default: the
 /// framework links it only when built with the `view` feature, and no FFI export
 /// uses it yet.
 #[cfg(feature = "view")]
 pub use vapor_view as view;
+#[cfg(feature = "plugins")]
 pub mod wasm_compute;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "plugins")]
 use serde_json::Value;
+#[cfg(feature = "plugins")]
+use vapor_proto::{ForumSnapshot, NameTaskOutput, ViewNode};
 use vapor_proto::{
-    ForumSnapshot, HostId, NameTaskOutput, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord,
-    ThemeTokens, ViewNode, ViewportClass,
+    HostId, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord, ThemeTokens, ViewportClass,
 };
 use vapor_store::VaporStore;
 
+#[cfg(feature = "plugins")]
 pub use builtin_plugins::{BONSAI_NAMER_TS, FORUM_PLUGIN_TS};
 pub use icons::{
     AvatarKind, ProceduralIcon, SESSION_FALLBACK_GLYPHS, generate_identity_icon_png,
@@ -50,12 +61,15 @@ pub use presenter::{
     PresentedSessionSection, SessionBrowser, SessionBucket, SessionPresentation, WorkspaceTab,
     fold_project_worktrees, resolve_key_intent,
 };
+#[cfg(feature = "plugins")]
 pub use ts_runtime::{
     DEFAULT_MAX_MEMORY_BYTES, DEFAULT_SLOT_FUEL, DEFAULT_SLOT_TIMEOUT, PluginFailure,
     TsPluginEngine, TsSandboxLimits, compose_slot_advice,
 };
+#[cfg(feature = "plugins")]
 pub use ts_strip::strip_typescript;
 pub use vapor_proto::{WorkspacePage, valid_workspace_page_id};
+#[cfg(feature = "plugins")]
 pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
@@ -63,6 +77,7 @@ struct CoreInner {
     snapshot: PoolSnapshot,
     projects: Vec<ProjectInfo>,
     browser: SessionBrowser,
+    #[cfg(feature = "plugins")]
     ts_engine: TsPluginEngine,
 }
 
@@ -94,12 +109,16 @@ impl AppCoreStore {
 
     /// Wraps an existing [`VaporStore`] and initializes built-in `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`).
     pub fn from_store(db: VaporStore) -> Result<Self, String> {
-        let mut ts_engine = TsPluginEngine::new();
-        ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
-        ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
-        for plugin in db.list_registered_plugins()? {
-            ts_engine.register_installed_plugin(&plugin)?;
-        }
+        #[cfg(feature = "plugins")]
+        let ts_engine = {
+            let mut ts_engine = TsPluginEngine::new();
+            ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
+            ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
+            for plugin in db.list_registered_plugins()? {
+                ts_engine.register_installed_plugin(&plugin)?;
+            }
+            ts_engine
+        };
 
         Ok(Self {
             db,
@@ -108,6 +127,7 @@ impl AppCoreStore {
                 projects: Vec::new(),
                 live_tasks: None,
                 browser: SessionBrowser::new(),
+                #[cfg(feature = "plugins")]
                 ts_engine,
             })),
         })
@@ -266,7 +286,10 @@ impl AppCoreStore {
         };
         browser.present(tasks, viewport)
     }
+}
 
+#[cfg(feature = "plugins")]
+impl AppCoreStore {
     /// Registers or hot-reloads a TypeScript plugin (`definePlugin({ ... })`).
     pub fn register_ts_plugin(&self, id: &str, ts_source: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -361,11 +384,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::ffi::CString;
+    #[cfg(feature = "plugins")]
     use std::time::Duration;
-    use vapor_proto::{
-        AttentionKind, ForumDecisionStatus, ForumQuestionAudience, ProviderKind, TaskAttention,
-        TaskOrigin, TaskState, UiSlotId,
-    };
+    use vapor_proto::{AttentionKind, ProviderKind, TaskAttention, TaskOrigin, TaskState};
+
+    #[cfg(feature = "plugins")]
+    use vapor_proto::{ForumDecisionStatus, ForumQuestionAudience, UiSlotId};
 
     fn mk_task(id: &str, title: &str, state: TaskState, updated: u64) -> TaskRecord {
         TaskRecord {
@@ -439,6 +463,7 @@ mod tests {
         assert_ne!(art("t-1", "First"), art("t-2", "First"));
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
     fn bonsai_namer_and_around_slot_lens_wrap_default_slot_in_icon_tile() {
         let core = AppCoreStore::new_in_memory("test-dev").unwrap();
@@ -486,6 +511,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
     fn forum_ts_plugin_renders_sections_threads_and_owner_badge() {
         let core = AppCoreStore::new_in_memory("test-dev").unwrap();
@@ -535,6 +561,7 @@ mod tests {
         assert!(matches!(thread_node, ViewNode::ThreadView { .. }));
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
     fn ts_sandbox_enforces_fuel_cap_memory_cap_zero_io_and_wasi_free_wasm() {
         // 1. Infinite loop killed by instruction fuel cap.

@@ -1240,6 +1240,10 @@ struct MockRexState {
     /// Each relabel as (block, label).
     renames: Vec<(String, String)>,
     closed: Vec<String>,
+    close_receipt: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     /// Blocks whose program has ended.
     exited: Vec<String>,
     /// Blocks Rex has, when a test asks for pane presence; `None` answers "cannot say".
@@ -1789,6 +1793,13 @@ impl RexClient for MockRexClient {
     }
 
     fn close_block(&self, _session_id: &str, block_id: &str) -> Result<(), String> {
+        let pause = self.inner.lock().unwrap().close_receipt.take();
+        if let Some((started, finish)) = pause {
+            started.send(()).unwrap();
+            finish
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
         let mut st = self.inner.lock().unwrap();
         st.closed.push(block_id.to_string());
         if let Some(live) = st.live_blocks.as_mut() {
@@ -2375,6 +2386,91 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
     assert_eq!(status, 404);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn an_old_record_cannot_stop_or_close_a_pane_another_local_session_claims() {
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(rex.clone());
+    for id in ["previous", "successor"] {
+        state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(id.into()),
+                account_id: AccountId("claude:fixture".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/fixture".into(),
+                rex_session: Some("rex-fixture".into()),
+                rex_block: Some("shared-block".into()),
+            })
+            .await
+            .unwrap();
+    }
+    assert!(state.stop_task("session-previous").await.is_err());
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("previous".into()),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    assert!(state.close_task("session-previous", None).await.is_err());
+    assert_eq!(
+        state.get_task("session-successor").unwrap().state,
+        TaskState::Working
+    );
+    let seen = rex.inner.lock().unwrap();
+    assert!(seen.keys.is_empty());
+    assert!(seen.closed.is_empty());
+}
+
+#[tokio::test]
+async fn a_late_rex_close_cannot_settle_a_session_reattached_to_a_new_pane() {
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(rex.clone());
+    let mut owner = AdoptSessionRequest {
+        native_session_id: None,
+        pid: std::process::id(),
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("moving".into()),
+        account_id: AccountId("claude:fixture".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/fixture".into(),
+        rex_session: Some("rex-fixture".into()),
+        rex_block: Some("old-block".into()),
+    };
+    state.adopt_session(owner.clone()).await.unwrap();
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: owner.session_id.clone(),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let (started, begun) = tokio::sync::oneshot::channel();
+    let (released, finish) = std::sync::mpsc::channel();
+    rex.inner.lock().unwrap().close_receipt = Some((started, finish));
+    let closing = {
+        let state = state.clone();
+        tokio::spawn(async move { state.close_task("session-moving", None).await })
+    };
+    begun.await.unwrap();
+    let mut contender = owner.clone();
+    contender.session_id = SessionId("new-owner".into());
+    let competing = state.adopt_session(contender).await;
+    owner.rex_block = Some("new-block".into());
+    state.adopt_session(owner).await.unwrap();
+    released.send(()).unwrap();
+    assert!(closing.await.unwrap().is_err());
+    assert!(
+        competing.is_err(),
+        "a second wrapper claimed the block during its Rex close"
+    );
+    assert!(state.get_task("session-new-owner").is_none());
+    assert_eq!(rex.inner.lock().unwrap().closed, ["old-block"]);
+    let now = state.get_task("session-moving").unwrap();
+    assert_eq!(now.rex_block.as_deref(), Some("new-block"));
+    assert_eq!(now.state, TaskState::Idle);
 }
 
 #[tokio::test]

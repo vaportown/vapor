@@ -808,12 +808,24 @@ async fn task_approvals(
     }
 }
 
+fn registration_error(err: io::Error) -> (StatusCode, String) {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        (StatusCode::CONFLICT, err.to_string())
+    } else {
+        internal_error(err)
+    }
+}
+
 async fn attach_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     Json(req): Json<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state.attach_task(&id, req).await.map_err(internal_error)? {
+    match state
+        .attach_task(&id, req)
+        .await
+        .map_err(registration_error)?
+    {
         Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
@@ -835,7 +847,7 @@ async fn adopt_session(
         .adopt_session(req)
         .await
         .map(Json)
-        .map_err(internal_error)
+        .map_err(registration_error)
 }
 
 async fn focus_task(

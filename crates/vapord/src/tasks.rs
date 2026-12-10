@@ -25,6 +25,7 @@ pub const TRIGGER_FACET: &str = "vapor.trigger";
 pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: BTreeSet<String>,
+    pub(crate) controlling_panes: BTreeSet<String>,
     /// The running sessions a trigger started, by record id.
     started: BTreeSet<String>,
     freed: Option<Arc<Notify>>,
@@ -129,6 +130,7 @@ impl TaskStore {
         Ok(Self {
             tasks,
             dirty: BTreeSet::new(),
+            controlling_panes: BTreeSet::new(),
             started,
             freed: None,
         })
@@ -243,6 +245,62 @@ impl TaskStore {
     /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         self.tasks.get(id).cloned()
+    }
+
+    /// Matches the local wrapper and pane that a control request observed. A
+    /// second live claimant makes the target ambiguous until one session ends.
+    pub(crate) fn current_pane_owner(
+        &self,
+        expected: &TaskRecord,
+        host: &HostId,
+    ) -> Option<&TaskRecord> {
+        let current = self.tasks.get(&expected.id)?;
+        let block = expected
+            .rex_block
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())?;
+        if current.host_id.as_ref().is_some_and(|h| h != host)
+            || current.host_id != expected.host_id
+            || current.origin != expected.origin
+            || current.session_id != expected.session_id
+            || current.pid != expected.pid
+            || current.rex_session != expected.rex_session
+            || current.rex_window != expected.rex_window
+            || current.rex_block != expected.rex_block
+            || self.tasks.values().any(|other| {
+                other.id != expected.id
+                    && other.host_id.as_ref().is_none_or(|h| h == host)
+                    && other.rex_block.as_deref() == Some(block)
+                    && !matches!(other.state, TaskState::Exited | TaskState::Failed)
+            })
+        {
+            return None;
+        }
+        Some(current)
+    }
+
+    /// A wrapper may move to another block while Rex acts on the old one. It
+    /// cannot register a new owner of that same block until the action returns.
+    pub(crate) fn allow_pane_registration(
+        &self,
+        block: Option<&str>,
+        existing: Option<&str>,
+    ) -> io::Result<()> {
+        if self.controlling_panes.is_empty() {
+            return Ok(());
+        }
+        let target = block.map(str::trim).filter(|b| !b.is_empty()).or_else(|| {
+            existing
+                .and_then(|id| self.tasks.get(id))
+                .and_then(|task| task.rex_block.as_deref())
+        });
+        if target.is_some_and(|block| self.controlling_panes.contains(block)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rex is controlling this pane; retry registration",
+            ));
+        }
+        Ok(())
     }
 
     /// Inserts or replaces a task, and marks it for persistence.
