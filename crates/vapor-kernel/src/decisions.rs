@@ -27,6 +27,7 @@ pub enum DecisionKind {
     Handoff,
     AgentRequest,
     DefinitionFork,
+    EngineUpgrade,
 }
 
 impl DecisionKind {
@@ -42,6 +43,7 @@ impl DecisionKind {
                 | Self::Handoff
                 | Self::AgentRequest
                 | Self::DefinitionFork
+                | Self::EngineUpgrade
         )
     }
 }
@@ -140,25 +142,33 @@ pub struct Ask {
 
 impl Ask {
     /// The `uncertain_outcome` Decision for an effect whose result is unknown. For a
-    /// command that is not repeat-safe, `it_did_not` and `retry` are the person's.
+    /// command that is not repeat-safe, `it_did_not` and `retry` are the person's;
+    /// an effect with a `once` key is offered no `retry`.
     /// `calendar` is the calendar time it is asked at.
     #[must_use]
     pub fn uncertain_outcome(
         about: String,
         repeat_safe: bool,
+        once: bool,
         calendar: u64,
         config: &Config,
     ) -> Self {
         let person = !repeat_safe && config.on(Rule::PersonSaysItDidNot);
+        let mut choices = vec![
+            Choice::new("it_happened", false, false),
+            Choice::new("it_did_not", false, person),
+            Choice::new("retry", false, person),
+            Choice::new("leave_unknown", true, false),
+        ];
+        // A retry under a claimed `once` would only fail `duplicate`: "it did not"
+        // lets the mission plan again under a new key.
+        if once && config.on(Rule::RetryWithheld) {
+            choices.retain(|c| c.id != "retry");
+        }
         Self {
             kind: DecisionKind::UncertainOutcome,
             about,
-            choices: vec![
-                Choice::new("it_happened", false, false),
-                Choice::new("it_did_not", false, person),
-                Choice::new("retry", false, person),
-                Choice::new("leave_unknown", true, false),
-            ],
+            choices,
             stages: vec![Stage::Rules, Stage::Program, Stage::Manager, Stage::Person],
             deadline: Some(calendar.saturating_add(7 * 24 * 3600)),
             on_deadline: Some("leave_unknown".to_owned()),
@@ -204,7 +214,10 @@ impl Decision {
         grants: &GrantSet,
         answering_active: bool,
     ) -> Self {
-        let stages: Vec<Stage> = if ask.kind.person_only() {
+        // A notice the kernel itself asks (a prompt nobody may have seen) is the
+        // person's alone, like the person-only kinds.
+        let kernel_notice = ask.kind == DecisionKind::Notice && asked_by == Asker::Kernel;
+        let stages: Vec<Stage> = if ask.kind.person_only() || kernel_notice {
             vec![Stage::Person]
         } else {
             ask.stages.clone()
@@ -289,7 +302,8 @@ pub fn check_answer(
             }
         }
         Stage::Rules | Stage::Program | Stage::Manager => {
-            if offered.person || decision.kind.person_only() {
+            if config.on(Rule::PersonOnlyChoices) && (offered.person || decision.kind.person_only())
+            {
                 return Err(AnswerRefused::PersonOnly);
             }
             if config.on(Rule::DecideGrant) && !may_decide {

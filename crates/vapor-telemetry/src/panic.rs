@@ -200,7 +200,7 @@ pub fn exception(
             .chain_update(place.as_bytes())
             .chain_update(b"\0")
             .chain_update(first_app.as_bytes())
-            .finalize()[..16],
+            .finalize(),
     );
     let frames: Vec<Value> = frames.iter().map(Frame::to_json).collect();
     let props = json!({
@@ -284,7 +284,14 @@ mod tests {
             props["$exception_fingerprint"],
             again["$exception_fingerprint"]
         );
-        assert_eq!(props["$exception_fingerprint"].as_str().unwrap().len(), 32);
+        assert_eq!(props["$exception_fingerprint"].as_str().unwrap().len(), 64);
+        assert!(
+            props["$exception_fingerprint"]
+                .as_str()
+                .unwrap()
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
     }
 
     #[test]

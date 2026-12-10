@@ -420,6 +420,9 @@ pub const TOP_MISSIONS: u32 = 3;
 pub const FUEL: u64 = 40;
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
+/// One in this many of a root rule's commands goes into a mission other than root on
+/// purpose, so the run keeps exercising admission's refusal.
+pub const ILLEGAL_ROOT_COMMAND: u32 = 8;
 
 fn mid(n: u32) -> MissionId {
     MissionId::parse(&format!("m_{n:026}")).unwrap_or_else(|_| MissionId::root())
@@ -881,11 +884,20 @@ impl Sim {
             "kind": arrival.occurrence.kind(), "path": path});
         self.tx(Tx::Admit, event, |s| {
             let seq_before = s.store.t.next_seq;
+            let message = matches!(arrival.occurrence, Occurrence::Message { .. });
+            let control = matches!(arrival.occurrence, Occurrence::Control { .. });
             let accepted = s.store.t.accept(arrival, &s.config);
-            if let vapor_kernel::mailbox::Accepted::New(seq) = accepted
-                && seq >= seq_before
-            {
-                s.store.paths.insert(seq, path);
+            match accepted {
+                vapor_kernel::mailbox::Accepted::New(seq) if seq >= seq_before => {
+                    s.store.paths.insert(seq, path);
+                }
+                vapor_kernel::mailbox::Accepted::Duplicate if message => {
+                    s.reach("message_duplicate");
+                }
+                vapor_kernel::mailbox::Accepted::Dropped(_) if control => {
+                    s.reach("control_dropped");
+                }
+                _ => {}
             }
             ((), json!({ "accepted": format!("{accepted:?}") }))
         });
@@ -938,36 +950,47 @@ impl Sim {
         self.admit(arrival, Path::RootRule("sim".to_owned()));
     }
 
-    /// A command from the person, a session, or a rule of root's, carrying an effect.
-    /// Its body may claim any authority; only the path it came by counts.
+    /// A command carrying an effect: from the person or a session into a mission, or
+    /// from a rule of root's into root. Its body may claim any authority; only the path
+    /// it came by counts. Now and then a rule of root's sends one into another mission
+    /// on purpose, and admission must refuse it with the tables unchanged.
     fn admit_command(&mut self) {
         let Some(m) = self.pick(&self.missions()) else {
             return;
         };
-        let sessions: Vec<ChildRef> = self
-            .store
-            .t
-            .children
-            .values()
-            .filter(|r| r.mission == m && r.kind == ChildKind::Session && r.status.live())
-            .map(|r| r.child.clone())
-            .collect();
-        let open: Vec<Decision> = self
-            .store
-            .t
-            .decisions
-            .values()
-            .filter(|d| d.state == DecisionState::Open && d.concerns == m)
-            .cloned()
-            .collect();
+        let (sessions, open) = self.commandable(&m);
         let path = match self.rng.random_range(0..3u32) {
             0 => Path::Person,
             1 => match self.pick(&sessions) {
                 Some(s) => Path::Session(s),
-                None => Path::RootRule("sim".to_owned()),
+                None => Path::Person,
             },
             _ => Path::RootRule("sim".to_owned()),
         };
+        // A rule of root's commands root; one in `ILLEGAL_ROOT_COMMAND` of its commands
+        // goes into the mission picked instead, and must be refused.
+        let root_rule = matches!(path, Path::RootRule(_));
+        let illegal = root_rule && self.rng.random_range(0..ILLEGAL_ROOT_COMMAND) == 0;
+        if root_rule && !illegal {
+            // Root holds no sessions or questions here, so its rule sets root's state.
+            let value = self.rng.random_range(0..100u32);
+            let arrival = Arrival {
+                mission: MissionId::root(),
+                issuer: path.issuer(&self.admission),
+                occurrence: Occurrence::Command {
+                    request: format!("cmd{}", self.store.t.next_seq),
+                },
+                subject: MissionId::root().address(),
+                body: json!({"intent": Intent::StateSet { key: "from_rule".to_owned(), value: json!(value) },
+                    "issuer": "person", "origin": "Person", "stage": "person"}),
+                at: self.now.calendar,
+                coalesce_state: false,
+                hold: None,
+            };
+            self.reach("root_rule_command");
+            self.admit(arrival, path);
+            return;
+        }
         let intent = if let Some(d) = self.pick(&open) {
             // The person tells the truth; any other path may claim anything, and its
             // claim must not count.
@@ -1002,8 +1025,59 @@ impl Sim {
             coalesce_state: false,
             hold: None,
         };
+        if illegal {
+            self.reach("root_rule_command_elsewhere");
+            self.admit_refused(arrival, path);
+            return;
+        }
         self.reach("command");
         self.admit(arrival, path);
+    }
+
+    /// The live sessions of `m` and the open questions about it, for a command's intent.
+    fn commandable(&self, m: &MissionId) -> (Vec<ChildRef>, Vec<Decision>) {
+        let sessions = self
+            .store
+            .t
+            .children
+            .values()
+            .filter(|r| &r.mission == m && r.kind == ChildKind::Session && r.status.live())
+            .map(|r| r.child.clone())
+            .collect();
+        let open = self
+            .store
+            .t
+            .decisions
+            .values()
+            .filter(|d| d.state == DecisionState::Open && &d.concerns == m)
+            .cloned()
+            .collect();
+        (sessions, open)
+    }
+
+    /// Offers an arrival admission must refuse `grant`, and checks that it did and
+    /// that the tables did not change.
+    fn admit_refused(&mut self, arrival: Arrival, path: Path) {
+        let m = arrival.mission.clone();
+        let event = json!({"model": null, "action": null, "m": m.as_str(),
+            "kind": arrival.occurrence.kind(), "path": path});
+        let refused = self.tx(Tx::Admit, event, |s| {
+            let before = s.store.t.clone();
+            let accepted = s.store.t.accept(arrival, &s.config);
+            let refused = accepted
+                == vapor_kernel::mailbox::Accepted::Refused(vapor_kernel::effects::Reason::Grant)
+                && s.store.t == before;
+            (
+                (refused, format!("{accepted:?}")),
+                json!({ "accepted": format!("{accepted:?}") }),
+            )
+        });
+        if let Some((false, accepted)) = refused {
+            self.fail(
+                "RootRuleCommandsOnlyRoot",
+                format!("a root rule's command into {m} was {accepted}, not refused `grant` with nothing written"),
+            );
+        }
     }
 
     fn admit_control(&mut self) {
@@ -1153,6 +1227,14 @@ impl Sim {
         self.commit_prepared(&m);
     }
 
+    /// How many `decision.answer` effects have applied.
+    fn answers_applied(t: &Tables) -> usize {
+        t.effects
+            .values()
+            .filter(|r| r.command == Command::DecisionAnswer && r.state == EffectState::Ok)
+            .count()
+    }
+
     /// Commits the step prepared for `m`. A stale commit counts a loss and prepares
     /// again; after three losses the step takes the lock.
     fn commit_prepared(&mut self, m: &MissionId) -> bool {
@@ -1167,7 +1249,11 @@ impl Sim {
         let Some((out, at_commit)) = self.tx(Tx::Commit, event, |s| {
             let rev = s.store.t.missions.get(m).map_or(0, |r| r.revision);
             let at_commit = ReadSet::at(&s.store.t, m, read.entry_seq(), read.now());
+            let answers = Self::answers_applied(&s.store.t);
             let out = commit(&mut s.store.t, step.p, &mut RecordOnly, s.now, &s.config);
+            if Self::answers_applied(&s.store.t) > answers {
+                s.reach("answer_applied");
+            }
             (
                 (out.clone(), at_commit),
                 json!({"rev_at_commit": rev, "out": format!("{out:?}")}),
@@ -2276,7 +2362,7 @@ impl Sim {
                 s.store.t.accept(
                     Arrival {
                         mission: m.clone(),
-                        issuer: s.admission.root_rule("ask"),
+                        issuer: s.admission.router(),
                         occurrence: Occurrence::Decision {
                             id,
                             event: DecisionEvent::Asked,

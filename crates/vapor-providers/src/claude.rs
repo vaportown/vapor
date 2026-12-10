@@ -568,15 +568,7 @@ const CONVERSATION_FOLDERS: [&str; 2] = ["subagents", "tool-results"];
 const CARRY_DEPTH: usize = 16;
 
 /// What [`carry_conversation_files`] did, counted in files.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Carried {
-    /// Files written to the destination.
-    pub copied: usize,
-    /// Files the destination already had, left as they were whatever their bytes.
-    pub kept: usize,
-    /// Symlinks, special files, and files or folders that could not be read or written.
-    pub skipped: usize,
-}
+pub use vapor_os::private_file::{StagedTreeCopy, TreeCopy as Carried};
 
 /// Copies the files conversation `src_id` keeps beside its transcript under `src_profile`
 /// (an account's config dir) to conversation `dst_id` under `dst_profile`, for a session in
@@ -596,102 +588,36 @@ pub fn carry_conversation_files(
     src_id: &str,
     dst_id: &str,
 ) -> Result<Carried, String> {
+    stage_conversation_files(src_profile, dst_profile, cwd, src_id, dst_id)
+        .map(StagedTreeCopy::keep)
+}
+
+/// Copies auxiliary files until the caller accepts the launch or drops the copy.
+pub fn stage_conversation_files(
+    src_profile: &Path,
+    dst_profile: &Path,
+    cwd: &str,
+    src_id: &str,
+    dst_id: &str,
+) -> Result<StagedTreeCopy, String> {
     for id in [src_id, dst_id] {
         if !is_conversation_id(id) {
             return Err(format!("`{id}` is not a Claude conversation id"));
         }
     }
+    if src_profile == dst_profile && src_id == dst_id {
+        return Ok(StagedTreeCopy::default());
+    }
     let slug = slug_for_cwd(cwd);
-    let src = src_profile.join("projects").join(&slug).join(src_id);
-    let dst = dst_profile.join("projects").join(&slug).join(dst_id);
-    let mut carried = Carried::default();
-    if src == dst {
-        return Ok(carried);
-    }
-    for name in CONVERSATION_FOLDERS {
-        let from = src.join(name);
-        if !fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_dir()) {
-            continue;
-        }
-        if let Some(parent) = dst.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            return Err(format!("could not create {}: {err}", parent.display()));
-        }
-        if !own_dir(&dst) {
-            return Err(format!("{} is not a folder", dst.display()));
-        }
-        carry_tree(&from, &dst.join(name), CARRY_DEPTH, &mut carried);
-    }
-    Ok(carried)
-}
-
-/// Makes `dir` a folder unless something is there. True when `dir` is a folder and not a
-/// symlink to one, so nothing written into it lands outside the destination.
-fn own_dir(dir: &Path) -> bool {
-    match fs::create_dir(dir) {
-        Ok(()) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
-        }
-        Err(_) => false,
-    }
-}
-
-fn carry_tree(from: &Path, to: &Path, depth: usize, carried: &mut Carried) {
-    let Ok(entries) = fs::read_dir(from) else {
-        carried.skipped += 1;
-        return;
-    };
-    if depth == 0 || !own_dir(to) {
-        carried.skipped += 1;
-        return;
-    }
-    for entry in entries.flatten() {
-        let (src, dst) = (entry.path(), to.join(entry.file_name()));
-        match fs::symlink_metadata(&src).map(|m| m.file_type()) {
-            Ok(kind) if kind.is_dir() => carry_tree(&src, &dst, depth - 1, carried),
-            Ok(kind) if kind.is_file() => match carry_file(&src, &dst) {
-                Ok(true) => carried.copied += 1,
-                Ok(false) => carried.kept += 1,
-                Err(_) => carried.skipped += 1,
-            },
-            _ => carried.skipped += 1,
-        }
-    }
-}
-
-/// Copies the regular file `src` to `dst` unless something is at `dst`. Returns whether it
-/// wrote `dst`.
-fn carry_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    use std::io::{Error, ErrorKind, Write as _};
-    if fs::symlink_metadata(dst).is_ok() {
-        return Ok(false);
-    }
-    let parent = dst
-        .parent()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no parent folder"))?;
-    let mut reader = fs::File::open(src)?;
-    // `src` was a regular file when it was listed. One swapped for a symlink since opens
-    // through the link, so check what was opened.
-    if !reader.metadata()?.file_type().is_file() {
-        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let (tmp, mut file) = crate::stage::create_private_temp_file(parent, ".vapor-carry")?;
-    let written = (|| {
-        std::io::copy(&mut reader, &mut file)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        // A link fails when something is at `dst`, where a rename would replace it.
-        fs::hard_link(&tmp, dst)
-    })();
-    let _ = fs::remove_file(&tmp);
-    match written {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(err),
-    }
+    vapor_os::private_file::copy_subtrees(
+        src_profile,
+        dst_profile,
+        &["projects", &slug, src_id],
+        &["projects", &slug, dst_id],
+        &CONVERSATION_FOLDERS,
+        CARRY_DEPTH,
+    )
+    .map_err(|err| format!("could not carry conversation files: {err}"))
 }
 
 /// Extracts recent public user/assistant text turns from a Claude JSONL transcript.
@@ -947,9 +873,12 @@ impl ProviderAdapter for ClaudeAdapter {
             .find(|t| t.role == "user")
             .map(|t| t.text.clone());
 
-        let extra_note = staged_transcript_path
-            .as_ref()
-            .map(|staged| format!("Staged Claude transcript available at `{staged}`."));
+        let extra_note = staged_transcript_path.as_ref().map(|staged| {
+            format!(
+                "Staged Claude transcript available at {}.",
+                vapor_core::typed_input::quote_path(staged)
+            )
+        });
 
         let continuation_prompt =
             build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
@@ -1626,6 +1555,75 @@ mod tests {
         let carried = carry_conversation_files(&src, &dst, cwd, id, other).unwrap();
         assert_eq!(carried.copied, 0);
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn carrying_files_refuses_symlinked_conversations_and_project_folders() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("source"),
+            root.join("destination"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let from = beside(&src, cwd, id);
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        let outside = root.join("outside");
+        put(&outside.join("subagents/agent.jsonl"), "example");
+        if vapor_os::update::symlink(&outside, &from).is_err() {
+            return;
+        }
+        let result = carry_conversation_files(&src, &dst, cwd, id, id);
+        assert!(result.is_err() || result.unwrap().copied == 0);
+        assert!(!dst.exists());
+
+        fs::remove_file(&from).unwrap();
+        put(&from.join("subagents/agent.jsonl"), "example");
+        fs::create_dir_all(dst.join("projects")).unwrap();
+        let redirected = root.join("redirected");
+        fs::create_dir(&redirected).unwrap();
+        vapor_os::update::symlink(&redirected, &dst.join("projects").join(slug_for_cwd(cwd)))
+            .unwrap();
+        let result = carry_conversation_files(&src, &dst, cwd, id, id);
+        assert!(result.is_err() || result.unwrap().copied == 0);
+        assert_eq!(fs::read_dir(&redirected).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn abandoning_a_staged_copy_preserves_existing_and_changed_files() {
+        let root = test_dir();
+        let (src, dst, cwd, id) = (
+            root.join("source"),
+            root.join("destination"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let from = beside(&src, cwd, id);
+        let to = beside(&dst, cwd, id);
+        for name in ["added", "changed", "existing"] {
+            put(&from.join("subagents").join(name), "source");
+        }
+        put(&to.join("subagents/existing"), "destination");
+        let staged = stage_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        let changed = to.join("subagents/changed");
+        let modified = fs::metadata(&changed).unwrap().modified().unwrap();
+        put(&changed, "edited");
+        fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        drop(staged);
+        assert!(!to.join("subagents/added").exists());
+        assert_eq!(
+            fs::read_to_string(to.join("subagents/changed")).unwrap(),
+            "edited"
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("subagents/existing")).unwrap(),
+            "destination"
+        );
     }
 
     #[test]

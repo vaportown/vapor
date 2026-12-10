@@ -376,7 +376,10 @@ impl ProviderAdapter for CodexAdapter {
             .map(|t| t.text.clone());
 
         let extra_note = if let Some(staged) = &staged_transcript_path {
-            Some(format!("Staged Codex rollout available at `{staged}`."))
+            Some(format!(
+                "Staged Codex rollout available at {}.",
+                vapor_core::typed_input::quote_path(staged)
+            ))
         } else if target_account.provider != ProviderKind::Codex {
             Some(
                 "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
