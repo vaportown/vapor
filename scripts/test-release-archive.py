@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
     executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.3.1")]
+    expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
+    actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
+    assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
     if target == "x86_64-unknown-linux-gnu":
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
         # The static check must reject the glibc build, or it would prove nothing for musl.
