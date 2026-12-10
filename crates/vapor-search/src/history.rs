@@ -4,6 +4,9 @@
 //! The local, opt-in history of human prompts and scrubbed turn/chapter summaries.
 //! Its own derived index keeps these documents out of the Forum and relay readers.
 
+mod digests;
+pub use digests::{DigestCommit, DigestSource, DigestState, DigestTurn};
+
 use crate::{Document, SearchError, SearchIndex, source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +17,7 @@ use vapor_store::sqlite_ffi::{SqlVal, SqliteConn};
 
 pub const MAX_DOCS: usize = 64;
 pub const MAX_TEXT: usize = 64 * 1024;
+const PASSAGE_OVERLAP: usize = 110;
 pub fn path(vapor_db: &Path) -> PathBuf {
     vapor_db
         .with_file_name("prompt-history")
@@ -295,8 +299,27 @@ impl SearchIndex {
                 {
                     return Ok(0);
                 }
+                // Once verified generation starts, historical batch replays may
+                // still admit human prompts; only the digest CAS may publish derived text.
+                let managed = !conn
+                    .query_cached(
+                        "SELECT 1 FROM meta WHERE key=?1",
+                        &[format!("digest_managed:{host}/{}", batch.session_id).into()],
+                    )?
+                    .is_empty();
                 let mut changed = 0;
                 for change in batch.changes {
+                    if managed
+                        && matches!(
+                            &change,
+                            Change::Upsert {
+                                kind: Kind::TurnSummary | Kind::ChapterSummary,
+                                ..
+                            }
+                        )
+                    {
+                        continue;
+                    }
                     changed +=
                         apply_change(conn, host, &batch.session_id, &project, change, persist)?;
                 }
@@ -326,6 +349,7 @@ impl SearchIndex {
                 for row in &rows {
                     remove_item(conn, &row.get_string(0))?;
                 }
+                digests::forget_rows(conn, host, session)?;
                 if !rows.is_empty() {
                     bump(conn)?;
                 }
@@ -388,7 +412,7 @@ impl SearchIndex {
             ((limit + 1) as i64).into(),
             (offset as i64).into(),
         ];
-        let filter = "d.host=?1 AND (?2='' OR d.project=?2) AND d.at_ms>=?3 AND d.at_ms<?4";
+        let filter = "d.kind!='chapter_checkpoint' AND d.host=?1 AND (?2='' OR d.project=?2) AND d.at_ms>=?3 AND d.at_ms<?4";
         let mut excerpt_terms = q.q.clone();
         let sql = if q.q.trim().is_empty() {
             format!("SELECT d.doc,d.parent,d.project,d.at_ms,d.text FROM docs d
@@ -482,6 +506,7 @@ fn apply_change(
                 };
                 removed += usize::from(present);
             }
+            removed += digests::withdraw(conn, host, session, &exchange_id, persist)?;
             if !withheld && persist {
                 conn.execute_cached(
                     "INSERT INTO meta(key,value) VALUES(?1,'1')",
@@ -577,7 +602,7 @@ fn remove_item(conn: &SqliteConn, root: &str) -> Result<bool, String> {
 /// shared across boundaries. Every character is covered, including a short tail.
 fn passages(text: &str) -> Vec<String> {
     const WIDTH: usize = 640;
-    const STRIDE: usize = WIDTH - 110;
+    const STRIDE: usize = WIDTH - PASSAGE_OVERLAP;
     let chars: Vec<_> = text.chars().collect();
     let mut result = Vec::new();
     for start in (0..chars.len()).step_by(STRIDE) {
