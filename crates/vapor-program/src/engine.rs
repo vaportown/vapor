@@ -47,6 +47,9 @@ pub struct Engine {
     /// of nondeterminism.
     #[cfg(test)]
     pub(crate) tick: bool,
+    /// The allowlist test only: give programs a global `wrapperKind(f)` that says whether
+    /// `f` is one of the prelude's wrappers or an original it replaced.
+    wrapper_probe: bool,
 }
 
 impl Engine {
@@ -60,7 +63,20 @@ impl Engine {
             open_stack_trace_hook: false,
             #[cfg(test)]
             tick: false,
+            wrapper_probe: false,
         }
+    }
+
+    /// For the allowlist test only, never for a person's program: the same engine, with a
+    /// global `wrapperKind(f)` that returns `"wrapped"` for each of the prelude's
+    /// wrappers, `"original"` for each built-in it replaced, and `""` otherwise, and a
+    /// global `charged()` that returns the steps charged so far. The allowlist walk marks
+    /// every wrapper by identity with the first, and the charge tests read the second.
+    /// Built only for the crate's own unit tests (`engine_probe`).
+    #[cfg(test)]
+    pub(crate) fn with_wrapper_probe(mut self) -> Self {
+        self.wrapper_probe = true;
+        self
     }
 
     /// The same engine with another CPU clock: a test can make one run reach the
@@ -135,7 +151,7 @@ impl Engine {
         };
         let hooks = TestHooks::of(self);
         let (finished, stack_base) =
-            context.with(|ctx| execute(&ctx, request, &gauge, &heap, hooks));
+            context.with(|ctx| execute(&ctx, request, &gauge, &heap, hooks, self.wrapper_probe));
         // Collecting frees only; no code runs, so nothing needs refusing.
         heap.arm(false);
         runtime.run_gc();
@@ -160,7 +176,7 @@ impl Engine {
 /// The native recursion paths the build id samples, each a step body that leaves in `d`
 /// how deep it got before its stack overflow was caught: a plain arrow call, a callback
 /// through `Array.prototype.map`, a getter, a constructor, a to-string coercion, and, by
-/// bisection, the deepest nesting `JSON.parse` and the regular expression compiler
+/// doubling then bisection, the deepest nesting `JSON.parse` and the regular expression compiler
 /// accept. Each runs as its own program, exactly as a program would write it.
 pub(crate) const STACK_PATHS: [(&str, &str); 7] = [
     (
@@ -186,12 +202,12 @@ pub(crate) const STACK_PATHS: [(&str, &str); 7] = [
     (
         "json",
         "let d = 0; const ok = (n) => { try { JSON.parse('['.repeat(n) + ']'.repeat(n)); return true; } catch (e) { return false; } }; \
-      let hi = 65536; while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
+      let hi = 1; while (hi < 65536 && ok(hi)) { d = hi; hi *= 2; } while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
     ),
     (
         "regexp",
         "let d = 0; const ok = (n) => { try { new RegExp('(?:'.repeat(n) + 'a' + ')'.repeat(n)); return true; } catch (e) { return false; } }; \
-      let hi = 65536; while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
+      let hi = 1; while (hi < 65536 && ok(hi)) { d = hi; hi *= 2; } while (d < hi) { const mid = (d + hi + 1) >> 1; if (ok(mid)) d = mid; else hi = mid - 1; }",
     ),
 ];
 
@@ -271,6 +287,7 @@ fn error_run(kind: RunKind, message: String) -> Run {
         }),
         polls: 0,
         host_polls: 0,
+        charged: 0,
         peak_bytes: 0,
         retained_bytes: 0,
         stack_base: 0,
@@ -310,6 +327,8 @@ struct Gauge {
     memory_stop: Cell<bool>,
     cpu_start: Option<Duration>,
     over_limit: Cell<bool>,
+    /// Steps the prelude's wrappers charged for operand length, read after the run.
+    charged: Cell<u64>,
 }
 
 impl Gauge {
@@ -326,6 +345,7 @@ impl Gauge {
             cpu_start: cpu_limit.and_then(|_| clock()),
             over_limit: Cell::new(false),
             host_over: Cell::new(false),
+            charged: Cell::new(0),
             memory_stop: Cell::new(false),
             backstop: Cell::new(false),
         }
@@ -416,9 +436,26 @@ fn execute(
     gauge: &Gauge,
     heap: &HeapMeter,
     hooks: TestHooks,
+    wrapper_probe: bool,
 ) -> (Finished, usize) {
     let stack_base = mark_stack_top(ctx);
-    (run_in_context(ctx, request, gauge, heap, hooks), stack_base)
+    let tools = match load_prelude(ctx, heap, hooks) {
+        Ok(tools) => tools,
+        Err(stop) => return (stop, stack_base),
+    };
+    #[cfg(test)]
+    if hooks.tick {
+        install_tick(ctx);
+    }
+    if wrapper_probe {
+        let _ = ctx.globals().set("wrapperKind", tools.wrapper_kind.clone());
+        let _ = ctx.globals().set("charged", tools.charged.clone());
+    }
+    let finished = run_in_context(ctx, request, gauge, heap, &tools);
+    // An own data property of an array only the prelude holds: reading it runs no code.
+    let charged = tools.fuel.get::<f64>(0).unwrap_or(0.0);
+    gauge.charged.set(charged as u64);
+    (finished, stack_base)
 }
 
 fn run_in_context<'js>(
@@ -426,32 +463,23 @@ fn run_in_context<'js>(
     request: &Request<'_>,
     gauge: &Gauge,
     heap: &HeapMeter,
-    hooks: TestHooks,
+    tools: &Tools<'js>,
 ) -> Finished {
-    let tools = match load_prelude(ctx, heap, hooks) {
-        Ok(tools) => tools,
-        Err(stop) => return stop,
-    };
-    #[cfg(test)]
-    if hooks.tick {
-        install_tick(ctx);
-    }
-
     let compiled = match compile(ctx, request.source, PROGRAM_FILE, heap) {
         Compiled::Ready(compiled) => compiled,
         Compiled::PastLimit => return Finished::CompiledPastLimit,
-        Compiled::Failed => return failure(ctx, gauge, heap, &tools, Phase::Compile),
+        Compiled::Failed => return failure(ctx, gauge, heap, tools, Phase::Compile),
     };
     gauge.enter(Mode::Program);
     if run_compiled(ctx, compiled, heap).is_err() {
-        return failure(ctx, gauge, heap, &tools, Phase::Call);
+        return failure(ctx, gauge, heap, tools, Phase::Call);
     }
     let result = match tools
         .invoke
         .call::<_, Value>((request.function.name(), request.input))
     {
         Ok(value) => value,
-        Err(_) => return failure(ctx, gauge, heap, &tools, Phase::Call),
+        Err(_) => return failure(ctx, gauge, heap, tools, Phase::Call),
     };
     gauge.enter(Mode::Host);
     // A program that caught a refused request and returned is still out of memory; its
@@ -461,7 +489,7 @@ fn run_in_context<'js>(
     }
     let serialized = match tools.serialize.call::<_, Value>((result,)) {
         Ok(value) => value,
-        Err(_) => return failure(ctx, gauge, heap, &tools, Phase::Serialize),
+        Err(_) => return failure(ctx, gauge, heap, tools, Phase::Serialize),
     };
     if let Some(text) = serialized.as_string() {
         return match text.to_string() {
@@ -495,6 +523,12 @@ struct Tools<'js> {
     describe: JsFunction<'js>,
     /// The engine's own `Error.prototype.stack` getter, a native function.
     stack_of: JsFunction<'js>,
+    /// `fuel[0]`: the steps the wrappers charged so far.
+    fuel: Array<'js>,
+    /// Whether a function is a wrapper, an original, or neither.
+    wrapper_kind: JsFunction<'js>,
+    /// The steps charged so far, as a function a test program can call.
+    charged: JsFunction<'js>,
 }
 
 /// The prelude as bytecode. Parsing it is most of what a short run costs, so it is
@@ -515,7 +549,10 @@ fn prelude_bytecode(_hooks: TestHooks) -> std::borrow::Cow<'static, [u8]> {
 }
 
 /// Compiles the prelude in a scratch runtime of its own, with no limit, and writes the
-/// compiled script as bytecode. The scratch runtime is forgotten like every other.
+/// compiled script as bytecode without its source text or line tables, which every run
+/// would otherwise read in and retain (about 55 KB of each forgotten runtime). Bytecode
+/// belongs to one runtime, so each run reads its own copy. The scratch runtime is
+/// forgotten like every other.
 fn bytecode_of(source: &str) -> Vec<u8> {
     let runtime = Runtime::new().expect("a scratch runtime starts");
     let context =
@@ -531,8 +568,14 @@ fn bytecode_of(source: &str) -> Vec<u8> {
         // SAFETY: `compiled` is a live compiled script of this context; the returned
         // buffer is `size` bytes allocated by this context, copied and then freed here.
         let bytes = unsafe {
-            let buffer =
-                qjs::JS_WriteObject(raw, &mut size, compiled, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+            let buffer = qjs::JS_WriteObject(
+                raw,
+                &mut size,
+                compiled,
+                (qjs::JS_WRITE_OBJ_BYTECODE
+                    | qjs::JS_WRITE_OBJ_STRIP_SOURCE
+                    | qjs::JS_WRITE_OBJ_STRIP_DEBUG) as i32,
+            );
             assert!(!buffer.is_null(), "the prelude writes as bytecode");
             let bytes = std::slice::from_raw_parts(buffer, size as usize).to_vec();
             qjs::js_free(raw, buffer.cast());
@@ -596,6 +639,11 @@ fn load_prelude<'js>(
         serialize: get(1)?,
         describe: get(2)?,
         stack_of: get(3)?,
+        fuel: tools
+            .get::<Array<'js>>(4)
+            .map_err(|_| failed("return its fuel"))?,
+        wrapper_kind: get(5)?,
+        charged: get(6)?,
     })
 }
 
@@ -872,6 +920,7 @@ fn finish(finished: Finished, gauge: &Gauge, heap: &HeapMeter, limits: &Limits) 
         error: None,
         polls: gauge.polls.get(),
         host_polls: gauge.host_polls.get(),
+        charged: gauge.charged.get(),
         peak_bytes: heap.peak(),
         retained_bytes: heap.live(),
         stack_base: 0,

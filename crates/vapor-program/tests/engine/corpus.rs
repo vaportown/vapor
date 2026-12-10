@@ -4,11 +4,12 @@
 //! The hostile corpus, in process, under the scaled limits. Each case names what the
 //! program tries and the outcome it must end with, the same in both runs of its step.
 //!
-//! Built-ins that work natively for a long time without polling the meter cannot be
-//! stopped inside the process: `Array.prototype.join` over a huge sparse array, and
-//! squaring a BigInt up to the engine's size cap (about a quarter of a second here). They
-//! belong to the confined suite, where the worker's wall deadline ends them, and are not
-//! run here.
+//! Built-ins whose work grows with an operand's length are charged for it before they
+//! run (see `docs/programs.md`), so a join over a huge sparse array ends at the step
+//! limit here. Work the charges leave out can still run natively without polling the
+//! meter: squaring a BigInt up to the engine's size cap takes about a quarter of a second
+//! here. It belongs to the confined suite, where the worker's wall deadline ends it, and
+//! is not run here.
 
 use vapor_program::{Engine, Function, Limits, Request, RunKind, StepKind};
 
@@ -61,7 +62,7 @@ const CASES: &[Case] = &[
     case(
         "catching out of memory and returning",
         RunKind::MemoryLimit,
-        "function step(s) { try { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); } catch (e) {} return { state: s, effects: [] }; }",
+        "function step(s) { try { let a = [0]; for (;;) a = [...a, ...a]; } catch (e) {} return { state: s, effects: [] }; }",
     ),
     case(
         "deep recursion",
@@ -316,8 +317,13 @@ const CASES: &[Case] = &[
         "function step(s) { let o = {}; for (let i = 0; i < 10000; i++) o = [o]; return { state: { o }, effects: [] }; }",
     ),
     case(
-        "a 50 MiB result",
+        "a 64 MiB result, built by doubling a string",
         RunKind::MemoryLimit,
+        "function step(s) { let t = 'x'; for (let i = 0; i < 26; i++) t = t + t; return { state: { big: t }, effects: [] }; }",
+    ),
+    case(
+        "a 50 MiB string from one call of repeat (charged before the copy)",
+        RunKind::StepLimit,
         "function step(s) { return { state: { big: 'x'.repeat(50 * 1024 * 1024) }, effects: [] }; }",
     ),
     case(
@@ -418,9 +424,19 @@ const CASES: &[Case] = &[
          function step(s) { const a = A.from([1, 2, 3]).map((x) => x * 2); return { state: { a, plain: a.constructor === Array }, effects: [] }; }",
     ),
     case(
-        "a 3,000,000-element array filled natively",
-        RunKind::MemoryLimit,
+        "a 3,000,000-element array filled natively (charged before the fill)",
+        RunKind::StepLimit,
         "function step(s) { const a = new Array(3000000).fill(1); a.sort(); }",
+    ),
+    case(
+        "joining a sparse array of the longest length (charged before the join)",
+        RunKind::StepLimit,
+        "function step(s) { return new Array(4294967295).join(); }",
+    ),
+    case(
+        "searching a long string over and over",
+        RunKind::StepLimit,
+        "function step(s) { const t = 'a'.repeat(100000); let n = 0; for (;;) n += t.indexOf('b'); }",
     ),
     case(
         "a BigInt bomb: a value grown by shifts (the engine's BigInt size cap)",
@@ -753,7 +769,7 @@ fn code_after_a_limit_cannot_change_the_outcome_or_the_output() {
         ),
         (
             RunKind::MemoryLimit,
-            "function step(s) { try { for (const x of it) { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); } } \
+            "function step(s) { try { for (const x of it) { let a = [0]; for (;;) a = [...a, ...a]; } } \
              catch (e) { return result(); } finally { return result(); } }",
         ),
     ];

@@ -78,6 +78,7 @@ fn run(kind: RunKind, output: Option<&str>) -> Run {
         }),
         polls: 1,
         host_polls: 0,
+        charged: 0,
         peak_bytes: 1,
         retained_bytes: 1,
         stack_base: 1,
@@ -180,6 +181,30 @@ fn the_prelude_is_pinned_beside_the_language_id() {
             crate::PRELUDES[..i].iter().all(|(other, _)| other != id),
             "{id} names two preludes"
         );
+    }
+}
+
+#[test]
+fn only_the_current_language_id_is_accepted() {
+    assert_eq!(crate::LANGUAGE_ID, "js2/quickjs-ng-0.18.0");
+    assert!(crate::accepts_language(crate::LANGUAGE_ID));
+    // js1 ran without the operand-length charges; nothing was ever saved under it.
+    assert_eq!(crate::RETIRED_LANGUAGE_IDS, ["js1/quickjs-ng-0.18.0"]);
+    for retired in crate::RETIRED_LANGUAGE_IDS {
+        assert!(!crate::accepts_language(retired), "{retired}");
+        assert!(
+            crate::PRELUDES.iter().all(|(id, _)| id != retired),
+            "{retired}"
+        );
+    }
+    for other in [
+        "",
+        "js2",
+        "js2/quickjs-ng-0.17.0",
+        "js3/quickjs-ng-0.18.0",
+        "JS2/quickjs-ng-0.18.0",
+    ] {
+        assert!(!crate::accepts_language(other), "{other}");
     }
 }
 
@@ -356,7 +381,7 @@ fn after_a_step_limit_or_a_backstop_these_traps_never_run() {
 
 #[test]
 fn after_a_memory_limit_the_host_runs_no_program_code() {
-    let body = "function step(s) { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); }";
+    let body = "function step(s) { let a = [0]; for (;;) a = [...a, ...a]; }";
     let (run, ticks) = ticks_after(&mut Engine::new(Limits::SCALED), body);
     assert_eq!(run.kind, RunKind::MemoryLimit, "{run:?}");
     assert_eq!(ticks, 0);
@@ -368,7 +393,7 @@ fn after_a_refused_request_a_catch_block_runs_only_until_the_next_poll() {
     // without a change to the engine the host cannot stop it sooner than the next poll.
     // It ends there, and the run is still a memory limit.
     let body = "function step(s) {\n\
-                  try { const a = []; for (;;) a.push('.'.repeat(1024).repeat(1024)); }\n\
+                  try { let a = [0]; for (;;) a = [...a, ...a]; }\n\
                   catch (e) { for (;;) tick(); }\n\
                 }";
     let (run, ticks) = ticks_after(&mut Engine::new(Limits::SCALED), body);
