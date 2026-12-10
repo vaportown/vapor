@@ -7,6 +7,7 @@ These models were written before the sync and device code exists. They state wha
 ```bash
 bash specs/check.sh                     # every TLA+ model, the trace validator
 TLA_SET=main bash specs/check.sh        # all but the heavy configurations
+TLA_SET=files bash specs/check.sh       # file retention and row pack coverage
 TLA_SET=group bash specs/check.sh       # one heavy set (the list is in check.sh)
 bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux x86_64);
                                         # TAMARIN_SET=join, group, mutants, or recovery for one part
@@ -44,6 +45,8 @@ In the Tamarin models the relay is the network attacker: it reads, drops, replay
 
 | Model | What it covers | Abstracted away |
 | --- | --- | --- |
+| `FileGc.tla` | Signed trash and purge, acknowledged replacement of a field, notice age across restore and re-trash, concurrent references, mass-deletion pauses and honest relay collection. Eviction checks the digest and generation of both blocks. A phone also needs a full replica’s confirmation. | The ages represent the 30-day and 7-day thresholds. A burst represents crossing the daily count or byte threshold. For tombstones, the signature bit means the member verified the signature over that tombstone. Durable local bytes are assumed. |
+| `PackCovers.tla` | A second replica receives two row fields independently and compares their stamps and bytes before attesting to a specific pack and digest. The relay can receive a later row or a different pack before applying the attestation. | Two fields, two stamps, one full replica separate from the writer. The passing case assumes each authenticated field stamp identifies one value. |
 | `SyncMerge.tla` | The relay's row merge, field by field: fence, stale fence, fence advance, delete clock, stamps, and the larger value on a tie | Untracked columns, append-only tables, canonical JSON (values are integers) |
 | `ClockSkew.tla` | Clocks ahead, the skew bound in milliseconds with `Steps` stamps in each, holding, bounded adoption, the per-person flag, a released client that signs in after the flag is on, the flag change heading the next delta, a jumped clock lowered after `clock_ahead`, the bound's own millisecond included, and the adoption cap with the relay's reported time (`Cap`, `Lead`) against a relay colluding with a member device | The device part of a stamp, more than one field |
 | `ClockRepair.tla` | The signed repair (stamp `R` and each device's item counter), the repaired key under rule `max` (`R + bound` with counter and device parts at their maximum, repaired clocks one millisecond later), items received after the repair, and writes after it in the repair's own millisecond and after wall time passes `R + Bound` | More than two writes after the repair |
@@ -263,6 +266,10 @@ Round five's device rule now fails `PreviousKeyHonoured` sooner than traces A an
 | `ClockSkewAlways`, `ClockSkewFlagWithReleased`, `ClockRepairAsWritten`, `OwnRecordScrubTie`, `RemovalAtStamp`, `RemovalFreezeMax` | Their properties | Earlier rules, each replaced | Made |
 | `SyncMergeLegacyFence` | `Converge` | In the legacy shape a field write carries the row fence, so order matters | None for sealed rows |
 
+
+### When a row stamp names two values
+
+`PackCoversConflict.cfg` keeps a counterexample to using the stamp alone to collect a hot row. A full replica can receive different authenticated bytes at the same field stamp as the relay. When the pack contains the replica’s bytes, the replica signs the correct digest for its own copy. The relay can then remove a different value with the same stamp. A production collector must establish that the bytes it proposes to remove are covered, including when a restored or cloned writer reuses a stamp. The file and pack models do not authorize production deletion.
 
 ## Tamarin models
 
