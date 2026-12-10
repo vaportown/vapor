@@ -158,7 +158,11 @@
     }
   },
   "releaseTargets": {
-    "x86_64-unknown-linux-gnu": {},
+    "x86_64-unknown-linux-gnu": {
+      "imageMiB": 11.136,
+      "executablesMiB": 17.127,
+      "note": "Packaging Vapor 0.7.13 with the pinned Trail 0.4.0 increased GNU archive runtime from 11,665,760 to 11,676,224 bytes and native executables from 17,948,984 to 17,958,136 bytes (jobs 149512576394 and 149524517624). The Linux Fast build stayed within its own limits at 11.127586365 and 17.121131897 MiB (job 149524517187)."
+    },
     "aarch64-apple-darwin": {
       "imageMiB": 9.14,
       "executablesMiB": 14.34,
