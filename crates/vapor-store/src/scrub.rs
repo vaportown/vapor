@@ -105,6 +105,94 @@ pub fn blank_task_envelope(envelope: &mut Value) {
     {
         *message = Value::String(String::new());
     }
+    if let Some(facets) = fields.get_mut("facets") {
+        blank_session_facets(facets);
+    }
+}
+
+/// Session facet namespaces that leave a device as they are: their values are ids,
+/// counters, states, times, a class, a version, a colour, a glyph, or a digest.
+pub const SENT_SESSION_FACETS: &[&str] = &[
+    "vapor.native_session",
+    "vapor.resume",
+    "vapor.lost",
+    "vapor.trigger",
+    "vapor.mission",
+    "vapor.routing",
+    "vapor.settings",
+    "session-art",
+];
+
+/// The session facet namespace that leaves with some fields blank.
+pub const LANDING_NAMESPACE: &str = "vapor.landing";
+
+/// The landing fields that leave a device as `""`: the repository, the URL, and the
+/// free-text detail.
+pub const UNSENT_LANDING_FIELDS: &[&str] = &["repo", "url", "detail"];
+
+/// An object whose only key is `_vapor_blob`: an upload reference.
+fn upload_reference(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.len() == 1 && fields.contains_key("_vapor_blob"))
+}
+
+/// Blanks one session facet as it leaves the device, in place. A namespace in
+/// [`SENT_SESSION_FACETS`] is kept; the landing namespace keeps every field but
+/// [`UNSENT_LANDING_FIELDS`], which become `""` where present; every other namespace
+/// becomes `{}`, so released apps still decode its key. The relay applies the same rule.
+pub fn blank_session_facet(namespace: &str, value: &mut Value) {
+    if SENT_SESSION_FACETS.contains(&namespace) {
+        return;
+    }
+    if namespace == LANDING_NAMESPACE
+        && !upload_reference(value)
+        && let Some(fields) = value.as_object_mut()
+    {
+        for key in UNSENT_LANDING_FIELDS {
+            if let Some(field) = fields.get_mut(*key) {
+                *field = Value::String(String::new());
+            }
+        }
+        return;
+    }
+    *value = Value::Object(serde_json::Map::new());
+}
+
+/// Blanks a session record's facets bag as it leaves the device, in place: every key
+/// kept, each value by [`blank_session_facet`]. A bag carried as an upload reference
+/// becomes `{}`; a value that is not an object is left as it is.
+pub fn blank_session_facets(bag: &mut Value) {
+    if upload_reference(bag) {
+        *bag = Value::Object(serde_json::Map::new());
+        return;
+    }
+    if let Some(namespaces) = bag.as_object_mut() {
+        for (namespace, value) in namespaces.iter_mut() {
+            blank_session_facet(namespace, value);
+        }
+    }
+}
+
+/// Blanks what leaves the device for one queued op, in place: a session record by
+/// [`blank_task_envelope`], and the `value` of a session facet row (key
+/// `["session",<id>,<namespace>]`) by [`blank_session_facet`]. Other ops are untouched.
+pub fn blank_sent_envelope(namespace: &str, table: &str, pk: &str, envelope: &mut Value) {
+    if namespace != "core" {
+        return;
+    }
+    match table {
+        "core_tasks" => blank_task_envelope(envelope),
+        "core_record_facets" => {
+            if let Ok([kind, _, facet]) = serde_json::from_str::<[String; 3]>(pk)
+                && kind == "session"
+                && let Some(value) = envelope.get_mut("value")
+            {
+                blank_session_facet(&facet, value);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Scrubs secret fields and inline bearer/API tokens from a JSON payload in place.

@@ -66,7 +66,10 @@ pub use plugins::{
     hex_decode, hex_encode, personal_lens_parent, publisher_from_key, sign_plugin_bundle,
     verify_plugin_bundle_ed25519,
 };
-pub use scrub::{blank_task_envelope, scrub_secrets, scrub_text_secrets};
+pub use scrub::{
+    blank_sent_envelope, blank_session_facet, blank_session_facets, blank_task_envelope,
+    scrub_secrets, scrub_text_secrets,
+};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
@@ -935,10 +938,15 @@ impl VaporStore {
             let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
             let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
             scrub_secrets(&mut envelope);
-            // Also covers rows queued by a build that sent these fields readable.
-            if row.get_string(1) == "core" && row.get_string(2) == "core_tasks" {
-                blank_task_envelope(&mut envelope);
-            }
+            // Every push reads its ops here, so this is where a session record and a
+            // session facet row take their sent form. It also covers rows queued by a
+            // build that sent them readable.
+            blank_sent_envelope(
+                &row.get_string(1),
+                &row.get_string(2),
+                &row.get_string(3),
+                &mut envelope,
+            );
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
                 namespace: row.get_string(1),
@@ -2090,6 +2098,30 @@ const OWN_FIELDS: &[&str] = &[
     "title_pinned",
 ];
 
+/// The bag an own record takes from `incoming`: each namespace as it arrives, except one
+/// whose incoming value is the sent blank of this host's differing value, which keeps
+/// this host's value. A namespace the incoming bag lacks is removed.
+fn keep_own_facets(local: Option<&Value>, incoming: Option<&Value>) -> Option<Value> {
+    let incoming = incoming?;
+    let (Some(local), Some(namespaces)) = (local.and_then(Value::as_object), incoming.as_object())
+    else {
+        return Some(incoming.clone());
+    };
+    let mut bag = namespaces.clone();
+    for (namespace, value) in bag.iter_mut() {
+        if let Some(own) = local.get(namespace)
+            && own != value
+        {
+            let mut sent = own.clone();
+            blank_session_facet(namespace, &mut sent);
+            if sent == *value {
+                *value = own.clone();
+            }
+        }
+    }
+    Some(Value::Object(bag))
+}
+
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
 /// field clock carries this device (as `task_history_origins` decides).
 fn own_record(
@@ -2376,7 +2408,16 @@ fn apply_remote_core_task(
                 continue;
             }
             if wins {
-                if let Some(rv) = remote_obj.get(&col).filter(|v| !v.is_null()) {
+                let kept;
+                let remote_value = if col == "facets" && own {
+                    // Rows off: the origin keeps each value whose incoming copy is its
+                    // own sent blank.
+                    kept = keep_own_facets(local_obj.get("facets"), remote_obj.get("facets"));
+                    kept.as_ref()
+                } else {
+                    remote_obj.get(&col)
+                };
+                if let Some(rv) = remote_value.filter(|v| !v.is_null()) {
                     local_obj.insert(col.clone(), rv.clone());
                 } else {
                     local_obj.remove(&col);
@@ -2456,6 +2497,10 @@ fn apply_remote_core_task(
                 && let Ok(local_hlcs) = row.json::<BTreeMap<String, HlcStamp>>(1)
                 && own_record(&local, &local_hlcs, device)
             {
+                if let Some(facets) = keep_own_facets(local.get("facets"), remote_obj.get("facets"))
+                {
+                    raw.insert("facets".into(), facets);
+                }
                 for col in OWN_FIELDS.iter().chain(["id"].iter()) {
                     if *col != "id" && !keeps_own_field(col, remote_obj) {
                         continue;
@@ -3029,6 +3074,9 @@ mod sent_text_tests;
 
 #[cfg(test)]
 mod session_facet_tests;
+
+#[cfg(test)]
+mod facet_blank_tests;
 
 #[cfg(test)]
 mod tests {

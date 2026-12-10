@@ -1,0 +1,260 @@
+{
+  "note": "Generated from blankSessionFacets and blankSessionFacet of the relay (packages/domain/src/session-fields.ts in the relay repository). The client must give the same sent form.",
+  "pass": [
+    "vapor.native_session",
+    "vapor.resume",
+    "vapor.lost",
+    "vapor.trigger",
+    "vapor.mission",
+    "vapor.routing",
+    "vapor.settings",
+    "session-art"
+  ],
+  "landing_blank": [
+    "repo",
+    "url",
+    "detail"
+  ],
+  "bags": [
+    {
+      "bag": {},
+      "sent": {}
+    },
+    {
+      "bag": {
+        "vapor.native_session": {
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "account_id": "work"
+        },
+        "vapor.resume": {
+          "id": "r-1",
+          "attempts": 2
+        },
+        "vapor.lost": {
+          "at": 1765000000
+        },
+        "vapor.trigger": {
+          "id": "tr-1",
+          "fired": 3
+        },
+        "vapor.mission": {
+          "id": "m-1",
+          "run": 7
+        },
+        "vapor.routing": {
+          "work_class": "code"
+        },
+        "vapor.settings": {
+          "config": {
+            "global": 4
+          },
+          "set_by": "person"
+        },
+        "session-art": {
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "glyph": "leaf",
+          "color": "#3a7"
+        }
+      },
+      "sent": {
+        "vapor.native_session": {
+          "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+          "account_id": "work"
+        },
+        "vapor.resume": {
+          "id": "r-1",
+          "attempts": 2
+        },
+        "vapor.lost": {
+          "at": 1765000000
+        },
+        "vapor.trigger": {
+          "id": "tr-1",
+          "fired": 3
+        },
+        "vapor.mission": {
+          "id": "m-1",
+          "run": 7
+        },
+        "vapor.routing": {
+          "work_class": "code"
+        },
+        "vapor.settings": {
+          "config": {
+            "global": 4
+          },
+          "set_by": "person"
+        },
+        "session-art": {
+          "icon_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "glyph": "leaf",
+          "color": "#3a7"
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "repo": "acme/ledger-app",
+          "pr": 42,
+          "url": "https://example.test/acme/ledger-app/pull/42",
+          "phase": "checking",
+          "checks_passed": 3,
+          "checks_total": 5,
+          "detail": "draft CANARY-7f3e",
+          "merge": true
+        }
+      },
+      "sent": {
+        "vapor.landing": {
+          "repo": "",
+          "pr": 42,
+          "url": "",
+          "phase": "checking",
+          "checks_passed": 3,
+          "checks_total": 5,
+          "detail": "",
+          "merge": true
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "pr": 7,
+          "phase": "merged"
+        }
+      },
+      "sent": {
+        "vapor.landing": {
+          "pr": 7,
+          "phase": "merged"
+        }
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": {
+          "_vapor_blob": {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      },
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "bag": {
+        "vapor.landing": "not an object"
+      },
+      "sent": {
+        "vapor.landing": {}
+      }
+    },
+    {
+      "bag": {
+        "example/notes": {
+          "text": "notes CANARY-7f3e",
+          "nested": {
+            "deeper": [
+              "CANARY-7f3e",
+              1
+            ]
+          }
+        },
+        "vapor.future": {
+          "id": 1
+        },
+        "lane-notes": [
+          "CANARY-7f3e"
+        ]
+      },
+      "sent": {
+        "example/notes": {},
+        "vapor.future": {},
+        "lane-notes": {}
+      }
+    },
+    {
+      "bag": {
+        "_vapor_blob": {
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      },
+      "sent": {}
+    },
+    {
+      "bag": "not a bag",
+      "sent": "not a bag"
+    }
+  ],
+  "rows": [
+    {
+      "namespace": "vapor.landing",
+      "value": {
+        "repo": "acme/ledger-app",
+        "pr": 42,
+        "url": "https://example.test/acme/ledger-app/pull/42",
+        "phase": "checking",
+        "checks_passed": 3,
+        "checks_total": 5,
+        "detail": "draft CANARY-7f3e",
+        "merge": true
+      },
+      "sent": {
+        "repo": "",
+        "pr": 42,
+        "url": "",
+        "phase": "checking",
+        "checks_passed": 3,
+        "checks_total": 5,
+        "detail": "",
+        "merge": true
+      }
+    },
+    {
+      "namespace": "vapor.mission",
+      "value": {
+        "id": "m-1"
+      },
+      "sent": {
+        "id": "m-1"
+      }
+    },
+    {
+      "namespace": "example/notes",
+      "value": {
+        "text": "CANARY-7f3e"
+      },
+      "sent": {}
+    },
+    {
+      "namespace": "session-art",
+      "value": {
+        "_vapor_blob": {
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      },
+      "sent": {
+        "_vapor_blob": {
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "namespace": "vapor.landing",
+      "value": {
+        "_vapor_blob": {
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "sent": {}
+    },
+    {
+      "namespace": "example/notes",
+      "value": 17,
+      "sent": {}
+    }
+  ]
+}

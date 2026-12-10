@@ -44,8 +44,8 @@ fn readable(body: &[u8]) -> Option<&'static str> {
 
 /// Captures push bodies and acknowledges them, as the relay would.
 #[derive(Default)]
-struct Capture {
-    bodies: Mutex<Vec<Vec<u8>>>,
+pub(crate) struct Capture {
+    pub(crate) bodies: Mutex<Vec<Vec<u8>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -71,7 +71,7 @@ impl ReplicaTransport for Capture {
     }
 }
 
-fn push_all(db: &VaporStore, capture: &Capture) {
+pub(crate) fn push_all(db: &VaporStore, capture: &Capture) {
     let mut future = std::pin::pin!(exchange(capture, db, "device", false, true));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     let std::task::Poll::Ready(page) = future.as_mut().poll(&mut context) else {
