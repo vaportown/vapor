@@ -21,11 +21,11 @@ pub(crate) fn find(node: &ViewNode) -> Option<&ViewNode> {
 
 #[derive(Debug, Clone)]
 struct Raster {
-    node: ViewNode,
-    columns: u16,
-    rows: u16,
     pixels: Arc<Pixmap>,
+    node: ViewNode,
+    rows: u16,
     kitty: Option<String>,
+    columns: u16,
 }
 
 #[derive(Debug, Clone, Default)]

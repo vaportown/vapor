@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 /// The install methods the telemetry and update-check endpoints name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallMethod {
+    Unknown,
+    Source,
     Script,
+    Pip,
     Brew,
     Npm,
-    Pip,
-    Source,
-    Unknown,
 }
 
 impl InstallMethod {

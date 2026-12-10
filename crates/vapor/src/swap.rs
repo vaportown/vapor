@@ -575,10 +575,10 @@ impl RunnerConfig {
 /// Summary returned when a `PtySessionRunner` finishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOutcome {
-    pub exit_code: i32,
+    pub active_provider: ProviderKind,
     pub swap_epoch: SwapEpoch,
     pub active_account_id: AccountId,
-    pub active_provider: ProviderKind,
+    pub exit_code: i32,
     pub handoff_receipts: Vec<HandoffReceipt>,
 }
 
@@ -642,13 +642,13 @@ const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
 /// The search for the conversation Claude Code made when it copied `original` to this
 /// account's profile.
 struct CopyWatch {
-    profile: PathBuf,
+    found: bool,
+    since: SystemTime,
+    next: Instant,
     original: String,
     known: std::collections::BTreeSet<String>,
-    since: SystemTime,
+    profile: PathBuf,
     until: Instant,
-    next: Instant,
-    found: bool,
 }
 
 impl CopyWatch {
@@ -1362,10 +1362,10 @@ fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyT
 /// A copy Vapor made, or had the client of a passed-over launch make, and what became
 /// of it.
 struct CopyTakenBack {
-    from_id: String,
-    to_id: Option<String>,
     copied_at: SystemTime,
     outcome: NativeSessionCopyOutcome,
+    from_id: String,
+    to_id: Option<String>,
 }
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
@@ -3915,10 +3915,10 @@ fn login_cache() -> &'static LoginCache {
 /// client is asked on its own thread, at most once per harness every
 /// [`LOGIN_STATUS_KEPT`], and given up on after its timeout.
 struct LoginLookup {
+    deadline: Option<Instant>,
+    rx: Option<mpsc::Receiver<StatusLogin>>,
     file: Option<String>,
     client: Option<(LoginKey, Duration)>,
-    rx: Option<mpsc::Receiver<StatusLogin>>,
-    deadline: Option<Instant>,
 }
 
 impl LoginLookup {

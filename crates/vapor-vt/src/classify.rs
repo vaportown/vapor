@@ -27,31 +27,31 @@ pub enum ProviderKind {
 /// Deterministic screen states for Claude Code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClaudeCodeState {
-    LimitDialog,
-    ClientResetWait,
-    FolderTrustDialog,
     EmptyInputBox,
-    Working,
+    LimitDialog,
     Unknown,
+    FolderTrustDialog,
+    Working,
+    ClientResetWait,
 }
 
 /// Deterministic screen states for Codex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodexState {
+    Unknown,
+    Working,
     UsageLimitRefusal,
     EmptyInputBox,
-    Working,
-    Unknown,
 }
 
 /// Deterministic screen states for Antigravity (`agy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntigravityState {
-    WorkspaceTrustDialog,
-    CommandApprovalPrompt,
-    EmptyInputBox,
-    Working,
     Unknown,
+    Working,
+    EmptyInputBox,
+    CommandApprovalPrompt,
+    WorkspaceTrustDialog,
 }
 
 /// Unified provider-tagged screen classification.

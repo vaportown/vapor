@@ -61,10 +61,10 @@ pub enum Wire {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
-    pub wire: Wire,
+    pub bytes: Vec<u8>,
     pub from: SocketAddr,
     pub to: SocketAddr,
-    pub bytes: Vec<u8>,
+    pub wire: Wire,
 }
 
 /// The seeded link model for UDP.

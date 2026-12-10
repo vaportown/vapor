@@ -395,10 +395,10 @@ impl Updater<'_> {
 /// How a check ended, for usage telemetry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
-    Current,
-    Available,
     Blocked,
     Error,
+    Current,
+    Available,
 }
 
 impl CheckOutcome {

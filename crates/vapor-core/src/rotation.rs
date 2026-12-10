@@ -12,16 +12,16 @@ use crate::contracts::{OscStatus, RotationEffect, RotationInput, RotationPhase, 
 /// Pure deterministic state machine governing in-place account rotation inside a single pane.
 #[derive(Debug, Clone)]
 pub struct InPlaceRotation {
-    phase: RotationPhase,
-    swap_epoch: SwapEpoch,
-    step_count: u64,
-    active_lease: Option<Lease>,
+    queued_prompts: Vec<QueuedPrompt>,
     pending_lease: Option<Lease>,
-    pending_handoff: Option<HandoffBundle>,
-    watermark: Option<TranscriptWatermark>,
     replacement_user_typed: bool,
     tried_accounts: Vec<AccountId>,
-    queued_prompts: Vec<QueuedPrompt>,
+    phase: RotationPhase,
+    swap_epoch: SwapEpoch,
+    watermark: Option<TranscriptWatermark>,
+    active_lease: Option<Lease>,
+    step_count: u64,
+    pending_handoff: Option<HandoffBundle>,
 }
 
 impl InPlaceRotation {
@@ -682,23 +682,23 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum FuzzEvent {
-        LimitDetected,
-        ReplacementLeased {
-            acc_idx: u8,
+        UserQueuedPrompt {
+            id_idx: u8,
         },
-        NoAccountAvailable,
-        ReplacementAdmitted,
-        ReplacementLimited,
-        ReplacementTimedOut,
-        ReplacementUserTyped,
         OriginalCheck {
             still_limited: bool,
             transcript_advanced: bool,
             quota_renewed: bool,
         },
-        UserQueuedPrompt {
-            id_idx: u8,
+        NoAccountAvailable,
+        ReplacementAdmitted,
+        ReplacementTimedOut,
+        ReplacementUserTyped,
+        ReplacementLeased {
+            acc_idx: u8,
         },
+        ReplacementLimited,
+        LimitDetected,
     }
 
     fn arb_fuzz_event() -> impl Strategy<Value = FuzzEvent> {

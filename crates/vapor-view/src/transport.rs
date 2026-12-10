@@ -46,10 +46,10 @@ pub enum Net {
 /// Bytes on a socket. Over TCP they are a segment of the stream, in order.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Datagram {
-    pub net: Net,
-    pub from: SocketAddr,
     pub to: SocketAddr,
     pub bytes: Vec<u8>,
+    pub from: SocketAddr,
+    pub net: Net,
 }
 
 impl fmt::Debug for Datagram {

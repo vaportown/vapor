@@ -556,9 +556,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyActivityState {
+    ToolRunning,
     Idle,
     Working,
-    ToolRunning,
     ToolConfirmationPending,
     PendingInputs,
 }

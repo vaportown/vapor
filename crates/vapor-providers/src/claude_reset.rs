@@ -1223,12 +1223,12 @@ mod tests {
     use std::sync::Mutex;
 
     struct MockBrowser {
-        now: Mutex<Instant>,
-        profiles: Vec<String>,
         observation: Value,
-        opened: Mutex<usize>,
+        now: Mutex<Instant>,
         closed: Mutex<usize>,
         clicks: Mutex<usize>,
+        opened: Mutex<usize>,
+        profiles: Vec<String>,
     }
 
     impl MockBrowser {

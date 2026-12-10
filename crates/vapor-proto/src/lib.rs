@@ -113,15 +113,15 @@ pub struct UsageSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountReadiness {
+    SignedOut,
+    Held {
+        reason: String,
+    },
     Ready,
     Limited {
         resets_at_secs: Option<u64>,
         reason: String,
     },
-    Held {
-        reason: String,
-    },
-    SignedOut,
 }
 
 /// Enrolled account metadata stored in `vapord`.
@@ -1086,9 +1086,9 @@ pub enum ImportSource {
 #[serde(rename_all = "snake_case")]
 pub enum ImportStatus {
     Imported,
-    Existing,
     Unavailable,
     Alias,
+    Existing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

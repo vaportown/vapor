@@ -24,11 +24,11 @@ pub enum MissionStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MissionWake {
-    Manual,
-    Event { key: String },
     At { at_secs: u64 },
-    Question { question_id: String },
+    Event { key: String },
     Interval { every_secs: u64, next_at_secs: u64 },
+    Question { question_id: String },
+    Manual,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,14 +93,14 @@ pub struct MissionEvent {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MissionAction {
     Create { brief: MissionBrief },
+    Grant { microfuel: i64 },
+    Resume,
+    Signal { key: String, event_id: String },
+    Pause,
+    End,
     Edit { brief: MissionBrief },
     DisableSpareCapacity,
-    Pause,
-    Resume,
-    End,
     Wake,
-    Signal { key: String, event_id: String },
-    Grant { microfuel: i64 },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

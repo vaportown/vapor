@@ -89,16 +89,16 @@ impl Drop for OwnedHookGroup {
 /// Parsed plugin manifest loaded from `plugin.toml` or `plugin.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
-    pub name: String,
-    pub command: Vec<String>,
     pub sandbox: Option<String>,
-    pub mode: String,
-    pub events: Vec<String>,
     pub capabilities: Vec<String>,
-    pub timeout_secs: u64,
-    pub max_concurrency: usize,
+    pub mode: String,
     pub enabled: bool,
+    pub command: Vec<String>,
+    pub name: String,
+    pub timeout_secs: u64,
+    pub events: Vec<String>,
     pub manifest_path: PathBuf,
+    pub max_concurrency: usize,
 }
 
 impl PluginManifest {
@@ -275,10 +275,10 @@ pub fn parse_plugin_toml(raw: &str, manifest_path: PathBuf) -> Result<PluginMani
 
 #[derive(Debug)]
 enum TomlValue {
-    String(String),
     Integer(u64),
     Bool(bool),
     StringArray(Vec<String>),
+    String(String),
 }
 
 impl TomlValue {

@@ -144,11 +144,11 @@ fn value() -> impl Strategy<Value = Json> {
 
 #[derive(Debug, Clone)]
 enum Shape {
+    Disagree,
+    EnvelopeOnly,
+    EnvelopeStamped,
     Changed,
     ChangedStamped,
-    EnvelopeStamped,
-    EnvelopeOnly,
-    Disagree,
 }
 
 fn shape(untracked: bool) -> impl Strategy<Value = Shape> {

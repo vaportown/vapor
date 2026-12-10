@@ -26,10 +26,10 @@ pub(crate) enum Outcome {
 
 /// One CLI run's telemetry.
 pub(crate) struct Run {
-    command: &'static str,
     started: Instant,
-    signed_in_before: bool,
     prior_user: Option<String>,
+    command: &'static str,
+    signed_in_before: bool,
 }
 
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the

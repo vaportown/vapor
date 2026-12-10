@@ -26,11 +26,11 @@ const USAGE: &str = "usage: vapor update [--check] [--channel stable|beta] [--ve
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
     check_only: bool,
-    channel: Option<Channel>,
-    version: Option<Version>,
-    yes: bool,
     rollback: bool,
+    version: Option<Version>,
+    channel: Option<Channel>,
     help: bool,
+    yes: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {

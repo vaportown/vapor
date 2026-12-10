@@ -258,10 +258,10 @@ fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Offer {
+    effort: &'static str,
+    model: String,
     family: ModelFamily,
     version: Vec<u32>,
-    model: String,
-    effort: &'static str,
     managed_identity: Option<String>,
 }
 
