@@ -837,7 +837,7 @@ async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
 
 /// Resolve an authorized nameTask model request over the device's local ML socket.
 #[cfg(unix)]
-pub(crate) async fn ml_title(socket: &std::path::Path, prompt: &str) -> Option<String> {
+pub(crate) async fn ml_title_text(socket: &std::path::Path, prompt: &str) -> Option<String> {
     static TITLE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), TITLE_CAPACITY.acquire())
         .await
@@ -867,15 +867,12 @@ pub(crate) async fn ml_title(socket: &std::path::Path, prompt: &str) -> Option<S
         .await
         .ok()?;
     let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let title = reply.get("text")?.as_str()?.trim().trim_matches('"');
-    if title.chars().any(char::is_control) {
-        return None;
-    }
-    vapor_core::tidy_title(title)
+    // The caller checks this exact decoded string before stripping quotes or truncating it.
+    Some(reply.get("text")?.as_str()?.to_owned())
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn ml_title(_: &std::path::Path, _: &str) -> Option<String> {
+pub(crate) async fn ml_title_text(_: &std::path::Path, _: &str) -> Option<String> {
     None
 }
 
@@ -1083,7 +1080,7 @@ mod tests {
             .unwrap();
         });
         assert_eq!(
-            ml_title(&path, &"x".repeat(2000)).await.as_deref(),
+            ml_title_text(&path, &"x".repeat(2000)).await.as_deref(),
             Some("Repair the importer")
         );
         server.await.unwrap();

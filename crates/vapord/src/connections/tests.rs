@@ -1,6 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod initial_names;
+
 use super::*;
 use axum::body::Body;
 use tower::ServiceExt as _;
@@ -1245,3 +1247,5 @@ async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
         "the helper sees a copy"
     );
 }
+
+mod naming_retry;

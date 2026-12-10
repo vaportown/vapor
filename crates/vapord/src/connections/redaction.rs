@@ -164,33 +164,53 @@ fn with_matcher<T>(
 }
 
 impl DaemonState {
+    pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
+        if !self.connections_on() {
+            return Ok(text);
+        }
+        let checked = self.checked_name_data(Value::String(text)).await?;
+        serde_json::from_value(checked).map_err(std::io::Error::from)
+    }
+
     /// Scrub a helper's structured input or output using only this daemon's store.
     /// Callers that cannot obtain a checked copy must defer the write or call.
     pub(crate) async fn checked_name_data(&self, mut data: Value) -> std::io::Result<Value> {
-        let failed = || std::io::Error::other("Session name redaction is unavailable.");
+        let unavailable = || {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Session name redaction is unavailable.",
+            )
+        };
+        let invalid = || bad("This name cannot be safely represented.");
         let state = self.clone();
         crate::blocking::run(move || {
             // Limit the data the matcher will scan before loading protected items.
             let mut bytes = Zeroizing::new(vec![0; MAX_BODY]);
             serde_json::to_writer(std::io::Cursor::new(&mut bytes[..]), &data)
-                .map_err(|_| unavailable())?;
+                .map_err(|_| invalid())?;
             with_matcher(&state, |matcher| {
-                matcher.redact_fields(&mut data)?;
+                matcher.redact_fields(&mut data).map_err(|_| invalid())?;
                 // A value can also span punctuation or occur in an object key or
                 // numeric field. Refuse a document whose wire form still matches.
                 let mut writer = std::io::Cursor::new(&mut bytes[..]);
-                serde_json::to_writer(&mut writer, &data).map_err(|_| unavailable())?;
+                serde_json::to_writer(&mut writer, &data).map_err(|_| invalid())?;
                 let len = writer.position() as usize;
-                let wire = std::str::from_utf8(&bytes[..len]).map_err(|_| unavailable())?;
-                if !matcher.locate(wire)?.is_empty() {
-                    return Err(unavailable());
+                let wire = std::str::from_utf8(&bytes[..len]).map_err(|_| invalid())?;
+                if !matcher.locate(wire).map_err(|_| invalid())?.is_empty() {
+                    return Err(invalid());
                 }
                 Ok(data)
             })
         })
         .await
-        .map_err(|_| failed())?
-        .map_err(|_| failed())
+        .map_err(|_| unavailable())?
+        .map_err(|err| {
+            if err.0 == StatusCode::BAD_REQUEST {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.1)
+            } else {
+                unavailable()
+            }
+        })
     }
 }
 

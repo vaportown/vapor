@@ -3984,6 +3984,27 @@ printf '%s' 'independent synthetic-naming-canary answer'"#,
         "inspect [connection forge]"
     );
 
+    assert_eq!(
+        seen.trim_end(),
+        serde_json::to_string(&request).unwrap(),
+        "the hook receives exactly the checked JSON field order"
+    );
+    let prefix = "x".repeat(65);
+    let encoded = marker
+        .bytes()
+        .map(|b| format!("\\u{:04x}", b))
+        .collect::<String>();
+    let reply = format!(r#"{{"title":"{prefix}{encoded}"}}"#);
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        &format!("cat >/dev/null\nprintf '%s' '{reply}'"),
+    );
+    report_title(&state, "sess-plugin", "Another naming signal");
+    let visible = vapor_core::tidy_title(&format!("{prefix}[connection forge]")).unwrap();
+    wait_for_title(&state, &task.id, &visible).await;
+
     // Removing the plugin's folder hands naming back to the built-in.
     std::fs::remove_dir_all(plugins.join("my-namer")).unwrap();
     let after = state.reload_plugins();
