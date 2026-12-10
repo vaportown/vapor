@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! What a session record carries off its host, and what a host keeps of its own records.
 use super::*;
 use crate::replication::{ReplicaTransport, exchange};

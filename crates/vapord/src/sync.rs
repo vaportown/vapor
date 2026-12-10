@@ -27,6 +27,10 @@ pub async fn run(
         return;
     };
     let Ok(db) = state.vapor_store() else { return };
+    // The local dry run comes first; it turns session facet rows on by default.
+    if let Err(err) = db.ensure_session_facets_dry_run() {
+        eprintln!("vapord sync: session facets dry run: {err}");
+    }
     let mut job = Job {
         origin: config.relay_url,
         token: config.token,

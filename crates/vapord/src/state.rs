@@ -3,7 +3,7 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3006,21 +3006,25 @@ impl DaemonState {
         tasks
             .flush(db, Self::now_secs())
             .map_err(|e| e.to_string())?;
-        db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
+        let report = db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
         let mut events = Vec::new();
-        for change in changes
+        // Records synced in, and this host's records whose facet bag arriving rows rebuilt.
+        let ids: BTreeSet<&String> = changes
             .iter()
             .filter(|ch| ch.namespace == "core" && ch.table == "core_tasks")
-        {
-            let row = db.get_task(&change.pk)?;
-            if row == tasks.get(&change.pk) {
+            .map(|ch| &ch.pk)
+            .chain(&report.rebuilt)
+            .collect();
+        for id in ids {
+            let row = db.get_task(id)?;
+            if row == tasks.get(id) {
                 continue;
             }
-            tasks.refresh_synced(&change.pk, row.clone());
+            tasks.refresh_synced(id, row.clone());
             events.push(match row {
                 Some(row) => PoolEvent::TaskUpdated(row),
                 None => PoolEvent::TaskRemoved {
-                    task_id: change.pk.clone(),
+                    task_id: id.clone(),
                 },
             });
         }

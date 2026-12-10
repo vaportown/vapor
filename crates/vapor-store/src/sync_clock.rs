@@ -54,7 +54,7 @@ use std::collections::BTreeSet;
 
 use vapor_proto::{HlcStamp, SyncChange};
 
-use crate::{ApplySyncReport, SqlVal, SqliteConn, VaporStore, apply_change, reserve_stamp};
+use crate::{ApplySyncReport, SqlVal, SqliteConn, VaporStore, apply_change, facets, reserve_stamp};
 
 /// The relay hello feature that turns holding and bounded adoption on.
 pub const CLOCK_BOUND_FEATURE: &str = "clock_bound";
@@ -345,6 +345,7 @@ impl VaporStore {
                 }
                 Ok(())
             })?;
+            report.applied.rebuilt = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
             report.released = held.len();
             report.set_aside_total = set_aside_total(conn)?;
             Ok(())
@@ -432,7 +433,9 @@ impl VaporStore {
                     (false, _) => HoldState::Holding { rows, bytes },
                 };
                 Ok(())
-            })
+            })?;
+            report.applied.rebuilt = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
+            Ok(())
         })?;
         Ok(report)
     }
