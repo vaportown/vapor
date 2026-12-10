@@ -100,6 +100,10 @@ pub struct ApplySyncReport {
     /// This host's session records whose facet bag was rebuilt from arriving rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebuilt: Vec<String>,
+    /// This host's session records whose bag rebuild failed; they stay queued and are
+    /// tried again after the next applied page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuild_failed: Vec<String>,
 }
 
 /// Summary of a stepped `20ms` watermark garbage-collection pass.
@@ -311,7 +315,10 @@ CREATE TABLE IF NOT EXISTS core_record_facets (
 ) WITHOUT ROWID;
 
 -- This host's session records whose facet bag must be rebuilt from their `session` rows.
-CREATE TABLE IF NOT EXISTS _vapor_session_rebuild (id TEXT PRIMARY KEY) WITHOUT ROWID;
+-- `restamp`: an incoming bag differed, so the rebuilt bag is sent again with a new stamp.
+CREATE TABLE IF NOT EXISTS _vapor_session_rebuild (
+    id TEXT PRIMARY KEY, restamp INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS core_tasks (
     id TEXT PRIMARY KEY,
@@ -1076,7 +1083,9 @@ impl VaporStore {
             })();
             let _ = conn.execute("UPDATE _vapor_sync_suppress SET suppress = 0 WHERE id = 1", &[]);
             apply_res?;
-            report.rebuilt = facets::rebuild_queued(conn, fts5_enabled, device, now_ms)?;
+            let rebuilds = facets::rebuild_queued(conn, fts5_enabled, device, now_ms)?;
+            report.rebuilt = rebuilds.rebuilt;
+            report.rebuild_failed = rebuilds.failed;
             Ok(())
         })?;
 
@@ -1889,6 +1898,18 @@ fn write_task(
     task: &TaskRecord,
     requested_fence: i64,
 ) -> Result<(), String> {
+    write_task_with(conn, fts_enabled, hlc, task, requested_fence, false)
+}
+
+/// [`write_task`]; `restamp_facets` stamps and sends the facet bag even when it is unchanged.
+fn write_task_with(
+    conn: &SqliteConn,
+    fts_enabled: bool,
+    hlc: HlcStamp,
+    task: &TaskRecord,
+    requested_fence: i64,
+    restamp_facets: bool,
+) -> Result<(), String> {
     let existing = conn.query(
         "SELECT record_json, field_hlcs_json, fence, deleted FROM core_tasks WHERE id = ?1",
         &[SqlVal::from(task.id.as_str())],
@@ -1955,8 +1976,16 @@ fn write_task(
             }
         }
     }
-    if prev_obj.as_ref() == Some(&new_val) && prev_fence == fence && existing[0].get_i64(3) == 0 {
+    if prev_obj.as_ref() == Some(&new_val)
+        && prev_fence == fence
+        && existing[0].get_i64(3) == 0
+        && !restamp_facets
+    {
         return Ok(());
+    }
+    if restamp_facets {
+        changed_set.insert("facets".into());
+        field_hlcs.insert("facets".into(), hlc.clone());
     }
     if let (Some(previous), Some(next)) = (
         prev_obj.as_ref().and_then(Value::as_object),
@@ -2338,20 +2367,22 @@ fn apply_remote_core_task(
             } else {
                 field_stamp > cur_field_hlc
             };
+            if wins && col == "facets" && own && facets::session_rows_on(conn)? {
+                // The origin keeps its bag, rebuilt from its stored rows and bag-only
+                // values, and sends it again when the incoming one differed.
+                let differed = remote_obj.get("facets") != local_obj.get("facets");
+                facets::queue_rebuild(conn, &ch.pk, differed)?;
+                report.skipped_stale_fields += 1;
+                continue;
+            }
             if wins {
                 if let Some(rv) = remote_obj.get(&col).filter(|v| !v.is_null()) {
                     local_obj.insert(col.clone(), rv.clone());
                 } else {
                     local_obj.remove(&col);
                 }
-                if col == "facets" {
-                    // The origin's rows come from its own writes and from rows other
-                    // devices write, never from a bag pulled back from the relay.
-                    if own {
-                        facets::queue_rebuild(conn, &ch.pk)?;
-                    } else {
-                        facets::ingest(conn, &ch.pk, remote_obj.get("facets"), field_stamp)?;
-                    }
+                if col == "facets" && !own {
+                    facets::ingest(conn, &ch.pk, remote_obj.get("facets"), field_stamp)?;
                 }
                 field_hlcs.insert(col, field_stamp.clone());
                 any_applied = true;

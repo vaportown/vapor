@@ -306,6 +306,7 @@ impl VaporStore {
         }
         let mut report = self.release_held(now)?;
         let plain: Vec<SyncChange> = changes.iter().map(|c| c.change.clone()).collect();
+        // This also rebuilds what the released held changes queued.
         report.applied = self.apply_remote_changes(&plain, now.0)?;
         Ok(report)
     }
@@ -345,7 +346,6 @@ impl VaporStore {
                 }
                 Ok(())
             })?;
-            report.applied.rebuilt = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
             report.released = held.len();
             report.set_aside_total = set_aside_total(conn)?;
             Ok(())
@@ -434,7 +434,9 @@ impl VaporStore {
                 };
                 Ok(())
             })?;
-            report.applied.rebuilt = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
+            let rebuilds = facets::rebuild_queued(conn, fts5_enabled, device, now.0)?;
+            report.applied.rebuilt = rebuilds.rebuilt;
+            report.applied.rebuild_failed = rebuilds.failed;
             Ok(())
         })?;
         Ok(report)

@@ -3007,6 +3007,9 @@ impl DaemonState {
             .flush(db, Self::now_secs())
             .map_err(|e| e.to_string())?;
         let report = db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
+        for id in &report.rebuild_failed {
+            eprintln!("vapord sync: facet bag rebuild failed for session {id}; queued again");
+        }
         let mut events = Vec::new();
         // Records synced in, and this host's records whose facet bag arriving rows rebuilt.
         let ids: BTreeSet<&String> = changes

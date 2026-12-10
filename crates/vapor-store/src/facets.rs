@@ -180,93 +180,97 @@ impl VaporStore {
 
     /// Sets `sync.session_facets` (`Some(true)` on, `Some(false)` off), or returns it to
     /// its default (`None`). Off: no ingestion and no rebuild; the bag merges as one column.
+    /// Turning it on, or back to its default, runs the dry run again.
     pub fn set_session_facets(&self, on: Option<bool>) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match on {
-            Some(on) => guard.conn.execute(
-                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES(?1,?2)",
-                &[
-                    SESSION_FACETS_KEY.into(),
-                    if on { "on" } else { "off" }.into(),
-                ],
-            )?,
-            None => guard.conn.execute(
-                "DELETE FROM _vapor_meta WHERE key=?1",
-                &[SESSION_FACETS_KEY.into()],
-            )?,
-        };
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            set_session_facets_locked(&guard.conn, on)?;
+        }
+        if on != Some(false) {
+            self.session_facets_dry_run()?;
+        }
         Ok(())
     }
 
     /// The local dry run that precedes session rows: what every stored bag would give,
     /// refused namespaces by name only. Writes nothing but its own report, which also
-    /// turns the setting's default on.
+    /// turns the setting's default on. Vapor runs it at each start, so its counts follow
+    /// a downgrade and upgrade, and when the setting is turned on.
     pub fn session_facets_dry_run(&self) -> Result<SessionFacetsReport, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut report = SessionFacetsReport::default();
-        let tasks = guard.conn.query(
-            "SELECT id, record_json FROM core_tasks WHERE deleted = 0",
-            &[],
-        )?;
-        let rows = guard.conn.query(
-            "SELECT entity_id, namespace FROM core_record_facets
-             WHERE kind='session' AND value_json IS NOT NULL",
-            &[],
-        )?;
-        let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for row in rows {
-            live.entry(row.get_string(0))
-                .or_default()
-                .insert(row.get_string(1));
-        }
-        report.rows_present = live.values().map(BTreeSet::len).sum();
-        for task in tasks {
-            let id = task.get_string(0);
-            let bag = task
-                .json::<Value>(1)
-                .ok()
-                .and_then(|record| record.get("facets").and_then(Value::as_object).cloned())
-                .unwrap_or_default();
-            if !bag.is_empty() {
-                report.bags += 1;
-            }
-            for (ns, value) in &bag {
-                report.namespaces += 1;
-                if row_value(&id, ns, value) {
-                    report.would_become_rows += 1;
-                } else {
-                    *report.refused.entry(ns.clone()).or_default() += 1;
-                }
-            }
-            for ns in live.get(&id).into_iter().flatten() {
-                if !bag.contains_key(ns) {
-                    *report.rows_missing_from_bag.entry(ns.clone()).or_default() += 1;
-                }
-            }
-        }
-        guard.conn.execute(
+        dry_run_locked(&guard.conn)
+    }
+}
+
+fn set_session_facets_locked(conn: &SqliteConn, on: Option<bool>) -> Result<(), String> {
+    match on {
+        Some(on) => conn.execute(
             "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES(?1,?2)",
             &[
-                SESSION_FACETS_REPORT_KEY.into(),
-                serde_json::to_string(&report)
-                    .map_err(|e| e.to_string())?
-                    .into(),
+                SESSION_FACETS_KEY.into(),
+                if on { "on" } else { "off" }.into(),
             ],
-        )?;
-        Ok(report)
-    }
+        )?,
+        None => conn.execute(
+            "DELETE FROM _vapor_meta WHERE key=?1",
+            &[SESSION_FACETS_KEY.into()],
+        )?,
+    };
+    Ok(())
+}
 
-    /// Runs [`Self::session_facets_dry_run`] unless it has run on this device before.
-    pub fn ensure_session_facets_dry_run(&self) -> Result<(), String> {
-        let done = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            dry_run_done(&guard.conn)?
-        };
-        if !done {
-            self.session_facets_dry_run()?;
-        }
-        Ok(())
+fn dry_run_locked(conn: &SqliteConn) -> Result<SessionFacetsReport, String> {
+    let mut report = SessionFacetsReport::default();
+    let tasks = conn.query(
+        "SELECT id, record_json FROM core_tasks WHERE deleted = 0",
+        &[],
+    )?;
+    let rows = conn.query(
+        "SELECT entity_id, namespace FROM core_record_facets
+             WHERE kind='session' AND value_json IS NOT NULL",
+        &[],
+    )?;
+    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for row in rows {
+        live.entry(row.get_string(0))
+            .or_default()
+            .insert(row.get_string(1));
     }
+    report.rows_present = live.values().map(BTreeSet::len).sum();
+    for task in tasks {
+        let id = task.get_string(0);
+        let bag = task
+            .json::<Value>(1)
+            .ok()
+            .and_then(|record| record.get("facets").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+        if !bag.is_empty() {
+            report.bags += 1;
+        }
+        for (ns, value) in &bag {
+            report.namespaces += 1;
+            if row_value(&id, ns, value) {
+                report.would_become_rows += 1;
+            } else {
+                *report.refused.entry(ns.clone()).or_default() += 1;
+            }
+        }
+        for ns in live.get(&id).into_iter().flatten() {
+            if !bag.contains_key(ns) {
+                *report.rows_missing_from_bag.entry(ns.clone()).or_default() += 1;
+            }
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES(?1,?2)",
+        &[
+            SESSION_FACETS_REPORT_KEY.into(),
+            serde_json::to_string(&report)
+                .map_err(|e| e.to_string())?
+                .into(),
+        ],
+    )?;
+    Ok(report)
 }
 
 /// `_vapor_meta` key of the `sync.session_facets` setting: `on` or `off`.
@@ -290,7 +294,8 @@ pub struct SessionFacetsReport {
     /// Live `session` rows already present.
     pub rows_present: usize,
     /// Live rows whose namespace the record's latest bag lacks, by namespace: a removal
-    /// by an origin host on a released build, which its rebuilt bag brings back.
+    /// made with rows off or on a released build. The origin's next write removes such a
+    /// row when it wrote the row itself; one written elsewhere comes back in its bag.
     pub rows_missing_from_bag: BTreeMap<String, usize>,
 }
 
@@ -386,6 +391,21 @@ pub(super) fn origin_bag(
         .cloned()
         .unwrap_or_default();
     let rows = read_rows(conn, &task.id)?;
+    // A row this host wrote that its bag dropped later, while rows were off or under a
+    // released build, is removed.
+    if let Some(bag_stamp) = previous_hlcs.get("facets") {
+        let mine = format!("-{device}");
+        for (ns, (value, hlc)) in read_stamped_rows(conn, &task.id)? {
+            if !value.is_null()
+                && hlc.ends_with(&mine)
+                && bag_stamp.as_str() > hlc.as_str()
+                && !before.contains_key(&ns)
+                && !task.facets.contains_key(&ns)
+            {
+                put(conn, "session", &task.id, &ns, &Value::Null, stamp)?;
+            }
+        }
+    }
     for (ns, value) in &task.facets {
         if before.get(ns) == Some(value) {
             continue;
@@ -430,16 +450,27 @@ fn rebuilt(id: &str, mut bag: FacetBag, rows: FacetBag) -> FacetBag {
 
 /// Every `session` row of `id`, tombstones as null.
 fn read_rows(conn: &SqliteConn, id: &str) -> Result<FacetBag, String> {
-    let mut rows = FacetBag::new();
+    Ok(read_stamped_rows(conn, id)?
+        .into_iter()
+        .map(|(ns, (value, _))| (ns, value))
+        .collect())
+}
+
+/// Every `session` row of `id` with its stamp, tombstones as null.
+fn read_stamped_rows(
+    conn: &SqliteConn,
+    id: &str,
+) -> Result<BTreeMap<String, (Value, String)>, String> {
+    let mut rows = BTreeMap::new();
     for row in conn.query(
-        "SELECT namespace, value_json FROM core_record_facets WHERE kind='session' AND entity_id=?1",
+        "SELECT namespace, value_json, hlc FROM core_record_facets WHERE kind='session' AND entity_id=?1",
         &[id.into()],
     )? {
         let value = match row.get_opt_string(1) {
             Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
             None => Value::Null,
         };
-        rows.insert(row.get_string(0), value);
+        rows.insert(row.get_string(0), (value, row.get_string(2)));
     }
     Ok(rows)
 }
@@ -463,49 +494,92 @@ pub(super) fn ingest(
     Ok(())
 }
 
-/// Notes that this host's record `id` must rebuild its bag from its rows.
-pub(super) fn queue_rebuild(conn: &SqliteConn, id: &str) -> Result<(), String> {
+/// Notes that this host's record `id` must rebuild its bag from its rows. `restamp`: an
+/// incoming bag differed from the stored one, so the rebuilt bag is sent again with a new
+/// stamp even when it is unchanged here, and other devices take the origin's bag.
+pub(super) fn queue_rebuild(conn: &SqliteConn, id: &str, restamp: bool) -> Result<(), String> {
+    if !session_rows_on(conn)? {
+        return Ok(());
+    }
     conn.execute(
-        "INSERT OR IGNORE INTO _vapor_session_rebuild(id) VALUES(?1)",
-        &[id.into()],
+        "INSERT INTO _vapor_session_rebuild(id, restamp) VALUES(?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET restamp = MAX(restamp, excluded.restamp)",
+        &[id.into(), i64::from(restamp).into()],
     )?;
     Ok(())
 }
 
+/// What one pass over the queued rebuilds did.
+#[derive(Debug, Default)]
+pub(super) struct Rebuilds {
+    /// Records whose bag changed or was sent again.
+    pub rebuilt: Vec<String>,
+    /// Records whose rebuild failed. They stay queued for the next pass.
+    pub failed: Vec<String>,
+}
+
 /// Rebuilds the bags of this host's queued records through `write_task`, which sends the
-/// record when its bag changed. Run with the sync-suppress mark cleared. Returns their ids.
+/// record when its bag changed or must be sent again. Run with the sync-suppress mark
+/// cleared. A record whose rebuild fails is rolled back alone and stays queued, so the
+/// pulled page still applies.
 pub(super) fn rebuild_queued(
     conn: &SqliteConn,
     fts_enabled: bool,
     device: &str,
     now_ms: u64,
-) -> Result<Vec<String>, String> {
-    let ids: Vec<String> = conn
-        .query("SELECT id FROM _vapor_session_rebuild ORDER BY id", &[])?
+) -> Result<Rebuilds, String> {
+    let queued: Vec<(String, bool)> = conn
+        .query(
+            "SELECT id, restamp FROM _vapor_session_rebuild ORDER BY id",
+            &[],
+        )?
         .iter()
-        .map(|row| row.get_string(0))
+        .map(|row| (row.get_string(0), row.get_i64(1) != 0))
         .collect();
-    let mut rebuilt = Vec::new();
-    for id in ids {
+    let mut done = Rebuilds::default();
+    let on = session_rows_on(conn)?;
+    for (id, restamp) in queued {
+        if on {
+            conn.exec_batch("SAVEPOINT session_rebuild")?;
+            match rebuild_one(conn, fts_enabled, device, now_ms, &id, restamp) {
+                Ok(changed) => {
+                    conn.exec_batch("RELEASE session_rebuild")?;
+                    if changed {
+                        done.rebuilt.push(id.clone());
+                    }
+                }
+                Err(_) => {
+                    conn.exec_batch("ROLLBACK TO session_rebuild; RELEASE session_rebuild")?;
+                    done.failed.push(id);
+                    continue;
+                }
+            }
+        }
         conn.execute(
             "DELETE FROM _vapor_session_rebuild WHERE id=?1",
             &[id.as_str().into()],
         )?;
-        if !session_rows_on(conn)? {
-            continue;
-        }
-        let Some(task) = get_task_locked(conn, &id)? else {
-            continue;
-        };
-        let before = serde_json::to_string(&task.facets).map_err(|e| e.to_string())?;
-        let stamp = reserve_stamp(conn, device, now_ms.min(9_999_999_999_999) * 10_000)?;
-        write_task(conn, fts_enabled, stamp, &task, 0)?;
-        let after = get_task_locked(conn, &id)?.map(|t| t.facets);
-        if after.is_some_and(|bag| serde_json::to_string(&bag).ok().as_deref() != Some(&before)) {
-            rebuilt.push(id);
-        }
     }
-    Ok(rebuilt)
+    Ok(done)
+}
+
+fn rebuild_one(
+    conn: &SqliteConn,
+    fts_enabled: bool,
+    device: &str,
+    now_ms: u64,
+    id: &str,
+    restamp: bool,
+) -> Result<bool, String> {
+    let Some(task) = get_task_locked(conn, id)? else {
+        return Ok(false);
+    };
+    let before = serde_json::to_string(&task.facets).map_err(|e| e.to_string())?;
+    let stamp = reserve_stamp(conn, device, now_ms.min(9_999_999_999_999) * 10_000)?;
+    write_task_with(conn, fts_enabled, stamp, &task, 0, restamp)?;
+    let after = get_task_locked(conn, id)?.map(|t| t.facets);
+    Ok(restamp
+        || after.is_some_and(|bag| serde_json::to_string(&bag).ok().as_deref() != Some(&before)))
 }
 
 fn write(
@@ -552,23 +626,47 @@ pub(super) fn apply(
     if stamp.parse_parts().is_none() {
         return Ok(());
     }
-    let count = write(conn, &kind, &id, &ns, value, stamp.as_str())?;
-    report.applied_rows += count;
-    report.skipped_stale_fields += usize::from(count == 0);
-    // Only the origin host rebuilds a bag, after the change is applied.
-    if count > 0 && kind == "session" && session_rows_on(conn)? {
+    let own = if kind == "session" {
+        // With rows off, a session row is dropped as a released build drops it.
+        if !session_rows_on(conn)? {
+            return Ok(());
+        }
         let rows = conn.query(
             "SELECT record_json, field_hlcs_json FROM core_tasks WHERE id=?1 AND deleted=0",
             &[id.as_str().into()],
         )?;
-        if let Some(row) = rows.first()
-            && let Ok(Value::Object(record)) = row.json::<Value>(0)
-            && own_record(&record, &row.json(1).unwrap_or_default(), device)
-        {
-            queue_rebuild(conn, &id)?;
+        let own = rows.first().is_some_and(|row| {
+            matches!(row.json::<Value>(0), Ok(Value::Object(record))
+                if own_record(&record, &row.json(1).unwrap_or_default(), device))
+        });
+        // The origin keeps a row it wrote against any row from another device.
+        if own && own_row(conn, &id, &ns, device)? {
+            report.skipped_stale_fields += 1;
+            return Ok(());
         }
+        own
+    } else {
+        false
+    };
+    let count = write(conn, &kind, &id, &ns, value, stamp.as_str())?;
+    report.applied_rows += count;
+    report.skipped_stale_fields += usize::from(count == 0);
+    // Only the origin host rebuilds a bag, after the change is applied.
+    if count > 0 && own {
+        queue_rebuild(conn, &id, false)?;
     }
     Ok(())
+}
+
+/// Whether this device wrote the stored `session` row of `id` and `ns`.
+fn own_row(conn: &SqliteConn, id: &str, ns: &str, device: &str) -> Result<bool, String> {
+    Ok(conn
+        .query(
+            "SELECT hlc FROM core_record_facets WHERE kind='session' AND entity_id=?1 AND namespace=?2",
+            &[id.into(), ns.into()],
+        )?
+        .first()
+        .is_some_and(|row| row.get_string(0).ends_with(&format!("-{device}"))))
 }
 
 /// An older client may already have advanced its cursor after caching this table as opaque.

@@ -44,8 +44,8 @@ impl SurfaceReplica {
             ));
         }
         let db = VaporStore::open(Path::new(&path), &device_id).map_err(invalid)?;
-        // Session facets arrive as rows once this device's dry run has run.
-        db.ensure_session_facets_dry_run().map_err(invalid)?;
+        // The dry run runs at each start; session facets arrive as rows once it has run.
+        db.session_facets_dry_run().map_err(invalid)?;
         Ok(Arc::new(Self {
             #[cfg(any(test, feature = "native-session"))]
             syncing: false.into(),

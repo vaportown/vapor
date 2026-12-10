@@ -232,3 +232,288 @@ fn origin_writes_facets_as_session_rows_and_removals_as_tombstones() {
     db.set_session_facets(Some(false)).unwrap();
     assert!(!db.session_facets_enabled().unwrap());
 }
+
+fn meta(db: &VaporStore, sql: &str) {
+    let guard = db.inner.lock().unwrap();
+    guard.conn.execute(sql, &[]).unwrap();
+}
+
+/// Rows of `table` as text, ordered, for comparing two stores.
+fn dump(db: &VaporStore, sql: &str) -> Vec<String> {
+    let guard = db.inner.lock().unwrap();
+    let rows = guard.conn.query(sql, &[]).unwrap();
+    rows.iter()
+        .map(|row| {
+            (0..row.0.len())
+                .map(|i| format!("{:?}", row.0[i]))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// `origin` and `other` hold session `t` of `origin` with rows `a` and the given bag.
+fn shared(facets: Value) -> (VaporStore, VaporStore, i64) {
+    let origin = VaporStore::open_in_memory("mac-o").unwrap();
+    let other = VaporStore::open_in_memory("mac-n").unwrap();
+    for db in [&origin, &other] {
+        db.session_facets_dry_run().unwrap();
+    }
+    origin.upsert_task(&task("t", "mac-o", facets)).unwrap();
+    let mut seq = 0;
+    other
+        .apply_remote_changes(&drain(&origin, &mut seq), NOW)
+        .unwrap();
+    (origin, other, seq)
+}
+
+#[test]
+fn own_bag_only_values_survive_a_newer_bag_from_another_device() {
+    let (origin, other, mut seq) =
+        shared(json!({"a": {"n": 1}, "where": {"dir": "/Users/dev/src/app"}}));
+    origin
+        .upsert_task(&task(
+            "t",
+            "mac-o",
+            json!({"a": {"n": 1}, "where": {"dir": "/Users/dev/src/other"}}),
+        ))
+        .unwrap();
+    let ours = drain(&origin, &mut seq);
+    // Before pulling, the other device writes its older copy with one more namespace.
+    let mut copy = other.get_task("t").unwrap().unwrap();
+    copy.facets.insert("c".into(), json!({"n": 3}));
+    other.upsert_task(&copy).unwrap();
+    let theirs = drain(&other, &mut seq);
+    let report = origin.apply_remote_changes(&theirs, NOW).unwrap();
+    assert_eq!(report.rebuilt, ["t"]);
+    let kept = origin.get_task("t").unwrap().unwrap().facets;
+    assert_eq!(kept["where"], json!({"dir": "/Users/dev/src/other"}));
+    assert_eq!(bag(&origin, "t"), ["a", "where"]);
+    // The origin's bag goes out again at a newer stamp, and the other device takes it.
+    let resent = drain(&origin, &mut seq);
+    assert_eq!(resent.len(), 1);
+    other.apply_remote_changes(&ours, NOW).unwrap();
+    other.apply_remote_changes(&resent, NOW).unwrap();
+    assert_eq!(bag(&other, "t"), ["a", "where"]);
+    assert_ne!(
+        other.get_task("t").unwrap().unwrap().facets["where"],
+        copy.facets["where"]
+    );
+}
+
+#[test]
+fn removal_while_rows_are_off_stays_removed() {
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    db.session_facets_dry_run().unwrap();
+    db.upsert_task(&task("t", "mac-a", json!({"a": {"n": 1}, "x": {"n": 2}})))
+        .unwrap();
+    db.set_session_facets(Some(false)).unwrap();
+    db.upsert_task(&task("t", "mac-a", json!({"a": {"n": 1}})))
+        .unwrap();
+    assert_eq!(rows(&db, "t"), ["a", "x"]);
+    // Turning rows on reruns the dry run, which counts the row the bag lacks.
+    db.set_session_facets(Some(true)).unwrap();
+    let report: facets::SessionFacetsReport = {
+        let guard = db.inner.lock().unwrap();
+        let rows = guard
+            .conn
+            .query(
+                "SELECT value FROM _vapor_meta WHERE key='sync.session_facets.dry_run'",
+                &[],
+            )
+            .unwrap();
+        serde_json::from_str(&rows[0].get_string(0)).unwrap()
+    };
+    assert_eq!(report.rows_missing_from_bag, [("x".to_owned(), 1)].into());
+    let mut next = task("t", "mac-a", json!({"a": {"n": 1}}));
+    next.title = "renamed".into();
+    db.upsert_task(&next).unwrap();
+    assert_eq!(rows(&db, "t"), ["a"]);
+    assert_eq!(bag(&db, "t"), ["a"]);
+}
+
+#[test]
+fn removal_under_a_released_build_stays_removed() {
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    db.session_facets_dry_run().unwrap();
+    db.upsert_task(&task("t", "mac-a", json!({"a": {"n": 1}, "x": {"n": 2}})))
+        .unwrap();
+    // A released build knows neither key and writes the bag as one column.
+    meta(
+        &db,
+        "DELETE FROM _vapor_meta WHERE key LIKE 'sync.session_facets%'",
+    );
+    db.upsert_task(&task("t", "mac-a", json!({"a": {"n": 1}})))
+        .unwrap();
+    // Upgraded again: the dry run at start counts the row, and the next write removes it.
+    let report = db.session_facets_dry_run().unwrap();
+    assert_eq!(report.rows_missing_from_bag, [("x".to_owned(), 1)].into());
+    let mut next = task("t", "mac-a", json!({"a": {"n": 1}}));
+    next.title = "renamed".into();
+    db.upsert_task(&next).unwrap();
+    assert_eq!(rows(&db, "t"), ["a"]);
+    assert_eq!(bag(&db, "t"), ["a"]);
+}
+
+#[test]
+fn another_devices_row_never_replaces_an_own_row() {
+    let (origin, other, mut seq) = shared(json!({"a": {"n": 1}}));
+    other
+        .patch_record_facet("session", "t", "a", &json!({}), NOW + 5)
+        .unwrap();
+    let report = origin
+        .apply_remote_changes(&drain(&other, &mut seq), NOW)
+        .unwrap();
+    assert!(report.rebuilt.is_empty());
+    assert_eq!(
+        origin.record_facet("session", "t", "a").unwrap(),
+        Some(json!({"n": 1}))
+    );
+    assert_eq!(
+        origin.get_task("t").unwrap().unwrap().facets["a"],
+        json!({"n": 1})
+    );
+}
+
+#[test]
+fn tombstone_from_another_device_removes_its_namespace() {
+    let (origin, other, mut seq) = shared(json!({"a": {"n": 1}}));
+    other
+        .patch_record_facet("session", "t", "c", &json!({"n": 3}), NOW + 5)
+        .unwrap();
+    origin
+        .apply_remote_changes(&drain(&other, &mut seq), NOW)
+        .unwrap();
+    assert_eq!(bag(&origin, "t"), ["a", "c"]);
+    other
+        .patch_record_facet("session", "t", "c", &Value::Null, NOW + 6)
+        .unwrap();
+    let report = origin
+        .apply_remote_changes(&drain(&other, &mut seq), NOW)
+        .unwrap();
+    assert_eq!(report.rebuilt, ["t"]);
+    assert_eq!(bag(&origin, "t"), ["a"]);
+}
+
+#[test]
+fn a_row_namespace_turned_refused_stays_in_the_bag() {
+    let db = VaporStore::open_in_memory("mac-a").unwrap();
+    db.session_facets_dry_run().unwrap();
+    db.upsert_task(&task("t", "mac-a", json!({"w": {"n": 1}})))
+        .unwrap();
+    assert_eq!(rows(&db, "t"), ["w"]);
+    let home = json!({"dir": "/Users/dev/src/app"});
+    db.upsert_task(&task("t", "mac-a", json!({"w": home.clone()})))
+        .unwrap();
+    assert!(rows(&db, "t").is_empty());
+    assert_eq!(db.get_task("t").unwrap().unwrap().facets["w"], home);
+    // A later rebuild keeps it too.
+    let mut next = task("t", "mac-a", json!({"w": home.clone()}));
+    next.title = "renamed".into();
+    db.upsert_task(&next).unwrap();
+    assert_eq!(db.get_task("t").unwrap().unwrap().facets["w"], home);
+}
+
+#[test]
+fn rows_off_store_matches_one_without_the_feature() {
+    let other = VaporStore::open_in_memory("mac-n").unwrap();
+    other.session_facets_dry_run().unwrap();
+    other
+        .upsert_task(&task("t", "mac-a", json!({"a": {"n": 1}})))
+        .unwrap();
+    other
+        .upsert_task(&task("f", "mac-n", json!({"x": {"n": 2}})))
+        .unwrap();
+    other
+        .patch_record_facet("session", "t", "b", &json!({"n": 3}), NOW)
+        .unwrap();
+    let mut seq = 0;
+    let page = drain(&other, &mut seq);
+    let released: Vec<SyncChange> = page
+        .iter()
+        .filter(|ch| ch.table != "core_record_facets")
+        .cloned()
+        .collect();
+    assert!(released.len() < page.len());
+    let off = VaporStore::open_in_memory("mac-a").unwrap();
+    let without = VaporStore::open_in_memory("mac-a").unwrap();
+    off.set_session_facets(Some(false)).unwrap();
+    off.apply_remote_changes(&page, NOW).unwrap();
+    without.apply_remote_changes(&released, NOW).unwrap();
+    for sql in [
+        "SELECT * FROM core_record_facets ORDER BY 1,2,3",
+        "SELECT * FROM core_tasks ORDER BY id",
+        "SELECT * FROM _vapor_session_rebuild",
+        "SELECT namespace,table_name,pk,op,hlc,changed_cols_json,envelope_json FROM _vapor_outbox",
+    ] {
+        assert_eq!(dump(&off, sql), dump(&without, sql), "{sql}");
+    }
+}
+
+#[test]
+fn failed_rebuild_keeps_the_page_and_stays_queued() {
+    let (origin, other, mut seq) = shared(json!({"a": {"n": 1}}));
+    meta(
+        &origin,
+        r#"UPDATE core_tasks SET record_json='{"id":"t","host_id":"mac-o"}' WHERE id='t'"#,
+    );
+    other
+        .patch_record_facet("session", "t", "c", &json!({"n": 3}), NOW + 5)
+        .unwrap();
+    let report = origin
+        .apply_remote_changes(&drain(&other, &mut seq), NOW)
+        .unwrap();
+    assert_eq!(report.rebuild_failed, ["t"]);
+    assert_eq!(rows(&origin, "t"), ["a", "c"]);
+    assert_eq!(
+        dump(&origin, "SELECT id FROM _vapor_session_rebuild"),
+        ["Text(\"t\")"]
+    );
+}
+
+#[test]
+fn rows_rebuild_after_clock_bound_and_held_applies() {
+    use crate::sync_clock::{DeviceNowMs, ReceivedChange, RelayHello, RelayTimeMs};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let bound = |at: u64| RelayHello {
+        features: [crate::sync_clock::CLOCK_BOUND_FEATURE.to_owned()].into(),
+        relay_time: Some(RelayTimeMs::from_relay(at)),
+    };
+    let (origin, other, mut seq) = shared(json!({"a": {"n": 1}}));
+    other
+        .patch_record_facet("session", "t", "b", &json!({"n": 2}), now)
+        .unwrap();
+    let page: Vec<ReceivedChange> = drain(&other, &mut seq)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let report = origin
+        .apply_received_changes(&bound(now), &page, DeviceNowMs::from_device(now))
+        .unwrap();
+    assert_eq!(report.applied.rebuilt, ["t"]);
+    assert_eq!(bag(&origin, "t"), ["a", "b"]);
+    // Held while the relay's time is far behind, then released by a hello without it.
+    other
+        .patch_record_facet("session", "t", "c", &json!({"n": 3}), now + 1)
+        .unwrap();
+    let page: Vec<ReceivedChange> = drain(&other, &mut seq)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let held = origin
+        .apply_received_changes(
+            &bound(now - 3_600_000),
+            &page,
+            DeviceNowMs::from_device(now),
+        )
+        .unwrap();
+    assert_eq!(held.held, 1);
+    let report = origin
+        .apply_received_changes(&RelayHello::default(), &[], DeviceNowMs::from_device(now))
+        .unwrap();
+    assert_eq!(report.applied.rebuilt, ["t"]);
+    assert_eq!(bag(&origin, "t"), ["a", "b", "c"]);
+}
