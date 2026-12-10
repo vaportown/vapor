@@ -38,9 +38,9 @@ Poll the last command until the effect settles. A successful receipt includes th
 
 Each supplied tab must be idle in the named persistent profile at its exact URL. The session ID identifies one lifetime of a tab. The page paths are literal paths without queries or fragments. A page must link to the next supplied path with one `rel="next"` link. The last page must have none.
 
-Each page must have one matching HTML table, a header row with three distinct named columns, and one table body. Column order can change. Matching row IDs must be unique. Amounts are nonnegative integers of at most one billion. The function reads up to eight pages, 500 rows per page, and 100 matches per observation. It collects each page in turn.
+Each page must have one matching HTML table, a header row with three distinct named columns, and one table body. Column order can change. Matching row IDs must be unique. Amounts are nonnegative integers of at most one billion. The function reads up to eight pages with 16,000 DOM nodes and 500 rows per page. Each observation can return up to 100 matches. It collects each page in turn.
 
-`scope` means the tab session, address, profile, or availability changed. `contract` means the table, pagination, or values failed the declared checks. An empty match set is a successful result with a zero total.
+`scope` means the tab session, address, profile, or availability changed. `contract` means the table, pagination, or values failed the declared checks. An empty match set is a successful result with a zero total. An older listener can return `not_built`. A listener that refuses authentication returns `grant`.
 
 ## Recovery
 

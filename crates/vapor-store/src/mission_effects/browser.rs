@@ -172,15 +172,26 @@ impl VaporStore {
                  JOIN mission_actors a ON a.id=e.mission WHERE e.mission=?1 AND e.key=?2 AND a.origin_host=?3
                  AND e.command='browser.read@1' AND e.state IN ('planned','started','unknown') AND e.next_attempt<=?4",
                 &[effect.mission.as_str().into(), effect.key.as_str().into(), host.into(), at.into()])?;
-            let Some(row) = rows.first() else { return Ok(None) };
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
             let args: Value = row.json(0).map_err(|_| "invalid read arguments")?;
             let recover = row.get_string(1) != "planned";
             if !recover {
                 let reason = if row.get_u64(2) != row.get_u64(3) || row.get_string(4) != "held" {
                     Some("claim_lost")
-                } else if row.get_string(5) != "active" {
-                    Some(if row.get_string(5) == "paused" { "paused" } else { "ending" })
-                } else if !valid_request(&args) { Some("invalid") } else { None };
+                } else if !valid_request(&args) {
+                    Some("invalid")
+                // spec[impl journal.unknown-pending]
+                } else if super::executor::unknown_blocks(db, &effect.mission, &effect.key)? {
+                    Some("unknown_pending")
+                } else {
+                    match row.get_string(5).as_str() {
+                        "active" => None,
+                        "paused" => Some("paused"),
+                        _ => Some("ending"),
+                    }
+                };
                 if let Some(reason) = reason {
                     settle(db, &effect.mission, &effect.key, "failed", Some(reason), None, at)?;
                     return Ok(None);
@@ -191,8 +202,13 @@ impl VaporStore {
                 "UPDATE mission_effects SET state=CASE state WHEN 'planned' THEN 'started' ELSE state END,
                  started_at=coalesce(started_at,?3), next_attempt=?4 WHERE mission=?1 AND key=?2",
                 &[effect.mission.as_str().into(), effect.key.as_str().into(), at.into(), at.saturating_add(15).into()])?;
-            Ok(Some(BrowserDispatch { key: key.trim_start_matches("sha256:").to_owned(), request: args,
-                recover, mission: effect.mission.clone(), effect: effect.key.clone() }))
+            Ok(Some(BrowserDispatch {
+                key: key.trim_start_matches("sha256:").to_owned(),
+                request: args,
+                recover,
+                mission: effect.mission.clone(),
+                effect: effect.key.clone(),
+            }))
         })
     }
 
@@ -218,7 +234,7 @@ impl VaporStore {
             let (state, reason, evidence) = match receipt.and_then(|r| Some((r["state"].as_str()?, r))) {
                 Some(("ok", r)) if r["reason"].is_null() && verified(&call.request, &r["result"]) =>
                     ("ok", None, Some(&r["result"])),
-                Some(("failed", r)) if r["result"].is_null() && matches!(r["reason"].as_str(), Some("scope" | "contract" | "interrupted" | "browser_unavailable")) =>
+                Some(("failed", r)) if r["result"].is_null() && matches!(r["reason"].as_str(), Some("scope" | "contract" | "interrupted" | "browser_unavailable" | "not_built" | "grant")) =>
                     ("failed", r["reason"].as_str(), None),
                 _ => {
                     db.execute_cached("UPDATE mission_effects SET next_attempt=?3 WHERE mission=?1 AND key=?2",

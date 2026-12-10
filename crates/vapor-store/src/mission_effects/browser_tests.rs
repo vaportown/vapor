@@ -54,11 +54,22 @@ fn browser_receipt_is_observed_after_restart_and_a_changed_request_cannot_replac
         .admit_mission_command(&mission, person, &req, 2)
         .unwrap();
     assert_eq!(first.status, 202);
+    let mut second = req.clone();
+    second.request_id = "next".into();
+    assert_eq!(
+        store
+            .admit_mission_command(&mission, person, &second, 2)
+            .unwrap()
+            .status,
+        202
+    );
     let mut worker = crate::mission_shadow::ShadowWorker::open(&path, "fixture").unwrap();
     worker.enable_command_steps();
     while worker.step_one().unwrap() {}
     drop(worker);
-    let effect = store.ready_browser_reads(1, 3).unwrap().pop().unwrap();
+    let mut planned = store.ready_browser_reads(2, 3).unwrap().into_iter();
+    let effect = planned.next().unwrap();
+    let queued = planned.next().unwrap();
     let original = store.claim_browser_read(&effect, 3).unwrap().unwrap();
     assert!(!original.recover);
     assert!(store.claim_browser_read(&effect, 3).unwrap().is_none());
@@ -76,6 +87,11 @@ fn browser_receipt_is_observed_after_restart_and_a_changed_request_cannot_replac
             .unwrap()
             .body["effect"]["state"],
         "unknown"
+    );
+    assert!(db.claim_browser_read(&queued, 32).unwrap().is_none());
+    assert_eq!(
+        db.mission_request(&mission, person, "next").unwrap().body["effect"]["reason"],
+        "unknown_pending"
     );
     let recovered = db.claim_browser_read(&effect, 400).unwrap().unwrap();
     assert!(recovered.recover);

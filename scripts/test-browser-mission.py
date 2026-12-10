@@ -56,6 +56,10 @@ class LoseReply(QuietHTTP):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         command = json.loads(body)["browserRead"]
         self.server.counts[command["key"], command["recover"]] += 1
+        if self.server.reject:
+            status, message = self.server.reject
+            self.server.reject = None
+            return self.send_bytes(status, json.dumps({"ok":False,"error":message}).encode(), "application/json")
         conn = http.client.HTTPConnection("127.0.0.1", self.server.browser_port, timeout=8)
         try:
             conn.request("POST", "/rpc", body, {"Content-Type": "application/json"})
@@ -137,7 +141,7 @@ def exercise(bin_dir, browser):
         proxy = stack.enter_context(server(LoseReply))
         browser_port, daemon_port = port(), port()
         proxy.browser_port, proxy.counts = browser_port, Counter()
-        proxy.lose, proxy.dropped = False, threading.Event()
+        proxy.lose, proxy.dropped, proxy.reject = False, threading.Event(), None
         origin = f"http://127.0.0.1:{billing.server_port}"
         profile = "billing-" + uuid4().hex
         env = {"PATH": os.defpath, "HOME": directory, "TMPDIR": tempfile.gettempdir(), "DO_NOT_TRACK": "1",
@@ -233,6 +237,14 @@ def exercise(bin_dir, browser):
             assert receipt(key)["reason"] == reason, key
             print(f"{key}: {reason}")
 
+        for key, status, message, reason in [
+            ("older-browser",400,"Invalid DaemonCommand JSON: unknown command","not_built"),
+            ("protected-listener",401,"Authentication required","grant"),
+        ]:
+            proxy.reject = status, message
+            submit(key,archive)
+            assert receipt(key)["reason"] == reason, key
+            print(f"{key}: {reason}")
         proxy.lose = True
         first = submit("lost-reply",october)
         assert proxy.dropped.wait(12), "browser never committed the result to drop"

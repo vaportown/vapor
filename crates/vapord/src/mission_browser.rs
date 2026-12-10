@@ -19,7 +19,7 @@ pub(super) async fn run(db: VaporStore, call: BrowserDispatch) -> Result<bool, S
             .await
             .ok()
             .flatten(),
-        None => before_send(&call),
+        None => refused_before_execution(&call, "browser_unavailable"),
     };
     crate::blocking::run(move || {
         db.finish_browser_read(&call, receipt.as_ref(), crate::DaemonState::now_secs())
@@ -28,15 +28,15 @@ pub(super) async fn run(db: VaporStore, call: BrowserDispatch) -> Result<bool, S
     .map_err(|e| e.to_string())?
 }
 
-/// Before a new dispatch opens a socket, its durable owner can prove nothing was sent.
-fn before_send(call: &BrowserDispatch) -> Option<Value> {
-    (!call.recover).then(|| json!({"key":call.key,"state":"failed","reason":"browser_unavailable"}))
+/// Refusal of an observation cannot establish what happened on the original call.
+fn refused_before_execution(call: &BrowserDispatch, reason: &'static str) -> Option<Value> {
+    (!call.recover).then(|| json!({"key":call.key,"state":"failed","reason":reason}))
 }
 
 /// The request cannot choose an endpoint, redirect, command, or header.
 async fn rpc(port: u16, call: &BrowserDispatch) -> Option<Value> {
     let Ok(stream) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await else {
-        return before_send(call);
+        return refused_before_execution(call, "browser_unavailable");
     };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -57,8 +57,9 @@ async fn rpc(port: u16, call: &BrowserDispatch) -> Option<Value> {
         .body(Full::new(Bytes::from(serde_json::to_vec(&payload).ok()?)))
         .ok()?;
     let response = sender.send_request(request).await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let status = response.status();
+    if matches!(status.as_u16(), 401 | 403) {
+        return refused_before_execution(call, "grant");
     }
     let bytes = Limited::new(response.into_body(), 24 * 1024)
         .collect()
@@ -66,5 +67,14 @@ async fn rpc(port: u16, call: &BrowserDispatch) -> Option<Value> {
         .ok()?
         .to_bytes();
     let response: Value = serde_json::from_slice(&bytes).ok()?;
-    (response["ok"] == true).then(|| response["data"].clone())
+    // Older browser builds reject an unknown Swift enum case before entering the dispatcher.
+    if status.as_u16() == 400
+        && response["ok"] == false
+        && response["error"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Invalid DaemonCommand JSON:"))
+    {
+        return refused_before_execution(call, "not_built");
+    }
+    (status.is_success() && response["ok"] == true).then(|| response["data"].clone())
 }
