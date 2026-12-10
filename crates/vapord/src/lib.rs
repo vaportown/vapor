@@ -30,6 +30,7 @@ pub mod registry;
 pub mod relay;
 mod reports_v2;
 pub mod rex_client;
+pub mod scoped_settings;
 pub mod state;
 pub mod sync;
 pub mod tasks;

@@ -875,6 +875,13 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if state.routing_scoped() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    meta.routing_scoped_fallback = state.routing_scoped_fallback();
     meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
     meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
     meta.update_pending =

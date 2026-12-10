@@ -392,6 +392,8 @@ struct RuntimeNotes {
     focus_turn: Mutex<Option<RecentFocus>>,
     /// Counts the requests to show a session in Rex.
     focus_requests: AtomicU64,
+    /// The `routing.scoped` switch and what it last read.
+    scoped: crate::scoped_settings::ScopedNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -446,6 +448,7 @@ impl Default for RuntimeNotes {
             rex_launches: AtomicU64::new(0),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
+            scoped: crate::scoped_settings::ScopedNotes::from_env(),
         }
     }
 }
@@ -2016,6 +2019,7 @@ impl DaemonState {
         mission: Option<(
             &vapor_proto::missions::MissionRun,
             vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
         )>,
     ) -> Result<DispatchResponse, DispatchError> {
         self.dispatch_keyed(req, mission, None).await
@@ -2030,6 +2034,7 @@ impl DaemonState {
         mission: Option<(
             &vapor_proto::missions::MissionRun,
             vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
         )>,
         keyed: Option<&Keyed>,
     ) -> Result<DispatchResponse, DispatchError> {
@@ -2097,8 +2102,18 @@ impl DaemonState {
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
+        // With `routing.scoped` on, placement reads the global definition's resolved
+        // settings; off, or when they cannot be seeded, it reads the file.
+        // A mission's provider is chosen already, from the version its launch read.
+        let scoped = if fixed_route || mission.is_some() {
+            None
+        } else {
+            self.scoped_snapshot().await
+        };
         let mut routing_config = if mission.is_some() || fixed_route {
             RoutingConfig::default()
+        } else if let Some(scoped) = &scoped {
+            scoped.placement.clone()
         } else {
             load_routing_config(&home).1
         };
@@ -2232,7 +2247,7 @@ impl DaemonState {
         }
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
-            (Some((run, _)), _) => run.id.clone(),
+            (Some((run, _, _)), _) => run.id.clone(),
             (None, Some(keyed)) => keyed.id.clone(),
             (None, None) => {
                 let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2240,13 +2255,26 @@ impl DaemonState {
             }
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
-        if let Some((run, work_class)) = mission {
+        if let Some((run, work_class, _)) = mission {
             facets.insert(
                 "vapor.mission".into(),
                 serde_json::json!({
                     "mission_id": run.mission_id, "run_id": run.id, "work_class": work_class
                 }),
             );
+        }
+
+        // A mission's launch read the model route's family orders; any other dispatch
+        // read placement.
+        let settings_record = match (mission, &scoped) {
+            (Some((_, _, Some(read))), _) => {
+                Some(read.record(&[vapor_core::settings::CLASS_ORDERS_KEY]))
+            }
+            (None, Some(read)) => Some(read.record(&vapor_core::settings::PLACEMENT_KEYS)),
+            _ => None,
+        };
+        if let Some(record) = settings_record {
+            facets.insert(crate::scoped_settings::SETTINGS_FACET.into(), record);
         }
 
         if mission.is_none() && !provider_pinned {
@@ -2283,7 +2311,7 @@ impl DaemonState {
             facets,
         };
 
-        if let Some((run, _)) = mission {
+        if let Some((run, _, _)) = mission {
             let claimed = self
                 .vapor_store()
                 .map_err(|e| DispatchError::Failed(e.to_string()))?
@@ -2377,7 +2405,7 @@ impl DaemonState {
 
         match spawn_result {
             Ok(spawned) => {
-                if let Some((run, _)) = mission
+                if let Some((run, _, _)) = mission
                     && let Some(block) = &spawned.block_id
                 {
                     vapor_providers::mission_receipts::record_rex(
@@ -3422,6 +3450,10 @@ impl DaemonState {
         .await
         .unwrap_or_default();
         *self.inner.runtime.managed_codex_displays.write().await = (now, displays);
+    }
+
+    pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
+        &self.inner.runtime.scoped
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {

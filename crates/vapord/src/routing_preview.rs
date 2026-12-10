@@ -57,7 +57,6 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
     let cwd = project_directory(&state, &request.project, &request.cwd)
         .await
         .map_err(|_| (StatusCode::BAD_REQUEST, "Select a project on this host"))?;
-    let home = state.effective_home_dir();
     let host = state.host_id();
     let accounts: Vec<_> = state
         .snapshot()
@@ -66,11 +65,10 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
         .into_iter()
         .filter(|a| crate::trail::local_ready(a, host))
         .collect();
-    let routes = crate::blocking::run(move || {
-        vapor_providers::mission_routing::resolve(&home, &cwd, request.work_class, &accounts)
-    })
-    .await
-    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?;
+    let (routes, _) = state
+        .model_routes(cwd, request.work_class, accounts, false)
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?;
     match routes {
         Ok(routes) if !routes.is_empty() => {
             let public: Vec<_> = routes

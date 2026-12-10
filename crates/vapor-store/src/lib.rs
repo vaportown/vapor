@@ -10,6 +10,7 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
+pub mod definitions;
 pub mod events;
 pub mod facets;
 mod forum_claims;
@@ -134,6 +135,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     landings::migrate(conn)?;
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
+    conn.exec_batch(include_str!("definitions.sql"))?;
     facets::restore_older_client_records(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
     search_source::repair(conn);

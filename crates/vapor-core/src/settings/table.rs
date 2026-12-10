@@ -213,18 +213,15 @@ fn class_orders(value: &Value) -> Result<(), String> {
     let Some(orders) = value.as_object() else {
         return Err("expected an object".into());
     };
-    let mut prefs = MissionRoutingPreferences::default();
+    // The classes left out keep their defaults; today's reader checks the rest.
+    let mut prefs = json!(MissionRoutingPreferences::default());
     for (class, list) in orders {
-        let list: Vec<_> =
-            serde_json::from_value(list.clone()).map_err(|e| format!("{class}: {e}"))?;
-        match class.as_str() {
-            "taste" => prefs.taste = list,
-            "complex" => prefs.complex = list,
-            "routine" => prefs.routine = list,
-            other => return Err(format!("unknown work class {other:?}")),
+        if !matches!(class.as_str(), "taste" | "complex" | "routine") {
+            return Err(format!("unknown work class {class:?}"));
         }
+        prefs[class] = list.clone();
     }
-    prefs.validate()
+    MissionRoutingPreferences::parse(prefs.to_string().as_bytes()).map(|_| ())
 }
 
 fn project_reference(value: &Value) -> Result<(), String> {
