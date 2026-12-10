@@ -11,7 +11,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk", "windows"}
 
 
 def filter_step():
@@ -79,7 +79,15 @@ class IntegrationScopes(unittest.TestCase):
         self.git("mv", "specs/RemovalFixture.cfg", "docs/model.md")
         self.git("rm", "-q", "proofs/fixture.lean")
         self.add("crates/vapor-providers/src/fixture.rs", "PR code")
-        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release"})
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release", "windows"})
+
+    def test_routing_guide_runs_the_windows_examples_without_requesting_release_archives(self):
+        self.add("docs/programmable-routing.md", "routing snippet")
+        self.assertEqual(self.scopes(*self.integrate()), {"windows"})
+
+    def test_native_workflow_itself_requires_the_windows_job(self):
+        self.add(".github/workflows/windows-host-qualification.yml", "qualification")
+        self.assertIn("windows", self.scopes(*self.integrate()))
 
     def test_import_helper_selects_file_qualification(self):
         self.add("crates/vapor-os/src/import_file.rs", "fixture")
@@ -121,7 +129,22 @@ class IntegrationScopes(unittest.TestCase):
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
         self.assertEqual(self.scopes(base, head), ALL)
-        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk"})
+        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk", "windows"})
+
+class RequiredWindows(unittest.TestCase):
+    def test_only_the_two_explicit_selection_results_pass(self):
+        step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for scope, result, passes in [
+            ("true", "success", True), ("false", "skipped", True), ("", "skipped", False),
+            ("true", "skipped", False), ("false", "success", False), ("true", "failure", False),
+        ]:
+            with self.subTest(scope=scope, result=result):
+                env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
+                       "SCOPED": "success skipped", "WINDOWS_SCOPE": scope, "WINDOWS": result}
+                code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+                self.assertEqual(code == 0, passes)
+
 
 if __name__ == "__main__":
     unittest.main()

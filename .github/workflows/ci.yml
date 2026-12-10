@@ -42,6 +42,7 @@ jobs:
       release: ${{ steps.filter.outputs.release }}
       apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
       local_files: ${{ steps.filter.outputs.local_files }}
+      windows: ${{ steps.filter.outputs.windows }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -65,6 +66,7 @@ jobs:
             # A push to main builds no release archives; a tag does, in release.yml.
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
+            echo "windows=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # The jobs check out GitHub's synthetic merge. A comparison with the
@@ -77,11 +79,13 @@ jobs:
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.
-            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files release apple_sdk; do
+            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files release apple_sdk windows; do
               echo "$scope=true" >> "$GITHUB_OUTPUT"
             done
             exit 0
           fi
+          # The Windows tests compile the routing examples and the publisher key into their binaries.
+          grep -Eq '^(crates/|Cargo\.(toml|lock)$|README\.md$|docs/programmable-routing\.md$|registry/publisher\.pub$|\.github/workflows/(ci|windows-host-qualification)\.yml$)' <<< "$DIFF" && echo "windows=true" >> "$GITHUB_OUTPUT" || echo "windows=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
@@ -104,6 +108,11 @@ jobs:
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    uses: ./.github/workflows/windows-host-qualification.yml
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
@@ -420,7 +429,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
+    needs: [changes, fast, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -429,12 +438,18 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
+          WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
+          WINDOWS: ${{ needs.windows.result }}
           SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"
           [[ "$CHANGES" == success ]]
           if [[ "$CODE" == false ]]; then [[ "$FAST" == skipped ]]; else [[ "$FAST" == success ]]; fi
+          case "$WINDOWS_SCOPE/$WINDOWS" in
+            true/success|false/skipped) ;;
+            *) echo "Unexpected Windows result: $WINDOWS_SCOPE/$WINDOWS"; exit 1 ;;
+          esac
           for result in $SCOPED; do
             [[ "$result" == success || "$result" == skipped ]]
           done
