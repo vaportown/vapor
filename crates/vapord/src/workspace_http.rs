@@ -173,6 +173,10 @@ async fn patch_facet(
     Query(query): Query<FacetScope>,
     Json(update): Json<FacetUpdate>,
 ) -> Result<StatusCode, Error> {
+    // A session's facets are written with its record, which rebuilds its bag.
+    if kind == "session" {
+        return Err((StatusCode::BAD_REQUEST, "Invalid facet key".into()));
+    }
     vapor_store::facets::validate_key(&kind, &id, &query.namespace)
         .and_then(|()| vapor_store::facets::validate_value(&update.value))
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;

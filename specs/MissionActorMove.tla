@@ -12,29 +12,37 @@
  * the log behind its own cursor and puts each event in the mailbox of the
  * mission whose stay covered the event's place in the log. A move is one
  * transaction: it checks that the parent is the one the person saw, changes
- * the parent, closes the old stay and opens the new one at the log position of
- * the move's own event, fails the old parent's effects on S that were planned
- * and not started, and moves S's fuel reservation: an ephemeral mission holds
- * none, and a kept mission with a budget holds one for its session. A step of
- * the old mission may handle an event from before the move after the move has
- * committed and plan an effect on S from that event, so the executor checks,
- * when it starts an effect, that the mission is still S's parent; an effect
- * that fails the check is failed with reason `moved`. The old mission hears
- * `child.left` and the new one `child.joined` when the router reaches the move's
- * event, so the old mission sees every earlier event about S first. An
- * ephemeral mission with no child left finishes when it takes `child.left`.
+ * the parent, carries the entries about S still waiting in the old mailbox to
+ * the new one in log order, closes the old stay and opens the new one at S's
+ * first event the router has not passed (or the move's own event if it has
+ * passed them all), fails the old parent's effects on S that were planned and
+ * not started, and moves S's fuel reservation: an ephemeral mission holds
+ * none, and a kept mission with a budget holds one for its session. So every
+ * event about S that no mission has acted on yet is acted on by the mission
+ * that holds S, and no move waits for S to fall quiet. The executor still
+ * checks, when it starts an effect, that the mission is still S's parent; an
+ * effect that fails the check is failed with reason `moved`. Here that check
+ * guards nothing the carry has not already ruled out (the old mission never
+ * handles an event about S after the move), so it has no liar of its own: the
+ * "keep_planned" liar drops it together with the move's failing of planned
+ * effects. The old mission
+ * hears `child.left` and the new one `child.joined` when the router reaches the
+ * move's event. An ephemeral mission with no child left finishes when it takes
+ * `child.left`.
  *
  * `Flaw` selects a liar configuration:
  *   "none"           the design as modelled
- *   "direct_left"    `child.left` is written to the old mailbox by the move's
+ *   "direct_left"    `child.left` and `child.joined` are written by the move's
  *                    own transaction, ahead of earlier events the router has
  *                    not reached
+ *   "reversed_carry" the move carries the waiting events in reverse order
+ *   "no_carry"       the move carries nothing and the new stay opens at the
+ *                    move's own event: what the old mission had not acted on
+ *                    stays with it
  *   "no_from_check"  a move does not check that the parent is still the one
  *                    the person saw
  *   "keep_planned"   the old parent's planned effects on S survive the move,
  *                    and the executor does not check the parent
- *   "no_start_check" the executor does not check the parent when it starts an
- *                    effect
  *   "keep_reserve"   the old parent's fuel reservation for S survives the move
  *)
 
@@ -63,10 +71,12 @@ VARIABLES
     reserve,   \* [Missions -> 0..1]: a fuel reservation held for S
     charged,   \* [Missions -> Nat]: fuel S spent, charged to each mission
     spent,     \* fuel units S spent
-    moves      \* moves made
+    moves,     \* moves made
+    strays     \* set of <<mission, log position>>: events about S a mission
+               \* handled while it was not S's parent
 
 vars == <<log, parent, stays, cursor, mailbox, status, handled, dropped, planned,
-          acted, reserve, charged, spent, moves>>
+          acted, reserve, charged, spent, moves, strays>>
 
 Init ==
     /\ log = <<>>
@@ -82,6 +92,7 @@ Init ==
     /\ charged = [m \in Missions |-> 0]
     /\ spent = 0
     /\ moves = 0
+    /\ strays = {}
 
 NSessionEvents == Cardinality({i \in 1..Len(log) : log[i][1] = "s"})
 
@@ -94,7 +105,7 @@ SessionEvent ==
     /\ NSessionEvents < NEvents
     /\ log' = Append(log, <<"s">>)
     /\ UNCHANGED <<parent, stays, cursor, mailbox, status, handled, dropped, planned,
-                   acted, reserve, charged, spent, moves>>
+                   acted, reserve, charged, spent, moves, strays>>
 
 \* S spends a unit of fuel; it is charged to its current parent.
 Spend ==
@@ -102,9 +113,11 @@ Spend ==
     /\ spent' = spent + 1
     /\ charged' = [charged EXCEPT ![parent] = @ + 1]
     /\ UNCHANGED <<log, parent, stays, cursor, mailbox, status, handled, dropped,
-                   planned, acted, reserve, moves>>
+                   planned, acted, reserve, moves, strays>>
 
 Enter(mb, m, e) == [mb EXCEPT ![m] = Append(@, e)]
+
+Reverse(sq) == [i \in 1..Len(sq) |-> sq[Len(sq) - i + 1]]
 
 \* The router takes the next log event.
 Route ==
@@ -124,7 +137,7 @@ Route ==
                /\ UNCHANGED dropped
     /\ cursor' = cursor + 1
     /\ UNCHANGED <<log, parent, stays, status, handled, planned, acted, reserve,
-                   charged, spent, moves>>
+                   charged, spent, moves, strays>>
 
 \* A mission takes the first entry in its mailbox. On an event about S that its
 \* stay covered, it plans an effect on S (a prompt, say), even if S has moved
@@ -137,11 +150,12 @@ Take(m) ==
        /\ IF e[1] = "s"
           THEN /\ handled' = handled \cup {<<m, e[2]>>}
                /\ planned' = planned \cup {m}
+               /\ strays' = IF parent = m THEN strays ELSE strays \cup {<<m, e[2]>>}
                /\ UNCHANGED status
           ELSE IF e[1] = "left" /\ m \notin Kept /\ parent # m
           THEN /\ status' = [status EXCEPT ![m] = "ended"]
-               /\ UNCHANGED <<handled, planned>>
-          ELSE UNCHANGED <<status, handled, planned>>
+               /\ UNCHANGED <<handled, planned, strays>>
+          ELSE UNCHANGED <<status, handled, planned, strays>>
     /\ UNCHANGED <<log, parent, stays, cursor, dropped, acted, reserve, charged,
                    spent, moves>>
 
@@ -153,17 +167,17 @@ DropEnded(m) ==
        /\ mailbox' = [mailbox EXCEPT ![m] = Tail(@)]
        /\ dropped' = IF e[1] = "s" THEN dropped \cup {e[2]} ELSE dropped
     /\ UNCHANGED <<log, parent, stays, cursor, status, handled, planned, acted,
-                   reserve, charged, spent, moves>>
+                   reserve, charged, spent, moves, strays>>
 
 \* The executor starts a planned effect on S, after checking that the mission
 \* is still S's parent; otherwise the effect fails with reason `moved`.
 StartEffect(m) ==
     /\ m \in planned
     /\ planned' = planned \ {m}
-    /\ acted' = IF parent = m \/ Flaw \in {"keep_planned", "no_start_check"}
+    /\ acted' = IF parent = m \/ Flaw = "keep_planned"
                THEN acted \cup {<<m, parent>>} ELSE acted
     /\ UNCHANGED <<log, parent, stays, cursor, mailbox, status, handled, dropped,
-                   reserve, charged, spent, moves>>
+                   reserve, charged, spent, moves, strays>>
 
 \* The person moves S from `seen` (the parent shown) to `to`.
 Move(seen, to) ==
@@ -171,10 +185,23 @@ Move(seen, to) ==
     /\ to # seen
     /\ status[to] = "active"
     /\ Flaw = "no_from_check" \/ parent = seen
-    /\ LET q == Len(log) + 1 IN
+    /\ LET q == Len(log) + 1
+           \* Every event in this log is about S: the first one the router has
+           \* not passed, or the move's own.
+           b == IF Flaw = "no_carry" THEN q ELSE cursor + 1
+           IsEvent(e) == e[1] = "s"
+           waiting == SelectSeq(mailbox[seen], IsEvent)
+           carried == CASE Flaw = "no_carry" -> <<>>
+                        [] Flaw = "reversed_carry" -> Reverse(waiting)
+                        [] OTHER -> waiting
+           IsOther(e) == ~IsEvent(e)
+           kept == IF Flaw = "no_carry" THEN mailbox[seen] ELSE SelectSeq(mailbox[seen], IsOther)
+           carry == [mailbox EXCEPT ![seen] = kept, ![to] = @ \o carried]
+       IN
        /\ log' = Append(log, <<"moved", seen, to>>)
-       /\ stays' = {IF st.m = seen /\ st.to = 0 THEN [st EXCEPT !.to = q] ELSE st : st \in stays}
-                   \cup {[m |-> to, from |-> q, to |-> 0]}
+       \* The old stay covers positions below b, the new one b and above.
+       /\ stays' = {IF st.m = seen /\ st.to = 0 THEN [st EXCEPT !.to = b] ELSE st : st \in stays}
+                   \cup {[m |-> to, from |-> b - 1, to |-> 0]}
        /\ parent' = to
        /\ planned' = IF Flaw = "keep_planned" THEN planned ELSE planned \ {seen}
        \* A kept target gives the session a reservation from its budget; an
@@ -183,10 +210,10 @@ Move(seen, to) ==
                      IF Flaw = "keep_reserve" THEN [reserve EXCEPT ![to] = r]
                      ELSE [reserve EXCEPT ![seen] = 0, ![to] = r]
        /\ mailbox' = IF Flaw = "direct_left"
-                     THEN Enter(Enter(mailbox, seen, <<"left", q>>), to, <<"joined", q>>)
-                     ELSE mailbox
+                     THEN Enter(Enter(carry, seen, <<"left", q>>), to, <<"joined", q>>)
+                     ELSE carry
     /\ moves' = moves + 1
-    /\ UNCHANGED <<cursor, status, handled, dropped, acted, charged, spent>>
+    /\ UNCHANGED <<cursor, status, handled, dropped, acted, charged, spent, strays>>
 
 Next ==
     \/ SessionEvent \/ Spend \/ Route
@@ -209,14 +236,31 @@ OneParent ==
     /\ \A st \in stays : st.to = 0 => st.m = parent
 
 \* Every event about S that the router passed went to exactly one mailbox,
-\* that of the mission whose stay covered it, and none was dropped.
+\* and none was dropped.
 EventsToOneMailbox ==
     /\ dropped = {}
     /\ \A q \in 1..cursor :
          log[q][1] = "s" =>
-            /\ Cardinality({m \in Missions : <<m, q>> \in handled
-                                              \/ <<"s", q>> \in {mailbox[m][i] : i \in 1..Len(mailbox[m])}}) = 1
-            /\ \A m \in Missions : <<m, q>> \in handled => m = Owner(q)
+            Cardinality({m \in Missions : <<m, q>> \in handled
+                                           \/ <<"s", q>> \in {mailbox[m][i] : i \in 1..Len(mailbox[m])}}) = 1
+
+\* A move carries with S every event about it that the old mission has not
+\* acted on: no event about S is handled by a mission that no longer holds S.
+MoveCarriesEntries ==
+    strays = {}
+
+\* Each mailbox holds S's events and its `child.joined` in log order, so the
+\* mission that holds S takes what was carried, then what came after.
+ChildEntriesInLogOrder ==
+    \A m \in Missions :
+        LET pos == [i \in 1..Len(mailbox[m]) |-> mailbox[m][i][2]]
+            ours == {i \in 1..Len(mailbox[m]) : mailbox[m][i][1] \in {"s", "joined"}}
+        IN \A i, j \in ours : i < j => pos[i] < pos[j]
+
+\* Witness, for a configuration that must fail it: no event the router gave
+\* one mission is handled by another, so the carry is never exercised.
+NothingCarried ==
+    \A m \in Missions, q \in 1..cursor : <<m, q>> \in handled => m = Owner(q)
 
 \* An effect on S is carried out only by its parent at that moment.
 ActsOnlyAsParent ==

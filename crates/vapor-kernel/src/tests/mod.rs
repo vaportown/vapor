@@ -11,6 +11,7 @@ mod grants_props;
 mod interleave;
 mod liars;
 mod mailbox;
+mod moves;
 mod scenarios;
 
 use std::collections::BTreeSet;
@@ -227,6 +228,7 @@ fn all_scenarios() -> Vec<Named> {
         .iter()
         .chain(scenarios::ALL.iter())
         .chain(fixes::ALL.iter())
+        .chain(moves::ALL.iter())
         .copied()
         .collect()
 }
