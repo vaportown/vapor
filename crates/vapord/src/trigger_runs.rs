@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use vapor_events::Append;
+use vapor_store::sqlite_ffi::{StoreError, with_fault};
 use vapor_store::triggers::{Claim, FiringRow, RunEnd, StartClaim};
 use vapor_store::{EventFilter, VaporStore};
 use vapor_triggers::{Action, Armed, Definition, may_start};
@@ -52,6 +53,10 @@ pub(crate) const MAX_INTERRUPTIONS: u64 = 3;
 /// failed pass.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// The least time between the end of an admission that met a store error and the
+/// start of the next, or the first retry's wait when that is shorter: at most 20
+/// admissions a second follow failures, whatever asked for them.
+const ADMISSION_FLOOR: Duration = Duration::from_millis(50);
 /// How many times a firing's store work may fail before the firing is settled as
 /// failed with the reason, so its trigger is not held for ever. A settle that
 /// cannot be written either is tried again every [`RETRY_MAX`].
@@ -183,10 +188,29 @@ struct Live {
     stopping: bool,
     /// Firings whose store work failed, waiting before they are tried again.
     troubled: HashMap<String, Trouble>,
+    /// A running task met a transient store error. Its write might have committed.
+    /// Admission reads the stored action marker before counting this attempt.
+    pending_store_errors: HashMap<String, String>,
 }
 
 struct Running {
     stop: watch::Sender<bool>,
+}
+
+/// Admissions that failed in a row with a store error, and when the admission the
+/// last of them asked for is due.
+#[derive(Default)]
+struct Retrying {
+    failures: u32,
+    due: Option<Instant>,
+    /// When the last admission that met a store error ended; `None` after one that
+    /// met none.
+    last_failure: Option<Instant>,
+    /// The daemon's log said the waits reached their ceiling, in this run of failures.
+    reported: bool,
+    /// Retries spawned, so a test can count them.
+    #[cfg(test)]
+    spawned: u32,
 }
 
 struct Trouble {
@@ -194,6 +218,9 @@ struct Trouble {
     until: Instant,
     /// Failed attempts so far, kept across claims until the firing settles.
     attempts: u32,
+    /// Whether the firing waits this trouble out, never given up (a passing store
+    /// error with nothing in flight), rather than failing after [`MAX_ATTEMPTS`].
+    waits: bool,
 }
 
 /// What the daemon keeps about running commands.
@@ -202,7 +229,7 @@ struct Trouble {
 /// at once. `admitting` is held for a whole admission and is taken only on the
 /// blocking pool. `live` is held only to read or change the map, never across
 /// store work or an await, so the async threads that take it never wait on the
-/// store.
+/// store. `retrying` is taken alone, only to read or change it.
 #[derive(Default)]
 pub(crate) struct RunNotes {
     admitting: StdMutex<()>,
@@ -211,6 +238,8 @@ pub(crate) struct RunNotes {
     #[cfg(test)]
     between: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     live: StdMutex<Live>,
+    /// Failed admissions, so one is tried again after a wait.
+    retrying: StdMutex<Retrying>,
     /// Told each time a command's end is recorded.
     ended: Notify,
     /// Tests run commands through this instead of the sandbox.
@@ -219,6 +248,14 @@ pub(crate) struct RunNotes {
     /// Tests set the wait before a troubled firing is tried again.
     #[cfg(test)]
     pub(crate) retry: StdMutex<Option<Duration>>,
+    /// Tests set the floor between admissions after a failure, as one with a long
+    /// retry need not wait the usual floor.
+    #[cfg(test)]
+    floor: StdMutex<Option<Duration>>,
+    /// Tests make this many of the next passes by a point fail with a store error
+    /// of a kind.
+    #[cfg(test)]
+    fail: StdMutex<HashMap<FailAt, (u32, vapor_store::sqlite_ffi::Fault)>>,
     /// Tests run this as a firing's task leaves, once the live map shows it.
     #[cfg(test)]
     left: StdMutex<Option<Box<dyn Fn() + Send>>>,
@@ -252,9 +289,42 @@ impl std::fmt::Debug for RunNotes {
     }
 }
 
+/// Where a test makes an admission fail with a store error.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FailAt {
+    /// As the admission's scan of the store begins.
+    Scan,
+    /// As the admission's work starts on the blocking pool, before it runs.
+    Start,
+    /// In place of a claim's write: nothing is written.
+    Claim,
+    /// Right after a claim's write, as a commit whose result was lost.
+    ClaimWritten,
+    /// Before a session record is written and Rex can launch it.
+    SessionRecord,
+}
+
 impl RunNotes {
+    /// Fails, as the store would, while a test asks for failures at `at`.
+    #[cfg(test)]
+    fn injected(&self, at: FailAt) -> Result<(), String> {
+        let mut fail = self.fail.lock().unwrap_or_else(|e| e.into_inner());
+        match fail.get_mut(&at) {
+            Some((left, fault)) if *left > 0 => {
+                *left -= 1;
+                Err(vapor_store::sqlite_ffi::error_for_tests(*fault))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn retrying(&self) -> std::sync::MutexGuard<'_, Retrying> {
+        self.retrying.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// How many commands this process runs at this moment.
@@ -278,13 +348,57 @@ impl RunNotes {
     /// Notes a failed attempt at a firing's store work: one more attempt, a
     /// doubled wait, and `err` as the reason in [`store_trouble`]'s words. Returns
     /// the wait.
-    fn note_trouble(&self, id: &str, err: &str) -> Duration {
+    fn note_trouble(&self, id: &str, err: &StoreError) -> Duration {
         self.note_trouble_reason(id, store_trouble(err))
     }
 
     fn note_trouble_reason(&self, id: &str, reason: String) -> Duration {
         let first = self.first_retry();
         note_trouble_in(&mut self.live(), first, id, reason)
+    }
+
+    /// Notes a failed attempt at the store work of a firing whose command has not
+    /// started, for a [`transient`] error: it waits as a failed admission does, and
+    /// is never given up on. Returns the wait.
+    fn note_waiting(&self, id: &str, err: &StoreError) -> Duration {
+        self.note_waiting_reason(id, store_trouble(err))
+    }
+
+    fn note_waiting_reason(&self, id: &str, reason: String) -> Duration {
+        let first = self.first_retry();
+        let mut live = self.live();
+        let attempts = attempts_after(&live, id, true);
+        let wait = admission_wait(first, attempts);
+        live.troubled.insert(
+            id.to_owned(),
+            Trouble {
+                reason,
+                until: Instant::now() + wait,
+                attempts,
+                waits: true,
+            },
+        );
+        wait
+    }
+
+    /// Notes a failed attempt at a firing's store work, as [`Self::note_waiting`]
+    /// when the error is [`transient`] and nothing of the firing is in flight, and
+    /// as [`Self::note_trouble`] otherwise.
+    fn note_failed_write(&self, firing: &FiringRow, err: &StoreError) -> Duration {
+        if transient(err) && !in_flight(firing) {
+            self.note_waiting(&firing.id, err)
+        } else {
+            self.note_trouble(&firing.id, err)
+        }
+    }
+
+    /// The least time between an admission that met a store error and the next.
+    fn admission_floor(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(floor) = *self.floor.lock().unwrap_or_else(|e| e.into_inner()) {
+            return floor;
+        }
+        self.first_retry().min(ADMISSION_FLOOR)
     }
 
     fn first_retry(&self) -> Duration {
@@ -296,12 +410,24 @@ impl RunNotes {
     }
 }
 
+/// The count of failed attempts at a firing's store work once one more fails, of
+/// the class `waits` (see [`Trouble::waits`]). The count starts again only when the
+/// class changes, so one disk error after many busy waits is the first that can
+/// fail the firing, not the last of [`MAX_ATTEMPTS`]; kinds that alternate within a
+/// class (a disk error, then a failed constraint) keep counting, and give up.
+fn attempts_after(live: &Live, id: &str, waits: bool) -> u32 {
+    match live.troubled.get(id) {
+        Some(t) if t.waits == waits => t.attempts + 1,
+        _ => 1,
+    }
+}
+
 /// Records that a firing's store work failed once more and returns how long it
 /// waits: `first`, doubled after each failure up to [`RETRY_MAX`]. The last of
 /// [`MAX_ATTEMPTS`] failures waits for nothing, since the next admission settles
 /// the firing; a firing that cannot be settled waits [`RETRY_MAX`] each time.
 fn note_trouble_in(live: &mut Live, first: Duration, id: &str, reason: String) -> Duration {
-    let attempts = live.troubled.get(id).map_or(0, |t| t.attempts) + 1;
+    let attempts = attempts_after(live, id, false);
     let wait = match attempts.cmp(&MAX_ATTEMPTS) {
         std::cmp::Ordering::Greater => RETRY_MAX,
         std::cmp::Ordering::Equal => Duration::ZERO,
@@ -315,9 +441,20 @@ fn note_trouble_in(live: &mut Live, first: Duration, id: &str, reason: String) -
             reason,
             until: Instant::now() + wait,
             attempts,
+            waits: false,
         },
     );
     wait
+}
+
+/// The wait before an admission is tried again once `failures` in a row failed with
+/// a store error: `first`, doubled after each, up to [`RETRY_MAX`], which it keeps
+/// however many more fail. A failed admission never gives up, since the firings it
+/// would start are still waiting in the store, but it never runs more often than this.
+fn admission_wait(first: Duration, failures: u32) -> Duration {
+    first
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(RETRY_MAX)
 }
 
 /// How much of each stream a command's firing keeps.
@@ -384,7 +521,7 @@ fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
 /// trigger's folder as its root, then executes the program. The environment holds
 /// only `PATH` and the firing's own variables, never a token. The command runs in
 /// a process group of its own, which its deadline, or dropping this future, stops.
-// spec[impl plugin.isolation.sandbox]
+// spec[ref plugin.isolation.sandbox+2]
 // spec[impl plugin.isolation.out-of-process]
 async fn run_in_sandbox(job: Job) -> Ran {
     let Some(dir) = job.dir else {
@@ -683,15 +820,29 @@ fn recover(
 /// a task of its own, and returns how many started. Runs on the blocking pool.
 ///
 /// A firing is claimed in the store, marked live, and given its task with nothing
-/// between that can fail, so a live firing always has a task. A store error stops
-/// the scan; the firings started before it run. A trigger's overlap policy counts
+/// between that can fail, so a live firing always has a task. A failed write for one
+/// firing (its claim, or its end when its trigger changed) makes that firing wait and
+/// be tried again; the scan goes on. A [`transient`] error never fails a firing with
+/// nothing in flight; any other is settled after [`MAX_ATTEMPTS`] failures, as for any
+/// firing whose store work fails. Any other store error stops the scan, the
+/// firings started before it run, and another admission is due after a wait
+/// ([`admission_wait`]): nothing else may come to start the firings left waiting.
+/// A trigger's overlap policy counts
 /// every firing of it the store holds as claimed (live ones, and troubled ones
 /// waiting to be tried again); only live ones take one of the [`MAX_RUNS`] slots.
 fn admit(state: &DaemonState) -> usize {
     let notes = &state.triggers().runs;
     let _admitting = notes.admitting.lock().unwrap_or_else(|e| e.into_inner());
+    // After an admission that met a store error, the next waits out a floor, however
+    // it was asked for, so no failure path can loop faster than that.
+    let floor = notes.admission_floor();
+    let since = notes.retrying().last_failure.map(|at| at.elapsed());
+    if let Some(since) = since.filter(|since| *since < floor) {
+        std::thread::sleep(floor - since);
+    }
+    let troubled_here = std::cell::Cell::new(false);
     let at = Instant::now();
-    let (live_ids, troubled, mut free) = {
+    let (live_ids, troubled, has_pending_error, mut free) = {
         let live = notes.live();
         if live.stopping {
             return 0;
@@ -702,7 +853,12 @@ fn admit(state: &DaemonState) -> usize {
             .map(|(id, t)| (id.clone(), (t.reason.clone(), t.until > at, t.attempts)))
             .collect();
         let ids: HashSet<String> = live.firings.keys().cloned().collect();
-        (ids, troubled, MAX_RUNS.saturating_sub(live.firings.len()))
+        (
+            ids,
+            troubled,
+            !live.pending_store_errors.is_empty(),
+            MAX_RUNS.saturating_sub(live.firings.len()),
+        )
     };
     let waiting = |id: &str| troubled.get(id).is_some_and(|(_, wait, _)| *wait);
     let mut started = 0;
@@ -717,19 +873,46 @@ fn admit(state: &DaemonState) -> usize {
     }
     let scanned = (|| -> Result<(), String> {
         let db = state.vapor_store().map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        notes.injected(FailAt::Scan)?;
         let (_, triggers) = armed(state, &db)?;
         let mut live_sessions = 0;
         let starts = |id: &str| triggers.iter().any(|t| t.id == id && t.definition.starts());
+        let wait_after_task_error = |firing: &FiringRow| {
+            if !has_pending_error {
+                return false;
+            }
+            let reason = notes.live().pending_store_errors.remove(&firing.id);
+            if let Some(reason) = reason {
+                let wait = if in_flight(firing) {
+                    notes.note_trouble_reason(&firing.id, reason)
+                } else {
+                    notes.note_waiting_reason(&firing.id, reason)
+                };
+                state.start_runs_after(wait);
+                true
+            } else {
+                false
+            }
+        };
         // Each left firing is settled on its own: one that cannot be is tried
         // again after a wait, and the others go on.
         for firing in db.running_firings()? {
             open.insert(firing.id.clone());
-            let claimed = if live_ids.contains(&firing.id) || waiting(&firing.id) {
+            let claimed = if live_ids.contains(&firing.id)
+                || wait_after_task_error(&firing)
+                || waiting(&firing.id)
+            {
                 true
             } else {
                 let trouble = troubled.get(&firing.id);
-                let settled = match trouble {
-                    Some((reason, _, attempts)) if *attempts >= MAX_ATTEMPTS => {
+                let settled = with_fault(|| match trouble {
+                    // A firing with nothing in flight and only transient trouble is
+                    // put back to wait instead.
+                    Some((reason, _, attempts))
+                        if *attempts >= MAX_ATTEMPTS
+                            && (in_flight(&firing) || !transient_reason(reason)) =>
+                    {
                         give_up(state, &db, &triggers, &firing, reason)
                     }
                     _ => recover(
@@ -739,7 +922,7 @@ fn admit(state: &DaemonState) -> usize {
                         &firing,
                         trouble.map(|(reason, ..)| reason.as_str()),
                     ),
-                };
+                });
                 match settled {
                     Ok(true) => {
                         notes.live().troubled.remove(&firing.id);
@@ -748,7 +931,8 @@ fn admit(state: &DaemonState) -> usize {
                     Ok(false) => false,
                     Err(err) => {
                         eprintln!("vapord: could not settle firing {}: {err}", firing.id);
-                        let wait = notes.note_trouble(&firing.id, &err);
+                        troubled_here.set(true);
+                        let wait = notes.note_failed_write(&firing, &err);
                         state.start_runs_after(wait);
                         true
                     }
@@ -790,7 +974,31 @@ fn admit(state: &DaemonState) -> usize {
                 continue;
             }
             // A live firing is its task's own, whatever the store says of it.
-            if firing.state != "starting" || live_ids.contains(&firing.id) || waiting(&firing.id) {
+            if firing.state != "starting"
+                || live_ids.contains(&firing.id)
+                || wait_after_task_error(&firing)
+                || waiting(&firing.id)
+            {
+                continue;
+            }
+            // A firing that could not be claimed MAX_ATTEMPTS times for an error
+            // that may not pass is settled as failed, so its trigger is not held for
+            // ever. For a transient error it waits and is tried again, however long.
+            if let Some((reason, _, attempts)) = troubled.get(&firing.id)
+                && *attempts >= MAX_ATTEMPTS
+                && !transient_reason(reason)
+            {
+                match with_fault(|| give_up(state, &db, &triggers, &firing, reason)) {
+                    Ok(_) => {
+                        notes.live().troubled.remove(&firing.id);
+                    }
+                    Err(err) => {
+                        eprintln!("vapord: could not settle firing {}: {err}", firing.id);
+                        troubled_here.set(true);
+                        let wait = notes.note_failed_write(&firing, &err);
+                        state.start_runs_after(wait);
+                    }
+                }
                 continue;
             }
             let Some(trigger) = triggers
@@ -810,15 +1018,36 @@ fn admit(state: &DaemonState) -> usize {
             }
             // Claimed in the store as it is admitted, so no event folds into a
             // firing whose command has read its count.
-            match db.claim_firing(&firing.id, now())? {
-                Claim::Claimed => {}
-                Claim::Changed => {
-                    if let Err(err) = finish(state, &db, &firing) {
+            let claim = with_fault(|| {
+                #[cfg(test)]
+                notes.injected(FailAt::Claim)?;
+                let claim = db.claim_firing(&firing.id, now())?;
+                #[cfg(test)]
+                notes.injected(FailAt::ClaimWritten)?;
+                Ok(claim)
+            });
+            // A write that failed may have landed: a firing claimed in the store and
+            // not live counts as claimed while it waits, and is put back to wait for
+            // its turn once the wait is over, so it never runs twice.
+            match claim {
+                Ok(Claim::Claimed) => {}
+                Ok(Claim::Changed) => {
+                    if let Err(err) = with_fault(|| finish(state, &db, &firing)) {
                         eprintln!("vapord: could not finish firing {}: {err}", firing.id);
+                        troubled_here.set(true);
+                        let wait = notes.note_failed_write(&firing, &err);
+                        state.start_runs_after(wait);
                     }
                     continue;
                 }
-                Claim::Taken => continue,
+                Ok(Claim::Taken) => continue,
+                Err(err) => {
+                    eprintln!("vapord: could not claim firing {}: {err}", firing.id);
+                    troubled_here.set(true);
+                    let wait = notes.note_failed_write(&firing, &err);
+                    state.start_runs_after(wait);
+                    continue;
+                }
             }
             *count += 1;
             free -= 1;
@@ -839,13 +1068,27 @@ fn admit(state: &DaemonState) -> usize {
         // A troubled firing that finished, or whose trigger went, is not tried again.
         let mut live = notes.live();
         let Live {
-            firings, troubled, ..
+            firings,
+            troubled,
+            pending_store_errors,
+            ..
         } = &mut *live;
         troubled.retain(|id, _| open.contains(id) || firings.contains_key(id));
+        pending_store_errors.retain(|id, _| open.contains(id) || firings.contains_key(id));
         Ok(())
     })();
-    if let Err(err) = scanned {
-        eprintln!("vapord: could not start trigger commands: {err}");
+    let failed = scanned.is_err() || troubled_here.get();
+    notes.retrying().last_failure = failed.then(Instant::now);
+    match scanned {
+        Ok(()) => {
+            let mut retrying = notes.retrying();
+            retrying.failures = 0;
+            retrying.reported = false;
+        }
+        Err(err) => {
+            eprintln!("vapord: could not start trigger commands: {err}");
+            state.admit_again_after_failure();
+        }
     }
     started
 }
@@ -853,20 +1096,66 @@ fn admit(state: &DaemonState) -> usize {
 /// A short, fixed account of a store error for a firing's reason, which any local
 /// program can read: the kind of failure, never the error's own text, which can
 /// name a file. The full text goes to the daemon's log.
-fn store_trouble(err: &str) -> String {
-    let lower = err.to_ascii_lowercase();
-    let kind = if lower.contains("locked") || lower.contains("busy") {
-        "the database was busy"
-    } else if lower.contains("full") {
-        "the disk was full"
-    } else if lower.contains("disk") || lower.contains("i/o") {
-        "a disk error"
-    } else if lower.contains("constraint") {
-        "a constraint failed"
-    } else {
-        "a database error"
-    };
-    format!("the daemon could not record the firing ({kind})")
+fn store_trouble(err: &StoreError) -> String {
+    format!(
+        "the daemon could not record the firing ({})",
+        store_kind(err)
+    )
+}
+
+/// The store was busy: another connection held the database, and it lets go.
+const STORE_BUSY: &str = "the database was busy";
+/// The disk was full: the store works again once there is room.
+const STORE_FULL: &str = "the disk was full";
+/// The database could not be written for the moment.
+const STORE_READ_ONLY: &str = "the database could not be written";
+/// A file could not be opened, as when the process runs out of descriptors.
+const STORE_CANNOT_OPEN: &str = "the database could not be opened";
+/// The kinds of store failure a firing with nothing in flight waits out, however
+/// long: each passes without the firing, or anything in the daemon, being wrong.
+const WAITED_OUT: [&str; 4] = [STORE_BUSY, STORE_FULL, STORE_READ_ONLY, STORE_CANNOT_OPEN];
+
+/// Whether a store error is one a firing with nothing in flight waits out (see
+/// [`WAITED_OUT`]), by SQLite's result code: busy, locked, full, read-only or
+/// cannot-open. A firing whose command has not started is never failed for these,
+/// since retrying it is always safe and a late firing is better than a lost one.
+/// Other errors (a disk error, a damaged file, a failed constraint, any other) may
+/// not pass, and can fail a firing after [`MAX_ATTEMPTS`].
+fn transient(err: &StoreError) -> bool {
+    WAITED_OUT.contains(&store_kind(err))
+}
+
+/// Whether a firing's trouble, in [`store_trouble`]'s words, is [`transient`].
+fn transient_reason(reason: &str) -> bool {
+    WAITED_OUT
+        .iter()
+        .any(|kind| reason.ends_with(&format!("({kind})")))
+}
+
+/// Whether a firing's last action is in flight: a command running, or a session
+/// starting. Only then can a store error leave its outcome unknown.
+fn in_flight(firing: &FiringRow) -> bool {
+    match &firing.result {
+        Some(Value::Array(list)) => list
+            .last()
+            .is_some_and(|r| r["run"] == "running" || r["start"] == "starting"),
+        _ => false,
+    }
+}
+
+/// The kind of a store error, in words any local program may read, by the result
+/// code SQLite gave for it; the message is never read.
+fn store_kind(err: &StoreError) -> &'static str {
+    use vapor_store::sqlite_ffi::Fault;
+    match err.fault {
+        Some(Fault::Busy | Fault::Locked) => STORE_BUSY,
+        Some(Fault::Full) => STORE_FULL,
+        Some(Fault::ReadOnly) => STORE_READ_ONLY,
+        Some(Fault::CannotOpen) => STORE_CANNOT_OPEN,
+        Some(Fault::Io | Fault::Corrupt) => "a disk error",
+        Some(Fault::Constraint) => "a constraint failed",
+        Some(Fault::Other) | None => "a database error",
+    }
 }
 
 /// What a start's session record says, as far as the daemon can tell.
@@ -1031,8 +1320,8 @@ fn give_up(
 /// Runs `work` on the blocking pool.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::blocking::run(work)
+) -> Result<T, StoreError> {
+    crate::blocking::run(move || with_fault(work))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1079,6 +1368,10 @@ impl Drop for Leaving {
             let mut live = notes.live();
             live.firings.remove(&self.id);
             let wait = match trouble {
+                Some(reason) if transient_reason(&reason) => {
+                    live.pending_store_errors.insert(self.id.clone(), reason);
+                    None
+                }
                 Some(reason) => Some(note_trouble_in(&mut live, first, &self.id, reason)),
                 None => {
                     // It ended cleanly: settled, finished, or put back to wait by shutdown.
@@ -1106,12 +1399,70 @@ impl DaemonState {
     /// firing's task when it ends.
     pub(crate) async fn start_runs(&self) -> usize {
         let state = self.clone();
-        blocking(move || Ok(admit(&state)))
-            .await
-            .unwrap_or_else(|err| {
-                eprintln!("vapord: could not start trigger commands: {err}");
-                0
-            })
+        blocking(move || {
+            #[cfg(test)]
+            state.triggers().runs.injected(FailAt::Start)?;
+            Ok(admit(&state))
+        })
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("vapord: could not start trigger commands: {err}");
+            self.triggers().runs.retrying().last_failure = Some(Instant::now());
+            self.admit_again_after_failure();
+            0
+        })
+    }
+
+    /// Runs another admission after an admission failed, after [`admission_wait`],
+    /// so a firing waiting for it is not left waiting until something else asks for
+    /// one. A failure asks for no retry while one is due sooner, so a store that keeps
+    /// failing is tried at most once per wait. One due later than a new request (after
+    /// a success reset the waits) is not cancelled; it runs as well, which is harmless,
+    /// since admissions take turns and every claim is conditional.
+    ///
+    /// When the wait first reaches [`RETRY_MAX`] in a run of failures, the daemon's
+    /// log says so once, as an error line, which `vapor doctor` lists among its recent
+    /// issues.
+    fn admit_again_after_failure(&self) {
+        let notes = &self.triggers().runs;
+        if notes.live().stopping || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let first = notes.first_retry();
+        let at = {
+            let mut retrying = notes.retrying();
+            retrying.failures = retrying.failures.saturating_add(1);
+            let wait = admission_wait(first, retrying.failures);
+            if wait >= RETRY_MAX && !retrying.reported {
+                retrying.reported = true;
+                eprintln!(
+                    "vapord: error: trigger admission failed {} times in a row with a store error; waiting firings are tried again every {} s",
+                    retrying.failures,
+                    RETRY_MAX.as_secs()
+                );
+            }
+            let at = Instant::now() + wait;
+            if retrying.due.is_some_and(|due| due <= at) {
+                return;
+            }
+            retrying.due = Some(at);
+            #[cfg(test)]
+            {
+                retrying.spawned += 1;
+            }
+            at
+        };
+        let state = self.clone();
+        crate::spawn_background(async move {
+            tokio::time::sleep_until(at.into()).await;
+            {
+                let mut retrying = state.triggers().runs.retrying();
+                if retrying.due == Some(at) {
+                    retrying.due = None;
+                }
+            }
+            state.start_runs().await;
+        });
     }
 
     /// Runs an admission at `due`, in seconds, unless one is already due by then,
@@ -1224,7 +1575,7 @@ impl DaemonState {
         db: &VaporStore,
         id: &str,
         result: Option<Vec<Value>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreError> {
         let (db, id) = (db.clone(), id.to_owned());
         blocking(move || {
             db.requeue_firing(&id, result.map(Value::Array).as_ref(), now())
@@ -1237,8 +1588,8 @@ impl DaemonState {
     /// recording each command's start and end. A failure, a timeout, a change to the
     /// trigger, or shutdown stops the chain.
     // spec[impl trigger.action.chain-stops]
-    async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-        let db = self.vapor_store().map_err(|e| e.to_string())?;
+    async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), StoreError> {
+        let db = with_fault(|| self.vapor_store().map_err(|e| e.to_string()))?;
         let host = self.host_id().0.clone();
         let loaded = {
             let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
@@ -1283,9 +1634,9 @@ impl DaemonState {
                     continue;
                 }
                 Action::Deliver { surfaces } => {
-                    results.push(crate::notifications_v2::deliver(
-                        self, &db, &firing, surfaces,
-                    )?);
+                    results.push(with_fault(|| {
+                        crate::notifications_v2::deliver(self, &db, &firing, surfaces)
+                    })?);
                     continue;
                 }
                 Action::Start {
@@ -1491,7 +1842,7 @@ impl DaemonState {
         resumed: Option<String>,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         if let Some(session) = resumed {
             return self.settle_start(at, session, effects, results).await;
         }
@@ -1525,18 +1876,26 @@ impl DaemonState {
         };
         let session = session_key(&self.host_id().0, recorded, &at.firing.id);
         results.push(json!({ "start": "starting", "session": session }));
-        let claim: Arc<StdMutex<Option<StartClaim>>> = Arc::default();
+        let claim = Arc::new(StdMutex::new(None));
         let record: crate::state::RecordKeyed = {
             let (state, db, claim) = (self.clone(), at.db.clone(), Arc::clone(&claim));
             let (firing, written) = (at.firing.id.clone(), Value::Array(results.clone()));
             let effects = effects.clone();
             Arc::new(move |task: &vapor_proto::TaskRecord| {
-                let found = db.begin_start(&firing, &effects, &written, task, now())?;
-                *claim.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-                if let StartClaim::Recorded(Some(seq)) = found {
-                    state.event_log().note_head(seq);
+                let found = with_fault(|| {
+                    #[cfg(test)]
+                    state.triggers().runs.injected(FailAt::SessionRecord)?;
+                    db.begin_start(&firing, &effects, &written, task, now())
+                });
+                if let Ok(StartClaim::Recorded(Some(seq))) = &found {
+                    state.event_log().note_head(*seq);
                 }
-                Ok(matches!(found, StartClaim::Recorded(_)))
+                let recorded = found
+                    .as_ref()
+                    .map(|claim| matches!(claim, StartClaim::Recorded(_)))
+                    .map_err(|error| error.message.clone());
+                *claim.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                recorded
             })
         };
         // The record names the firing and the event its session's own events name
@@ -1571,7 +1930,13 @@ impl DaemonState {
             host_id: None,
         };
         let dispatched = self.dispatch_keyed(request, None, Some(&keyed)).await;
-        let found = *claim.lock().unwrap_or_else(|e| e.into_inner());
+        // Rex was never called if writing the keyed record returned an error.
+        // Admission checks what committed before deciding whether to retry.
+        let found = claim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .transpose()?;
         let index = at.index;
         match (dispatched, found) {
             (Ok(_), _) => {
@@ -1635,7 +2000,7 @@ impl DaemonState {
         session: String,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         let seen = {
             let (state, session, firing) = (self.clone(), session.clone(), at.firing.id.clone());
@@ -1661,7 +2026,7 @@ impl DaemonState {
         at: Start<'_>,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         results.push(json!({ "start": "failed" }));
         let outcome = json!({ "outcome": "failed" });
@@ -1678,7 +2043,7 @@ impl DaemonState {
         session: &str,
         reason: String,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         results.push(json!({ "start": "unknown", "session": session }));
         effects.push(action_event(
@@ -1712,7 +2077,7 @@ impl DaemonState {
         failed: Option<String>,
         outcome: Value,
         results: &[Value],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         effects.push(action_event(
             &self.host_id().0,
             at.firing,
@@ -1774,6 +2139,7 @@ mod tests {
     use axum::body::Bytes;
     use tokio::sync::{mpsc, oneshot};
     use vapor_core::RoutingPolicy;
+    use vapor_store::sqlite_ffi::Fault as StoreFault;
 
     type Started = mpsc::UnboundedReceiver<(Job, oneshot::Sender<Ran>)>;
 
@@ -1841,7 +2207,7 @@ mod tests {
     // log serves it, and the firing's id, and nothing that is a token. Each action
     // runs in order: the emit before the command is recorded when it starts, and
     // the one after only once it ends. The output stays on the firing.
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     // spec[verify trigger.action.chain]
     #[tokio::test]
     async fn a_command_gets_its_event_and_its_end_is_recorded_on_the_firing() {
@@ -1984,6 +2350,529 @@ mod tests {
             states(&state, "r"),
             vec![("done".into(), 1), ("done".into(), 2)]
         );
+    }
+
+    /// The next command started, or `None` when none starts within a few seconds.
+    async fn next_start(started: &mut Started) -> Option<(Job, oneshot::Sender<Ran>)> {
+        tokio::time::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The count of events a started command's firing holds.
+    fn count_of(job: &Job) -> String {
+        let env: HashMap<_, _> = job.env.iter().cloned().collect();
+        env["VAPOR_FIRING_COUNT"].clone()
+    }
+
+    /// Makes the next `times` passes by `at` fail with a store error.
+    fn fail(state: &DaemonState, at: FailAt, times: u32) {
+        fail_with(state, at, times, StoreFault::Io);
+    }
+
+    /// Makes the next `times` passes by `at` fail with a store error of `fault`.
+    fn fail_with(state: &DaemonState, at: FailAt, times: u32, fault: StoreFault) {
+        let mut fail = state.triggers().runs.fail.lock().unwrap();
+        fail.insert(at, (times, fault));
+    }
+
+    /// Waits until the failures asked for at `at` have all happened.
+    async fn failed(state: &DaemonState, at: FailAt) {
+        for _ in 0..5000 {
+            if state.triggers().runs.fail.lock().unwrap()[&at].0 == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("the failures at {at:?} never happened");
+    }
+
+    /// A trigger in a file-backed store whose first firing's command runs while a
+    /// second firing waits for it; troubled firings wait `retry`.
+    async fn one_running_one_waiting(
+        label: &str,
+        retry: Duration,
+    ) -> (DaemonState, Started, oneshot::Sender<Ran>, PathBuf) {
+        let dir = temp_dir(label);
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        *state.triggers().runs.retry.lock().unwrap() = Some(retry);
+        *state.triggers().runs.floor.lock().unwrap() = Some(retry.min(Duration::from_millis(1)));
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (_, first) = next_start(&mut started)
+            .await
+            .expect("the first firing never ran");
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        assert_eq!(
+            states(&state, "r"),
+            vec![("running".into(), 1), ("starting".into(), 1)]
+        );
+        (state, started, first, dir)
+    }
+
+    // A store error in the admission that follows a command's end, as its scan
+    // begins or as its work starts on the blocking pool, is tried again after a
+    // wait: the waiting firing runs, once, with no evaluator pass to rescue it.
+    #[tokio::test]
+    async fn a_failed_admission_is_tried_again_and_the_waiting_firing_runs_once() {
+        for at in [FailAt::Scan, FailAt::Start] {
+            let (state, mut started, first, dir) =
+                one_running_one_waiting(&format!("admit-{at:?}"), Duration::from_millis(5)).await;
+            fail(&state, at, 1);
+            first.send(exited(0, "")).unwrap();
+            let (job, second) = next_start(&mut started)
+                .await
+                .unwrap_or_else(|| panic!("{at:?}: the waiting firing never ran"));
+            assert_eq!(count_of(&job), "1", "{at:?}");
+            second.send(exited(0, "")).unwrap();
+            state.runs_settled(0).await;
+            state.start_runs().await;
+            assert!(started.try_recv().is_err(), "{at:?}: nothing ran twice");
+            assert_eq!(
+                states(&state, "r"),
+                vec![("done".into(), 1), ("done".into(), 1)],
+                "{at:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // An admission that fails again and again, past MAX_ATTEMPTS, keeps trying,
+    // each time after a longer wait, and runs the waiting firing once the store
+    // answers.
+    #[tokio::test]
+    async fn an_admission_that_keeps_failing_keeps_trying_and_runs_the_firing_once() {
+        let (state, mut started, first, dir) =
+            one_running_one_waiting("admit-repeated", Duration::from_micros(100)).await;
+        fail(&state, FailAt::Scan, MAX_ATTEMPTS + 2);
+        first.send(exited(0, "")).unwrap();
+        let (_, second) = next_start(&mut started)
+            .await
+            .expect("the waiting firing never ran");
+        assert_eq!(
+            state.triggers().runs.fail.lock().unwrap()[&FailAt::Scan].0,
+            0
+        );
+        second.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        state.start_runs().await;
+        assert!(started.try_recv().is_err(), "nothing ran twice");
+        assert_eq!(
+            states(&state, "r"),
+            vec![("done".into(), 1), ("done".into(), 1)]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A claim whose write landed but whose result was lost: the firing counts as
+    // claimed while it waits, so an admission then starts nothing, and once the
+    // wait is over it is put back and run once.
+    #[tokio::test]
+    async fn a_claim_written_but_reported_failed_runs_its_firing_once() {
+        let (state, mut started, first, dir) =
+            one_running_one_waiting("claim-written", Duration::from_secs(30)).await;
+        fail(&state, FailAt::ClaimWritten, 1);
+        first.send(exited(0, "")).unwrap();
+        failed(&state, FailAt::ClaimWritten).await;
+        state.runs_settled(0).await;
+        // The claim's write landed: the store holds the firing as claimed.
+        assert_eq!(firings_of(&state, "r")[0].state, "running");
+        state.start_runs().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            state.triggers().runs.running(),
+            0,
+            "held as claimed while it waits"
+        );
+        assert!(
+            started.try_recv().is_err(),
+            "held as claimed while it waits"
+        );
+        for trouble in state.triggers().runs.live().troubled.values_mut() {
+            trouble.until = Instant::now();
+        }
+        state.start_runs().await;
+        let (job, second) = next_start(&mut started)
+            .await
+            .expect("the waiting firing never ran");
+        assert_eq!(count_of(&job), "1");
+        state.start_runs().await;
+        tokio::task::yield_now().await;
+        assert!(started.try_recv().is_err(), "it started once");
+        second.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        state.start_runs().await;
+        assert!(started.try_recv().is_err(), "nothing ran twice");
+        assert_eq!(
+            states(&state, "r"),
+            vec![("done".into(), 1), ("done".into(), 1)]
+        );
+        assert!(state.triggers().runs.live().troubled.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A firing recorded while a failed admission waits to be tried again folds into
+    // the waiting one, which the next pass starts; the retry, when it comes, starts
+    // nothing more. The retry's wait is long, and the admission it runs is run here.
+    #[tokio::test]
+    async fn a_firing_recorded_during_the_wait_runs_once_with_the_waiting_one() {
+        let (state, mut started, first, dir) =
+            one_running_one_waiting("admit-during-wait", Duration::from_secs(30)).await;
+        fail(&state, FailAt::Scan, 1);
+        first.send(exited(0, "")).unwrap();
+        failed(&state, FailAt::Scan).await;
+        state.runs_settled(0).await;
+        // The failure is counted as it happens; the retry is asked for just after.
+        for _ in 0..5000 {
+            if state.triggers().runs.retrying().due.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            state.triggers().runs.retrying().due.is_some(),
+            "a retry waits"
+        );
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (job, second) = next_start(&mut started)
+            .await
+            .expect("the waiting firing never ran");
+        assert_eq!(count_of(&job), "2");
+        // What the retry runs when it comes due: it finds the firing live.
+        state.start_runs().await;
+        tokio::task::yield_now().await;
+        assert!(started.try_recv().is_err(), "the retry started nothing");
+        second.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        state.start_runs().await;
+        assert!(started.try_recv().is_err(), "nothing ran twice");
+        assert_eq!(
+            states(&state, "r"),
+            vec![("done".into(), 1), ("done".into(), 2)]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The daemon stops after an admission failed and before its retry: the next
+    // process finds the waiting firing in the store and runs it once, and the
+    // stopped one's retry starts nothing. The retry's wait is long, and the
+    // admission it runs is run here.
+    #[tokio::test]
+    async fn a_daemon_started_again_before_the_retry_runs_the_waiting_firing_once() {
+        let (first_state, mut first_started, first, dir) =
+            one_running_one_waiting("admit-restart", Duration::from_secs(30)).await;
+        fail(&first_state, FailAt::Scan, 1);
+        first.send(exited(0, "")).unwrap();
+        failed(&first_state, FailAt::Scan).await;
+        first_state.runs_settled(0).await;
+        first_state.stop_trigger_runs().await;
+        let second = first_state.restarted();
+        let mut second_started = held(&second);
+        second.run_triggers().await.unwrap();
+        let (job, end) = next_start(&mut second_started)
+            .await
+            .expect("the next process never ran the waiting firing");
+        assert_eq!(count_of(&job), "1");
+        end.send(exited(0, "")).unwrap();
+        second.runs_settled(0).await;
+        // What the stopped process's retry runs when it comes due starts nothing.
+        assert_eq!(first_state.start_runs().await, 0);
+        second.start_runs().await;
+        assert!(
+            first_started.try_recv().is_err(),
+            "the stopped process ran nothing"
+        );
+        assert!(second_started.try_recv().is_err(), "nothing ran twice");
+        assert_eq!(
+            states(&second, "r"),
+            vec![("done".into(), 1), ("done".into(), 1)]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The waits between failed admissions double from the first and stop growing at
+    // RETRY_MAX, however many fail.
+    #[test]
+    fn failed_admissions_wait_longer_each_time_up_to_a_cap() {
+        let first = Duration::from_secs(1);
+        let waits: Vec<u64> = (1..=9)
+            .map(|n| admission_wait(first, n).as_secs())
+            .collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(admission_wait(first, u32::MAX), RETRY_MAX);
+    }
+
+    fn test_store_error(fault: StoreFault) -> StoreError {
+        with_fault(|| Err::<(), _>(vapor_store::sqlite_ffi::error_for_tests(fault))).unwrap_err()
+    }
+
+    // Store errors are told apart by SQLite's code: busy, locked, a full disk,
+    // read-only and cannot-open are waited out by a firing with nothing in flight;
+    // a disk error, a damaged file, a constraint (whatever its message says) and any
+    // other are not, and can fail it.
+    #[test]
+    fn passing_store_errors_are_told_from_others_by_their_code() {
+        use StoreFault::*;
+        for (fault, waits) in [
+            (Busy, true),
+            (Locked, true),
+            (Full, true),
+            (ReadOnly, true),
+            (CannotOpen, true),
+            (Io, false),
+            (Corrupt, false),
+            (Constraint, false),
+            (Other, false),
+        ] {
+            let err = test_store_error(fault);
+            assert_eq!(transient(&err), waits, "{fault:?}");
+            assert_eq!(transient_reason(&store_trouble(&err)), waits, "{fault:?}");
+        }
+        assert!(!transient(
+            &String::from("database is locked, in a message SQLite never gave").into()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fault_raised_by_a_blocking_job_stays_with_its_firing() {
+        use vapor_store::sqlite_ffi::error_for_tests;
+        let error = blocking(|| Err::<(), _>(error_for_tests(StoreFault::Busy)))
+            .await
+            .unwrap_err();
+        for _ in 0..64 {
+            error_for_tests(StoreFault::Io);
+        }
+        assert!(
+            transient(&error),
+            "a busy store must leave the firing waiting"
+        );
+    }
+
+    // A claim that keeps finding the store busy (by SQLite's code), past
+    // MAX_ATTEMPTS, leaves its firing waiting, never failed, since retrying a firing
+    // whose command has not started is always safe; it runs once when the store
+    // answers. The other passing kinds take the same path (see the test above).
+    #[tokio::test]
+    async fn a_claim_that_keeps_meeting_a_passing_store_error_waits_then_runs_once() {
+        for fault in [StoreFault::Busy] {
+            let (state, mut started, first, dir) = one_running_one_waiting(
+                &format!("claim-waits-{fault:?}"),
+                Duration::from_micros(10),
+            )
+            .await;
+            fail_with(&state, FailAt::Claim, MAX_ATTEMPTS + 2, fault);
+            first.send(exited(0, "")).unwrap();
+            let (job, second) = next_start(&mut started)
+                .await
+                .unwrap_or_else(|| panic!("{fault:?}: the waiting firing never ran"));
+            assert_eq!(count_of(&job), "1", "{fault:?}");
+            // It ran after every failure asked for, past MAX_ATTEMPTS.
+            let attempts = state
+                .triggers()
+                .runs
+                .live()
+                .troubled
+                .values()
+                .next()
+                .map(|t| t.attempts);
+            assert_eq!(attempts, Some(MAX_ATTEMPTS + 2), "{fault:?}");
+            second.send(exited(0, "")).unwrap();
+            state.runs_settled(0).await;
+            state.start_runs().await;
+            assert!(started.try_recv().is_err(), "{fault:?}: nothing ran twice");
+            assert_eq!(
+                states(&state, "r"),
+                vec![("done".into(), 1), ("done".into(), 1)],
+                "{fault:?}"
+            );
+            assert!(state.triggers().runs.live().troubled.is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // A firing whose command was in flight when its end could not be recorded is
+    // given up after MAX_ATTEMPTS even for a store error that passes: whether the
+    // command finished is not known, so it is unknown, never run again.
+    #[tokio::test]
+    async fn an_in_flight_firing_with_passing_trouble_is_still_given_up() {
+        let dir = temp_dir("in-flight-busy");
+        let state = file_state(&dir);
+        let mut started = held(&state);
+        create_with(&state, runner_spec("r", json!({})));
+        state.run_triggers().await.unwrap();
+        sql(
+            &state,
+            "CREATE TRIGGER no_end BEFORE UPDATE OF result ON trigger_firings \
+             WHEN OLD.result LIKE '%\"running\"%' \
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        );
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        let (_, end) = next_start(&mut started).await.expect("never ran");
+        end.send(exited(0, "")).unwrap();
+        state.runs_settled(0).await;
+        assert_eq!(firings_of(&state, "r")[0].state, "running");
+        let busy = "the daemon could not record the firing (the database was busy)";
+        for trouble in state.triggers().runs.live().troubled.values_mut() {
+            trouble.reason = busy.to_owned();
+            trouble.attempts = MAX_ATTEMPTS;
+            trouble.until = Instant::now();
+        }
+        sql(&state, "DROP TRIGGER no_end");
+        state.start_runs().await;
+        let firing = &firings_of(&state, "r")[0];
+        assert_eq!(firing.state, "unknown");
+        assert_eq!(
+            firing.reason.as_deref(),
+            Some(&*format!(
+                "{busy} 5 times, so whether the command finished is not known; it is not run again"
+            ))
+        );
+        assert!(started.try_recv().is_err(), "never run again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The count of a firing's failed attempts starts again only when its trouble
+    // changes class: one disk error after many busy waits is the first that can
+    // fail the firing, not the last of MAX_ATTEMPTS.
+    #[test]
+    fn a_change_in_the_class_of_trouble_starts_the_count_again() {
+        use vapor_store::sqlite_ffi::Fault;
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let notes = &state.triggers().runs;
+        for _ in 0..10 {
+            notes.note_waiting("f", &test_store_error(Fault::Busy));
+        }
+        assert_eq!(notes.live().troubled["f"].attempts, 10);
+        notes.note_trouble("f", &test_store_error(Fault::Io));
+        assert_eq!(
+            notes.live().troubled["f"].attempts,
+            1,
+            "the first disk error"
+        );
+        notes.note_trouble("f", &test_store_error(Fault::Io));
+        assert_eq!(notes.live().troubled["f"].attempts, 2);
+    }
+
+    // Kinds of trouble that alternate within a class keep counting: a disk error
+    // and a failed constraint in turn give up after MAX_ATTEMPTS, with the waits
+    // doubling, and so do busy and disk errors for a firing in flight, whose every
+    // failure goes to the count that gives up.
+    #[test]
+    fn alternating_kinds_of_trouble_in_one_class_still_give_up() {
+        use vapor_store::sqlite_ffi::Fault;
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let notes = &state.triggers().runs;
+        *notes.retry.lock().unwrap() = Some(Duration::from_millis(1));
+        for (id, kinds) in [
+            ("unstarted", [Fault::Io, Fault::Constraint]),
+            ("in flight", [Fault::Busy, Fault::Io]),
+        ] {
+            let waits: Vec<Duration> = (0..MAX_ATTEMPTS as usize)
+                .map(|i| notes.note_trouble(id, &test_store_error(kinds[i % 2])))
+                .collect();
+            let ms = Duration::from_millis;
+            assert_eq!(waits, [ms(1), ms(2), ms(4), ms(8), ms(0)], "{id}");
+            assert_eq!(notes.live().troubled[id].attempts, MAX_ATTEMPTS, "{id}");
+        }
+    }
+
+    // Admissions after one that met a store error are at least the floor apart,
+    // however they are asked for: a path that asks again at once cannot loop
+    // faster than that.
+    #[tokio::test]
+    async fn admissions_after_a_failure_wait_out_the_floor() {
+        let (state, _started) = with_trigger(runner_spec("r", json!({}))).await;
+        let floor = Duration::from_millis(5);
+        *state.triggers().runs.retry.lock().unwrap() = Some(floor);
+        fail(&state, FailAt::Scan, 4);
+        let start = Instant::now();
+        for _ in 0..5 {
+            state.start_runs().await;
+        }
+        // Four admissions followed a failure, so each waited the floor first.
+        assert!(start.elapsed() >= floor * 4, "{:?}", start.elapsed());
+        // After one that met no failure, the next waits for nothing.
+        let start = Instant::now();
+        state.start_runs().await;
+        assert!(start.elapsed() < floor, "{:?}", start.elapsed());
+    }
+
+    // The waits between failed admissions start again from the first after one
+    // succeeds, and a failure while a sooner retry is due asks for no other; the
+    // daemon's log says once when the waits reach their ceiling.
+    #[tokio::test]
+    async fn failed_admissions_ask_for_one_retry_and_start_over_after_a_success() {
+        let (state, _started) = with_trigger(runner_spec("r", json!({}))).await;
+        *state.triggers().runs.retry.lock().unwrap() = Some(Duration::from_secs(30));
+        *state.triggers().runs.floor.lock().unwrap() = Some(Duration::from_millis(1));
+        let read = |state: &DaemonState| {
+            let r = state.triggers().runs.retrying();
+            (r.failures, r.due, r.reported, r.spawned)
+        };
+        fail(&state, FailAt::Scan, 1);
+        state.start_runs().await;
+        let (failures, due, reported, spawned) = read(&state);
+        assert_eq!((failures, reported, spawned), (1, false, 1));
+        let due = due.expect("a retry is due");
+        fail(&state, FailAt::Start, 1);
+        state.start_runs().await;
+        // The second waits 60 s, the ceiling, past the retry already due: no other.
+        assert_eq!(read(&state), (2, Some(due), true, 1));
+        state.start_runs().await;
+        let (failures, _, reported, _) = read(&state);
+        assert_eq!(
+            (failures, reported),
+            (0, false),
+            "a success starts the waits over"
+        );
+        fail(&state, FailAt::Scan, 1);
+        state.start_runs().await;
+        assert_eq!(read(&state).0, 1, "the first wait again");
+    }
+
+    // A claim the store refuses each time is tried again after longer waits, and
+    // after MAX_ATTEMPTS the firing ends failed, with a reason that names the kind
+    // of failure, so its trigger is not held for ever. Its command never ran. The
+    // refusal's message says "locked", but its code is a constraint's: the message is
+    // never read.
+    #[tokio::test]
+    async fn a_claim_the_store_keeps_refusing_ends_its_firing_failed() {
+        let (state, mut started, first, dir) =
+            one_running_one_waiting("claim-refused", Duration::from_millis(1)).await;
+        sql(
+            &state,
+            "CREATE TRIGGER no_claim BEFORE UPDATE OF phase ON trigger_firings \
+             WHEN OLD.phase IS NULL AND NEW.phase IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'database is locked, says the test'); END;",
+        );
+        first.send(exited(0, "")).unwrap();
+        // Settled in the store, and then let go of in the live map.
+        let mut waiting = firings_of(&state, "r")[0].clone();
+        for _ in 0..5000 {
+            waiting = firings_of(&state, "r")[0].clone();
+            if waiting.state != "starting" && state.triggers().runs.live().troubled.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(waiting.state, "failed");
+        assert_eq!(
+            waiting.reason.as_deref(),
+            Some(
+                "the daemon could not record the firing (a constraint failed) 5 times; it is not tried again"
+            )
+        );
+        state.runs_settled(0).await;
+        assert!(started.try_recv().is_err(), "its command never started");
+        assert!(state.triggers().runs.live().troubled.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // At most MAX_RUNS commands run at once; the next starts, in recorded order,
@@ -2267,12 +3156,16 @@ mod tests {
 
     // A store error partway through an admission leaves no firing marked live
     // without a task: the firings claimed before it run, and the one the error hit
-    // waits for the next admission.
+    // waits, then is tried again.
     #[tokio::test]
     async fn a_store_error_while_admitting_leaves_no_firing_without_its_task() {
         let dir = temp_dir("admit-error");
         let state = file_state(&dir);
         let mut started = held(&state);
+        // Long, so the refused claim is never given up on while the test waits; the
+        // wait is ended by hand below.
+        *state.triggers().runs.retry.lock().unwrap() = Some(Duration::from_secs(30));
+        *state.triggers().runs.floor.lock().unwrap() = Some(Duration::from_millis(1));
         create_with(&state, runner_spec("r1", json!({})));
         create_with(&state, runner_spec("r2", json!({})));
         state.run_triggers().await.unwrap();
@@ -2302,7 +3195,14 @@ mod tests {
         assert!(waiting.contains(&"starting".to_owned()), "{waiting:?}");
         sql(&state, "DROP TRIGGER second_claim");
         first.send(exited(0, "")).unwrap();
-        let (_, second) = started.recv().await.unwrap();
+        state.runs_settled(0).await;
+        for trouble in state.triggers().runs.live().troubled.values_mut() {
+            trouble.until = Instant::now();
+        }
+        state.start_runs().await;
+        let (_, second) = next_start(&mut started)
+            .await
+            .expect("the firing the error hit never ran");
         second.send(exited(0, "")).unwrap();
         state.runs_settled(0).await;
         let _ = std::fs::remove_dir_all(dir);
@@ -2499,7 +3399,10 @@ mod tests {
         let a = firings_of(&state, "r")[0].id.clone();
         let db = state.vapor_store().unwrap();
         assert_eq!(db.claim_firing(&a, now()).unwrap(), Claim::Claimed);
-        state.triggers().runs.note_trouble(&a, "database is locked");
+        state
+            .triggers()
+            .runs
+            .note_trouble(&a, &String::from("database is locked").into());
         ended(&state);
         crate::triggers_v2::pass(&state).unwrap();
         assert_eq!(state.start_runs().await, 0, "b waits for a");
@@ -2567,7 +3470,7 @@ mod tests {
         assert_eq!(
             firing.reason.as_deref(),
             Some(
-                "the daemon could not record the firing (a database error) 5 times; it is not tried again"
+                "the daemon could not record the firing (a constraint failed) 5 times; it is not tried again"
             )
         );
         assert!(started.try_recv().is_err(), "the command never started");
@@ -2619,7 +3522,7 @@ mod tests {
             assert_eq!(
                 firing.reason.as_deref(),
                 Some(
-                    "the daemon could not record the firing (a database error) 5 times, so whether the command finished is not known; it is not run again"
+                    "the daemon could not record the firing (a constraint failed) 5 times, so whether the command finished is not known; it is not run again"
                 )
             );
             assert_eq!(count(&state, "trigger.action.failed"), 1);
@@ -2972,7 +3875,7 @@ mod tests {
     // outcome; no event, result, or reason holds the prompt.
     // spec[verify trigger.fire.effect-once]
     // spec[verify event.content.no-prompt-text]
-    // spec[ref trigger.action.kinds]
+    // spec[ref trigger.action.kinds+2]
     // spec[ref trigger.external.no-authority]
     #[tokio::test]
     async fn a_start_launches_its_fixed_prompt_once_with_a_key_from_the_firing() {
@@ -3572,6 +4475,48 @@ mod tests {
                 vapor_proto::TaskState::Launching
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_record_gives_the_next_disk_error_its_first_attempt() {
+        let (state, rex) = with_start("start-record-changes", json!({})).await;
+        let notes = &state.triggers().runs;
+        *notes.retry.lock().unwrap() = Some(Duration::from_micros(10));
+        fail_with(
+            &state,
+            FailAt::SessionRecord,
+            MAX_ATTEMPTS,
+            StoreFault::Busy,
+        );
+        let hooked = state.clone();
+        let (left, mut exits) = tokio::sync::mpsc::unbounded_channel();
+        *notes.left.lock().unwrap() = Some(Box::new(move || {
+            let mut failures = hooked.triggers().runs.fail.lock().unwrap();
+            if failures.get(&FailAt::SessionRecord) == Some(&(0, StoreFault::Busy)) {
+                failures.insert(FailAt::SessionRecord, (1, StoreFault::Io));
+            }
+            let _ = left.send(());
+        }));
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                exits.recv().await.unwrap();
+                match firings_of(&state, "s")[0].state.as_str() {
+                    "done" => break,
+                    "failed" => {
+                        panic!("one disk error after busy waits failed an unstarted firing")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("an isolated disk error must not end a never-started firing");
+        *notes.left.lock().unwrap() = None;
+        state.runs_settled(0).await;
+        assert_eq!(firings_of(&state, "s")[0].state, "done");
+        assert_eq!(rex.launched().len(), 1);
     }
 
     // The store's transaction that writes a started session's record runs on the
