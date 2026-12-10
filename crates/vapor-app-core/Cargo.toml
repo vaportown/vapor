@@ -8,10 +8,16 @@ license.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [features]
+# Existing desktop and Apple SDK builds include plugin execution. Mobile surfaces can
+# request only the session, projection and replica bindings.
+default = ["plugins"]
+surface = ["uniffi/macro-scaffolding"]
+plugins = ["surface", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc_parser",
+    "dep:oxc_span", "dep:oxc_semantic", "dep:oxc_codegen", "dep:oxc_transformer"]
 # The remote view transport for viewers. Off by default and in every shipped build
 # until the viewer slices use it.
 view = ["dep:vapor-view"]
-native-session = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:vapor-tls", "dep:webpki-roots"]
+native-session = ["surface", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:vapor-tls", "dep:webpki-roots"]
 
 [dependencies]
 futures-util = { workspace = true, optional = true }
@@ -36,16 +42,16 @@ tiny-skia = { workspace = true }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
-rquickjs = "0.15"
-wasmi = { version = "0.46", default-features = false, features = ["std"] }
-uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+rquickjs = { version = "0.15", optional = true }
+wasmi = { version = "0.46", default-features = false, features = ["std"], optional = true }
+uniffi = { version = "0.33", default-features = false, optional = true }
 thiserror = "2"
-oxc_allocator = "0.150"
-oxc_parser = "0.150"
-oxc_span = "0.150"
-oxc_semantic = "0.150"
-oxc_codegen = "0.150"
-oxc_transformer = "0.150"
+oxc_allocator = { version = "0.150", optional = true }
+oxc_parser = { version = "0.150", optional = true }
+oxc_span = { version = "0.150", optional = true }
+oxc_semantic = { version = "0.150", optional = true }
+oxc_codegen = { version = "0.150", optional = true }
+oxc_transformer = { version = "0.150", optional = true }
 unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -54,7 +60,7 @@ libc = { workspace = true }
 # QuickJS ships generated headers for desktop targets. Generate bindings against
 # the selected Xcode SDK for both physical iPhones and the iOS Simulator.
 [target.'cfg(target_os = "ios")'.dependencies]
-rquickjs = { version = "0.15", features = ["bindgen"] }
+rquickjs = { version = "0.15", features = ["bindgen"], optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }
