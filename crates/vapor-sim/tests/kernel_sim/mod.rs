@@ -15,9 +15,9 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use vapor_kernel::decisions::{Ask, Asker, Choice, Decision, DecisionKind, DecisionState, Stage};
-use vapor_kernel::effects::{EffectState, Intent, Settle};
+use vapor_kernel::effects::{EffectState, Intent, Reason, Settle};
 use vapor_kernel::ids::{ChildRef, EffectKey, MissionId};
-use vapor_kernel::mailbox::{Admission, Arrival, IssuerKind, Occurrence};
+use vapor_kernel::mailbox::{Accepted, Admission, Arrival, IssuerKind, Occurrence};
 use vapor_kernel::step::{
     Committed, Handler, HandlerOutput, Handlers, NoHandlers, RecordOnly, Request, StepInput,
     commit, prepare,
@@ -451,10 +451,16 @@ fn kernel_deep_and_oversized_json_is_refused_not_a_crash() {
                 request: format!("c{n}"),
             },
         ] {
-            t.accept(
+            // A message comes from a global rule; a command from the person.
+            let issuer = match occurrence {
+                Occurrence::Message { .. } => admission.root_rule("sim"),
+                _ => admission.person(),
+            };
+            let malformed = matches!(occurrence, Occurrence::Command { .. });
+            let accepted = t.accept(
                 Arrival {
                     mission: m.clone(),
-                    issuer: admission.person(),
+                    issuer,
                     occurrence,
                     subject: m.address(),
                     body: body.clone(),
@@ -464,13 +470,19 @@ fn kernel_deep_and_oversized_json_is_refused_not_a_crash() {
                 },
                 &config,
             );
+            if malformed {
+                // No body here holds an intent that parses: admission refuses it.
+                assert_eq!(accepted, Accepted::Refused(Reason::Invalid));
+                continue;
+            }
             assert!(matches!(
                 step(&mut t, &m, &Script, &config),
                 Committed::Step(_)
             ));
         }
     }
-    // A command whose intent does not parse is refused: no effect row runs it.
+    // A command whose intent does not parse is refused at admission: no effect row
+    // runs it.
     assert!(
         t.effects
             .values()

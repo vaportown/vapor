@@ -444,21 +444,10 @@ impl Tables {
         if self.keys.contains_key(&(mission.clone(), key.clone())) {
             return Accepted::Duplicate;
         }
-        if let Occurrence::Command { .. } = &arrival.occurrence
-            && let Some(command) = arrival
-                .body
-                .get("intent")
-                .and_then(|v| serde_json::from_value::<crate::effects::Intent>(v.clone()).ok())
-                .map(|i| i.command())
-            && let Err(reason) = crate::vocabulary::admit_body(
-                &arrival.issuer,
-                command,
-                arrival
-                    .body
-                    .get("command")
-                    .and_then(serde_json::Value::as_str),
-                config,
-            )
+        // One admission path: every arrival is held to the who-may-issue table by
+        // its issuer before anything is written.
+        if let Err(reason) =
+            crate::vocabulary::admit(&arrival.issuer, &arrival.occurrence, &arrival.body, config)
         {
             return Accepted::Refused(reason);
         }

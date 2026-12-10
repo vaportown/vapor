@@ -199,6 +199,15 @@ pub enum Rule {
     /// A command is admitted, and a handler's effect planned, only when the
     /// catalogue's who-may-issue column allows its issuer.
     IssuerColumn,
+    /// A control entry (pause, resume, end, reopen, move, grants) is admitted only
+    /// from the person or the kernel; anyone else is refused `person_only`.
+    ControlPersonOnly,
+    /// A client's command inside its column is refused `not_built` until client
+    /// grants exist.
+    ClientsWaitForGrants,
+    /// Child, timer, effect, Decision, and kernel entries arrive only on the
+    /// kernel's own paths, and a message only from the kernel or a global rule.
+    KernelPathsOnly,
     /// A command naming a major the kernel does not serve is refused `version`.
     VersionChecked,
     /// A catalogue entry whose behaviour is not built yet is refused `not_built`.
@@ -212,7 +221,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 57] = [
+    pub const ALL: [Rule; 60] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -266,6 +275,9 @@ impl Rule {
         Rule::MoveCarriesTimers,
         Rule::PersonOnlyChoices,
         Rule::IssuerColumn,
+        Rule::ControlPersonOnly,
+        Rule::ClientsWaitForGrants,
+        Rule::KernelPathsOnly,
         Rule::VersionChecked,
         Rule::NotBuiltRefused,
         Rule::PermissionListsNarrow,

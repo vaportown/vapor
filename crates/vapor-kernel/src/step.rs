@@ -1412,7 +1412,7 @@ fn plan_one(
             .is_some_and(|r| r.status.live())
     };
     let mut refusal = None;
-    if let Err(reason) = crate::vocabulary::admit(&proposed.origin, command, config) {
+    if let Err(reason) = crate::vocabulary::admit_effect(&proposed.origin, command, config) {
         refusal = Some(reason);
     } else if !permitted(tables, mission, &proposed.origin, &intent, ctx.now.calendar) {
         refusal = Some(Reason::Grant);

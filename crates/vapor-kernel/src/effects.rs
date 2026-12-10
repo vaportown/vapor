@@ -50,8 +50,6 @@ pub enum Command {
     HelperCall,
     /// Withdraws a `question` the mission itself asked; its behaviour is not built.
     DecisionWithdraw,
-    /// A session's report on the check it was started for; not built here.
-    CheckReport,
 }
 
 impl Command {
@@ -79,7 +77,6 @@ impl Command {
             Self::ManagerAsk => "manager.ask",
             Self::HelperCall => "helper.call",
             Self::DecisionWithdraw => "decision.withdraw",
-            Self::CheckReport => "check.report",
         }
     }
 
@@ -110,7 +107,7 @@ impl Command {
     }
 
     /// Every effect command, in catalogue order.
-    pub const ALL: [Command; 22] = [
+    pub const ALL: [Command; 21] = [
         Self::SessionStart,
         Self::SessionPrompt,
         Self::SessionAnswer,
@@ -128,7 +125,6 @@ impl Command {
         Self::TimerCancel,
         Self::RecordWrite,
         Self::DefinitionChange,
-        Self::CheckReport,
         Self::MissionSend,
         Self::NotificationDeliver,
         Self::ManagerAsk,

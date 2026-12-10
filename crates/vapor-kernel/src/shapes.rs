@@ -21,6 +21,10 @@ pub struct MissionStartRequest {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// A run is never kept: a client sends `false`.
+    pub kept: bool,
     /// One `session.start` body, written in the same transaction as the mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Value>,
@@ -35,12 +39,31 @@ pub struct CommandRequest {
     pub args: Value,
 }
 
-/// The first answer to an admitted command: the mission, its entry, and its state.
+/// The first answer to an admitted command (202): the mission, the entry's
+/// reference `req/<request_id>`, the admission state, and the request id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAccepted {
     pub mission: String,
-    pub entry: u64,
-    pub state: EntryRouteState,
+    pub entry: String,
+    pub state: AdmissionState,
+    pub request_id: String,
+}
+
+/// What admission did with a command: it is in the mission's mailbox and nothing
+/// has happened outside yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionState {
+    Queued,
+}
+
+/// The first answer to `POST /v2/missions`: the run's mission, its start's
+/// session, and the request id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionStartAccepted {
+    pub mission: String,
+    pub session: Option<String>,
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +164,8 @@ pub fn examples() -> Value {
         definition: Some(crate::vocabulary::DEFAULT_DEFINITION.to_owned()),
         name: Some("fix-tests".to_owned()),
         prompt: Some(json!({ "text": "Fix the failing test." })),
+        project: None,
+        kept: false,
         start: Some(json!({
             "prompt": { "from": "mission" },
             "child": { "name": "fix-1", "template": "fix" },
@@ -153,9 +178,15 @@ pub fn examples() -> Value {
         args: json!({ "session": "session/s1", "text": "Continue.", "when": "turn_end" }),
     };
     let accepted = CommandAccepted {
-        mission: "mission/m_1".to_owned(),
-        entry: 7,
-        state: EntryRouteState::Pending,
+        mission: "m_1".to_owned(),
+        entry: "req/r-2".to_owned(),
+        state: AdmissionState::Queued,
+        request_id: "r-2".to_owned(),
+    };
+    let created = MissionStartAccepted {
+        mission: "m_2".to_owned(),
+        session: Some("session/s2".to_owned()),
+        request_id: "r-1".to_owned(),
     };
     let route = RequestRoute {
         entry: EntryRouteState::Done,
@@ -204,6 +235,7 @@ pub fn examples() -> Value {
         "mission_start_request": start,
         "command_request": command,
         "command_accepted": accepted,
+        "mission_start_accepted": created,
         "request_route": route,
         "run_result": result,
         "effect_entry": effect,

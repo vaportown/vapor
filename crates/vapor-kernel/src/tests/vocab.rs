@@ -48,6 +48,10 @@ macro_rules! scenarios {
 scenarios!(
     a_person_only_choice_is_answered_by_no_other_issuer,
     a_client_issues_nothing_outside_its_column,
+    a_client_waits_for_client_grants,
+    only_the_person_controls_a_mission,
+    kernel_paths_admit_only_the_kernel,
+    a_stage_issues_nothing_outside_its_column,
     an_unknown_version_is_refused,
     a_not_built_entry_is_refused,
     permission_lists_only_narrow,
@@ -85,6 +89,34 @@ fn send(
     );
     run(t, m, &NoScript, config);
     accepted
+}
+
+/// Offers an arrival with any body and occurrence, and steps the mission.
+fn offer(
+    t: &mut Tables,
+    m: &MissionId,
+    issuer: Issuer,
+    occurrence: Occurrence,
+    body: Value,
+    config: &Config,
+) -> Accepted {
+    let accepted = t.accept(
+        Arrival {
+            issuer,
+            body,
+            ..super::arrival(m, occurrence)
+        },
+        config,
+    );
+    run(t, m, &NoScript, config);
+    accepted
+}
+
+/// A `command` entry whose body is `body`.
+fn command_entry(t: &Tables) -> Occurrence {
+    Occurrence::Command {
+        request: format!("cmd{}", t.next_seq),
+    }
 }
 
 fn set(key: &str) -> Intent {
@@ -209,12 +241,6 @@ fn a_client_issues_nothing_outside_its_column(config: &Config) -> Check {
         !state_has(&t, &m, "by_client"),
         "nothing a client sent outside its column changed the mission",
     )?;
-    // Inside its column, a client still waits for client grants.
-    let start = start_intent("run", writing("w1"), Restart::Temporary);
-    ensure(
-        send(&mut t, &m, client(), None, &start, config) == Accepted::Refused(Reason::NotBuilt),
-        "a client's start is refused `not_built` until client grants",
-    )?;
     // The other columns: the person does not finish (they end), and a session never
     // withdraws a question.
     let finish = Intent::MissionFinish {
@@ -241,27 +267,163 @@ fn a_client_issues_nothing_outside_its_column(config: &Config) -> Check {
         ) == Accepted::Refused(Reason::Grant),
         "a session's column has no decision.withdraw",
     )?;
-    // A handler's effect is held to its stage's column too.
-    act(
+    // A global rule of root's is held to the rules column: no definition change.
+    let change = Intent::Other {
+        command: Command::DefinitionChange,
+        args: json!({ "reason": "x" }),
+        subject: None,
+    };
+    ensure(
+        send(
+            &mut t,
+            &m,
+            admission().root_rule("g"),
+            None,
+            &change,
+            config,
+        ) == Accepted::Refused(Reason::Grant),
+        "a root rule's column has no definition.change",
+    )
+}
+
+fn a_client_waits_for_client_grants(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    let start = start_intent("run", writing("w1"), Restart::Temporary);
+    let before = t.clone();
+    ensure(
+        send(&mut t, &m, admission().client("ci"), None, &start, config)
+            == Accepted::Refused(Reason::NotBuilt),
+        "a client's start, inside its column, is refused `not_built`",
+    )?;
+    ensure(t == before, "the refusal wrote nothing")
+}
+
+fn only_the_person_controls_a_mission(config: &Config) -> Check {
+    use crate::mailbox::Control;
+    let mut t = world(true, config);
+    let m = mid(1);
+    let all = [
+        Control::Paused,
+        Control::Resumed,
+        Control::Ending,
+        Control::Reopened,
+        Control::GrantsChanged,
+        Control::DefinitionMoved,
+    ];
+    for issuer in [admission().client("ci"), admission().session(session("s1"))] {
+        for command in all {
+            let before = t.clone();
+            let occurrence = Occurrence::Control {
+                request: format!("ctl{}", t.next_seq),
+                command,
+            };
+            let got = offer(&mut t, &m, issuer.clone(), occurrence, Value::Null, config);
+            ensure(
+                got == Accepted::Refused(Reason::PersonOnly),
+                &format!(
+                    "{command:?} from {:?} is refused `person_only`",
+                    issuer.kind()
+                ),
+            )?;
+            ensure(t == before, "a refused control entry changes nothing")?;
+        }
+    }
+    let got = offer(
         &mut t,
         &m,
-        vec![rule(Intent::Other {
-            command: Command::ManagerAsk,
-            args: json!({}),
-            subject: None,
-        })],
+        Issuer::person(),
+        Occurrence::Control {
+            request: "ctl-person".to_owned(),
+            command: Control::Paused,
+        },
+        Value::Null,
         config,
     );
+    ensure(
+        matches!(got, Accepted::New(_))
+            && t.missions.get(&m).map(|r| r.status) == Some(crate::tables::Status::Paused),
+        "the person's pause is admitted and pauses the mission",
+    )
+}
+
+fn kernel_paths_admit_only_the_kernel(config: &Config) -> Check {
+    use crate::mailbox::ChildChange;
+    let mut t = world(true, config);
+    let m = mid(1);
+    let exited = Occurrence::Child {
+        name: super::name("fix"),
+        change: ChildChange::Exited { generation: 1 },
+    };
+    for issuer in [
+        Issuer::person(),
+        admission().session(session("s1")),
+        admission().client("ci"),
+        admission().root_rule("g"),
+    ] {
+        let before = t.clone();
+        ensure(
+            offer(&mut t, &m, issuer, exited.clone(), json!({}), config)
+                == Accepted::Refused(Reason::Grant),
+            "only the kernel reports a child",
+        )?;
+        ensure(t == before, "a refused report changes nothing")?;
+    }
+    let message = |t: &Tables| Occurrence::Message {
+        firing: format!("f{}", t.next_seq),
+    };
+    let occ = message(&t);
+    ensure(
+        offer(&mut t, &m, admission().client("ci"), occ, json!({}), config)
+            == Accepted::Refused(Reason::Grant),
+        "a client sends no message",
+    )?;
+    let occ = message(&t);
+    ensure(
+        matches!(
+            offer(
+                &mut t,
+                &m,
+                admission().root_rule("g"),
+                occ,
+                json!({}),
+                config
+            ),
+            Accepted::New(_)
+        ),
+        "a global rule of root's sends a message",
+    )
+}
+
+fn a_stage_issues_nothing_outside_its_column(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    // `state.set` needs no grant, so only the manager's column refuses it.
+    let script = Staged(|input: &StepInput| {
+        if input.entry.kind == "message" {
+            vec![(Handler::Manager, Request::new(set("by_manager")))]
+        } else {
+            Vec::new()
+        }
+    });
+    t.accept(
+        super::arrival(
+            &m,
+            Occurrence::Message {
+                firing: "manager".to_owned(),
+            },
+        ),
+        config,
+    );
+    run(&mut t, &m, &script, config);
     let row = t.effects.get(&(m.clone(), last_key(&t, &m)));
     ensure(
         row.is_some_and(|r| r.state == EffectState::Failed && r.reason == Some(Reason::Grant)),
-        "a rule cannot ask the manager",
+        "the manager's state.set fails `grant`",
     )?;
-    // Control commands are the person's: anyone else is refused `person_only`.
     ensure(
-        vocabulary::admit_named(&client(), "mission.pause", config).err()
-            == Some(Reason::PersonOnly),
-        "a client cannot pause a mission",
+        !state_has(&t, &m, "by_manager"),
+        "the refused effect changed no state",
     )
 }
 
@@ -317,7 +479,38 @@ fn an_unknown_version_is_refused(config: &Config) -> Check {
             config,
         ) == Accepted::Refused(Reason::Invalid),
         "a name that disagrees with the intent is `invalid`",
-    )
+    )?;
+    // Without a parseable intent, an unknown name or no name is still `invalid`.
+    for body in [json!({ "command": "nope.nope@9" }), json!({})] {
+        let occ = command_entry(&t);
+        ensure(
+            offer(&mut t, &m, admission().client("ci"), occ, body, config)
+                == Accepted::Refused(Reason::Invalid),
+            "a command without an intent is `invalid`",
+        )?;
+    }
+    // Every catalogue entry: only its own major, written exactly, is served.
+    for entry in vocabulary::catalogue() {
+        for bad in ["2", "0", "01", "+1", "", " 1", "1 "] {
+            let occ = command_entry(&t);
+            let before = t.clone();
+            let body = json!({ "command": format!("{}@{bad}", entry.name), "intent": set("v") });
+            ensure(
+                offer(&mut t, &m, Issuer::person(), occ, body, config)
+                    == Accepted::Refused(Reason::Version),
+                &format!("{}@{bad} is refused `version`", entry.name),
+            )?;
+            ensure(t == before, "a refused version changes nothing")?;
+        }
+        let occ = command_entry(&t);
+        let body = json!({ "command": entry.versioned(), "intent": set("v") });
+        ensure(
+            offer(&mut t, &m, Issuer::person(), occ, body, config)
+                != Accepted::Refused(Reason::Version),
+            &format!("{} is served", entry.versioned()),
+        )?;
+    }
+    Ok(())
 }
 
 fn a_not_built_entry_is_refused(config: &Config) -> Check {
@@ -340,23 +533,20 @@ fn a_not_built_entry_is_refused(config: &Config) -> Check {
         row.is_some_and(|r| r.state == EffectState::Failed && r.reason == Some(Reason::NotBuilt)),
         "a rule's decision.withdraw fails `not_built`",
     )?;
-    let report = Intent::Other {
-        command: Command::CheckReport,
-        args: json!({ "verdict": "passed" }),
-        subject: None,
-    };
+    let occ = command_entry(&t);
     ensure(
-        send(
+        offer(
             &mut t,
             &m,
             admission().session(session("s1")),
-            None,
-            &report,
+            occ,
+            json!({ "command": "check.report", "args": { "verdict": "passed" } }),
             config,
         ) == Accepted::Refused(Reason::NotBuilt),
         "a session's check.report is refused `not_built`",
     )?;
-    // Every not-built entry is refused for every issuer its column allows.
+    // Every not-built entry is refused for every issuer its column allows, on the
+    // paths the kernel admits by: arrivals for entry issuers, planning for stages.
     for entry in vocabulary::catalogue() {
         if !matches!(entry.status, Status::NotBuilt(_)) {
             continue;
@@ -365,12 +555,46 @@ fn a_not_built_entry_is_refused(config: &Config) -> Check {
             if !entry.issue.cell(column).allows() {
                 continue;
             }
-            let issuer = issuer_for(column);
-            let refused = match issuer {
-                Some(issuer) => vocabulary::admit_named(&issuer, entry.name, config).err(),
-                None => entry
-                    .command
-                    .and_then(|c| vocabulary::admit(&stage_origin(column), c, config).err()),
+            let refused = match issuer_for(column) {
+                Some(issuer) => {
+                    let occ = command_entry(&t);
+                    let body = json!({ "command": entry.name });
+                    match offer(&mut t, &m, issuer, occ, body, config) {
+                        Accepted::Refused(reason) => Some(reason),
+                        _ => None,
+                    }
+                }
+                None => {
+                    let command = entry.command.ok_or("a stage issues only effects")?;
+                    let handler = stage_handler(column);
+                    let script = Staged(move |input: &StepInput| {
+                        if input.entry.kind == "message" {
+                            vec![(
+                                handler.clone(),
+                                Request::new(Intent::Other {
+                                    command,
+                                    args: json!({}),
+                                    subject: None,
+                                }),
+                            )]
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                    t.accept(
+                        super::arrival(
+                            &m,
+                            Occurrence::Message {
+                                firing: format!("nb{}", t.next_seq),
+                            },
+                        ),
+                        config,
+                    );
+                    run(&mut t, &m, &script, config);
+                    t.effects
+                        .get(&(m.clone(), last_key(&t, &m)))
+                        .and_then(|r| r.reason.clone())
+                }
             };
             ensure(
                 refused == Some(Reason::NotBuilt),
@@ -388,6 +612,14 @@ fn issuer_for(column: Column) -> Option<Issuer> {
         Column::Session => Some(admission().session(session("s1"))),
         Column::Client => Some(admission().client("ci")),
         Column::Rules | Column::Program | Column::Manager => None,
+    }
+}
+
+fn stage_handler(column: Column) -> Handler {
+    match column {
+        Column::Program => Handler::Program,
+        Column::Manager => Handler::Manager,
+        _ => Handler::Rule("r".to_owned()),
     }
 }
 
@@ -431,6 +663,14 @@ fn permission_lists_only_narrow(config: &Config) -> Check {
             "a single mode or a narrowing list is accepted",
         )?;
     }
+    // A single mode is clipped like a list: wider than the ceiling yields none.
+    ensure(
+        Permissions::One(FullAuto).within(Reviewed).is_empty()
+            && Permissions::One(Harness).within(FullAuto).is_empty()
+            && Permissions::One(Ask).within(Reviewed) == vec![Ask]
+            && Permissions::One(Reviewed).within(Reviewed) == vec![Reviewed],
+        "a single mode stays within the ceiling",
+    )?;
     ensure(
         Permissions::default() == Permissions::One(Ask),
         "no mode named means ask",
@@ -522,6 +762,33 @@ fn every_effect_command_has_one_entry_that_matches_its_columns() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn the_state_lists_cover_the_enums() {
+    use crate::effects::EffectState;
+    let words = |v: &[&str]| v.iter().map(|w| json!(w)).collect::<Vec<_>>();
+    let decision = words(vocabulary::OUTCOME_CLASSES.decision);
+    for state in [
+        DecisionState::Open,
+        DecisionState::Answered,
+        DecisionState::Expired,
+        DecisionState::Withdrawn,
+    ] {
+        assert!(decision.contains(&serde_json::to_value(state).unwrap()));
+    }
+    assert!(decision.contains(&json!("moved_away")));
+    let effect = words(vocabulary::OUTCOME_CLASSES.effect);
+    for state in [
+        EffectState::Planned,
+        EffectState::Started,
+        EffectState::Ok,
+        EffectState::Failed,
+        EffectState::Unknown,
+    ] {
+        assert!(effect.contains(&serde_json::to_value(state).unwrap()));
+    }
+    assert!(vocabulary::CLIENT_REFUSALS.contains(&"not_built"));
 }
 
 #[test]
@@ -722,7 +989,7 @@ proptest! {
             Column::Client => Origin::Client("ci".to_owned()),
             other => stage_origin(other),
         };
-        let got = vocabulary::admit(&origin, command, &Config::default());
+        let got = vocabulary::admit_effect(&origin, command, &Config::default());
         let cell = entry.issue.cell(column);
         if !cell.allows() || cell == vocabulary::Allow::RootOnly {
             prop_assert_eq!(got, Err(Reason::Grant));

@@ -15,7 +15,10 @@ use serde::Serialize;
 
 use crate::decisions::DecisionKind;
 use crate::effects::{Class, Command, Origin, Reason};
-use crate::mailbox::Issuer;
+use serde_json::Value;
+
+use crate::effects::Intent;
+use crate::mailbox::{Control, Issuer, Occurrence};
 use crate::permissions::Mode;
 use crate::{Config, Rule};
 
@@ -96,9 +99,10 @@ impl Column {
     }
 }
 
-/// One cell of the who-may-issue column.
+/// One cell of the who-may-issue column. It serialises as one object,
+/// `{"allow": "<word>"}`, with a `note` for a limited cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "allow", content = "note", rename_all = "snake_case")]
 pub enum Allow {
     Yes,
     /// Under a grant of the command's family.
@@ -123,9 +127,10 @@ impl Allow {
     }
 }
 
-/// Whether the kernel carries an entry out yet.
+/// Whether the kernel carries an entry out yet. It serialises as one object,
+/// `{"state": "<word>"}`, with a `note` naming what a not-built entry waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "state", content = "note", rename_all = "snake_case")]
 pub enum Status {
     Built,
     /// Named for the vocabulary to be complete; refused `not_built` until the named
@@ -148,6 +153,9 @@ pub enum Kind {
     Control,
     /// A request on the client or session-mode surface.
     Request,
+    /// A report a session writes to the event log under its own grant; not a
+    /// mission's effect.
+    Report,
 }
 
 /// Who may issue a command, one cell per [`Column`], in that order.
@@ -191,7 +199,7 @@ pub struct Entry {
     pub grant: &'static str,
     pub repeat_safe: bool,
     /// What the unknown refusal compares, for an outside effect.
-    pub subject: Option<&'static str>,
+    pub subject: &'static [&'static str],
     pub args: &'static [&'static str],
     /// Its own closed failure reasons, beyond [`COMMON_REASONS`].
     pub reasons: &'static [&'static str],
@@ -237,6 +245,7 @@ pub const CLIENT_REFUSALS: &[&str] = &[
     "version",
     "request_reused",
     "transcript",
+    "not_built",
 ];
 
 /// The outcome classes, by where they are read.
@@ -252,7 +261,8 @@ pub struct OutcomeClasses {
     pub entry: &'static [&'static str],
     /// A mission's outcome.
     pub mission: &'static [&'static str],
-    /// A Decision's states.
+    /// A Decision's states; `moved_away` is not terminal (its mission moved to
+    /// another computer while it was open).
     pub decision: &'static [&'static str],
 }
 
@@ -262,7 +272,7 @@ pub const OUTCOME_CLASSES: OutcomeClasses = OutcomeClasses {
     waiting: &["waiting_slot", "waiting_claim", "waiting_transfer"],
     entry: &["pending", "done", "dropped"],
     mission: &["finished", "failed", "stopped"],
-    decision: &["open", "answered", "expired", "withdrawn"],
+    decision: &["open", "answered", "expired", "withdrawn", "moved_away"],
 };
 
 const fn row(
@@ -301,7 +311,7 @@ const fn effect(
     command: Command,
     class: Class,
     grant: &'static str,
-    subject: Option<&'static str>,
+    subject: &'static [&'static str],
     args: &'static [&'static str],
     reasons: &'static [&'static str],
     issue: WhoMayIssue,
@@ -337,7 +347,7 @@ const fn other(
         class: None,
         grant: "person",
         repeat_safe: false,
-        subject: None,
+        subject: &[],
         args,
         reasons: &[],
         issue,
@@ -357,7 +367,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::SessionStart,
             Outside,
             "session.start",
-            Some("child,prompt"),
+            &["child", "prompt"],
             &[
                 "prompt",
                 "project",
@@ -394,7 +404,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::SessionPrompt,
             Outside,
             "session.prompt",
-            Some("session"),
+            &["session"],
             &["session", "text", "when"],
             &[
                 "not_reader",
@@ -417,7 +427,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::SessionAnswer,
             Outside,
             "session.answer",
-            Some("session"),
+            &["session"],
             &["session", "request", "choice"],
             &["gone", "person_typed", "not_offered"],
             row(Yes, WithDecide, No, WithDecide, WithDecide, No),
@@ -429,7 +439,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::SessionStop,
                 Outside,
                 "session.stop",
-                Some("session"),
+                &["session"],
                 &["session", "mode", "reason"],
                 &["ended"],
                 row(
@@ -447,7 +457,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::MissionFinish,
             Local,
             "own_mission",
-            None,
+            &[],
             &["outcome", "summary"],
             &["ended"],
             row(No, WithGrant, No, Yes, Yes, ViaManagerAnswer),
@@ -457,7 +467,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::MissionStart,
             Local,
             "mission.start",
-            None,
+            &[],
             &["definition", "name", "prompt", "project", "grants", "kept"],
             &[
                 "definition",
@@ -473,7 +483,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::MissionAdopt,
             Local,
             "mission.adopt",
-            Some("child"),
+            &["child"],
             &["child", "from"],
             &["moved", "ancestor"],
             MISSION_OWN,
@@ -483,7 +493,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::Notify,
             Local,
             "notify",
-            None,
+            &[],
             &["kind", "need", "text", "urgency", "key"],
             &["closed"],
             row(
@@ -500,7 +510,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::EventEmit,
             Local,
             "event.emit",
-            None,
+            &[],
             &["type", "subject", "data"],
             &["type"],
             MISSION_OWN,
@@ -510,7 +520,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::StateSet,
             Local,
             "own_mission",
-            None,
+            &[],
             &["path", "value", "remove"],
             &["size"],
             MISSION_OWN,
@@ -520,7 +530,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::DecisionAsk,
             Local,
             "decision.ask",
-            None,
+            &[],
             &[
                 "kind",
                 "about",
@@ -545,7 +555,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::DecisionAnswer,
             Local,
             "decide",
-            None,
+            &[],
             &["decision", "choice", "note"],
             &[
                 "answered",
@@ -571,7 +581,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::DecisionWithdraw,
                 Local,
                 "own_mission",
-                None,
+                &[],
                 &["once", "reason"],
                 &["not_found", "answered", "not_own"],
                 row(No, No, No, Yes, Yes, No),
@@ -582,7 +592,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::TimerSet,
             Local,
             "own_mission",
-            None,
+            &[],
             &["key", "at", "after_secs", "every_secs", "body"],
             &["range"],
             row(Yes, WithGrant, No, Yes, Yes, ViaManagerAnswer),
@@ -592,7 +602,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::TimerCancel,
             Local,
             "own_mission",
-            None,
+            &[],
             &["key"],
             &[],
             MISSION_OWN,
@@ -602,7 +612,7 @@ pub fn catalogue() -> Vec<Entry> {
             C::RecordWrite,
             Local,
             "record.write",
-            None,
+            &[],
             &["record", "value", "from"],
             &["size"],
             MISSION_OWN,
@@ -612,24 +622,11 @@ pub fn catalogue() -> Vec<Entry> {
             C::DefinitionChange,
             Local,
             "definition.change",
-            None,
+            &[],
             &["patch", "body", "reason", "base"],
             &["base", "invalid", "rate", "issuer"],
             row(Yes, WithGrant, No, No, No, No),
         ),
-        Entry {
-            status: CHECK_SLICE,
-            ..effect(
-                "check.report",
-                C::CheckReport,
-                Local,
-                "check.report",
-                None,
-                &["verdict", "note"],
-                &[],
-                row(No, Limited("its own child only"), No, No, No, No),
-            )
-        },
         Entry {
             kind: Kind::Global,
             ..effect(
@@ -637,7 +634,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::MissionSend,
                 Local,
                 "global",
-                None,
+                &[],
                 &["mission", "body"],
                 &[],
                 GLOBAL_ONLY,
@@ -650,7 +647,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::NotificationDeliver,
                 Outside,
                 "global",
-                Some("key"),
+                &["key"],
                 &["key"],
                 &[],
                 GLOBAL_ONLY,
@@ -663,7 +660,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::ManagerAsk,
                 Model,
                 "kernel",
-                None,
+                &[],
                 &["packet"],
                 &[],
                 KERNEL_ONLY,
@@ -676,7 +673,7 @@ pub fn catalogue() -> Vec<Entry> {
                 C::HelperCall,
                 Model,
                 "kernel",
-                None,
+                &[],
                 &["packet"],
                 &[],
                 KERNEL_ONLY,
@@ -736,12 +733,23 @@ pub fn catalogue() -> Vec<Entry> {
         No,
         No,
     );
+    // A session never creates a root mission (a run it asks for is a start in its own
+    // mission), and reads its child's answer rather than a run's result.
+    let outside_only = row(Yes, No, Limited("under its client grant"), No, No, No);
     v.extend([
         other(
             "mission.create",
             Kind::Request,
-            &["request_id", "definition", "name", "prompt", "start"],
-            client,
+            &[
+                "request_id",
+                "definition",
+                "name",
+                "prompt",
+                "project",
+                "kept",
+                "start",
+            ],
+            outside_only,
             REQUEST_SLICE,
         ),
         other(
@@ -762,9 +770,19 @@ pub fn catalogue() -> Vec<Entry> {
             "run.result",
             Kind::Request,
             &["mission"],
-            client,
+            outside_only,
             CLIENT_SLICE,
         ),
+        Entry {
+            grant: "check.report",
+            ..other(
+                "check.report",
+                Kind::Report,
+                &["verdict", "note"],
+                row(No, Limited("its own child only"), No, No, No, No),
+                CHECK_SLICE,
+            )
+        },
     ]);
     v
 }
@@ -776,7 +794,8 @@ pub fn entry(command: Command) -> Option<Entry> {
 }
 
 /// Resolves `family.verb` or `family.verb@major` to its entry: an unknown name is
-/// `invalid`, and a major the kernel does not serve is `version`.
+/// `invalid`, and a major the kernel does not serve is `version`. The major is read
+/// exactly as written: decimal digits, no sign, no leading zero, nothing around it.
 pub fn resolve(name: &str, config: &Config) -> Result<Entry, Reason> {
     let (base, major) = match name.split_once('@') {
         Some((base, major)) => (base, Some(major)),
@@ -786,83 +805,121 @@ pub fn resolve(name: &str, config: &Config) -> Result<Entry, Reason> {
         .into_iter()
         .find(|e| e.name == base)
         .ok_or(Reason::Invalid)?;
-    if let Some(major) = major {
-        let served = major.parse::<u32>().ok() == Some(found.major);
-        if !served && config.on(Rule::VersionChecked) {
-            return Err(Reason::Version);
-        }
+    if let Some(major) = major
+        && major != found.major.to_string()
+        && config.on(Rule::VersionChecked)
+    {
+        return Err(Reason::Version);
     }
     Ok(found)
 }
 
-/// Whether `origin` may issue `command` by the who-may-issue column, and whether the
-/// kernel carries it out yet. The kernel itself is not limited by a column. A grant
-/// the column asks for is checked after this, against what the mission holds.
-pub fn admit(origin: &Origin, command: Command, config: &Config) -> Result<(), Reason> {
-    let Some(entry) = entry(command) else {
-        return Err(Reason::Invalid);
-    };
-    if let Some(column) = Column::of(origin)
-        && config.on(Rule::IssuerColumn)
-    {
-        let cell = entry.issue.cell(column);
-        let root = matches!(origin, Origin::RootRule(_));
-        if !cell.allows() || (cell == RootOnly && !root) {
-            return Err(Reason::Grant);
-        }
-        // What a client may do is bounded by client grants, which are not built.
-        if column == Column::Client {
-            return Err(Reason::NotBuilt);
-        }
+/// The catalogue name of a control occurrence.
+#[must_use]
+pub fn control_name(control: Control) -> &'static str {
+    match control {
+        Control::Paused => "mission.pause",
+        Control::Resumed => "mission.resume",
+        Control::Ending => "mission.end",
+        Control::Reopened => "mission.reopen",
+        Control::GrantsChanged => "mission.grants",
+        Control::DefinitionMoved => "mission.move",
     }
+}
+
+/// Holds an entry to its issuer's column. The kernel is not limited by a column.
+/// A cell that says no is refused `person_only` for a person-only control command
+/// and `grant` otherwise; a client inside its column waits for client grants.
+fn by_column(entry: &Entry, origin: &Origin, config: &Config) -> Result<(), Reason> {
+    let Some(column) = Column::of(origin) else {
+        return Ok(());
+    };
+    let cell = entry.issue.cell(column);
+    let root = matches!(origin, Origin::RootRule(_));
+    let refused = !cell.allows() || (cell == RootOnly && !root);
+    if entry.kind == Kind::Control {
+        if refused && config.on(Rule::ControlPersonOnly) {
+            return Err(Reason::PersonOnly);
+        }
+    } else if refused && config.on(Rule::IssuerColumn) {
+        return Err(Reason::Grant);
+    }
+    // What a client may do is bounded by client grants, which are not built.
+    if column == Column::Client && config.on(Rule::ClientsWaitForGrants) {
+        return Err(Reason::NotBuilt);
+    }
+    Ok(())
+}
+
+fn built(entry: &Entry, config: &Config) -> Result<(), Reason> {
     if matches!(entry.status, Status::NotBuilt(_)) && config.on(Rule::NotBuiltRefused) {
         return Err(Reason::NotBuilt);
     }
     Ok(())
 }
 
-/// Admits any catalogue entry by name for an issuer: the name and version resolve,
-/// the issuer's column allows it, and the kernel carries it out. A control command
-/// from anyone but the person is refused `person_only`. The control and request
-/// routes call this before their own checks.
-pub fn admit_named(issuer: &Issuer, name: &str, config: &Config) -> Result<Entry, Reason> {
-    let entry = resolve(name, config)?;
-    if let Some(command) = entry.command {
-        admit(&issuer.origin(), command, config)?;
-        return Ok(entry);
-    }
-    let origin = issuer.origin();
-    if let Some(column) = Column::of(&origin)
-        && config.on(Rule::IssuerColumn)
-        && !entry.issue.cell(column).allows()
-    {
-        return Err(if entry.kind == Kind::Control {
-            Reason::PersonOnly
-        } else {
-            Reason::Grant
-        });
-    }
-    if matches!(entry.status, Status::NotBuilt(_)) && config.on(Rule::NotBuiltRefused) {
-        return Err(Reason::NotBuilt);
-    }
-    Ok(entry)
+/// Holds a handler's or a command's effect to the who-may-issue column of the
+/// authority it carries, and refuses one the kernel does not carry out yet. The
+/// step calls this when it plans each effect. A grant the column asks for is checked
+/// after this, against what the mission holds.
+pub fn admit_effect(origin: &Origin, command: Command, config: &Config) -> Result<(), Reason> {
+    let entry = entry(command).ok_or(Reason::Invalid)?;
+    by_column(&entry, origin, config)?;
+    built(&entry, config)
 }
 
-/// Admits a `command` entry's body: its `command` name, when it names one, must
-/// resolve and agree with its intent; then [`admit`] by its issuer.
-pub fn admit_body(
+/// The one admission check, run by [`Tables::accept`](crate::tables::Tables::accept)
+/// on every arrival before anything is written:
+///
+/// - a `command` entry names a catalogue entry (its body's `command`, else its
+///   intent's command): the name and version resolve, the issuer's column allows it,
+///   the kernel carries it out, and it is an effect whose intent parses and agrees;
+/// - a control entry is held to its control command's column, so only the person
+///   (and the kernel's own end) pauses, resumes, ends, reopens, moves, or changes
+///   grants;
+/// - every other occurrence arrives only on the kernel's own paths (a message also
+///   from a global rule of root's).
+pub fn admit(
     issuer: &Issuer,
-    command: Command,
-    named: Option<&str>,
+    occurrence: &Occurrence,
+    body: &Value,
     config: &Config,
 ) -> Result<(), Reason> {
-    if let Some(named) = named {
-        let entry = resolve(named, config)?;
-        if entry.command != Some(command) {
-            return Err(Reason::Invalid);
+    let origin = issuer.origin();
+    match occurrence {
+        Occurrence::Command { .. } => {
+            let intent = body
+                .get("intent")
+                .and_then(|v| serde_json::from_value::<Intent>(v.clone()).ok());
+            let named = body.get("command").and_then(Value::as_str);
+            let entry = match (named, &intent) {
+                (Some(named), _) => resolve(named, config)?,
+                (None, Some(intent)) => entry(intent.command()).ok_or(Reason::Invalid)?,
+                (None, None) => return Err(Reason::Invalid),
+            };
+            by_column(&entry, &origin, config)?;
+            built(&entry, config)?;
+            match (entry.command, intent) {
+                (Some(command), Some(intent)) if intent.command() == command => Ok(()),
+                _ => Err(Reason::Invalid),
+            }
         }
+        Occurrence::Control { command, .. } => {
+            let entry = resolve(control_name(*command), config)?;
+            by_column(&entry, &origin, config)?;
+            built(&entry, config)
+        }
+        Occurrence::Message { .. } => match origin {
+            Origin::Kernel | Origin::RootRule(_) => Ok(()),
+            _ if !config.on(Rule::KernelPathsOnly) => Ok(()),
+            _ => Err(Reason::Grant),
+        },
+        _ => match origin {
+            Origin::Kernel => Ok(()),
+            _ if !config.on(Rule::KernelPathsOnly) => Ok(()),
+            _ => Err(Reason::Grant),
+        },
     }
-    admit(&issuer.origin(), command, config)
 }
 
 /// A Decision kind's choices and which of them are the person's alone. Choices that
@@ -873,6 +930,8 @@ pub struct KindChoices {
     /// Only the person answers any choice of this kind.
     pub person_only: bool,
     pub choices: Vec<ChoiceSpec>,
+    /// When the whole kind is the person's beyond `person_only`.
+    pub note: Option<&'static str>,
 }
 
 /// One choice a kind offers.
@@ -881,8 +940,11 @@ pub struct ChoiceSpec {
     pub id: &'static str,
     /// Choosing it can do no harm the person did not already accept.
     pub safe: bool,
-    /// Only the person stage may choose it.
+    /// Only the person stage may choose it. Where that depends on the case, this
+    /// records the stricter answer and `condition` says when it holds.
     pub person: bool,
+    /// When `person` holds, if not always.
+    pub condition: Option<&'static str>,
 }
 
 /// The Decision kinds, with their choices and the person-only flags. For
@@ -896,31 +958,63 @@ pub fn decision_kinds() -> Vec<KindChoices> {
         person_only: kind.person_only(),
         choices: choices
             .iter()
-            .map(|&(id, safe, person)| ChoiceSpec { id, safe, person })
+            .map(|&(id, safe, person)| ChoiceSpec {
+                id,
+                safe,
+                person,
+                condition: None,
+            })
             .collect(),
+        note: None,
+    };
+    let when = |mut kc: KindChoices, id: &str, condition: &'static str| {
+        for c in &mut kc.choices {
+            if c.id == id {
+                c.condition = Some(condition);
+            }
+        }
+        kc
     };
     vec![
-        k(K::Approval, &[]),
+        k(
+            K::Approval,
+            &[("allow_once", false, false), ("to_person", true, false)],
+        ),
         k(K::Prompt, &[("to_person", true, false)]),
         k(K::Question, &[]),
-        k(K::Notice, &[("acknowledge", true, false)]),
-        k(
-            K::Limit,
-            &[
-                ("wait_for_reset", true, false),
-                ("switch:<harness>", false, false),
-                ("stop", true, false),
-            ],
+        KindChoices {
+            note: Some("the person's alone when the kernel asks it"),
+            ..k(K::Notice, &[("acknowledge", true, false)])
+        },
+        when(
+            k(
+                K::Limit,
+                &[
+                    ("wait_for_reset", true, false),
+                    ("switch:<harness>", false, true),
+                    ("stop", true, false),
+                ],
+            ),
+            "switch:<harness>",
+            "it bills beyond the plan",
         ),
         k(K::Route, &[]),
-        k(
-            K::UncertainOutcome,
-            &[
-                ("it_happened", false, false),
-                ("it_did_not", false, true),
-                ("retry", false, true),
-                ("leave_unknown", true, false),
-            ],
+        when(
+            when(
+                k(
+                    K::UncertainOutcome,
+                    &[
+                        ("it_happened", false, false),
+                        ("it_did_not", false, true),
+                        ("retry", false, true),
+                        ("leave_unknown", true, false),
+                    ],
+                ),
+                "it_did_not",
+                "the command is not repeat-safe",
+            ),
+            "retry",
+            "the command is not repeat-safe; not offered for a once key or after the end",
         ),
         k(
             K::Supervision,
@@ -1111,6 +1205,11 @@ pub fn fixture() -> serde_json::Value {
             "client_ceiling": CLIENT_PERMISSION_CEILING,
         },
         "shapes": crate::shapes::examples(),
+        "request_keys": {
+            "command": ["mission", "issuer", "request_id"],
+            "mission_create": ["root", "issuer", "request_id"],
+            "in_session": ["mission", "session", "request_id"],
+        },
     });
     sorted(value)
 }

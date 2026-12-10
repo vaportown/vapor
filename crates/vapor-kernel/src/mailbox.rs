@@ -175,6 +175,13 @@ impl Admission {
         Issuer(IssuerKind::RootRule(rule.to_owned()))
     }
 
+    /// The kernel's own paths: the router, and the child, timer, effect, and
+    /// Decision paths.
+    #[must_use]
+    pub fn kernel(&self) -> Issuer {
+        Issuer(IssuerKind::Kernel)
+    }
+
     /// A client program's own token (`client/<name>`).
     #[must_use]
     pub fn client(&self, name: &str) -> Issuer {
