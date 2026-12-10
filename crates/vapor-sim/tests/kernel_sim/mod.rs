@@ -35,7 +35,7 @@ const OPS: usize = 300;
 
 /// The timed crash seeds: each crashes once at each crash point it passes, at the
 /// point's `nth` boundary. Between them they reach all forty.
-const CRASH_RUNS: [(u64, u32); 4] = [(389, 0), (346, 0), (367, 0), (391, 0)];
+const CRASH_RUNS: [(u64, u32); 4] = [(365, 0), (145, 0), (171, 0), (697, 0)];
 
 /// The review's surviving mutants, each a rule a kernel variant turns off, with the
 /// seed that catches it, whether that seed crashes at each point's first boundary,
@@ -51,11 +51,11 @@ const LIARS: [(Rule, u64, bool, &str); 14] = [
     (Rule::SettleRaises, 0, false, "CommitConditional"),
     (Rule::TimerRaises, 2, false, "CommitConditional"),
     (Rule::AnswerRaises, 1, false, "CommitConditional"),
-    (Rule::LostTimerFromAwake, 13, false, "SupervisionAwake"),
+    (Rule::LostTimerFromAwake, 14, false, "SupervisionAwake"),
     (Rule::WindowClosesAtEdge, 155, false, "RestartBound"),
     (
         Rule::EndWaitsForChildEntries,
-        743,
+        2836,
         false,
         "NoPendingAfterEnd",
     ),
@@ -64,10 +64,10 @@ const LIARS: [(Rule, u64, bool, &str); 14] = [
 
 /// Liars pinned in the wide run only, so the timed run stays as it is: the review's
 /// further rules, each with the seed that catches it, the same way.
-const WIDE_LIARS: [(Rule, u64, bool, &str); 11] = [
-    (Rule::RestartLimit, 2872, false, "RestartBound"),
+const WIDE_LIARS: [(Rule, u64, bool, &str); 12] = [
+    (Rule::RestartLimit, 568, false, "RestartBound"),
     (Rule::LostNeedsObservation, 253, true, "ExitAccounted"),
-    (Rule::EphemeralEnds, 24, true, "EphemeralEndsAtRest"),
+    (Rule::EphemeralEnds, 29, true, "EphemeralEndsAtRest"),
     (Rule::StagesPass, 0, false, "UnansweredStagePasses"),
     (Rule::ControlFirst, 0, false, "ControlLaneFirst"),
     (
@@ -76,11 +76,17 @@ const WIDE_LIARS: [(Rule, u64, bool, &str); 11] = [
         false,
         "EveryReportDelivered",
     ),
-    (Rule::LeftByRouter, 1, false, "LeftWhenRouted"),
+    (Rule::LeftByRouter, 3, false, "LeftWhenRouted"),
     (Rule::MoveNamesParent, 18, false, "MoveFromNamedParent"),
-    (Rule::ReportSettlesStart, 166, false, "OneStartInFlight"),
-    (Rule::MoveCarriesEntries, 1, false, "MoveCarriesEntries"),
-    (Rule::MoveCarriesTimers, 13, false, "ChildTimersWithHolder"),
+    (Rule::ReportSettlesStart, 398, false, "OneStartInFlight"),
+    (Rule::MoveCarriesEntries, 3, false, "MoveCarriesEntries"),
+    (Rule::MoveCarriesTimers, 14, false, "ChildTimersWithHolder"),
+    (
+        Rule::RootRulesCommandOnlyRoot,
+        11,
+        false,
+        "RootRuleCommandsOnlyRoot",
+    ),
 ];
 
 /// Runs one pinned liar and checks that its invariant names the failure.
@@ -116,11 +122,23 @@ fn assert_holds(report: &KernelReport) {
 #[test]
 fn kernel_crashes_at_every_point_and_recovers_from_stored_rows() {
     let mut crashed = BTreeSet::new();
+    let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
     for (seed, nth) in CRASH_RUNS {
         let report = run(seed, Config::default(), Crashes::EachPoint { nth });
         assert_holds(&report);
         assert!(report.reached.contains_key("issuers_reloaded"));
         crashed.extend(report.crashed_at.iter().copied());
+        for (what, n) in report.reached {
+            *reached.entry(what).or_default() += n;
+        }
+    }
+    // A rule of root's commands root, and now and then sends a command elsewhere,
+    // which admission refuses with nothing written (checked as it happens).
+    for what in ["root_rule_command", "root_rule_command_elsewhere"] {
+        assert!(
+            reached.contains_key(what),
+            "the timed seeds never reach {what}"
+        );
     }
     let missing: Vec<_> = crash_points().difference(&crashed).copied().collect();
     assert!(
@@ -151,7 +169,7 @@ fn kernel_liars_are_each_caught_by_their_invariant() {
 }
 
 /// The rules the simulation must catch when turned off.
-const NAMED_LIARS: [Rule; 25] = [
+const NAMED_LIARS: [Rule; 26] = [
     Rule::ConditionalCommit,
     Rule::RevisionChecked,
     Rule::EntryCountChecked,
@@ -177,6 +195,7 @@ const NAMED_LIARS: [Rule; 25] = [
     Rule::ReportSettlesStart,
     Rule::MoveCarriesEntries,
     Rule::MoveCarriesTimers,
+    Rule::RootRulesCommandOnlyRoot,
 ];
 
 #[test]
@@ -374,23 +393,27 @@ fn kernel_admission_fixes_the_issuer_and_only_the_person_answers_for_the_person(
             "{stage:?} answered for the person"
         );
     }
-    // A session and a rule of root's send the person's answer as a command, whose
-    // content claims the person; the issuer the entry was admitted with decides.
-    for (n, issuer) in [admission.session(session), admission.root_rule("sim")]
-        .into_iter()
-        .enumerate()
-    {
-        t.accept(command(&m, issuer, &id, n as u32), &config);
-        assert!(matches!(
-            step(&mut t, &m, &Script, &config),
-            Committed::Step(_)
-        ));
-        assert_eq!(
-            t.decisions[&id].state,
-            DecisionState::Open,
-            "a command entry answered for the person"
-        );
-    }
+    // A session sends the person's answer as a command, whose content claims the
+    // person; the issuer the entry was admitted with decides.
+    t.accept(command(&m, admission.session(session), &id, 0), &config);
+    assert!(matches!(
+        step(&mut t, &m, &Script, &config),
+        Committed::Step(_)
+    ));
+    assert_eq!(
+        t.decisions[&id].state,
+        DecisionState::Open,
+        "a command entry answered for the person"
+    );
+    // A rule of root's sending it into this mission is refused at admission, and
+    // nothing is written.
+    let before = t.clone();
+    assert_eq!(
+        t.accept(command(&m, admission.root_rule("sim"), &id, 1), &config),
+        Accepted::Refused(Reason::Grant),
+        "a root rule's command into another mission is refused at admission"
+    );
+    assert!(t == before, "the refused command wrote something");
     // The same command from the person's own path answers it.
     t.accept(command(&m, admission.person(), &id, 9), &config);
     assert!(matches!(
@@ -610,7 +633,7 @@ fn validate_traces() {
     let liar = run(0, Config::without(Rule::RevisionChecked), Crashes::Never);
     let liar_file = dir.join("liar.jsonl");
     std::fs::write(&liar_file, liar.jsonl()).expect("write trace");
-    let mover = run(1, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
+    let mover = run(3, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
     let mover_file = dir.join("mover.jsonl");
     std::fs::write(&mover_file, mover.jsonl()).expect("write trace");
     let output = Command::new("python3")

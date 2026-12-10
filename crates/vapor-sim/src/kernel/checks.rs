@@ -29,7 +29,7 @@ use vapor_kernel::{Config, Now};
 use super::{ReqState, Sim, Store, Tx, World};
 
 /// Every invariant a run can report, by name.
-pub const INVARIANTS: [&str; 43] = [
+pub const INVARIANTS: [&str; 44] = [
     "RevisionMonotonic",
     "OneParent",
     "ChildIdAlways",
@@ -73,6 +73,7 @@ pub const INVARIANTS: [&str; 43] = [
     "ExitReflected",
     "MoveCarriesEntries",
     "ChildTimersWithHolder",
+    "RootRuleCommandsOnlyRoot",
 ];
 
 type Found = Result<(), (&'static str, String)>;

@@ -23,6 +23,7 @@ use crate::effects::{Class, Command, Origin, Reason};
 use serde_json::Value;
 
 use crate::effects::Intent;
+use crate::ids::MissionId;
 use crate::mailbox::{Control, Issuer, IssuerKind, Occurrence};
 use crate::permissions::Mode;
 use crate::{Config, Rule};
@@ -887,6 +888,7 @@ pub fn admit_effect(origin: &Origin, command: Command, config: &Config) -> Resul
 /// The one admission check, run by [`Tables::accept`](crate::tables::Tables::accept)
 /// on every arrival before anything is written:
 ///
+/// - a `command` entry from a global rule is admitted only into the root mission;
 /// - a `command` entry names a catalogue entry (its body's `command`, else its
 ///   intent's command): the name and version resolve, the issuer's column allows it,
 ///   the kernel carries it out, and it is an effect whose intent parses and agrees;
@@ -898,6 +900,7 @@ pub fn admit_effect(origin: &Origin, command: Command, config: &Config) -> Resul
 ///   message only from the kernel or a global rule of root's.
 pub fn admit(
     issuer: &Issuer,
+    mission: &MissionId,
     occurrence: &Occurrence,
     body: &Value,
     config: &Config,
@@ -912,6 +915,14 @@ pub fn admit(
             } else {
                 Reason::Grant
             })
+        }
+        // A global rule reaches another mission only by a message, never a command.
+        Occurrence::Command { .. }
+            if matches!(issuer.kind(), IssuerKind::RootRule(_))
+                && !mission.is_root()
+                && config.on(Rule::RootRulesCommandOnlyRoot) =>
+        {
+            Err(Reason::Grant)
         }
         Occurrence::Command { .. } => {
             let intent = body

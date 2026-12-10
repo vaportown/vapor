@@ -54,6 +54,7 @@ scenarios!(
     the_router_sends_no_command,
     the_router_sends_no_control,
     request_keys_belong_to_their_issuer,
+    a_root_rule_commands_only_root,
     a_stage_issues_nothing_outside_its_column,
     an_unknown_version_is_refused,
     a_not_built_entry_is_refused,
@@ -276,10 +277,11 @@ fn a_client_issues_nothing_outside_its_column(config: &Config) -> Check {
         args: json!({ "reason": "x" }),
         subject: None,
     };
+    let root = MissionId::root();
     ensure(
         send(
             &mut t,
-            &m,
+            &root,
             admission().root_rule("g"),
             None,
             &change,
@@ -543,6 +545,39 @@ fn request_keys_belong_to_their_issuer(config: &Config) -> Check {
             Accepted::New(_)
         ) && t.missions.get(&m).map(|r| r.status) == Some(crate::tables::Status::Paused),
         "the person's pause under the session's id is applied",
+    )
+}
+
+fn a_root_rule_commands_only_root(config: &Config) -> Check {
+    let mut t = world(true, config);
+    let m = mid(1);
+    let before = t.clone();
+    ensure(
+        send(
+            &mut t,
+            &m,
+            admission().root_rule("g"),
+            None,
+            &set("by_rule"),
+            config,
+        ) == Accepted::Refused(Reason::Grant),
+        "a root rule's command into another mission is refused `grant`",
+    )?;
+    ensure(t == before, "the refusal changes nothing")?;
+    let root = MissionId::root();
+    ensure(
+        matches!(
+            send(
+                &mut t,
+                &root,
+                admission().root_rule("g"),
+                None,
+                &set("by_rule"),
+                config
+            ),
+            Accepted::New(_)
+        ),
+        "a root rule's command into the root mission is admitted",
     )
 }
 

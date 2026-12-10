@@ -455,9 +455,13 @@ impl Tables {
         }
         // One admission path: every arrival is held to the who-may-issue table by
         // its issuer before anything is written.
-        if let Err(reason) =
-            crate::vocabulary::admit(&arrival.issuer, &arrival.occurrence, &arrival.body, config)
-        {
+        if let Err(reason) = crate::vocabulary::admit(
+            &arrival.issuer,
+            &arrival.mission,
+            &arrival.occurrence,
+            &arrival.body,
+            config,
+        ) {
             return Accepted::Refused(reason);
         }
         let lane = arrival.occurrence.lane();

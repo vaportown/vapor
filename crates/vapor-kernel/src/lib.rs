@@ -214,6 +214,8 @@ pub enum Rule {
     /// A request is keyed by its issuer as well as its id, so one issuer's id never
     /// makes another's request a duplicate.
     KeysByIssuer,
+    /// A global rule's `command` is admitted only into the root mission.
+    RootRulesCommandOnlyRoot,
     /// A command naming a major the kernel does not serve is refused `version`.
     VersionChecked,
     /// A catalogue entry whose behaviour is not built yet is refused `not_built`.
@@ -227,7 +229,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 62] = [
+    pub const ALL: [Rule; 63] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -286,6 +288,7 @@ impl Rule {
         Rule::KernelPathsOnly,
         Rule::RouterDeliversOnly,
         Rule::KeysByIssuer,
+        Rule::RootRulesCommandOnlyRoot,
         Rule::VersionChecked,
         Rule::NotBuiltRefused,
         Rule::PermissionListsNarrow,

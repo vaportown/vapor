@@ -420,6 +420,9 @@ pub const TOP_MISSIONS: u32 = 3;
 pub const FUEL: u64 = 40;
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
+/// One in this many of a root rule's commands goes into a mission other than root on
+/// purpose, so the run keeps exercising admission's refusal.
+pub const ILLEGAL_ROOT_COMMAND: u32 = 8;
 
 fn mid(n: u32) -> MissionId {
     MissionId::parse(&format!("m_{n:026}")).unwrap_or_else(|_| MissionId::root())
@@ -938,36 +941,47 @@ impl Sim {
         self.admit(arrival, Path::RootRule("sim".to_owned()));
     }
 
-    /// A command from the person, a session, or a rule of root's, carrying an effect.
-    /// Its body may claim any authority; only the path it came by counts.
+    /// A command carrying an effect: from the person or a session into a mission, or
+    /// from a rule of root's into root. Its body may claim any authority; only the path
+    /// it came by counts. Now and then a rule of root's sends one into another mission
+    /// on purpose, and admission must refuse it with the tables unchanged.
     fn admit_command(&mut self) {
         let Some(m) = self.pick(&self.missions()) else {
             return;
         };
-        let sessions: Vec<ChildRef> = self
-            .store
-            .t
-            .children
-            .values()
-            .filter(|r| r.mission == m && r.kind == ChildKind::Session && r.status.live())
-            .map(|r| r.child.clone())
-            .collect();
-        let open: Vec<Decision> = self
-            .store
-            .t
-            .decisions
-            .values()
-            .filter(|d| d.state == DecisionState::Open && d.concerns == m)
-            .cloned()
-            .collect();
+        let (sessions, open) = self.commandable(&m);
         let path = match self.rng.random_range(0..3u32) {
             0 => Path::Person,
             1 => match self.pick(&sessions) {
                 Some(s) => Path::Session(s),
-                None => Path::RootRule("sim".to_owned()),
+                None => Path::Person,
             },
             _ => Path::RootRule("sim".to_owned()),
         };
+        // A rule of root's commands root; one in `ILLEGAL_ROOT_COMMAND` of its commands
+        // goes into the mission picked instead, and must be refused.
+        let root_rule = matches!(path, Path::RootRule(_));
+        let illegal = root_rule && self.rng.random_range(0..ILLEGAL_ROOT_COMMAND) == 0;
+        if root_rule && !illegal {
+            // Root holds no sessions or questions here, so its rule sets root's state.
+            let value = self.rng.random_range(0..100u32);
+            let arrival = Arrival {
+                mission: MissionId::root(),
+                issuer: path.issuer(&self.admission),
+                occurrence: Occurrence::Command {
+                    request: format!("cmd{}", self.store.t.next_seq),
+                },
+                subject: MissionId::root().address(),
+                body: json!({"intent": Intent::StateSet { key: "from_rule".to_owned(), value: json!(value) },
+                    "issuer": "person", "origin": "Person", "stage": "person"}),
+                at: self.now.calendar,
+                coalesce_state: false,
+                hold: None,
+            };
+            self.reach("root_rule_command");
+            self.admit(arrival, path);
+            return;
+        }
         let intent = if let Some(d) = self.pick(&open) {
             // The person tells the truth; any other path may claim anything, and its
             // claim must not count.
@@ -1002,8 +1016,59 @@ impl Sim {
             coalesce_state: false,
             hold: None,
         };
+        if illegal {
+            self.reach("root_rule_command_elsewhere");
+            self.admit_refused(arrival, path);
+            return;
+        }
         self.reach("command");
         self.admit(arrival, path);
+    }
+
+    /// The live sessions of `m` and the open questions about it, for a command's intent.
+    fn commandable(&self, m: &MissionId) -> (Vec<ChildRef>, Vec<Decision>) {
+        let sessions = self
+            .store
+            .t
+            .children
+            .values()
+            .filter(|r| &r.mission == m && r.kind == ChildKind::Session && r.status.live())
+            .map(|r| r.child.clone())
+            .collect();
+        let open = self
+            .store
+            .t
+            .decisions
+            .values()
+            .filter(|d| d.state == DecisionState::Open && &d.concerns == m)
+            .cloned()
+            .collect();
+        (sessions, open)
+    }
+
+    /// Offers an arrival admission must refuse `grant`, and checks that it did and
+    /// that the tables did not change.
+    fn admit_refused(&mut self, arrival: Arrival, path: Path) {
+        let m = arrival.mission.clone();
+        let event = json!({"model": null, "action": null, "m": m.as_str(),
+            "kind": arrival.occurrence.kind(), "path": path});
+        let refused = self.tx(Tx::Admit, event, |s| {
+            let before = s.store.t.clone();
+            let accepted = s.store.t.accept(arrival, &s.config);
+            let refused = accepted
+                == vapor_kernel::mailbox::Accepted::Refused(vapor_kernel::effects::Reason::Grant)
+                && s.store.t == before;
+            (
+                (refused, format!("{accepted:?}")),
+                json!({ "accepted": format!("{accepted:?}") }),
+            )
+        });
+        if let Some((false, accepted)) = refused {
+            self.fail(
+                "RootRuleCommandsOnlyRoot",
+                format!("a root rule's command into {m} was {accepted}, not refused `grant` with nothing written"),
+            );
+        }
     }
 
     fn admit_control(&mut self) {
