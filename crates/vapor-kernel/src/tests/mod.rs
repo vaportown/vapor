@@ -12,6 +12,7 @@ mod interleave;
 mod liars;
 mod mailbox;
 mod moves;
+mod program_mailbox;
 mod scenarios;
 mod vocab;
 

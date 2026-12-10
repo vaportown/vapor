@@ -125,3 +125,56 @@ fn the_snapshot_holds_no_clock_randomness_compiler_or_host_object() {
         )));
     }
 }
+
+#[test]
+fn author_declarations_match_the_live_prelude_globals() {
+    use std::collections::BTreeMap;
+
+    let source = r#"function step() {
+        const names = {};
+        for (const name of Object.getOwnPropertyNames(globalThis)) {
+            if (name !== "step") names[name] = typeof globalThis[name];
+        }
+        return { state: names, effects: [] };
+    }"#;
+    let result = Engine::new(Limits::SCALED).run_step(&Request {
+        source,
+        function: Function::Step,
+        input: super::PLAIN_INPUT,
+    });
+    assert_eq!(
+        result.kind,
+        StepKind::Run(RunKind::Ok),
+        "{:?}",
+        result.runs[0].summary()
+    );
+    let output: serde_json::Value = serde_json::from_str(result.output().unwrap()).unwrap();
+    let mut remaining: BTreeMap<String, String> =
+        serde_json::from_value(output["state"].clone()).unwrap();
+    let language = crate::LANGUAGE_ID.replace('/', "-");
+    let declarations = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        format!("../vapor-vocab/programs/vapor-program-{language}.d.ts"),
+    ))
+    .unwrap();
+    for line in declarations.lines() {
+        let declared = line
+            .strip_prefix("declare const ")
+            .or_else(|| line.strip_prefix("declare function "));
+        let item = declared
+            .or_else(|| line.strip_prefix("// @intrinsic "))
+            .or_else(|| line.strip_prefix("// @hidden "));
+        if let Some(item) = item {
+            let name = item.split([':', '(', ' ']).next().unwrap();
+            let kind = remaining
+                .remove(name)
+                .unwrap_or_else(|| panic!("{name} is absent from the worker or duplicated"));
+            if declared.is_some() {
+                assert_ne!(kind, "undefined", "{name} is unavailable to programs");
+            }
+        }
+    }
+    assert!(
+        remaining.is_empty(),
+        "unaccounted worker globals: {remaining:?}"
+    );
+}
