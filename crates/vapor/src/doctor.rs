@@ -68,6 +68,8 @@ pub struct DoctorReport {
     pub vapor_browser: VaporBrowserReport,
     pub vapor_mac: VaporMacReport,
     pub approvals: ApprovalsReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mission_shadow: Option<String>,
 }
 
 /// How this machine's sessions handle a client's requests for permission.
@@ -217,6 +219,15 @@ pub async fn collect_doctor_report() -> DoctorReport {
         vapor_browser,
         vapor_mac,
         approvals: ApprovalsReport::from_settings(&settings, problems),
+        mission_shadow: vapor_store::mission_shadow::configured(&home).then(|| {
+            match crate::mission::implicit_plan(&home) {
+                Ok(plan) => format!(
+                    "Sessions without a mission: {} (v1 passes: {}, not yet converted)",
+                    plan.to_create, plan.v1_passes
+                ),
+                Err(error) => format!("Cannot inspect mission membership: {error}"),
+            }
+        }),
     }
 }
 
@@ -961,6 +972,10 @@ fn truncate_log_line(line: &str, max_chars: usize) -> String {
 /// Formats a [`DoctorReport`] as a crisp, scannable status table with ✓ / ⚠ / ✗ markers.
 pub fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::new();
+    if let Some(line) = &report.mission_shadow {
+        out.push_str(line);
+        out.push('\n');
+    }
     out.push_str(&format!("Vapor Doctor ({})\n", report.overall.marker()));
 
     // vapord
@@ -1408,6 +1423,7 @@ vapord shutting down...\n";
                     line: "WARN slow probe".to_string(),
                 }],
             },
+            mission_shadow: None,
             approvals: ApprovalsReport::from_settings(
                 &crate::approvals::ApprovalSettings::default(),
                 Vec::new(),

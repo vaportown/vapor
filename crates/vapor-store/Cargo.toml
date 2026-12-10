@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 vapor-proto = { workspace = true }
+vapor-kernel = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
 serde = { workspace = true }

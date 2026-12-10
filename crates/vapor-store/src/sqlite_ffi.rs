@@ -341,6 +341,33 @@ impl SqliteConn {
             .map_err(text)
     }
 
+    /// Opens an existing file for inspection without creating it or running a migration.
+    pub(crate) fn open_read_only(path: &Path, immutable: bool) -> Result<Self, String> {
+        use std::fmt::Write;
+        sqlite_init();
+        let mut uri = String::from("file:");
+        for &byte in path.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                uri.push(char::from(byte));
+            } else {
+                write!(&mut uri, "%{byte:02X}").expect("writing to a string");
+            }
+        }
+        uri.push_str(if immutable {
+            "?mode=ro&immutable=1"
+        } else {
+            "?mode=ro&readonly_shm=1"
+        });
+        Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map(Self)
+        .map_err(text)
+    }
+
     pub fn open_file(path: &Path) -> Result<Self, String> {
         sqlite_init();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());

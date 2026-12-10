@@ -120,7 +120,7 @@ HEAVY_FAIL=(
 # validator), which the required CI job runs as two legs, one heavy set, or
 # "all".
 TLA_SET="${TLA_SET:-main}"
-SETS="main main-sync main-mission all"
+SETS="main main-sync main-mission files all"
 for entry in "${HEAVY[@]}"; do
     SETS="$SETS ${entry%% *}"
 done
@@ -210,6 +210,39 @@ tlc() { # module config
             -config "$2" "$1"
     )
 }
+
+# File retention cases are small enough to run in groups on one runner.
+FILE_CASES=(
+    "FileGc.tla FileGc.cfg"
+    "FileGc.tla FileGcCopies.cfg"
+    "PackCovers.tla PackCovers.cfg"
+    "FileGc.tla|FileGcEarlyRelease.cfg|AcknowledgedVersion|cause .*\"superseded\""
+    "FileGc.tla|FileGcQuota.cfg|NamedDeleter|cause .*\"quota\""
+    "FileGc.tla|FileGcUnsigned.cfg|SignedTrash|phase .*\"trash\""
+    "FileGc.tla|FileGcHolder.cfg|ReferencedHeld|otherRef .*TRUE"
+    "FileGc.tla|FileGcTombstone.cfg|PurgeAuthorized|purgeOK .*FALSE"
+    "FileGc.tla|FileGcNoTrash.cfg|PurgeAuthorized|notice .*0"
+    "FileGc.tla|FileGcNoAge.cfg|PurgeAuthorized|aged .*FALSE"
+    "FileGc.tla|FileGcNoNotice.cfg|PurgeAuthorized|notice .*0"
+    "FileGc.tla|FileGcNoPause.cfg|PurgeAuthorized|paused .*TRUE"
+    "FileGc.tla|FileGcHave.cfg|EvictionProven|evidence .*FALSE"
+    "FileGc.tla|FileGcGeneration.cfg|EvictionProven|evidence .*FALSE"
+    "FileGc.tla|FileGcDigest.cfg|EvictionProven|evidence .*FALSE"
+    "FileGc.tla|FileGcReuseNotice.cfg|PurgeAuthorized|purgeOK .*FALSE"
+    "FileGc.tla|FileGcPartial.cfg|EvictionProven|evidence .*FALSE"
+    "FileGc.tla|FileGcPhone.cfg|EvictionProven|phoneOK .*FALSE"
+    "FileGc.tla|FileGcReferenced.cfg|RelayRetains|collectionOK .*FALSE"
+    "FileGc.tla|FileGcGrace.cfg|RelayRetains|collectionOK .*FALSE"
+    "FileGc.tla|FileGcReachPurge.cfg|NeverPurged|phase .*\"removed\""
+    "FileGc.tla|FileGcReachEvict.cfg|NeverEvicted|evicted .*TRUE"
+    "PackCovers.tla|PackCoversSelf.cfg|SecondReplica|<Sign.*<Drop"
+    "PackCovers.tla|PackCoversMissingField.cfg|LocalFieldsChecked|<Sign"
+    "PackCovers.tla|PackCoversConflict.cfg|EveryFieldCovered|<Conflict.*<Sign.*<Drop"
+    "PackCovers.tla|PackCoversField.cfg|EveryFieldCovered|<Sign.*<Drop"
+    "PackCovers.tla|PackCoversDigest.cfg|SameDigest|<Sign.*<Commit.*<Drop"
+    "PackCovers.tla|PackCoversStamp.cfg|NewerRemains|<WriteNew.*<Drop|<WriteNew.*<Sign.*<Drop"
+    "PackCovers.tla|PackCoversReach.cfg|NeverPruned|<Sign.*<Drop"
+)
 
 # Models that must pass: module and configuration.
 PASS=(
@@ -359,6 +392,45 @@ expect_fail() {
     grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /' || true
 }
 
+check_file_case() {
+    local entry="$1" module config property pattern
+    if [[ "$entry" == *"|"* ]]; then
+        IFS='|' read -r module config property pattern <<<"$entry"
+        TLA_WORKERS=1 expect_fail "$module" "$config" "$property" "$pattern"
+    else
+        read -r module config <<<"$entry"
+        TLA_WORKERS=1 tlc "$module" "$config"
+    fi
+}
+
+# Each process uses its own TLC working folder. Collect every result so one
+# bad configuration cannot mask a second failure or leave a checker running.
+check_files() {
+    local i j failed=0
+    local pids=() logs=()
+    for ((i=0; i<${#FILE_CASES[@]}; i++)); do
+        logs+=("$TMP_META/files-$i.log")
+        check_file_case "${FILE_CASES[$i]}" >"$TMP_META/files-$i.log" 2>&1 &
+        pids+=("$!")
+        if [[ ${#pids[@]} -eq 3 || $((i+1)) -eq ${#FILE_CASES[@]} ]]; then
+            for ((j=0; j<${#pids[@]}; j++)); do
+                if ! wait "${pids[$j]}"; then failed=1; fi
+                cat "${logs[$j]}"
+            done
+            pids=() logs=()
+        fi
+    done
+    return "$failed"
+}
+
+if [[ "$TLA_SET" == files || "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
+    check_files
+    if [[ "$TLA_SET" == files ]]; then
+        echo "==> The file retention checks passed."
+        exit 0
+    fi
+fi
+
 for entry in "${HEAVY[@]}"; do
     read -r set module config <<<"$entry"
     if [[ "$TLA_SET" == "$set" || "$TLA_SET" == all ]]; then
@@ -393,7 +465,7 @@ if [[ "$TLA_SET" != main-mission ]]; then
 fi
 
 if [[ "$TLA_SET" == main-sync ]]; then
-    echo "==> The main-sync TLA+ checks passed."
+    echo "==> The $TLA_SET TLA+ checks passed."
     exit 0
 fi
 
