@@ -195,6 +195,13 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
     let task = dispatch().await;
     assert_eq!(task.provider, ProviderKind::Antigravity);
     assert_eq!(read(&task), json!(written));
+    // The placement default pins this provider, so the wrapper does not classify it.
+    assert!(!task.facets.contains_key("vapor.routing"));
+    assert!(
+        task.facets["vapor.settings"]["set_by"]
+            .get("/route/class_orders")
+            .is_none()
+    );
     let app = crate::http::router(state.clone());
     let preview = json!({"project":"sample", "cwd":project, "work_class":"taste"});
     let previewed = post(app.clone(), "/v1/routing/preview", preview).await;
@@ -208,7 +215,7 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
         "wake":{"kind":"at","at_secs":1}});
     let create = json!({"host":host,"mission_id":"guide","request_id":"create","expected_revision":0,
         "action":{"kind":"create","brief":brief}});
-    post(app, "/v1/missions/commands", create).await;
+    post(app.clone(), "/v1/missions/commands", create).await;
     let run = db
         .mission_admit(&host, DaemonState::now_secs())
         .unwrap()
@@ -250,6 +257,44 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
     );
     let head = db.definition_head(GLOBAL_OWNER).unwrap().unwrap();
     assert_eq!((head.revision, &head.hash), (3, &later));
+    // The wrapper starts after the new head landed. It reads the exact version that
+    // picked its provider, even though the orders in the file and new head differ.
+    let response = app
+        .oneshot(
+            Request::get(format!("/v1/routing/launch/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let orders = MissionRoutingPreferences::parse(&raw).unwrap();
+    assert_eq!(serde_json::to_value(orders.taste).unwrap(), json!(["neon"]));
+
+    assert!(state.set_task_facet(
+        &run.id,
+        "vapor.settings",
+        json!({"config":{"global":"missing"}})
+    ));
+    let missing = crate::http::router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/routing/launch/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 409);
+    let remote = crate::http::relay_router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/routing/launch/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), 404);
 
     // The files are no longer carried: an edit adds no version and is not read.
     std::fs::write(
@@ -266,6 +311,40 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
         3
     );
     assert_eq!(state.routing_scoped_fallback(), None);
+
+    // An ordinary dispatch with no pinned provider classifies the prompt. It must
+    // carry the same family orders to the wrapper as a Mission run does.
+    let unpinned = person_writes(&db, &head, |doc| {
+        doc["settings"]["placement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("default_provider");
+    });
+    let classified = dispatch().await;
+    assert!(classified.facets.contains_key("vapor.routing"));
+    assert_eq!(read(&classified), json!(unpinned));
+    assert_eq!(
+        classified.facets["vapor.settings"]["set_by"]["/route/class_orders"],
+        "global"
+    );
+    let head = db.definition_head(GLOBAL_OWNER).unwrap().unwrap();
+    let bad = person_writes(&db, &head, |doc| *doc = json!([]));
+    assert!(state.set_task_facet(&run.id, "vapor.settings", json!({"config":{"global":bad}})));
+    let invalid = crate::http::router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/routing/launch/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid.status(),
+        409,
+        "a non-definition cannot supply default family orders"
+    );
+    assert!(state.scoped_snapshot().await.is_none());
+    assert!(state.routing_scoped_fallback().is_some());
 }
 
 /// A pipe where `approvals.json` belongs is never opened, which would wait for a writer

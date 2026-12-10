@@ -5,7 +5,7 @@
 use crate::DaemonState;
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -35,6 +35,49 @@ async fn preferences(State(state): State<DaemonState>) -> Reply {
                 )
             })?;
     Ok(Json(json!({"host": state.host_id(), "preferences": prefs})))
+}
+
+/// The version already recorded at dispatch chooses the model even if a newer version
+/// lands before Rex starts the wrapper, or while it is switching logins.
+pub(crate) async fn launch_orders(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Reply {
+    let Some(task) = state.get_task(&id).filter(|task| {
+        task.host_id
+            .as_ref()
+            .is_none_or(|host| host == state.host_id())
+    }) else {
+        return Err((StatusCode::CONFLICT, "The admitted session is unavailable"));
+    };
+    let Some(facet) = task.facets.get(crate::scoped_settings::SETTINGS_FACET) else {
+        return Ok(Json(Value::Null));
+    };
+    let Some(hash) = facet.pointer("/config/global").and_then(Value::as_str) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "The recorded routing version is invalid",
+        ));
+    };
+    let hash = hash.to_owned();
+    let prefs = crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|_| ())?;
+        let bytes = db
+            .definition_body_at(vapor_store::definitions::GLOBAL_OWNER, &hash)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let resolved = crate::scoped_settings::resolved_definition(&bytes).map_err(|_| ())?;
+        vapor_core::settings::class_orders(&resolved).map_err(|_| ())
+    })
+    .await
+    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?
+    .map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "Cannot read the recorded routing version",
+        )
+    })?;
+    Ok(Json(json!(prefs)))
 }
 
 #[derive(Deserialize)]
