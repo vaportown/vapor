@@ -865,14 +865,19 @@ mod tests {
     ];
 
     /// The `routing.toml` examples in the documents, skipping plugin manifests.
-    fn documented_routing_files() -> Vec<String> {
+    fn included_routing_files() -> Vec<String> {
         let docs = [
             include_str!("../../../README.md"),
             include_str!("../../../docs/programmable-routing.md"),
         ];
+        documented_routing_files(&docs)
+    }
+
+    fn documented_routing_files(docs: &[&str]) -> Vec<String> {
         let mut files = Vec::new();
-        for doc in docs {
-            let mut rest = doc;
+        for &doc in docs {
+            let normalized = doc.replace("\r\n", "\n");
+            let mut rest = normalized.as_str();
             while let Some(start) = rest.find("```toml\n") {
                 let body = &rest[start + "```toml\n".len()..];
                 let end = body.find("```").expect("closed toml fence");
@@ -883,6 +888,12 @@ mod tests {
             }
         }
         files
+    }
+
+    #[test]
+    fn documented_config_examples_accept_windows_line_endings() {
+        let doc = "```toml\r\nmax_panes_per_window = 2\r\n```";
+        assert_eq!(documented_routing_files(&[doc]).len(), 1);
     }
 
     /// A newer CLI and its documents must never hand an older daemon a `routing.toml`
@@ -926,7 +937,7 @@ mod tests {
             "a top-level key differs from the oldest daemon's"
         );
 
-        let files = documented_routing_files();
+        let files = included_routing_files();
         assert!(
             files.len() >= 2,
             "found {} routing.toml examples",
