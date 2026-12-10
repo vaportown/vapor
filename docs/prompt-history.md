@@ -34,4 +34,4 @@ The index lives in the owner's Vapor data directory under `prompt-history/search
 vapor history forget "$TRAIL_SESSION_ID"
 ```
 
-This removes that session's prompts and summaries from search and records the exclusion in the same transaction. Later imports honor it. A verified exchange exclusion removes the prompt and its derived summaries. An unavailable or disconnected source preserves previously admitted entries. Original provider transcripts follow the provider's own retention policy.
+This removes that session's prompts and summaries from search and records the exclusion in the same transaction. Later imports honor it. A verified exchange exclusion removes the prompt and its derived summaries and records a local exclusion. Earlier or repeated import batches cannot re-admit that exchange. The import currently has no revisioned re-admission command. An unavailable or disconnected source preserves previously admitted entries. Original provider transcripts follow the provider's own retention policy.

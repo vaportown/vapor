@@ -461,6 +461,13 @@ fn apply_change(
     if !valid_exchange(exchange) {
         return Err("Invalid history exchange".into());
     }
+    let exclusion = format!("excluded:{host}/{session}/{exchange}");
+    let withheld = !conn
+        .query_cached(
+            "SELECT 1 FROM meta WHERE key=?1",
+            &[exclusion.as_str().into()],
+        )?
+        .is_empty();
     match change {
         Change::Suppress { exchange_id } => {
             let mut removed = 0;
@@ -475,7 +482,15 @@ fn apply_change(
                 };
                 removed += usize::from(present);
             }
-            Ok(removed)
+            if !withheld && persist {
+                conn.execute_cached(
+                    "INSERT INTO meta(key,value) VALUES(?1,'1')",
+                    &[exclusion.into()],
+                )?;
+            }
+            // A first exclusion changes the durable admission decision even when
+            // history had no text yet. A later stale receipt may still be in flight.
+            Ok(removed.max(usize::from(!withheld)))
         }
         Change::Upsert {
             exchange_id,
@@ -483,6 +498,9 @@ fn apply_change(
             text,
             kind,
         } => {
+            if withheld {
+                return Ok(0);
+            }
             if text.len() > MAX_TEXT || started_at_secs > 253402300799 {
                 return Err("Invalid history text or timestamp".into());
             }
@@ -778,6 +796,49 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn verified_suppression_survives_a_stale_batch_and_can_precede_the_first_upsert() {
+        let db = SearchIndex::open_in_memory().unwrap();
+        let suppress = |n: u32| Batch {
+            session_id: SESSION.into(),
+            project: None,
+            changes: vec![Change::Suppress {
+                exchange_id: format!("e_{n:024x}"),
+            }],
+        };
+        db.history_apply("host", batch(1, "old human text"))
+            .unwrap();
+        assert_eq!(db.history_apply("host", suppress(1)).unwrap(), 1);
+        db.history_apply("host", suppress(2)).unwrap();
+        for n in [1, 2] {
+            for kind in [Kind::Prompt, Kind::TurnSummary, Kind::ChapterSummary] {
+                let late = || Batch {
+                    session_id: SESSION.into(),
+                    project: None,
+                    changes: vec![Change::Upsert {
+                        kind,
+                        exchange_id: format!("e_{n:024x}"),
+                        started_at_secs: 3,
+                        text: "previously read".into(),
+                    }],
+                };
+                assert_eq!(db.history_plan("host", late()).unwrap(), 0);
+                assert_eq!(db.history_apply("host", late()).unwrap(), 0);
+            }
+        }
+        assert!(
+            db.history_page("host", &Query::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert_eq!(
+            db.history_apply("host", batch(3, "eligible unrelated turn"))
+                .unwrap(),
+            1
+        );
+    }
+
     #[test]
     fn deeper_matches_return_one_source_with_the_winning_passage() {
         let db = SearchIndex::open_in_memory().unwrap();
