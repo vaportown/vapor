@@ -3,10 +3,10 @@
 
 //! Tests the timed run leaves out, as libtest leaves out an ignored test. Each one costs
 //! more than about 20 ms of CPU: the whole hostile corpus, the meter's repeated runs, the
-//! allowlist walk, full-size compiles, the property test, and the child that the compile
-//! ceiling aborts. They run after the timed run, in the same required CI job
-//! (`scripts/check-budgets.sh`, with `--ignored`). A small subset still runs in the timed
-//! run, so a broken engine fails early.
+//! allowlist walk, full-size compiles, the property tests, every built-in run to the step
+//! limit, and the child that the compile ceiling aborts. They run after the timed run, in
+//! the same required CI job (`scripts/check-budgets.sh`, with `--ignored`). A small
+//! subset still runs in the timed run, so a broken engine fails early.
 //!
 //! The guard below fails while an ignored test is missing from [`LONG_RUN`], a name
 //! there has no ignored test, or the budget script no longer runs them.
@@ -29,6 +29,10 @@ const LONG_RUN: &[&str] = &[
     "meter::a_backstop_in_either_run_is_a_backstop_and_never_nondeterministic",
     "meter::without_a_cpu_backstop_no_clock_is_read",
     "stack::each_recorded_depth_is_what_a_program_observes",
+    "charges::a_few_built_ins_end_at_the_step_limit_on_long_operands",
+    "charges::every_wrapped_built_in_ends_at_the_step_limit_on_long_operands",
+    "charges::charges_are_the_same_whatever_the_threads_stack",
+    "charges::total_charge_never_falls_as_an_operand_grows",
 ];
 
 /// The command in `scripts/check-budgets.sh` that runs them, as the whole line.

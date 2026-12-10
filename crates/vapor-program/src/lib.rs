@@ -20,7 +20,12 @@
 //! - **The meter** counts QuickJS's interrupt polls while program code runs. The engine
 //!   polls after about 10,000 steps of its own counter (backward jumps, calls, and a few
 //!   array built-ins), and a regular expression polls on its own counter. A run that
-//!   needs more than [`Limits::polls`] polls ends as [`RunKind::StepLimit`].
+//!   needs more than [`Limits::polls`] polls ends as [`RunKind::StepLimit`]. The
+//!   built-ins whose work grows with an operand's length are replaced by the prelude
+//!   with wrappers that charge the meter for that work before the call (or, where only
+//!   the result says, just after it), so a call too long for what is left ends at the
+//!   step limit before the built-in starts. The charge is a pure function of the
+//!   operands ([`Run::charged`]); `docs/programs.md` lists the rates.
 //! - **The heap** counts the bytes QuickJS requests, through an allocator that belongs
 //!   to that one runtime and reports each block's requested size as its usable size.
 //!   While code runs, a request past [`Limits::heap_bytes`] fails and the run ends as
@@ -41,8 +46,11 @@
 //! # What this crate does not bound
 //!
 //! It does not bound CPU or wall time. One poll comes about every 10,000 steps whatever
-//! each step costs, so a built-in call over a large string or array can run for seconds
-//! between two polls. The thread's CPU time is read at every poll as a backstop: a run
+//! each step costs. The charged built-ins keep their work in step with the meter, but
+//! operators and syntax over long values (string `+`, spread, comparisons, long prototype
+//! chains), `BigInt` arithmetic, the work a built-in does before a charge that follows
+//! its result, and garbage collection still run natively between two polls, each bounded
+//! only by the heap. The thread's CPU time is read at every poll as a backstop: a run
 //! that passes it ends as [`RunKind::Backstop`], which is never compared with another
 //! run. The backstop is a hint, not a bound. The bound belongs to the process that runs
 //! the engine: an external kill at a wall deadline and the operating system's CPU limit
@@ -100,18 +108,30 @@ use std::time::Duration;
 
 pub use engine::Engine;
 
-/// The language id a definition pins: the contract (`js1`: the script shape, the
-/// prelude, and the JSON boundary) and the engine version that runs it.
-pub const LANGUAGE_ID: &str = "js1/quickjs-ng-0.18.0";
+/// The language id a definition pins: the contract (`js2`: the script shape, the
+/// prelude with its operand-length charges, and the JSON boundary) and the engine
+/// version that runs it.
+pub const LANGUAGE_ID: &str = "js2/quickjs-ng-0.18.0";
+
+/// Language ids this crate once named and never accepted: `js1` ran without
+/// operand-length charges and was replaced before any program was saved under it.
+pub const RETIRED_LANGUAGE_IDS: &[&str] = &["js1/quickjs-ng-0.18.0"];
 
 /// Every language id with the SHA-256 of the prelude it runs, oldest first. The prelude
-/// is part of the contract (its line numbers even show in error stacks), so a prelude
-/// edit needs a new language id appended here; a test fails otherwise.
+/// is part of the contract (its line numbers even show in error stacks, and its charges
+/// decide poll counts), so a prelude edit needs a new language id appended here; a test
+/// fails otherwise.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PRELUDES: &[(&str, &str)] = &[(
     LANGUAGE_ID,
-    "bfc70158a133f01b0bc156e6aee65033440e85d1591ffc2c86fd6c33ec5fb88f",
+    "2fef8e3a82c5523c702dbd065d311876a693133daa8e93d6853ce31d8fc957ff",
 )];
+
+/// Whether this build runs programs written for `id`: exactly [`LANGUAGE_ID`]. Every
+/// other id is refused, the retired ones included.
+pub fn accepts_language(id: &str) -> bool {
+    id == LANGUAGE_ID
+}
 
 /// The optimisation level the workspace builds the engine's C sources at, in every
 /// profile. Stack depth, and so where a deep recursion overflows, depends on it. The
@@ -593,6 +613,10 @@ pub struct Run {
     pub polls: u32,
     /// Interrupt polls the host's own work used, under [`HOST_POLLS`].
     pub host_polls: u32,
+    /// Steps of the meter the prelude's wrappers charged for the length of built-ins'
+    /// operands, included in `polls` (about 10,000 steps make a poll). A charge that a
+    /// limit cut short counts whole.
+    pub charged: u64,
     /// The most requested bytes live at once in this run's runtime.
     pub peak_bytes: usize,
     /// Requested bytes still live after the run's final collection: what forgetting

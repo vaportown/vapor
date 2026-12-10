@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use vapor_program::{Limits, RunKind, StepKind};
+use vapor_program::{Engine, Function, Limits, Request, RunKind, StepKind};
 
 const WALK: &str = include_str!("../programs/allowlist_walk.js");
 const SNAPSHOT: &str = "tests/allowlist.snapshot";
@@ -18,7 +18,11 @@ const SNAPSHOT: &str = "tests/allowlist.snapshot";
 fn everything_a_program_can_reach_matches_the_reviewed_snapshot() {
     // The walk is a program like any other; it needs more meter than a step.
     let limits = Limits::PRODUCTION.with_polls(1_000).unwrap();
-    let outcome = super::step_with(limits, WALK, super::PLAIN_INPUT);
+    let outcome = Engine::new(limits).with_wrapper_probe().run_step(&Request {
+        source: WALK,
+        function: Function::Step,
+        input: super::PLAIN_INPUT,
+    });
     assert_eq!(
         outcome.kind,
         StepKind::Run(RunKind::Ok),
@@ -31,6 +35,13 @@ fn everything_a_program_can_reach_matches_the_reviewed_snapshot() {
         actual.push_str(line.as_str().unwrap());
         actual.push('\n');
     }
+    // Every built-in the prelude replaced is out of reach: only its wrapper is listed.
+    let reached: Vec<&str> = actual.lines().filter(|l| l.contains("ORIGINAL")).collect();
+    assert!(
+        reached.is_empty(),
+        "a program can reach a replaced built-in: {reached:#?}"
+    );
+    assert!(actual.contains(" wrapped"), "the walk marks no wrapper");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT);
     if std::env::var_os("VAPOR_PROGRAM_UPDATE_ALLOWLIST").is_some() {
         std::fs::write(&path, &actual).unwrap();

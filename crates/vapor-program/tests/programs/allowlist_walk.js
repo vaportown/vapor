@@ -2,13 +2,21 @@
 // property (names and symbols, data and accessor) of every object reachable from
 // globalThis and from the intrinsics only syntax reaches, with each property's
 // descriptor shape, and each object's prototype. An object reached a second time is
-// listed once, at its first path, and referred to after that.
+// listed once, at its first path, and referred to after that. A function the prelude
+// put in place of a built-in is marked "wrapped", and the built-in it replaced, if the
+// walk ever reached it, "ORIGINAL" (the test runs the walk with the engine's
+// `wrapperKind` probe, which is not part of the snapshot).
 function step(state) {
+  const probe = wrapperKind;
   const seen = new Map();
   const lines = [];
   const queue = [];
   const keyName = (k) => (typeof k === "symbol" ? "[" + String(k) + "]" : k);
-  const kindOf = (v) => (v === null ? "null" : typeof v);
+  const kindOf = (v) => {
+    if (v === null) return "null";
+    const mark = probe(v);
+    return typeof v + (mark === "wrapped" ? " wrapped" : mark === "original" ? " ORIGINAL" : "");
+  };
   const visit = (value, path) => {
     if ((typeof value !== "object" && typeof value !== "function") || value === null) return;
     if (seen.has(value)) return;
@@ -46,7 +54,7 @@ function step(state) {
     lines.push(path + " <proto> " + kindOf(proto) + refer(proto));
     visit(proto, path + ".<proto>");
     for (const key of Reflect.ownKeys(object)) {
-      if (path === "globalThis" && key === "step") continue;
+      if (path === "globalThis" && (key === "step" || key === "wrapperKind" || key === "charged")) continue;
       const d = Object.getOwnPropertyDescriptor(object, key);
       const where = path + "." + keyName(key);
       const flags = (d.enumerable ? "e" : "-") + (d.configurable ? "c" : "-");
