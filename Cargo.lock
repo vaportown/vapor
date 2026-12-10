@@ -4547,6 +4547,7 @@ dependencies = [
 name = "vapord"
 version = "0.7.12"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "futures-util",
