@@ -396,6 +396,8 @@ struct RuntimeNotes {
     focus_requests: AtomicU64,
     /// The `routing.scoped` switch and what it last read.
     scoped: crate::scoped_settings::ScopedNotes,
+    /// The `connections` switch and the secret store once it is opened.
+    connections: crate::connections::ConnectionNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -452,6 +454,7 @@ impl Default for RuntimeNotes {
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
             scoped: crate::scoped_settings::ScopedNotes::from_env(),
+            connections: crate::connections::ConnectionNotes::from_env(),
         }
     }
 }
@@ -3449,6 +3452,10 @@ impl DaemonState {
 
     pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
         &self.inner.runtime.scoped
+    }
+
+    pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
+        &self.inner.runtime.connections
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
