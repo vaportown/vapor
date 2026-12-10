@@ -7,6 +7,7 @@
 //! each time is the least of several runs (noise only adds time), and what they assert
 //! is a ratio of two times measured in the same process, so it holds on any machine.
 
+use std::io::Write;
 use std::time::Instant;
 
 use vapor_program::{Engine, Function, Limits, Request, Run};
@@ -66,6 +67,18 @@ fn per_step(setup: &str, work: &str) -> f64 {
         run.kind
     );
     (time - base) / (steps - base_steps) * 1e9
+}
+
+/// Writes `report` to the process's standard error directly, past libtest's capture, so
+/// the figures appear in every run's log, passing or not.
+fn print_report(title: &str, report: &[String]) {
+    let mut text = format!("{title}:\n");
+    for line in report {
+        text.push_str("  ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 /// A rope of 2^`bits` units named `name`, made by doubling, so it costs no charge.
@@ -150,7 +163,7 @@ fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
             ns / reference
         ));
     }
-    eprintln!("{report:#?}");
+    print_report("charged steps against a plain loop", &report);
     assert!(worst <= FACTOR, "{report:#?}");
 }
 
@@ -363,6 +376,7 @@ fn verdict(family: &Family, measured: &Measured) -> Option<String> {
 #[test]
 #[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
 fn each_uncounted_operation_grows_no_faster_than_its_operand() {
+    let start = Instant::now();
     let probe = &FAMILIES[0];
     let slowed = measure(probe, 16);
     assert!(
@@ -383,6 +397,12 @@ fn each_uncounted_operation_grows_no_faster_than_its_operand() {
             failed.push(format!("{}: {why}", family.name));
         }
     }
-    eprintln!("{report:#?}");
+    report.push(format!(
+        "self-check: the slowed operation grew x{:.1} (limit {}); measured in {:.1} s",
+        slowed.growth,
+        probe.ratio * GROWTH_SLACK,
+        start.elapsed().as_secs_f64()
+    ));
+    print_report("uncounted operations, one poll interval each", &report);
     assert!(failed.is_empty(), "{failed:#?}\n{report:#?}");
 }
