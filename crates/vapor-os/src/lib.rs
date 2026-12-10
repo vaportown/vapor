@@ -28,6 +28,8 @@
 pub use rusqlite;
 
 pub mod host;
+pub mod import_file;
+pub mod object_dir;
 pub mod paths;
 pub mod peer;
 pub mod private_file;

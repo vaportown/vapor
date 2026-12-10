@@ -282,6 +282,16 @@ pub fn blank_sent_envelope(namespace: &str, table: &str, pk: &str, envelope: &mu
     }
 }
 
+/// Whether a JSON field names a private value or a host-only path.
+pub fn sensitive_field_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_FIELD_NAMES.iter().any(|field| {
+        lower
+            .strip_suffix(field)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+    })
+}
+
 /// Scrubs secret fields and inline bearer/API tokens from a JSON payload in place.
 /// Returns the number of redactions performed.
 pub fn scrub_secrets(value: &mut Value) -> usize {
@@ -289,12 +299,7 @@ pub fn scrub_secrets(value: &mut Value) -> usize {
         Value::Object(map) => {
             let mut count = 0;
             map.retain(|key, value| {
-                let lower = key.to_ascii_lowercase();
-                let private = SENSITIVE_FIELD_NAMES.iter().any(|field| {
-                    lower
-                        .strip_suffix(field)
-                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
-                });
+                let private = sensitive_field_name(key);
                 if private {
                     count += 1;
                 } else {

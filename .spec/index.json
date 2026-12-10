@@ -3,6 +3,7 @@
     "crypto",
     "describe",
     "evolve",
+    "files",
     "helper",
     "identity",
     "limits",
@@ -4689,6 +4690,377 @@
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "A Field view MUST hold widgets of different rectangular sizes.",
+      "version": 1,
+      "was": []
+    },
+    "files.definition.explicit-act": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:f9f27d644857f6ccf520ce23f9f3fc47527568aa755d6f223984fc689d1d65c6",
+      "line": 5,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "Bytes MUST become a Vapor file only when Vapor made them, a person pasted them into a Vapor surface, Vapor fetched them from an address a person or agent gave it, or a person or agent imported one file by an explicit action.",
+      "version": 1,
+      "was": []
+    },
+    "files.delete.mass-pause": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:6e917681816744cf3fd568419acf7bbd5eae847dc949a653bb081f352137c7a8",
+      "line": 119,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Vapor MUST count distinct files and their bytes moved to the trash across all actors and devices over the past day. Reaching either threshold MUST pause routine removal until the person confirms or restores.",
+      "version": 1,
+      "was": []
+    },
+    "files.delete.person-or-rule": {
+      "applies": [
+        "core",
+        "web",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:8a4eece2b5531501697b2ec8ae90d0bd5f6b14f830be6ea7644dba2c3a7c1192",
+      "line": 102,
+      "note": [
+        "Agents can call the person's routes with the local token. Their deletions are attributed and pass through the same trash, notice, and pause."
+      ],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "A Vapor file MUST be removed only as the result of a person's deletion or of a retention rule the person can see and change, and never because of a quota, eviction, or garbage collection.",
+      "version": 1,
+      "was": []
+    },
+    "files.delete.through-trash": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:447476941ac0ed595f3ad4cbdc63c34ceb65738ec84f22e53168fd64397aff61",
+      "line": 111,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "A deletion or expiry MUST put the file in the trash. Routine removal MUST wait for both 30 days in the trash and seven days after a notice shown to the person naming that file. Immediate removal MUST require the Vapor app's explicit confirmation for the named files.",
+      "version": 1,
+      "was": []
+    },
+    "files.desktop.local-copy": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:3d11c6244a7f6f3458ac7c0fc68ff280be4722cfe5d0f912bf6e9a3b1ae16922",
+      "line": 88,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "A desktop device MUST keep a whole local copy of every Vapor file it holds, readable by path, and MUST hold every file whose placement says every desktop.",
+      "version": 1,
+      "was": []
+    },
+    "files.free.local": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:cff45532621b2c2d91ae7a11b768cba460090c59e8865d2c1f133f0634c0407d",
+      "line": 95,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Every Vapor feature that makes files MUST work locally without signing in or paying. The person MUST be able to export the files.",
+      "version": 1,
+      "was": []
+    },
+    "files.immutable": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:9509a2679d46ed30789d74c6294c1ad3d30464ebec2823c358d52a417ae3674b",
+      "line": 74,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "A Vapor file's bytes MUST NOT change after it is stored. A changed version MUST be a new file.",
+      "version": 1,
+      "was": []
+    },
+    "files.ingest.bytes-not-paths": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:57bbd81a1351e2c5fe00b802e7900c8ef16c47bcdc192c160ce53e8822d4465b",
+      "line": 21,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "The file store MUST take a file's bytes at import and MUST NOT record or read again the path they came from.",
+      "version": 1,
+      "was": []
+    },
+    "files.ingest.regular-only": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:74c5b96eccd506f57a6f5eb5ae8b55b79df11b5df93f79ccd5892f85c759f979",
+      "line": 29,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "An import MUST refuse a folder, a symbolic link, a device, a pipe, and a file that changed while it was read.",
+      "version": 1,
+      "was": []
+    },
+    "files.name.basename": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:a2218f27d261ac5ade636cf67b29961f0f3ea19877b692b5bfb048bc2c95c42f",
+      "line": 37,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "A Vapor file's name MUST be a single name with no folder separators, and no synced value that describes a file or an attachment MUST hold a path.",
+      "version": 1,
+      "was": []
+    },
+    "files.placement.by-kind": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:573b2bb221754cdfb1894e63828d998413899ccb42624fa7c4e4b8f58a79e82a",
+      "line": 81,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "The person MUST be able to see and change where each kind of file is kept. The choices are every desktop, on open, or only on the device that made the file.",
+      "version": 1,
+      "was": []
+    },
+    "files.reference.revives": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:4f82ef9fe98763a617162d1f86abce55ffe8613f4a2c9d1ba96ddcaa8f918725",
+      "line": 127,
+      "note": [
+        "Model: TLA+ `specs/FileGc.tla`, `ReferencedHeld`."
+      ],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "A file that a live record on any device references MUST survive a concurrent deletion made on another device.",
+      "version": 1,
+      "was": []
+    },
+    "files.secrets.screened": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:6e7bc6595698031f08de167b8c70de5e7574ce2aaa2bc385045e7c42636d0671",
+      "line": 59,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Vapor MUST screen a text file for secrets before sealing it, and MUST keep a file that matches on its device until the person decides.",
+      "version": 1,
+      "was": []
+    },
+    "files.size.cap": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:927119eefcf63a8d85c9676650f5569c4893c20488666bb0a009902e0010ff8e",
+      "line": 67,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Vapor MUST refuse to import a file over the person's size cap and MUST say the file's size and the cap.",
+      "version": 1,
+      "was": []
+    },
+    "files.store.checked": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:17cf14a61da708334182cba4ed1225577d3b5564152ff2a040613c01b694aa00",
+      "line": 52,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Vapor MUST check a stored file against its recorded digest before it uploads or serves it, and MUST set aside and report a file that does not match or that the manifest does not name.",
+      "version": 1,
+      "was": []
+    },
+    "files.store.owner-only": {
+      "applies": [
+        "core",
+        "mac"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:997d798b7ab0d8741b3a9fb8dfade542ba7ce876afcc6b59f835ac480e712d22",
+      "line": 45,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2100-local-files-and-trash.md",
+      "status": "proposed",
+      "text": "Every folder of the file store MUST be readable only by the person's operating system user.",
+      "version": 1,
+      "was": []
+    },
+    "files.sync.only-vapor-files": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/files.md",
+      "hash": "sha256:ae876ca272d27abd8bc901f0b8365e76ce96939a7521059d4b72467d828bbbdf",
+      "line": 13,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "Vapor MUST NOT sync a file that is not a Vapor file, and MUST NOT watch or import a folder.",
       "version": 1,
       "was": []
     },
