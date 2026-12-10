@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Probe the installed helper protocol with a real interpreted, scoped TypeScript lens.
 use serde_json::{Value, json};
 use std::io::Write;

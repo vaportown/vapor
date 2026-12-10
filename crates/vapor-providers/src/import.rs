@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Read-only discovery of existing local Claude Code, Codex, and Antigravity
 //! sign-ins for `vapor harness import`.
 //!

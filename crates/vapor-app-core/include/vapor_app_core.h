@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 #ifndef VAPOR_APP_CORE_H
 #define VAPOR_APP_CORE_H
 

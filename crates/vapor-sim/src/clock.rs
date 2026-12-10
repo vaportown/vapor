@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Deterministic virtual clock for Vapor DST simulations.
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Recordings of the three clients asking permission, replayed byte for byte.
 //!
 //! Each `.raw` file in `fixtures/` is what a client wrote to a 120x40 terminal up to the

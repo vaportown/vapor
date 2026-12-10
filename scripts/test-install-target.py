@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Check which x86-64 Linux archive the installer picks for each C library; no network.
 
 Runs the installer's own functions in `sh` over recorded `getconf GNU_LIBC_VERSION` and

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Building `search.db` from `vapor.db`: a seed that pages through
 //! `_vapor_vec_index` in rowid order, then the change log after the position the seed
 //! started from. Each step reads one bounded batch under the store's lock and writes it

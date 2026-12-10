@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use futures_util::SinkExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;

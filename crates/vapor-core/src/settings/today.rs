@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Today's configuration as a global settings document.
 //!
 //! Callers parse today's files and pass the values in; nothing here reads a file or the

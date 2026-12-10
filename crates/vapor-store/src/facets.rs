@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A namespace is the unit of concurrent editing. Only its opaque entity key and JSON value
 //! enter sync; provider account records, repository paths and immutable Forum posts stay separate.
 use super::*;

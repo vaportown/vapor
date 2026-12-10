@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Exercise two installers and interrupted publication against a private, running Vapor host."""
 import errno
 import fcntl

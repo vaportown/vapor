@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 use super::sync_worker::Transport;
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};

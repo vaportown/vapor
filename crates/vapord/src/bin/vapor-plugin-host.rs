@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Single-request desktop host for approved TypeScript workspace presenters.
 #[cfg(unix)]
 #[path = "workspace/ejected.rs"]

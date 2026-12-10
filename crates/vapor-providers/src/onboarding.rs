@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Relates the seats returned by a profile manager to local native accounts during import.
 use crate::native_codex_display::{ManagedCodexDisplay, NativeCodexDisplay, ProfileStamp};
 use std::collections::BTreeMap;

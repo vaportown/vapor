@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! TUI state model, pane navigation, and keybinding actions.
 
 use crossterm::event::{KeyCode, KeyModifiers};

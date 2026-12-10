@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Private, passive Trail observations. The daemon never copies transcript content.
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Materialize a full relay row while retaining newer unpushed local columns.
 use super::{HlcStamp, SqlVal, SqliteConn, SyncChange, Value};
 

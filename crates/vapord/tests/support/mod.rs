@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 // Run under the same sibling-helper layout as a released daemon. Cargo can place an
 // integration executable in deps/ or build/<crate>/<hash>/out, depending on the toolchain.
 #[allow(dead_code)]

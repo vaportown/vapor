@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Mission controls for people and scripts. The selected host owns each write.
 use crate::VaporClient;
 use serde::de::DeserializeOwned;

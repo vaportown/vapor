@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Supervision that keeps a wrapped agent moving and says when it cannot.
 //!
 //! Three small state machines, each a pure function of what the session loop observed and

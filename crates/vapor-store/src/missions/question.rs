@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One pass can leave one question for its owner, including across a lost reply.
 use super::*;
 use crate::{

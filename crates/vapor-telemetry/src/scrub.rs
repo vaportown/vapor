@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Removes personal details and secrets from crash text before it is stored (C2).
 //!
 //! Rules, in order: the input is cut to [`MAX_INPUT_BYTES`]; every `scheme://...` URL

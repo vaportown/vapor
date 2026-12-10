@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Run check-platform-cfg.py over throwaway repositories: what it must pass and what it must catch."""
 from pathlib import Path
 import json

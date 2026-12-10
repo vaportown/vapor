@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Containment is a partial order, and `meet` stays within both sides.
 
 use std::collections::BTreeSet;

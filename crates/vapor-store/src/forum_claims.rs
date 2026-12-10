@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Host-local claim edits are conditional. A released fence cannot write its successor.
 use super::*;
 

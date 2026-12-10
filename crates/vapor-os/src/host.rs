@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Facts about the host: the operating system's version and the administrator's
 //! managed settings.
 

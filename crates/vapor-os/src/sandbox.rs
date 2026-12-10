@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Confining a helper under a named profile before it runs.
 //!
 //! A helper process calls [`exec_confined`] on itself: it closes every descriptor but its

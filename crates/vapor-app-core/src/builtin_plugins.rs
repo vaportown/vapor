@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! First-party built-in & ejectable TypeScript plugins (`@vapor/bonsai-namer` and `@vapor/forum`).
 
 /// `@vapor/bonsai-namer`: Clean session naming + deterministic/Bonsai `128×128` icon metadata in

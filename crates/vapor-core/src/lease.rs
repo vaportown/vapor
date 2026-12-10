@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Pure in-memory `PoolLedger` managing accounts and monotonic-token leases.
 
 use std::collections::{BTreeMap, BTreeSet};

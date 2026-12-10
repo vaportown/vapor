@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Provider adapters for Claude Code, Codex, and Antigravity (`agy`).
 
 pub mod antigravity;
@@ -18,6 +21,7 @@ pub mod mission_routing;
 pub mod native_codex_display;
 mod native_output;
 pub mod onboarding;
+pub mod primer;
 pub mod stage;
 pub mod trail;
 

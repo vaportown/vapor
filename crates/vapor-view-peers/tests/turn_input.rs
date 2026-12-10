@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Arbitrary and mutated server bytes into the TURN client over UDP, TCP, and TLS.
 //! Nothing a server sends may panic the client or grow its memory without bound.
 //!

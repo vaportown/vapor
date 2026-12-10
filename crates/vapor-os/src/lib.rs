@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The one place Vapor's host code asks the operating system a question.
 //!
 //! Every platform conditional the host needs lives in this crate, behind one portable

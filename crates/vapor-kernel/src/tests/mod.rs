@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Regression scenarios, one per defect the formal model or the review found, and the
 //! mutation check: every scenario passes with every rule on, and turning any one rule
 //! off makes at least one scenario fail.

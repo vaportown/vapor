@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Every refusal in this crate sits behind one named check. A test can turn one check off
 //! and show that some fixture case then gets a different outcome (the mutation check in
 //! `tests::fixture`), so no check is left that the shared fixture does not exercise.

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The one table of retired command-line names.
 //!
 //! A harness was called an account, and a session was called a task. The commands and

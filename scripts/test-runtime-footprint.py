@@ -1,3 +1,6 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Measure process-cold startup and high-water resident memory on Linux and macOS.
 
 Each sample starts a new process. Each daemon opens a new database. Filesystem and

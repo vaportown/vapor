@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! What `search.db` is built from: the rows of `_vapor_vec_index`, each with the
 //! author, state, time, and minting clock of the Forum or session row it came from,
 //! and a log of the documents that changed.

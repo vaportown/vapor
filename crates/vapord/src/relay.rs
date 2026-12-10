@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Outbound Cloud Relay Agent (`UserPoolDO` WebSocket bridge) for `vapord`.
 //!
 //! Connects outbound over WSS to `<relay_ws_origin>/api/relay/agent/ws?hostId=...&hostName=...`

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Hybrid terminal graphics: `tiny-skia` 2D vector rendering, Kitty Graphics
 //! Protocol PNG chunking, DEC 2026 synchronized output, and OSC 8 hyperlinks.
 

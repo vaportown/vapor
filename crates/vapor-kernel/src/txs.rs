@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The kernel's other transactions: routing the log into mailboxes, starting and
 //! settling effects, answering Decisions, firing timers, wrapper reports, the
 //! reconciliation of children at start-up, and moving a child between missions.

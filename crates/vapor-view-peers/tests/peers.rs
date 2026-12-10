@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Two WebRTC peers through the seeded network, on every rung of the ladder, behind
 //! the NATs a home network has.
 

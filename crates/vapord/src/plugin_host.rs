@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Desktop projection process. The daemon ships this executable beside vapord so the
 //! TypeScript compiler and JS interpreter stay outside the latency-sensitive daemon.
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Code-enforced test-time and critical hot-path performance budget gate for vaportown/vapor.
 set -euo pipefail
 # Python run here must not leave __pycache__ folders in the checkout.
@@ -40,6 +43,10 @@ done
 # The same selection as the timed run, so the binary it built is reused, not rebuilt with
 # other features.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+# The program engine's costly tests (its LONG_RUN list in
+# crates/vapor-program/tests/engine/long_run.rs, whose guard checks this line): the whole
+# hostile corpus, the meter's repeated runs, and the like. Same selection, so no rebuild.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
 
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"

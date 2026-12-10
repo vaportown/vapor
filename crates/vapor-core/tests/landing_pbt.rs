@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Property tests for the landing reducer: any sequence of observations, at any
 //! times, with the state stored and reloaded between steps, keeps the invariants
 //! and never panics.

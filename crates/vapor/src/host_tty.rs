@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Host terminal control for interactive wrapped sessions.
 //!
 //! A wrapped provider CLI (Claude Code, Codex, `agy`) puts *its* PTY into raw mode, but
