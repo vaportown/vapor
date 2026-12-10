@@ -121,10 +121,10 @@ pub struct RoutePlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteIntent {
     project: String,
+    pane_label: String,
     cwd: String,
     session_label: String,
     window_label: String,
-    pane_label: String,
 }
 
 impl RouteIntent {
@@ -149,10 +149,10 @@ impl RouteIntent {
 /// Declarative result retaining the logical target for safe plugin composition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDispatch {
-    pub plan: RoutePlan,
+    pub provider_pinned: bool,
     pub intent: RouteIntent,
     pub provider: ProviderKind,
-    pub provider_pinned: bool,
+    pub plan: RoutePlan,
     pub max_panes_per_window: usize,
 }
 

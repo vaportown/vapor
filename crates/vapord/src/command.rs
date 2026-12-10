@@ -29,19 +29,19 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Default)]
 struct CliConfig {
-    listen: Option<SocketAddr>,
-    socket: Option<PathBuf>,
     state: Option<PathBuf>,
-    reset_hook: Option<String>,
-    plugins_dir: Option<PathBuf>,
-    probe_interval_secs: Option<u64>,
+    socket: Option<PathBuf>,
     auth_token: Option<String>,
-    relay: bool,
-    sync: bool,
-    relay_url: Option<String>,
-    relay_token: Option<String>,
-    show_help: bool,
+    listen: Option<SocketAddr>,
+    probe_interval_secs: Option<u64>,
     show_version: bool,
+    relay_token: Option<String>,
+    plugins_dir: Option<PathBuf>,
+    reset_hook: Option<String>,
+    relay: bool,
+    relay_url: Option<String>,
+    show_help: bool,
+    sync: bool,
 }
 
 fn parse_args<I>(args: I) -> Result<CliConfig, String>

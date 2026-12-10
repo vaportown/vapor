@@ -586,12 +586,12 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Op {
-        Report(bool),
         Ack,
-        Snooze(u64),
-        Due,
-        Answer(usize, bool),
         Resolve(usize),
+        Due,
+        Snooze(u64),
+        Answer(usize, bool),
+        Report(bool),
     }
 
     fn op() -> impl Strategy<Value = Op> {

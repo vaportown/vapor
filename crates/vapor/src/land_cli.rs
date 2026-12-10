@@ -51,16 +51,16 @@ enum Target {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
-    Help,
     List,
-    Cancel {
-        target: Option<Target>,
-        repo: Option<String>,
-    },
     Land {
         target: Option<Target>,
         repo: Option<String>,
         merge: bool,
+    },
+    Help,
+    Cancel {
+        target: Option<Target>,
+        repo: Option<String>,
     },
 }
 

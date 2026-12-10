@@ -227,9 +227,9 @@ impl Forge for FakeForge {
 
 /// One daemon under test: its state, its forge, and a clock the test moves.
 struct World {
-    state: DaemonState,
-    forge: Arc<FakeForge>,
     router: Router,
+    forge: Arc<FakeForge>,
+    state: DaemonState,
     home: PathBuf,
     now: u64,
 }

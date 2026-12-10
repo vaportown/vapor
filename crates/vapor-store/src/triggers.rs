@@ -159,13 +159,13 @@ pub enum TriggerChange {
         spec: Value,
         enabled: bool,
     },
+    Remove,
+    Enable,
+    Disable,
     Update {
         name: String,
         spec: Value,
     },
-    Enable,
-    Disable,
-    Remove,
 }
 
 /// One idempotent write.

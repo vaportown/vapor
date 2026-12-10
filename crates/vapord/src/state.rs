@@ -477,22 +477,22 @@ fn base_title(task: &TaskRecord) -> String {
 }
 
 struct DaemonStateInner {
-    runtime: Arc<RuntimeNotes>,
-    ledger: Arc<RwLock<PoolLedger>>,
-    tasks: Arc<StdRwLock<TaskStore>>,
+    plugins: Arc<PluginRegistry>,
+    probe_lock: Arc<Mutex<()>>,
     policy: RoutingPolicy,
+    persist_lock: Arc<Mutex<()>>,
+    runtime: Arc<RuntimeNotes>,
+    reset_hook: Option<String>,
+    home_dir: Option<PathBuf>,
+    tasks: Arc<StdRwLock<TaskStore>>,
+    tasks_path: Option<PathBuf>,
+    dispatch_lock: Arc<Mutex<()>>,
+    tasks_persist_lock: Arc<Mutex<()>>,
+    ledger: Arc<RwLock<PoolLedger>>,
+    rex_client: Arc<dyn RexClient>,
+    host_id: HostId,
     events: broadcast::Sender<PoolEvent>,
     state_path: Option<PathBuf>,
-    tasks_path: Option<PathBuf>,
-    reset_hook: Option<String>,
-    plugins: Arc<PluginRegistry>,
-    rex_client: Arc<dyn RexClient>,
-    home_dir: Option<PathBuf>,
-    host_id: HostId,
-    persist_lock: Arc<Mutex<()>>,
-    tasks_persist_lock: Arc<Mutex<()>>,
-    dispatch_lock: Arc<Mutex<()>>,
-    probe_lock: Arc<Mutex<()>>,
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {

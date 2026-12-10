@@ -24,13 +24,13 @@ pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7845";
 /// Configuration rendered into `~/Library/LaunchAgents/town.vapor.vapord.plist`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchAgentConfig {
-    pub label: String,
-    pub vapord_bin: PathBuf,
-    pub listen: String,
     pub state_path: PathBuf,
+    pub vapord_bin: PathBuf,
     pub log_path: PathBuf,
-    pub path_env: String,
+    pub listen: String,
     pub relay: bool,
+    pub label: String,
+    pub path_env: String,
 }
 
 /// Options for `vapor daemon install`.

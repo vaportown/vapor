@@ -46,10 +46,10 @@ pub(crate) fn box_key(label: &str) -> BoxKey {
 }
 
 pub(crate) struct Dev {
-    pub(crate) key: Key,
-    pub(crate) boxk: BoxKey,
-    pub(crate) id: DeviceId,
     pub(crate) host: HostId,
+    pub(crate) key: Key,
+    pub(crate) id: DeviceId,
+    pub(crate) boxk: BoxKey,
 }
 
 impl Dev {
@@ -95,17 +95,17 @@ impl Dev {
 
 /// The people and keys of the fixture.
 pub(crate) struct Cast {
-    pub(crate) mac1: Dev,
-    pub(crate) phone: Dev,
-    pub(crate) mac2: Dev,
-    pub(crate) linux: Dev,
-    pub(crate) fresh: Dev,
-    pub(crate) phone2: Dev,
-    pub(crate) stranger: Dev,
-    pub(crate) recovery: Key,
-    pub(crate) recovery_box: BoxKey,
     pub(crate) recovery2: Key,
+    pub(crate) linux: Dev,
+    pub(crate) stranger: Dev,
+    pub(crate) phone2: Dev,
+    pub(crate) phone: Dev,
+    pub(crate) recovery_box: BoxKey,
     pub(crate) recovery2_box: BoxKey,
+    pub(crate) fresh: Dev,
+    pub(crate) mac2: Dev,
+    pub(crate) mac1: Dev,
+    pub(crate) recovery: Key,
 }
 
 impl Cast {

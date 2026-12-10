@@ -320,20 +320,20 @@ impl Path {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReqState {
-    Queued,
-    Claimed,
-    Cancelled,
     Done { ok: bool },
+    Cancelled,
+    Claimed,
+    Queued,
 }
 
 /// A request row the executor writes with `started` and a wrapper takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) mission: MissionId,
-    pub(crate) key: EffectKey,
     pub(crate) command: Command,
-    pub(crate) session: Option<ChildRef>,
     pub(crate) state: ReqState,
+    pub(crate) key: EffectKey,
+    pub(crate) session: Option<ChildRef>,
 }
 
 /// What a crash leaves: the kernel's tables and the rows a store slice adds.
@@ -351,12 +351,12 @@ pub(crate) struct Store {
 /// A session process outside the daemon. It outlives a crash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Proc {
-    pub(crate) lineage: u64,
     pub(crate) generation: u32,
+    pub(crate) lineage: u64,
     pub(crate) alive: bool,
-    pub(crate) connected: bool,
-    pub(crate) started_reported: bool,
     pub(crate) exit: Option<Outcome>,
+    pub(crate) started_reported: bool,
+    pub(crate) connected: bool,
     pub(crate) exit_reported: bool,
 }
 
@@ -371,12 +371,12 @@ pub(crate) struct World {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behaviour {
-    Normal,
-    Fail,
     Hang,
-    Twice,
     WrongKey,
+    Normal,
+    Twice,
     Unknown,
+    Fail,
 }
 
 #[derive(Debug, Clone)]
@@ -403,10 +403,10 @@ struct Daemon {
 /// prepared again from the same rows has the same keys. The daemon never reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Ghost {
-    entry: u64,
-    revision: u64,
-    keys: Vec<EffectKey>,
     digests: Vec<String>,
+    entry: u64,
+    keys: Vec<EffectKey>,
+    revision: u64,
 }
 
 /// The re-prepare bound: after this many stale commits, a step takes the mission's

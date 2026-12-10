@@ -341,10 +341,10 @@ impl fmt::Display for DecisionId {
 pub enum IdError {
     Mission,
     ChildName,
-    ChildRef,
     Once,
-    Key,
+    ChildRef,
     Decision,
+    Key,
 }
 
 impl fmt::Display for IdError {

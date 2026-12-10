@@ -155,12 +155,12 @@ pub enum HoldState {
 /// applied, the held rows it set aside, how many set-aside rows there are, and what is held.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiveReport {
-    pub applied: ApplySyncReport,
-    pub held: usize,
-    pub released: usize,
-    pub set_aside: usize,
     pub set_aside_total: u64,
+    pub held: usize,
     pub state: HoldState,
+    pub set_aside: usize,
+    pub released: usize,
+    pub applied: ApplySyncReport,
 }
 
 const HELD_SQL: &str = "CREATE TABLE IF NOT EXISTS _vapor_sync_held (

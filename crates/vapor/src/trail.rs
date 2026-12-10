@@ -162,14 +162,14 @@ pub(crate) fn mission_checkpointed(run: &str) -> bool {
 /// provider profile. Directory-wide modification time cannot identify a writer.
 #[derive(Clone)]
 pub(crate) struct NativeSource {
-    pub mission_run_id: Option<String>,
+    pub pid: u32,
+    pub profile: std::path::PathBuf,
     pub bin: String,
+    pub cwd: String,
     pub profile_key: String,
     pub kind: ProviderKind,
-    pub profile: std::path::PathBuf,
-    pub cwd: String,
+    pub mission_run_id: Option<String>,
     pub explicit_id: Option<String>,
-    pub pid: u32,
 }
 
 impl NativeSource {
@@ -413,12 +413,12 @@ fn writable_files(_: u32) -> Vec<std::path::PathBuf> {
 
 type Receipt = (String, std::path::PathBuf);
 struct Observation {
-    token: vapor_proto::LeaseToken,
-    account: String,
     receipt: Receipt,
-    since: f64,
-    seen: f64,
     meter_at: u64,
+    token: vapor_proto::LeaseToken,
+    seen: f64,
+    since: f64,
+    account: String,
 }
 
 impl Observation {
