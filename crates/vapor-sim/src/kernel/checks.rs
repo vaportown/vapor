@@ -29,7 +29,7 @@ use vapor_kernel::{Config, Now};
 use super::{ReqState, Sim, Store, Tx, World};
 
 /// Every invariant a run can report, by name.
-pub const INVARIANTS: [&str; 41] = [
+pub const INVARIANTS: [&str; 42] = [
     "RevisionMonotonic",
     "OneParent",
     "ChildIdAlways",
@@ -67,10 +67,11 @@ pub const INVARIANTS: [&str; 41] = [
     "UnansweredStagePasses",
     "ControlLaneFirst",
     "EveryReportDelivered",
-    "MoveWritesNoEntry",
+    "LeftWhenRouted",
     "MoveFromNamedParent",
     "EphemeralEndsAtRest",
     "ExitReflected",
+    "MoveCarriesEntries",
 ];
 
 type Found = Result<(), (&'static str, String)>;
@@ -217,6 +218,8 @@ pub(crate) struct Seen {
     open_before_end: BTreeSet<DecisionId>,
     /// Root's rows seen `handed`, by name.
     handed: BTreeSet<ChildName>,
+    /// Mailbox sequences below this have been checked as new arrivals.
+    arrivals_seen: u64,
 }
 
 impl Seen {
@@ -389,10 +392,55 @@ pub(crate) fn after_tx(sim: &mut Sim, tx: Tx, before: &Snapshot, after: &Snapsho
     timers(sim, tx, before, after, now)?;
     decisions(sim, tx, before, after)?;
     fuel(sim, before, after)?;
+    moves(sim)?;
     if sim.store.lock.is_some() {
         return bad("RePrepareBound", "the lock outlived its step".to_owned());
     }
     sim.checks.observe_timers(&sim.store.t, now);
+    Ok(())
+}
+
+/// What reaches a mission after a child moves out of it. `child.left` and
+/// `child.joined` are written by the router, so neither exists before the router's
+/// cursor has passed the move's event; and once the child has moved, the only entry
+/// about it the old mission receives is `child.left`.
+fn moves(sim: &mut Sim) -> Found {
+    let t = &sim.store.t;
+    let from = sim.checks.arrivals_seen;
+    sim.checks.arrivals_seen = t.next_seq;
+    for e in t.mailbox.range(from..).map(|(_, e)| e) {
+        if let Occurrence::Moved { seq, joined } = e.occurrence
+            && t.cursor < seq
+        {
+            let word = if joined { "joined" } else { "left" };
+            return bad(
+                "LeftWhenRouted",
+                format!(
+                    "child.{word} of move {seq} reached {} before the router passed the move",
+                    e.mission
+                ),
+            );
+        }
+    }
+    for (child, (old, name, move_seq, mark)) in &sim.moved {
+        // A name the old mission has since given to another child is that child's:
+        // entries about a child name the session they are about.
+        let subject = child.to_string();
+        let late = t.mailbox.range(*mark..).map(|(_, e)| e).find(|e| {
+            &e.mission == old
+                && e.subject == subject
+                && matches!(&e.occurrence, Occurrence::Child { name: n, .. } if n == name)
+        });
+        if let Some(e) = late {
+            return bad(
+                "MoveCarriesEntries",
+                format!(
+                    "{old} received {} about {child} after it moved out (move {move_seq})",
+                    e.key
+                ),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1017,6 +1065,17 @@ pub(crate) fn after_commit(
     let Committed::Step(n) = out else {
         return Ok(());
     };
+    // No entry about a child is consumed by a mission that does not hold it. Root
+    // holds handed children under its own names and is checked by its own rule.
+    if let Some(Occurrence::Child { name, .. }) = at_commit.entry.as_ref().map(|e| &e.occurrence)
+        && !m.is_root()
+        && !at_commit.children.iter().any(|r| &r.name == name)
+    {
+        return bad(
+            "MoveCarriesEntries",
+            format!("{m} stepped an entry about {name}, a child it does not hold"),
+        );
+    }
     let t = &sim.store.t;
     // A Decision the handlers were asked and did not answer passes to the person.
     if let Some(Occurrence::Decision {
@@ -1184,8 +1243,8 @@ pub(crate) fn at_rest(sim: &Sim) -> Found {
             );
         }
     }
-    // A live row of a session that exited and said so is the stated limit of a move
-    // today, and nothing else: the move overtook an event of the child.
+    // At rest, no live row stands for a session that exited and said so: its exit
+    // reaches whichever mission holds the child, also across a move.
     for row in t.children.values() {
         // A move takes only a running or paused child.
         if row.mission.is_root()
@@ -1205,7 +1264,7 @@ pub(crate) fn at_rest(sim: &Sim) -> Found {
                 && matches!(e.state, EntryState::Pending | EntryState::Held)
                 && matches!(&e.occurrence, Occurrence::Child { name, .. } if *name == row.name)
         });
-        if exited && !waits && !sim.overtaken.contains(&row.child) {
+        if exited && !waits {
             return bad(
                 "ExitReflected",
                 format!(

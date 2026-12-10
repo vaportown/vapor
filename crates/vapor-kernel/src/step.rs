@@ -835,11 +835,13 @@ pub fn commit(
     let Some(record) = tables.missions.get(&mission) else {
         return Committed::Stale;
     };
+    let conditional = config.on(Rule::ConditionalCommit);
+    // A move may have carried the entry to another mission since the step began.
     let entry_unchanged = tables.mailbox.get(&prepared.entry_seq).is_some_and(|e| {
         e.state == EntryState::Pending
+            && (e.mission == mission || !conditional)
             && (e.count == prepared.entry_count || !config.on(Rule::EntryCountChecked))
     });
-    let conditional = config.on(Rule::ConditionalCommit);
     let revision_moved = config.on(Rule::RevisionChecked) && record.revision != prepared.revision;
     if !entry_unchanged || (conditional && revision_moved) {
         return Committed::Stale;
