@@ -100,6 +100,14 @@ fn note(
     }
 }
 
+fn adoption_folder(cwd: &str) -> String {
+    Path::new(cwd.trim_end_matches('/'))
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| cwd.to_owned())
+}
+
 impl TaskStore {
     /// Creates an empty `TaskStore`.
     pub fn new() -> Self {
@@ -296,6 +304,15 @@ impl TaskStore {
         Some(task.clone())
     }
 
+    /// The name that adoption would publish, including a retained or pinned title.
+    pub(crate) fn adoption_title(&self, req: &AdoptSessionRequest) -> String {
+        self.tasks
+            .values()
+            .find(|task| task.session_id.as_ref() == Some(&req.session_id))
+            .map(|task| task.title.clone())
+            .unwrap_or_else(|| adoption_folder(&req.cwd))
+    }
+
     /// Registers (or refreshes) the task for a session a person started in their own
     /// terminal. Idempotent per session: an account switch re-adopts the same task.
     pub fn adopt(
@@ -304,6 +321,18 @@ impl TaskStore {
         host_id: Option<HostId>,
         tier: Option<ModelTier>,
         now_secs: u64,
+    ) -> TaskRecord {
+        let title = self.adoption_title(req);
+        self.adopt_with_title(req, host_id, tier, now_secs, title)
+    }
+
+    pub(crate) fn adopt_with_title(
+        &mut self,
+        req: &AdoptSessionRequest,
+        host_id: Option<HostId>,
+        tier: Option<ModelTier>,
+        now_secs: u64,
+        title: String,
     ) -> TaskRecord {
         let clean = |value: &Option<String>| {
             value
@@ -317,6 +346,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             task.account_id = Some(req.account_id.clone());
             task.provider = req.provider;
@@ -343,18 +373,13 @@ impl TaskStore {
             return task.clone();
         }
 
-        let folder = Path::new(req.cwd.trim_end_matches('/'))
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| req.cwd.clone());
         let task = TaskRecord {
             id: format!("session-{}", req.session_id.0),
             prompt: String::new(),
-            title: folder.clone(),
+            title,
             provider: req.provider,
             cwd: req.cwd.clone(),
-            project: folder,
+            project: adoption_folder(&req.cwd),
             rex_session: clean(&req.rex_session).unwrap_or_default(),
             rex_window: None,
             rex_block: clean(&req.rex_block),

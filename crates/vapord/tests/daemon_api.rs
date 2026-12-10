@@ -1832,7 +1832,12 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     // 2. First dispatch creates a new Rex session in window "ci".
     let req1 = DispatchRequest {
         host_id: None,
-        prompt: "@vapor fix ci lint errors".to_string(),
+        prompt: {
+            let prefix = "    @vapor fix ci lint errors\n";
+            let padding =
+                "\\".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
+            format!("{prefix}{padding}\n")
+        },
         project: None,
         cwd: None,
         provider: Some(ProviderKind::Claude),
@@ -1926,7 +1931,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
     assert_eq!(status, 200);
     let fetched: TaskRecord = serde_json::from_str(&body).expect("parse task 1");
-    assert_eq!(fetched.prompt, "@vapor fix ci lint errors");
+    assert_eq!(fetched.prompt, req1.prompt);
 
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {
@@ -4012,6 +4017,68 @@ esac"#,
             .is_some_and(|e| e.contains("exited with")),
         "{failed:?}"
     );
+
+    // On an opted-in host both inputs to a real hook and its independently authored
+    // reply are checked. The missing data folder and test feature select memory.
+    state.set_local_token("naming-fixture".into());
+    state.set_connections(true);
+    let marker = "synthetic-naming-canary";
+    let body = serde_json::json!({
+        "name":"forge","kind":"bearer","hosts":["api.example.com"],
+        "about":"","extra_headers":[],
+        "value_b64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, marker)
+    });
+    let request = axum::http::Request::post("/v2/connections/add")
+        .header("authorization", "Bearer naming-fixture")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(vapord::http::router(state.clone()), request)
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        r#"cat > request.json
+printf '%s' "$VAPOR_TERMINAL_TITLE" > environment.txt
+printf '%s' 'independent synthetic-naming-canary answer'"#,
+    );
+    report_title(&state, "sess-plugin", &format!("inspect {marker}"));
+    wait_for_title(&state, &task.id, "independent [connection forge] answer").await;
+    let seen = std::fs::read_to_string(plugin_dir.join("request.json")).unwrap();
+    assert!(!seen.contains(marker));
+    let request: serde_json::Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!(
+        request["signals"]["terminal_title"],
+        "inspect [connection forge]"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin_dir.join("environment.txt")).unwrap(),
+        "inspect [connection forge]"
+    );
+
+    assert_eq!(
+        seen.trim_end(),
+        serde_json::to_string(&request).unwrap(),
+        "the hook receives exactly the checked JSON field order"
+    );
+    let prefix = "x".repeat(65);
+    let encoded = marker
+        .bytes()
+        .map(|b| format!("\\u{:04x}", b))
+        .collect::<String>();
+    let reply = format!(r#"{{"title":"{prefix}{encoded}"}}"#);
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        &format!("cat >/dev/null\nprintf '%s' '{reply}'"),
+    );
+    report_title(&state, "sess-plugin", "Another naming signal");
+    let visible = vapor_core::tidy_title(&format!("{prefix}[connection forge]")).unwrap();
+    wait_for_title(&state, &task.id, &visible).await;
 
     // Removing the plugin's folder hands naming back to the built-in.
     std::fs::remove_dir_all(plugins.join("my-namer")).unwrap();
