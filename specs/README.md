@@ -181,6 +181,54 @@ Not modelled:
 - a device kept out of a removal's cascade, a replaced device, and re-founding (carrying claims across a re-founding is not settled);
 - liveness.
 
+### 7. The carry across a forced move (`MissionCarry.tla`)
+
+Host A holds a kept mission. The person forces it to host B, and may force it again, from B to host C, before the first move has settled. A forced-away host does not know of the force at once. It may go on acting until it learns of the force or its lease ends; after that it only reports. The model checks one part at a time: a timer whose firing plans an outside effect, or one question the person answers.
+
+**What crosses.** The holder pushes carries (snapshots of the timer, the effect rows, and the question) and intents (one per started effect, with its one result) to the relay. The relay accepts an owned row only from the head's holder; at a stale claim it accepts only result reports and late reports. A force names the newest carry the relay holds, and the new holder imports it with the intents:
+- an intent with a result gives that result;
+- an intent without a result gives `unknown`;
+- a carried planned row with no intent gives `unknown`, unless a park recorded after the carry says nothing changed since.
+
+**On the new holder.** Until the delay has passed, the new holder takes only answers and the person's acts. A timer that came due, or an answer that was written, while an earlier holder's lease ran may already have been acted on there, so the new holder acts on it only after the person's `run_now`. While a row is unknown, no other row for the same effect starts.
+
+The header lists the assumptions; each is assumed, not proved. The assumption tying the model to the lease model is that a forced-away host stops acting by its lease end, and the new holder starts unattended work only after that end.
+
+The header also marks four rules as proposed, because the design leaves them open:
+- an answer or a carried mailbox entry gets the same window as a timer;
+- the import reads the intents of every claim from the fenced carry's onward;
+- a force's delay and window cover every earlier holder's lease;
+- an unknown is resolved by its intent's result under any claim.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `NoDoubleEffect` | The effect is carried out at most once, plus the person's explicit retries and `run_now` confirmations | a carried timer fired inside the old holder's lease without asking; a carried planned row kept planned without a park; an effect started while another row for it is unknown; a forced-away host acting after its lease end; a second force covering only the last holder's lease |
+| `NothingLostSilently` | An import never drops a row an old holder planned, started, or recorded at the relay | a carried planned row dropped; only the forced claim's intents read after a second force |
+| `NoStaleWrite` | The relay accepts nothing a forced-away host writes after the force, except result and late reports | a carry accepted from a forced-away host; an intent accepted at a stale claim |
+| `AnswerOnce` | The answer applies at most once, plus the person's confirmations, and only to an open question | the answer applied to a question that is not open; the answer applied without asking inside the old holder's lease; a second force covering only the last holder's lease |
+| `ImportAsFenced` | The new holder imports exactly the carry the force names, no newer and no older | a late carry accepted and imported; an older carry imported |
+
+Each `MissionCarryWitness*.cfg` names a run that must be reachable, so each must fail its witness:
+- a second force after which the last holder carries the effect out;
+- an imported unknown resolved by the old holder's late report;
+- the effect carried out twice, the second time on the person's `run_now`;
+- a carried planned row imported unknown;
+- a forced-away host's intent refused and kept for a late report;
+- the import of a carry the old holder pushed;
+- the answer applied on the old holder before it learned of the force;
+- the answer applied on the new holder after the person confirmed it.
+
+Bounds:
+
+| Configuration | Part | Forced moves | Carries pushed |
+| --- | --- | --- | --- |
+| `MissionCarry.cfg` | the timer | one | two |
+| `MissionCarrySecondForce.cfg` | the timer | two | none |
+| `MissionCarrySecondForcePush.cfg` | the timer | two | one |
+| `MissionCarryAnswer.cfg` | the question | two | two |
+
+Not modelled: an orderly move, a host's return, crashes (they are in the step model), more than one effect or question, and liveness.
+
 ## Running locally
 
 ### Trace validator
