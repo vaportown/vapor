@@ -2277,8 +2277,10 @@ impl DaemonState {
                 "dispatch targets a different host".to_string(),
             ));
         }
-        let prompt = req.prompt.trim().to_string();
-        let (_at_project, prompt_body) = extract_at_project(&prompt);
+        vapor_core::dispatch::check_direct_prompt(&req.prompt)
+            .map_err(DispatchError::BadRequest)?;
+        let prompt = req.prompt.trim();
+        let (_at_project, prompt_body) = extract_at_project(prompt);
         if prompt.is_empty() || prompt_body.trim().is_empty() {
             return Err(DispatchError::BadRequest(
                 "prompt must not be empty".to_string(),
@@ -2378,7 +2380,7 @@ impl DaemonState {
             }
         }
         let mut resolved = resolve_dispatch_with_config(
-            &prompt,
+            prompt,
             req.project.as_deref(),
             validated_cwd,
             req.provider,
@@ -2400,7 +2402,7 @@ impl DaemonState {
                 .await
         {
             resolved = resolve_dispatch_with_config(
-                &prompt,
+                prompt,
                 req.project.as_deref(),
                 validated_cwd,
                 req.provider,
@@ -2435,7 +2437,7 @@ impl DaemonState {
             let accounts = self.snapshot().await.accounts;
             let plugin_req = RouteDispatchPluginRequest {
                 action: "route_dispatch",
-                prompt: &prompt,
+                prompt,
                 explicit_project: req.project.as_deref(),
                 explicit_cwd: validated_cwd,
                 provider,
@@ -2568,7 +2570,7 @@ impl DaemonState {
         }
 
         if mission.is_none() && !provider_pinned {
-            let work_class = vapor_core::mission_routing::classify(&prompt);
+            let work_class = vapor_core::mission_routing::classify(prompt);
             facets.insert(
                 "vapor.routing".into(),
                 serde_json::json!({"work_class":work_class}),
@@ -2577,7 +2579,7 @@ impl DaemonState {
 
         let initial_record = TaskRecord {
             id: task_id.clone(),
-            prompt,
+            prompt: req.prompt,
             title: plan.pane_label.clone(),
             provider,
             cwd: plan.cwd.clone(),

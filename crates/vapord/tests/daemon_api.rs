@@ -1860,7 +1860,12 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     // 2. First dispatch creates a new Rex session in window "ci".
     let req1 = DispatchRequest {
         host_id: None,
-        prompt: "@vapor fix ci lint errors".to_string(),
+        prompt: {
+            let prefix = "    @vapor fix ci lint errors\n";
+            let padding =
+                "\\".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
+            format!("{prefix}{padding}\n")
+        },
         project: None,
         cwd: None,
         provider: Some(ProviderKind::Claude),
@@ -1954,7 +1959,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
     assert_eq!(status, 200);
     let fetched: TaskRecord = serde_json::from_str(&body).expect("parse task 1");
-    assert_eq!(fetched.prompt, "@vapor fix ci lint errors");
+    assert_eq!(fetched.prompt, req1.prompt);
 
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {

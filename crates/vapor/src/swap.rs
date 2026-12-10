@@ -3366,6 +3366,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
         {
+            vapor_core::dispatch::check_direct_prompt(prompt)?;
             extra.extend(adapter.first_prompt_args(prompt));
         }
         self.placed.replace(None);
@@ -5866,25 +5867,42 @@ fi
         // `agy` refuses a bare prompt argument and exits with status 2.
         let dir = unique_temp_dir("agy-first-prompt");
         let script = dir.join("agy.sh");
-        write_script(&script, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &script,
+            r#"#!/bin/sh
+set -eu
+for last do :; done
+case $last in
+    --prompt-interactive=*) printf '%s' "${last#--prompt-interactive=}" > "$TEST_PROMPT_RECEIPT" ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
         let program = script.to_string_lossy().into_owned();
         let store = LocalPoolStore::in_memory();
         let mut account = codex_account("agy:a", "Antigravity A", &dir.join("a"), false);
         account.provider = ProviderKind::Antigravity;
         store.upsert_account(account).unwrap();
 
-        let prompt = "--flag-like prompt\n\nAttached files:\n- /tmp/a b.png";
+        let prefix = "    --flag-like prompt\n\nAttached files:\n- /tmp/a b.png \"\\";
+        let padding = "x".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
+        let prompt = format!("{prefix}{padding}\n");
+        let receipt = dir.join("prompt.txt");
         let mut config =
             RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
         config.initial_prompt = Some(prompt.to_string());
         config.pace = Pace::default().faster(10);
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen_cb = Arc::clone(&seen);
+        let receipt_path = receipt.clone();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 seen_cb.lock().unwrap().clone_from(&spec.argv);
                 spec.program = program.clone();
-                spec.argv.clear();
+                spec.env.push((
+                    "TEST_PROMPT_RECEIPT".into(),
+                    receipt_path.to_string_lossy().into_owned(),
+                ));
                 spec
             })
             .run_with_writer(BufWriter::default(), None)
@@ -5894,10 +5912,10 @@ fi
         let argv = seen.lock().unwrap().clone();
         assert_eq!(
             argv.last().map(String::as_str),
-            Some(format!("--prompt-interactive={prompt}").as_str()),
-            "{argv:?}"
+            Some(format!("--prompt-interactive={prompt}").as_str())
         );
-        assert!(!argv.iter().any(|a| a == "--" || a == prompt), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--" || a == &prompt));
+        assert_eq!(fs::read_to_string(receipt).unwrap(), prompt);
         let _ = fs::remove_dir_all(&dir);
     }
 

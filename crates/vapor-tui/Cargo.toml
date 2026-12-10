@@ -17,6 +17,10 @@ serde = { workspace = true }
 sha2.workspace = true
 serde_json = { workspace = true }
 signal-hook = "0.3"
+shell-words = "1"
+tempfile = "3"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [dev-dependencies]
 proptest = { workspace = true }

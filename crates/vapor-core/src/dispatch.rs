@@ -13,6 +13,27 @@ use crate::routing_config::{RouteOverride, RoutingConfig};
 /// grid, the most that stays readable side by side.
 pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;
 
+/// The editor and writing body limit, measured after UTF-8 decoding.
+pub const MAX_WRITING_BYTES: usize = 1 << 20;
+
+/// On Linux with 4 KiB pages, a single exec argument including its terminating
+/// NUL fits in 32 pages. Antigravity uses the longest initial-prompt prefix.
+pub const MAX_DIRECT_PROMPT_BYTES: usize = 128 * 1024 - "--prompt-interactive=".len() - 1;
+
+/// Current harness adapters carry the initial prompt in one argument.
+pub fn check_direct_prompt(prompt: &str) -> Result<(), String> {
+    if prompt.len() > MAX_DIRECT_PROMPT_BYTES {
+        return Err(format!(
+            "The prompt is {} bytes. The current direct launch supports up to {MAX_DIRECT_PROMPT_BYTES} bytes.",
+            prompt.len()
+        ));
+    }
+    if prompt.as_bytes().contains(&0) {
+        return Err("A direct launch cannot carry a null byte in the prompt.".into());
+    }
+    Ok(())
+}
+
 const MAX_PANE_SLUG_LEN: usize = 28;
 
 /// Lightweight metadata for a Rex block (pane) within a window.
