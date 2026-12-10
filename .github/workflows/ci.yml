@@ -137,7 +137,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
+      - run: |
+          cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
 
   # Two legs, each within the limit; Required reads the job's result, which
   # fails if either leg fails, times out, or is cancelled.
