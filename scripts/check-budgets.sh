@@ -32,7 +32,7 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 # test binaries are told to be quiet; their output is passed through as it comes.
 timed_run() {
   python3 - "$@" <<'PY'
-import subprocess, sys, time
+import re, subprocess, sys, time
 out_path, command = sys.argv[1], sys.argv[2:]
 binaries, current = [], None
 start = mark = time.monotonic()
@@ -40,10 +40,12 @@ proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIP
 for raw in proc.stdout:
     now = time.monotonic()
     line = raw.decode("utf-8", "replace")
-    if line.lstrip().startswith("Running "):
+    # CI sets CARGO_TERM_COLOR=always, which wraps the word in colour codes.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+    if plain.startswith("Running "):
         if current is not None:
             binaries.append((now - mark, current))
-        current, mark = line.strip()[len("Running "):], now
+        current, mark = plain[len("Running "):], now
         continue
     sys.stdout.write(line)
     sys.stdout.flush()
