@@ -680,6 +680,10 @@ pub async fn execute_rpc(
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         }
+        ("GET", ["", "v1", "forum", "posts", id])
+        | ("POST", ["", "v1", "forum", "posts", id, "dispatch"]) => {
+            vapor_proto::valid_forum_post_id(id)
+        }
         ("GET", ["", "v1", "missions"]) | ("POST", ["", "v1", "missions", "commands"]) => true,
         ("GET", ["", "v1", "missions", id] | ["", "v1", "missions", id, "passes"]) => {
             !id.is_empty()

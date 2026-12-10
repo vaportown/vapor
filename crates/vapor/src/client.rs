@@ -1751,6 +1751,65 @@ impl VaporClient {
         Ok((response.status, response.body))
     }
 
+    /// A mission command or receipt is local and always authenticates the issuer.
+    pub(crate) async fn actor_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        session_token: Option<&str>,
+        session: Option<&str>,
+        local_token: impl FnOnce() -> Result<String, String>,
+    ) -> Result<serde_json::Value, String> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .filter(|e| e.is_local())
+            .ok_or("Run this command on the mission's host.")?;
+
+        if session.is_some_and(|s| {
+            s.is_empty() || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic())
+        }) {
+            return Err("The wrapper's session id is invalid.".into());
+        }
+        let send = |token: &str| {
+            let request = validate_http_request(method, path, Some(token))
+                .map(|_| build_http_request(endpoint, method, path, body, Some(token), session));
+            async move {
+                send_prepared_http(endpoint, request?, CONNECT_TIMEOUT, IO_TIMEOUT)
+                    .await
+                    .map_err(RequestFailure::message)
+            }
+        };
+        let response = if let Some(token) = session_token {
+            let first = send(token).await?;
+            if first.status == 401 && session.is_some() {
+                // After a daemon restart its issued tokens expire. The authenticated
+                // replacement is still attributed to exactly this wrapper session.
+                send(&local_token()?).await?
+            } else {
+                first
+            }
+        } else {
+            send(&local_token()?).await?
+        };
+        if !(200..300).contains(&response.status) {
+            let message = match response.status {
+                401 => "Your session credential has expired. Resume the session to refresh it.",
+                403 => "The mission did not grant this action to the caller.",
+                404 => "This mission or request is unavailable on this host.",
+                409 => {
+                    "The request conflicts with the mission or an earlier use of this request id."
+                }
+                422 => "The mission request is invalid.",
+                _ => "The mission host could not complete this request.",
+            };
+            return Err(format!("{message} (HTTP {})", response.status));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|err| format!("Invalid mission answer: {err}"))
+    }
+
     pub(crate) async fn mission_request<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -2238,7 +2297,7 @@ fn inbox_path(session: &str, message: Option<&str>) -> String {
     path
 }
 
-fn encode_path_segment(raw: &str) -> String {
+pub(crate) fn encode_path_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':');
@@ -2454,6 +2513,134 @@ impl PoolTransport for VaporClient {
     }
 }
 
+/// Wrapped sessions may read as themselves. Starting a session requires the person.
+fn forum_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), String> {
+    let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
+    let endpoint = DaemonEndpoint::parse(&url)?;
+    if !endpoint.is_local() {
+        return Err("Run this command on the host that owns the Forum post.".into());
+    }
+    let inside = [
+        crate::swap::SESSION_ID_ENV,
+        "VAPOR_SESSION_TOKEN",
+        "VAPOR_ACCOUNT_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some());
+    let token = if inside {
+        if person_required {
+            return Err("Starting a Forum session requires the person's confirmation.".into());
+        }
+        session_token_from_env()
+            .ok_or("The session credential is unavailable. Resume the session to refresh it.")?
+    } else {
+        crate::trigger_cli::write_token(
+            true,
+            None,
+            std::env::var(AUTH_TOKEN_ENV).ok(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+        )?
+    };
+    Ok((endpoint, token))
+}
+
+pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
+    use std::io::Read;
+    let (endpoint, token) = forum_endpoint(true)?;
+    let mut body = Vec::new();
+    const LIMIT: usize = 16 * 1024;
+    io::stdin()
+        .lock()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() > LIMIT {
+        return Err("Forum confirmation is too large.".into());
+    }
+    let confirmed: vapor_proto::ForumDispatchRequest =
+        serde_json::from_slice(&body).map_err(|_| "Invalid Forum project confirmation.")?;
+    let path = format!("/v1/forum/posts/{}/dispatch", encode_path_segment(id));
+    let response = http_request_async_with_auth(
+        &endpoint,
+        "POST",
+        &path,
+        Some(&body),
+        Some(&token),
+        CONNECT_TIMEOUT,
+        Duration::from_secs(60),
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(format!(
+            "The host did not confirm the Forum start (HTTP {}).",
+            response.status
+        ));
+    }
+    let reply: DispatchResponse =
+        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum start receipt.")?;
+    if reply.task.host_id.as_ref() != Some(&confirmed.host_id)
+        || reply.task.project != confirmed.project
+        || reply.task.cwd != confirmed.cwd
+    {
+        return Err("The session receipt did not match the confirmed project.".into());
+    }
+    Ok(reply)
+}
+
+pub(crate) async fn read_forum_post(
+    id: &str,
+    location_only: bool,
+) -> Result<serde_json::Value, String> {
+    let (endpoint, token) = forum_endpoint(false)?;
+    let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
+    let host = std::env::var_os("VAPOR_HOST_ID")
+        .map(|id| id.into_string().map_err(|_| "Invalid selected host."))
+        .transpose()?;
+    if let Some(host) = &host {
+        path.push_str("?host_id=");
+        path.push_str(&encode_path_segment(host));
+    }
+    let response = http_request_async_with_auth(
+        &endpoint,
+        "GET",
+        &path,
+        None,
+        Some(&token),
+        CONNECT_TIMEOUT,
+        IO_TIMEOUT,
+    )
+    .await?;
+    match response.status {
+        200 => {}
+        401 | 403 => return Err("The daemon refused this Forum credential.".into()),
+        404 => return Err(
+            "The post is unavailable on this host. A daemon with Forum post lookup is required."
+                .into(),
+        ),
+        code => return Err(format!("The Forum read failed (HTTP {code}).")),
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        host: String,
+        post: vapor_proto::ForumPost,
+    }
+    let answer: Answer =
+        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum post answer.")?;
+    if answer.post.id != id
+        || answer.host.is_empty()
+        || host.as_ref().is_some_and(|id| id != &answer.host)
+    {
+        return Err("The daemon returned a different Forum post or host.".into());
+    }
+    let post = answer.post;
+    let record = if location_only {
+        serde_json::json!({"id":post.id,"thread_id":post.thread_id,"project":post.project})
+    } else {
+        serde_json::to_value(post).map_err(|e| e.to_string())?
+    };
+    Ok(serde_json::json!({"host":answer.host,"post":record}))
+}
+
 fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
     for key in [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV] {
         if let Ok(val) = std::env::var(key) {
@@ -2544,6 +2731,7 @@ fn build_http_request(
     path: &str,
     body: Option<&[u8]>,
     bearer_token: Option<&str>,
+    acting_session: Option<&str>,
 ) -> Vec<u8> {
     let full_path = endpoint.full_path(path);
     let host = endpoint.host_header();
@@ -2554,6 +2742,11 @@ fn build_http_request(
     );
     if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
         req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(session) = acting_session {
+        req.push_str("Vapor-Acting-Session: ");
+        req.push_str(session);
+        req.push_str("\r\n");
     }
     if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         req.push_str("Content-Type: application/json\r\n");
@@ -2647,16 +2840,19 @@ async fn dispatch_http(
     io_timeout: Duration,
 ) -> Result<HttpResponse, RequestFailure> {
     validate_http_request(method, path, bearer_token)?;
-    // A body may carry a connection's value: the request built from it is zeroed
-    // when it is dropped.
-    let raw_req = Zeroizing::new(build_http_request(
-        endpoint,
-        method,
-        path,
-        body,
-        bearer_token,
-    ));
+    let raw_req = build_http_request(endpoint, method, path, body, bearer_token, None);
 
+    send_prepared_http(endpoint, raw_req, connect_timeout, io_timeout).await
+}
+
+async fn send_prepared_http(
+    endpoint: &DaemonEndpoint,
+    raw_req: Vec<u8>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<HttpResponse, RequestFailure> {
+    // The serialized buffer may carry a connection value or acting credential.
+    let raw_req = Zeroizing::new(raw_req);
     match endpoint {
         DaemonEndpoint::Tcp {
             host, port, tls, ..
@@ -2722,7 +2918,7 @@ fn http_request_sync_with_auth(
     bearer_token: Option<&str>,
 ) -> Result<HttpResponse, String> {
     validate_http_request(method, path, bearer_token)?;
-    let raw_req = build_http_request(endpoint, method, path, body, bearer_token);
+    let raw_req = build_http_request(endpoint, method, path, body, bearer_token, None);
 
     match endpoint {
         DaemonEndpoint::Tcp {
@@ -2997,6 +3193,103 @@ exit 1
         }
     }
 
+    #[tokio::test]
+    async fn actor_request_preserves_the_issuer_and_body_on_credential_refresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let body = br#"{"request_id":"stable"}"#;
+        let serve = async {
+            for (token, status) in [
+                ("expired", "401 Unauthorized"),
+                ("replacement", "202 Accepted"),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with("POST /v2/missions HTTP/1.1\r\n"));
+                assert!(
+                    headers
+                        .lines()
+                        .any(|h| h == format!("Authorization: Bearer {token}"))
+                );
+                assert!(
+                    headers
+                        .lines()
+                        .any(|h| h == "Vapor-Acting-Session: same-session")
+                );
+                assert!(
+                    headers
+                        .lines()
+                        .any(|h| h == format!("Content-Length: {}", body.len()))
+                );
+                let mut received = vec![0; body.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, body);
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(
+            serve,
+            client.actor_request(
+                "POST",
+                "/v2/missions",
+                Some(body),
+                Some("expired"),
+                Some("same-session"),
+                || Ok("replacement".into())
+            )
+        );
+        assert_eq!(result.unwrap(), serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn actor_request_cannot_refresh_a_session_as_the_person_or_send_to_a_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let never = || -> Result<String, String> { panic!("unexpected credential lookup") };
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (_, result) = tokio::join!(
+            serve,
+            client.actor_request("GET", "/v2/missions", None, Some("expired"), None, never)
+        );
+        assert!(result.unwrap_err().contains("HTTP 401"));
+        assert!(
+            client
+                .actor_request("GET", "/v2/missions", None, None, Some("a\r\nb"), never)
+                .await
+                .unwrap_err()
+                .contains("invalid")
+        );
+        let relay = VaporClient::new("http://localhost:7845/api/relay", None).unwrap();
+        assert!(
+            relay
+                .actor_request("GET", "/v2/missions", None, None, None, never)
+                .await
+                .unwrap_err()
+                .contains("mission's host")
+        );
+    }
+
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn unique_temp_path(name: &str) -> PathBuf {
@@ -3123,7 +3416,14 @@ exit 1
         );
         assert_eq!(https_ep.host_header(), "vapor.town");
 
-        let req_bytes = build_http_request(&https_ep, "GET", "/v1/snapshot", None, Some("tok-abc"));
+        let req_bytes = build_http_request(
+            &https_ep,
+            "GET",
+            "/v1/snapshot",
+            None,
+            Some("tok-abc"),
+            None,
+        );
         let req_str = String::from_utf8(req_bytes).unwrap();
         assert!(req_str.contains("Authorization: Bearer tok-abc\r\n"));
 
@@ -3339,7 +3639,7 @@ exit 1
     #[tokio::test]
     async fn http_exchange_round_trips_over_duplex_stream() {
         let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
-        let req_bytes = build_http_request(&ep, "GET", "/v1/snapshot", None, None);
+        let req_bytes = build_http_request(&ep, "GET", "/v1/snapshot", None, None, None);
 
         let snap = PoolSnapshot {
             generated_at_secs: 100,

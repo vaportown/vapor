@@ -470,7 +470,7 @@ pub struct ListQuery {
 /// Opens a record, or updates the unresolved record with its key, in the caller's
 /// transaction. Returns the record and whether it is new.
 #[inline(never)]
-fn open_in(
+pub(crate) fn open_in(
     conn: &SqliteConn,
     w: &Write<'_>,
     new_id: &str,
@@ -517,6 +517,15 @@ fn open_in(
     write(conn, &row, true, w.now)?;
     record(conn, &row, &["notification.opened"], Extra::default(), w)?;
     Ok((row, true))
+}
+
+/// Clears this internal problem after its tracked condition is observed resolved.
+pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<(), String> {
+    if let Some(row) = unresolved(conn, key)? {
+        step_in(conn, w, row, &Step::Resolve(Reason::Cleared))?
+            .map_err(|_| "an unresolved record refused to resolve".to_owned())?;
+    }
+    Ok(())
 }
 
 /// Applies one step to a record in the caller's transaction.

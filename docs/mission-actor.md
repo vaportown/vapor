@@ -1,10 +1,16 @@
 # The mission actor
 
-The daemon can keep a host-local mission for each session in shadow mode. The default is off. Set `VAPOR_KERNEL=shadow`, or write `{"kernel":"shadow"}` in `~/.config/vapor/kernel.json`, to enable bookkeeping at the next daemon start. Shadow mode runs child bookkeeping only. The effect executor and mission command routes described below are future slices.
+The daemon can keep a host-local mission for each session in shadow mode. The default is off. Set `VAPOR_KERNEL=shadow`, or write `{"kernel":"shadow"}` in `~/.config/vapor/kernel.json`, to enable bookkeeping at the next daemon start. Shadow mode runs child bookkeeping only. Use the explicit `on` level to enable local journaled actions and authenticated command routes. A daemon restart reads the selected level.
 
 Run `vapor mission migrate --plan --implicit` to inspect local session membership before enabling the switch. It reports existing stays, v1 passes, sessions that need an implicit mission and dangling v1 references. Startup repair handles eligible records in batches of up to 500. The session record and its first mission stay commit together on new launches. A resumed session keeps its logical child and gets the next generation. The original stay retains its generation so late events cannot settle the continuation.
 
 `vapor doctor` reports missing membership in shadow mode. Existing v1 missions stay on their released path. The shadow tables remain local, outside the session facet bag, event log and sync outbox. Setting the switch to `off` stops shadow work at the next daemon start.
+
+At level `on`, `POST /v2/missions` creates an actor with an optional first start. `POST /v2/missions/{id}/commands` admits a command, and `GET /v2/missions/{id}/requests/{request_id}` returns the submitting identity's receipt. Read a creation receipt under `root`. A caller can resend the same request id and arguments to recover its first answer. Reusing the id with different arguments returns a conflict. A full command lane returns 429.
+
+The executor uses the local keyed dispatcher and the wrapper's durable inbox. A session launch accepts an inline prompt, a project, an absolute working directory, a harness and a logical child name. Unsupported launch constraints are refused. A prompt with an uncertain outcome opens a passive problem notification. The executor observes its existing receipt and leaves the action unrepeated. Session identities can read their own receipts. Session-issued actions depend on the later grant supply.
+
+The following sections describe the full actor design, including later supervision, rule, program and grant slices.
 
 A mission is one unit of work that Vapor runs for you: it starts sessions, watches them, reacts to what they do, and asks you when it cannot decide. The mission actor is the part that makes this survive a crash. Every reason for a mission to act is written down before anything acts on it, every action is written down before it touches anything, and every result is written down with what follows from it, so a daemon that stops at any point and starts again carries on without doing anything twice and without losing anything.
 

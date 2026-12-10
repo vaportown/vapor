@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 /// `POST /v2/missions`: a run either exists with its start planned, or does not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MissionStartRequest {
     /// Required: the idempotency key, under (`root`, issuer, `request_id`).
     pub request_id: String,
@@ -33,6 +34,7 @@ pub struct MissionStartRequest {
 
 /// A command sent to a mission: `{request_id, command, args}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandRequest {
     pub request_id: String,
     /// `family.verb` or `family.verb@major`.
