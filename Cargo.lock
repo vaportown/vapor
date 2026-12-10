@@ -4508,6 +4508,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-vocab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "vapor-vt"
 version = "0.7.11"
 dependencies = [

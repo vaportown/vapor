@@ -20,7 +20,7 @@ import json, re, sys
 budgets = json.load(open(sys.argv[1]))["budgets"]
 measured = {m.group(1): float(m.group(2)) for m in re.finditer(r"PERF_METRIC\s+([a-z0-9_]+)=([0-9.]+)", sys.argv[2])}
 failures = []
-known = {"linux", "macos", "linux-peers", "linux-static"}
+known = {"linux", "macos", "linux-peers", "linux-static", "linux-vocab"}
 for key, spec in budgets.items():
     runner = spec.get("runner", "linux")
     if runner not in known:

@@ -77,6 +77,14 @@
       "runner": "macos",
       "note": "The transport's own time from host transport in to viewer transport out, over a simulated link with no delay (release build, macOS runner). CI 0.18 ms on Apple M1 (Virtual); limit about twice that."
     },
+    "vocab_tests_ms": {
+      "max": 500,
+      "unit": "ms",
+      "goal": 200,
+      "runner": "linux-vocab",
+      "note": "Warm Cargo tests of the unpublished client vocabulary, including fixture regeneration and wire examples. Five runs of the dedicated gate measured 197–217 ms locally and the first hosted Linux run measured 99 ms.",
+      "crate": "vapor-vocab"
+    },
     "view_peer_tests_ms": {
       "max": 7000,
       "unit": "ms",

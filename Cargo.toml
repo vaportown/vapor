@@ -5,6 +5,7 @@ members = [
     "crates/vapor-events",
     "crates/vapor-triggers",
     "crates/vapor-kernel",
+    "crates/vapor-vocab",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
